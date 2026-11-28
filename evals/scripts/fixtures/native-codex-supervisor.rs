@@ -47,12 +47,14 @@ const POLL: Duration = Duration::from_millis(20);
 const IO_POLL: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_QUIESCENCE_GRACE: Duration = Duration::from_secs(2);
 const MAX_LIFECYCLE_OUTPUT: usize = 1 << 20;
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const WNOHANG: i32 = 1;
+const ESRCH: i32 = 3;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 const F_GETFD: i32 = 1;
 const F_SETFD: i32 = 2;
@@ -647,6 +649,10 @@ enum CensusFailure {
     Unsafe(&'static str),
 }
 
+fn process_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+}
+
 fn process_census_once(
     proc_root: &Path,
 ) -> Result<BTreeSet<ProcessIdentity>, CensusFailure> {
@@ -659,7 +665,7 @@ fn process_census_once(
         else { continue; };
         let stat = match fs::read_to_string(entry.path().join("stat")) {
             Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if process_disappeared(&error) => {
                 return Err(CensusFailure::Churn);
             }
             Err(_) => return Err(CensusFailure::Unsafe("process identity unreadable")),
@@ -701,9 +707,9 @@ fn process_present_at(proc_root: &Path, identity: ProcessIdentity) -> Result<boo
     match fs::read_to_string(directory.join("stat")) {
         Ok(value) => Ok(parse_process_stat(identity.pid, &value)?.start_ticks
             == identity.start_ticks),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if process_disappeared(&error) => {
             match fs::symlink_metadata(&directory) {
-                Err(second) if second.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(second) if process_disappeared(&second) => Ok(false),
                 _ => Err("process absence ambiguous".into()),
             }
         }
@@ -730,6 +736,20 @@ fn processes_absent(processes: &BTreeSet<ProcessIdentity>) -> Result<bool, Strin
         if process_present(*process)? { return Ok(false); }
     }
     Ok(true)
+}
+
+fn wait_processes_absent(
+    processes: &BTreeSet<ProcessIdentity>,
+    grace: Duration,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + grace;
+    loop {
+        reap_orphaned_children();
+        if processes_absent(processes)? { return Ok(true); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Ok(false); }
+        thread::sleep(POLL.min(remaining));
+    }
 }
 
 fn terminate_processes(processes: &BTreeSet<ProcessIdentity>) -> Result<bool, String> {
@@ -1237,23 +1257,34 @@ struct LifecycleGuard {
     armed: bool,
 }
 
+fn quiesce_untrusted_workers_with(
+    pre_codex_processes: &BTreeSet<ProcessIdentity>,
+    census: impl FnOnce() -> Result<BTreeSet<ProcessIdentity>, String>,
+) -> Result<bool, String> {
+    // After the foreground Codex child has been waited, exited helpers that
+    // reparented to this PID 1 must not masquerade as live workers in /proc.
+    reap_orphaned_children();
+    let current = census()?;
+    let untrusted: BTreeSet<_> = current
+        .difference(pre_codex_processes)
+        .copied()
+        .collect();
+    if untrusted.is_empty() { return Ok(true); }
+    let _ = terminate_processes(&untrusted);
+    Ok(false)
+}
+
 impl LifecycleGuard {
     fn quiesce_untrusted_workers(&self) -> Result<bool, String> {
-        let current = process_census()?;
-        let untrusted: BTreeSet<_> = current
-            .difference(&self.pre_codex_processes)
-            .copied()
-            .collect();
-        if untrusted.is_empty() { return Ok(true); }
-        let _ = terminate_processes(&untrusted);
-        Ok(false)
+        quiesce_untrusted_workers_with(&self.pre_codex_processes, process_census)
     }
 
     fn stop(mut self, worker_descendants_clean: bool) -> Result<LifecycleEvidence, String> {
         let stop = recovery_stop(&self.capability);
         let stop_exact = stop.as_ref().is_ok_and(exact_response);
-        reap_orphaned_children();
-        let runtime_quiescent = processes_absent(&self.runtime.processes).unwrap_or(false);
+        let runtime_quiescent = wait_processes_absent(
+            &self.runtime.processes, STOP_QUIESCENCE_GRACE,
+        ).unwrap_or(false);
         if !stop_exact || !runtime_quiescent || !worker_descendants_clean {
             // Keep the guard armed unless fallback teardown proves the exact
             // tracked fixture and engine are both absent. A failed fallback
@@ -1285,8 +1316,9 @@ impl Drop for LifecycleGuard {
     fn drop(&mut self) {
         if self.armed {
             let stopped = recovery_stop(&self.capability).is_ok_and(|row| exact_response(&row));
-            reap_orphaned_children();
-            let runtime_quiescent = processes_absent(&self.runtime.processes).unwrap_or(false);
+            let runtime_quiescent = wait_processes_absent(
+                &self.runtime.processes, STOP_QUIESCENCE_GRACE,
+            ).unwrap_or(false);
             self.armed = if stopped && runtime_quiescent {
                 false
             } else {
@@ -1657,6 +1689,73 @@ mod tests {
     use std::io::{BufRead, BufReader, Cursor};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    const PR_SET_CHILD_SUBREAPER: i32 = 36;
+    const PR_GET_CHILD_SUBREAPER: i32 = 37;
+
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+
+    struct Subreaper(i32);
+
+    impl Subreaper {
+        fn enable() -> Self {
+            let mut previous = 0_i32;
+            // SAFETY: prctl writes one i32 through this valid pointer.
+            assert_eq!(unsafe { prctl(PR_GET_CHILD_SUBREAPER, &mut previous) }, 0);
+            // SAFETY: this only changes child reparenting for this test process.
+            assert_eq!(unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1) }, 0);
+            Self(previous)
+        }
+    }
+
+    impl Drop for Subreaper {
+        fn drop(&mut self) {
+            // SAFETY: restore the test process's original child reparenting.
+            assert_eq!(unsafe { prctl(PR_SET_CHILD_SUBREAPER, self.0) }, 0);
+        }
+    }
+
+    fn spawn_orphan(sleep: &str) -> ProcessIdentity {
+        let mut shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("/usr/bin/sleep \"$1\" & echo $!")
+            .arg("sh")
+            .arg(sleep)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn orphan launcher");
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .expect("read orphan pid");
+        let pid: u32 = line.trim().parse().expect("orphan pid");
+        let identity = parse_process_stat(
+            pid,
+            &fs::read_to_string(format!("/proc/{pid}/stat")).expect("orphan stat"),
+        ).expect("orphan identity");
+        assert_eq!(process_group(pid), Some(shell.id()));
+        assert!(shell.wait().expect("reap launcher").success());
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("reparented orphan stat");
+        let parent: u32 = stat.rsplit_once(") ").unwrap().1
+            .split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(parent, std::process::id());
+        identity
+    }
+
+    fn process_state(pid: u32) -> Option<char> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+
+    fn process_group(pid: u32) -> Option<u32> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.split_ascii_whitespace().nth(2)?.parse().ok()
+    }
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -1756,6 +1855,72 @@ mod tests {
         assert!(process_present_at(&root.0, identity).is_err());
         fs::remove_dir(&pid_root).unwrap();
         assert!(!process_present_at(&root.0, identity).unwrap());
+    }
+
+    #[test]
+    fn esrch_is_proc_churn_but_other_read_errors_remain_unsafe() {
+        assert!(process_disappeared(&io::Error::from_raw_os_error(ESRCH)));
+        assert!(process_disappeared(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!process_disappeared(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!process_disappeared(&io::Error::from_raw_os_error(5)));
+    }
+
+    #[test]
+    fn exited_orphan_in_another_group_is_reaped_before_worker_census() {
+        let _subreaper = Subreaper::enable();
+        let orphan = spawn_orphan("0.2");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_state(orphan.pid) != Some('Z') && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        assert_eq!(process_state(orphan.pid), Some('Z'));
+        assert!(process_present(orphan).unwrap());
+        let clean = quiesce_untrusted_workers_with(&BTreeSet::new(), || {
+            Ok(if process_present(orphan)? { BTreeSet::from([orphan]) } else { BTreeSet::new() })
+        }).expect("post-reap census");
+        assert!(clean);
+        assert!(!process_present(orphan).unwrap());
+    }
+
+    #[test]
+    fn live_orphan_in_another_group_is_detected_and_terminated() {
+        let _subreaper = Subreaper::enable();
+        let orphan = spawn_orphan("30");
+        assert!(process_present(orphan).unwrap());
+        let clean = quiesce_untrusted_workers_with(&BTreeSet::new(), || {
+            Ok(BTreeSet::from([orphan]))
+        }).expect("live worker census");
+        assert!(!clean);
+        assert!(!process_present(orphan).unwrap());
+    }
+
+    #[test]
+    fn stop_absence_polling_waits_for_exit_but_refuses_a_live_process_at_deadline() {
+        let short = Command::new("/usr/bin/sleep").arg("0.05")
+            .spawn().expect("short child");
+        let short_id = parse_process_stat(
+            short.id(),
+            &fs::read_to_string(format!("/proc/{}/stat", short.id())).unwrap(),
+        ).unwrap();
+        assert!(wait_processes_absent(
+            &BTreeSet::from([short_id]), Duration::from_secs(1),
+        ).unwrap());
+
+        let mut long = Command::new("/usr/bin/sleep").arg("30")
+            .spawn().expect("long child");
+        let long_id = parse_process_stat(
+            long.id(),
+            &fs::read_to_string(format!("/proc/{}/stat", long.id())).unwrap(),
+        ).unwrap();
+        let started = Instant::now();
+        assert!(!wait_processes_absent(
+            &BTreeSet::from([long_id]), Duration::from_millis(80),
+        ).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(process_present(long_id).unwrap());
+        long.kill().unwrap();
+        // The absence poll may reap a direct child; ECHILD is expected then.
+        let _ = long.wait();
     }
 
     #[test]
