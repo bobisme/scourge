@@ -964,6 +964,27 @@ class ProcessMonitorTest(unittest.TestCase):
             process.exit_group,
             monitor.ExitGroupEvent(1.1, 0, 1),
         )
+        for status in (-1, -2147483648, 2147483647, 1):
+            with self.subTest(status=status):
+                signed = (
+                    execve(901, 1.0, Fixture.SCOURGE, [Fixture.SCOURGE, "direct"])
+                    + exit_group(901, 1.1, status)
+                    + exited(901, 1.2, status & 0xff)
+                ).encode()
+                parsed = monitor.parse_trace(signed).processes[901]
+                self.assertEqual(parsed.exit_group, monitor.ExitGroupEvent(1.1, status, 1))
+                self.assertEqual(parsed.exit_code, status & 0xff)
+        plus = complete.replace(b"exit_group(0)", b"exit_group(+1)").replace(
+            b"exited with 0", b"exited with 1"
+        )
+        self.assertEqual(monitor.parse_trace(plus).processes[901].exit_code, 1)
+        wrong_kernel_status = (
+            execve(901, 1.0, Fixture.SCOURGE, [Fixture.SCOURGE, "direct"])
+            + exit_group(901, 1.1, -1)
+            + exited(901, 1.2, 254)
+        ).encode()
+        with self.assertRaisesRegex(monitor.MonitorError, "exit-group-final-status"):
+            monitor.parse_trace(wrong_kernel_status)
         unfinished = "".join((
             execve(902, 2.0, Fixture.SCOURGE, [Fixture.SCOURGE, "direct"]),
             line(902, 2.1, "exit_group(0 <unfinished ...>"),
@@ -984,7 +1005,6 @@ class ProcessMonitorTest(unittest.TestCase):
         ):
             monitor._required_exit_group(resumed, "fixture")
         adversarial = {
-            "malformed": complete.replace(b"exit_group(0)", b"exit_group(-1)"),
             "duplicate": complete.replace(
                 exit_group(901, 1.1, 0).encode(),
                 (exit_group(901, 1.1, 0) + exit_group(901, 1.11, 0)).encode(),
@@ -1000,6 +1020,20 @@ class ProcessMonitorTest(unittest.TestCase):
         for label, changed in adversarial.items():
             with self.subTest(label=label), self.assertRaises(monitor.MonitorError):
                 monitor.parse_trace(changed)
+
+        for body in (
+            "exit_group() = ?", "exit_group(abc) = ?",
+            "exit_group(2147483648) = ?", "exit_group(-2147483649) = ?",
+            "exit_group(-1) = ? trailing", "exit_group(1.0) = ?",
+            f"exit_group({'9' * 5000}) = ?",
+        ):
+            with self.subTest(body=body[:40]), self.assertRaisesRegex(
+                monitor.MonitorError, "malformed-exit-group"
+            ):
+                monitor.parse_trace((
+                    execve(901, 1.0, Fixture.SCOURGE, [Fixture.SCOURGE, "direct"])
+                    + line(901, 1.1, body) + exited(901, 1.2, 0)
+                ).encode())
 
         pending_prefix = "".join((
             execve(904, 3.0, Fixture.SCOURGE, [Fixture.SCOURGE, "direct"]),

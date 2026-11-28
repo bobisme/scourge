@@ -97,7 +97,7 @@ _CREDENTIAL_ENVIRONMENT_NAME = re.compile(
 _PREFIX = re.compile(r"(?P<pid>[1-9][0-9]*) (?P<stamp>[0-9]+\.[0-9]{6}) (?P<body>.*)\Z")
 _EXIT = re.compile(r"\+\+\+ exited with (?P<code>[0-9]+) \+\+\+\Z")
 _KILLED = re.compile(r"\+\+\+ killed by (?P<signal>SIG[A-Z0-9]+).*")
-_EXIT_GROUP = re.compile(r"exit_group\((?P<code>[0-9]+)\s*\)\s+=\s+\?\Z")
+_EXIT_GROUP = re.compile(r"exit_group\((?P<code>[+-]?[0-9]+)\s*\)\s+=\s+\?\Z")
 _SIGNAL_DELIVERY = re.compile(
     r"--- (?P<signal>SIG[A-Z0-9]+) \{(?P<fields>.*)\} ---\Z"
 )
@@ -2058,10 +2058,16 @@ def parse_trace(data: bytes, *, max_bytes: int = MAX_TRACE_BYTES) -> ParsedTrace
             exit_group = _EXIT_GROUP.fullmatch(body)
             if exit_group is None:
                 raise MonitorError("malformed-exit-group", str(pid))
+            try:
+                status = int(exit_group.group("code"))
+            except ValueError as error:
+                raise MonitorError("malformed-exit-group", str(pid)) from error
+            if not -(1 << 31) <= status < (1 << 31):
+                raise MonitorError("malformed-exit-group", str(pid))
             if process.exit_group is not None:
                 raise MonitorError("duplicate-exit-group", str(pid))
             process.exit_group = ExitGroupEvent(
-                syscall_stamp, int(exit_group.group("code")), len(process.execs)
+                syscall_stamp, status, len(process.execs)
             )
             continue
         if process.exit_group is not None and terminal_marker is None:
