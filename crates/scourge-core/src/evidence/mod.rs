@@ -32,6 +32,9 @@ const MAX_EXCERPT_BYTES: usize = 32 * 1024;
 // complete current lineage. Bound each input independently, while also
 // bounding the whole pre-ingest walk (including the 256-input maximum).
 const RECORD_INPUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+// A derived record can have hundreds of current ancestors. A standalone
+// describe/read/recovery must finish the complete walk, but cannot run forever.
+const ARTIFACT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 type Result<T> = std::result::Result<T, EvidenceError>;
 
@@ -542,7 +545,7 @@ impl Evidence {
     }
 
     fn artifact_snapshot(&self, id: &ArtifactId) -> Result<(Artifact, Value)> {
-        self.artifact_snapshot_until(id, self.backend.deadline())
+        self.artifact_snapshot_until(id, Instant::now() + ARTIFACT_SNAPSHOT_TIMEOUT)
     }
 
     fn artifact_snapshot_until(
@@ -553,7 +556,7 @@ impl Evidence {
         if !full_id(id.as_str(), "art_") {
             return Err(EvidenceError::InvalidInput);
         }
-        let response = self.show_until(id.as_str(), deadline)?;
+        let response = self.show_until(id.as_str(), self.backend.deadline().min(deadline))?;
         let head = snapshot(&response)?;
         self.check_lineage(id, &response, &head, deadline)?;
         let header = &response["record"]["header"];
@@ -574,6 +577,9 @@ impl Evidence {
             .into_iter()
             .map(Transform::lineage)
             .collect::<Result<_>>()?;
+        if Instant::now() >= deadline {
+            return Err(EvidenceError::timeout());
+        }
         Ok((
             Artifact {
                 reference,
@@ -1014,6 +1020,110 @@ pub const VERIFICATION_TRANSFORMATION: &str =
     "evaluate compiled oracle and build verification record";
 /// Version paired with [`VERIFICATION_TRANSFORMATION`].
 pub const VERIFICATION_TRANSFORMATION_VERSION: &str = "scourge.verification.v1";
+
+#[cfg(test)]
+mod wide_lineage_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    fn id(prefix: &str, number: u128) -> String {
+        format!("{prefix}_{}", uuid::Uuid::from_u128(number))
+    }
+
+    #[test]
+    fn forty_four_parent_derived_record_is_described_read_and_recovered() {
+        let root = id("art", 1);
+        let source = id("src", 100);
+        let parents: Vec<String> = (2..46).map(|index| id("art", index)).collect();
+        let head = json!({
+            "head_hash": hash(&Sha256Digest::of(b"shared head")), "sequence": 1,
+        });
+        let root_digest = Sha256Digest::of(b"{}");
+        let show_count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&show_count);
+        let case_id = "case_wide_lineage";
+        let root_for_fake = root.clone();
+        let backend = Investigation::fake_fixture(move |args, payload, _deadline| {
+            if let Some(index) = args.iter().position(|arg| *arg == "show") {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let target = args[index + 1];
+                let transforms: Vec<Value> = if target == root_for_fake {
+                    parents
+                        .iter()
+                        .map(|parent| {
+                            json!({
+                                "input": {"id": parent, "revision": 1},
+                                "input_digest": hash(&Sha256Digest::of(parent.as_bytes())),
+                                "transformation": "test", "version": "1",
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let body = if target.starts_with("src_") {
+                    json!({})
+                } else {
+                    json!({
+                        "availability": "retained",
+                        "digest": hash(&if target == root_for_fake { root_digest.clone() } else { Sha256Digest::of(target.as_bytes()) }),
+                        "size_bytes": 2,
+                        "source": {"id": source, "revision": 1},
+                        "transforms": transforms,
+                    })
+                };
+                return Ok(json!({
+                    "result": "record_shown", "id": target,
+                    "snapshot": head, "historical": false,
+                    "record": {"header": {"id": target, "revision": 1, "case_id": case_id}, "body": body},
+                    "evidentiary_use": {"state": "in_use", "withdrawals": []},
+                }));
+            }
+            if let Some(index) = args.iter().position(|arg| *arg == "evidence")
+                && args.get(index + 1) == Some(&"read")
+            {
+                let selector = payload.unwrap();
+                return Ok(json!({
+                    "result": "evidence_read", "artifact": {"id": root_for_fake, "revision": 1},
+                    "selector": selector, "snapshot": head,
+                    "evidentiary_use": {"state": "in_use", "withdrawals": []},
+                    "excerpt": {"availability": "text", "start": 0, "end": 2, "text": "{}"},
+                }));
+            }
+            if args.first() == Some(&"receipt") {
+                return Ok(json!({
+                    "command_id": args[1], "result": "committed",
+                    "created": [{"id": root_for_fake, "revision": 1, "client_ref": "artifact:0"}],
+                    "artifacts": [{"artifact": {"id": root_for_fake, "revision": 1},
+                        "digest": hash(&root_digest), "size_bytes": 2}],
+                }));
+            }
+            Err(EvidenceError::Protocol)
+        });
+        let evidence = Evidence {
+            backend,
+            case_id: case_id.into(),
+            execution_effects: None,
+            probe_artifact: None,
+            retained_capture: None,
+            retained_reads: Vec::new(),
+        };
+        let root_id: ArtifactId = root.parse().unwrap();
+        let described = evidence.describe(&root_id).unwrap();
+        assert_eq!(described.lineage.len(), 44);
+        assert_eq!(described.reference.digest, Sha256Digest::of(b"{}"));
+        assert_eq!(evidence.read(&root_id).unwrap().bytes, b"{}");
+        assert_eq!(
+            evidence.recover_record("wide-record").unwrap().unwrap(),
+            described
+        );
+        assert_eq!(show_count.load(Ordering::Relaxed), 46 * 3);
+    }
+}
 
 #[cfg(test)]
 mod record_input_tests {

@@ -39,6 +39,9 @@ pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const STAGING_WAIT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+type FakeCall = dyn Fn(&[&str], Option<&Value>, Instant) -> Result<Value>;
+
 #[derive(Deserialize)]
 struct Qualification {
     investigation: InvestigationIdentity,
@@ -51,6 +54,8 @@ pub(super) struct Investigation {
     import_root: PathBuf,
     pub(super) authority: Option<InvestigationAuthority>,
     pub identity: InvestigationIdentity,
+    #[cfg(test)]
+    fake_call: Option<Box<FakeCall>>,
 }
 
 impl Investigation {
@@ -67,6 +72,7 @@ impl Investigation {
                 source_commit: "execution-probe".to_owned(),
                 binary_sha256: Sha256Digest::of(b"execution probe"),
             },
+            fake_call: None,
         }
     }
 
@@ -107,6 +113,8 @@ impl Investigation {
             import_root: std::path::absolute(import_root)?,
             authority: authority.cloned(),
             identity,
+            #[cfg(test)]
+            fake_call: None,
         };
         let output = process::run(
             backend.executable_command().arg("--version"),
@@ -163,7 +171,17 @@ impl Investigation {
                 binary_sha256: Sha256Digest::of(b"offline fixture"),
             },
             authority,
+            fake_call: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fake_fixture(
+        call: impl Fn(&[&str], Option<&Value>, Instant) -> Result<Value> + 'static,
+    ) -> Self {
+        let mut backend = Self::execution_probe();
+        backend.fake_call = Some(Box::new(call));
+        backend
     }
 
     pub fn initialize(&self) -> Result<()> {
@@ -238,6 +256,10 @@ impl Investigation {
         payload: Option<&Value>,
         deadline: Instant,
     ) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_call {
+            return fake(args, payload, deadline);
+        }
         let stdin = payload
             .map(|payload| self.input(&control_bytes(payload, MAX_CONTROL_BYTES)?))
             .transpose()?;
@@ -955,6 +977,7 @@ mod tests {
                 source_commit: "fixture".into(),
                 binary_sha256: Sha256Digest::of(&original_bytes),
             },
+            fake_call: None,
         };
         let output = process::run(
             backend.executable_command().arg("verified bytes"),
