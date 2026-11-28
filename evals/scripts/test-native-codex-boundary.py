@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from io import BytesIO
+import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -244,6 +246,29 @@ def encode_sse(events):
         + b"data: " + json.dumps(event).encode("ascii") + b"\n\n"
         for event in events
     )
+
+
+def make_fd9_available(test: unittest.TestCase) -> None:
+    """Temporarily preserve an unrelated test-runner fd9 without clobbering it."""
+    try:
+        flags = fcntl.fcntl(boundary.PROTECTED_ROOT_FD, fcntl.F_GETFD)
+        saved = os.dup(boundary.PROTECTED_ROOT_FD)
+        os.close(boundary.PROTECTED_ROOT_FD)
+    except OSError:
+        flags = None
+        saved = None
+
+    def restore() -> None:
+        try:
+            os.close(boundary.PROTECTED_ROOT_FD)
+        except OSError:
+            pass
+        if saved is not None:
+            os.dup2(saved, boundary.PROTECTED_ROOT_FD)
+            fcntl.fcntl(boundary.PROTECTED_ROOT_FD, fcntl.F_SETFD, flags)
+            os.close(saved)
+
+    test.addCleanup(restore)
 
 
 class FakeResponse:
@@ -614,6 +639,9 @@ class BoundaryTest(unittest.TestCase):
             msg=repr((supervised_manifest, supervised_argv)),
         )
         self.assertTrue(supervised_manifest["supervised_codex"]["valid"])
+        self.assertFalse(supervised_manifest["supervised_codex"]["protected_demo"])
+        self.assertIsNone(supervised_manifest["supervised_codex"]["preserve_fd"])
+        self.assertNotIn("--preserve-fd=9", supervised_argv)
         self.assertEqual(
             supervised_manifest["entrypoint"],
             boundary.SUPERVISOR_CONTAINER_PATH,
@@ -665,6 +693,223 @@ class BoundaryTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(boundary.BoundaryError, "invalid-proxy-port"):
             boundary.worker_environment(proxy_port=18080)
+
+    def test_protected_root_fd_and_supervised_launch_are_exact_and_redacted(self):
+        make_fd9_available(self)
+        workspace = self.root / "workspace"
+        runtime = self.root / "runtime"
+        gateway = self.root / "gateway"
+        tools = self.root / "tools"
+        protected = self.root / "protected-referee"
+        for path in (workspace, runtime, gateway, tools, protected):
+            path.mkdir(mode=0o700)
+        model_socket = gateway / "model.sock"
+        proxy_socket = gateway / "proxy.sock"
+        model_socket.touch()
+        proxy_socket.touch()
+        real_lstat = Path.lstat
+
+        def socket_lstat(path):
+            info = real_lstat(path)
+            if path in {model_socket, proxy_socket}:
+                values = list(info)
+                values[0] = stat.S_IFSOCK | 0o600
+                return os.stat_result(values)
+            return info
+
+        def executable(name, payload):
+            path = tools / name
+            path.write_bytes(payload)
+            path.chmod(0o500)
+            return boundary.PinnedExecutable(
+                path,
+                {
+                    "supervisor": boundary.SUPERVISOR_CONTAINER_PATH,
+                    "codex": boundary.CODEX_CONTAINER_PATH,
+                    "scourge": boundary.SCOURGE_CONTAINER_PATH,
+                    "teapot": boundary.TEAPOT_CONTAINER_PATH,
+                    "investigation": boundary.INVESTIGATION_CONTAINER_PATH,
+                    "request-reference": "/opt/scourge-bin/teapot-request-reference",
+                }[name],
+                hashlib.sha256(payload).hexdigest(),
+            )
+
+        podman = tools / "podman"
+        crun = tools / "crun"
+        podman.write_bytes(b"podman")
+        crun.write_bytes(b"crun")
+        podman.chmod(0o500)
+        crun.chmod(0o500)
+        pins = {
+            name: executable(name, name.encode("ascii"))
+            for name in (
+                "supervisor", "codex", "scourge", "teapot", "investigation",
+                "request-reference",
+            )
+        }
+        handle = boundary.ProtectedRootFd.open(protected)
+        self.addCleanup(handle.close)
+        self.assertEqual(handle.transport_fd, boundary.PROTECTED_ROOT_FD)
+        self.assertNotEqual(handle.evaluator_fd, handle.transport_fd)
+        handle.validate()
+        contract = boundary.SupervisedCodex(
+            supervisor=pins["supervisor"],
+            codex=pins["codex"],
+            codex_argv=tuple(boundary.codex_exec_argv(
+                boundary.CODEX_CONTAINER_PATH, MODEL, "high", "executable"
+            )),
+            protected_demo=boundary.ProtectedDemoLifecycle(
+                pins["scourge"], pins["teapot"], pins["investigation"], handle
+            ),
+        )
+        with mock.patch.object(Path, "lstat", socket_lstat):
+            argv = boundary.build_podman_argv(
+                podman_executable=podman,
+                oci_runtime=crun,
+                auto_remove=True,
+                interactive=True,
+                image_id=boundary.PRODUCTION_IMAGE_ID,
+                name="protected-supervised",
+                cidfile=self.root / "protected.cid",
+                workspace=workspace,
+                runtime=runtime,
+                gateway=gateway,
+                readonly_mounts=(boundary.ReadOnlyMount(
+                    pins["request-reference"].source,
+                    pins["request-reference"].destination,
+                ),),
+                protected_roots=(protected,),
+                supervised_codex=contract,
+                proxy_port=19080,
+            )
+        manifest = boundary.podman_manifest(argv)
+        self.assertTrue(manifest["launch_shape_valid"], repr((manifest, argv)))
+        self.assertTrue(manifest["supervised_codex"]["protected_demo"])
+        self.assertEqual(manifest["supervised_codex"]["preserve_fd"], 9)
+        self.assertEqual(argv.count("--preserve-fd=9"), 1)
+        serialized = json.dumps({"argv": argv, "manifest": manifest}, sort_keys=True)
+        self.assertNotIn(os.fspath(protected), serialized)
+        self.assertFalse(any("dst=/runtime/referee" in row for row in manifest["mounts"]))
+
+        script = Path(__file__).resolve().parent / "qualify-skeleton-process-monitor-native.py"
+        spec = importlib.util.spec_from_file_location("bn2_mount_manifest_driver", script)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        mount_pins = (
+            driver.monitor.MountPin.capture(
+                workspace, "/workspace", read_only=False,
+                source_class="private-writable",
+            ),
+            driver.monitor.MountPin.capture(
+                runtime, "/runtime", read_only=False,
+                source_class="private-writable",
+            ),
+            driver.monitor.MountPin.capture(
+                gateway, "/gateway", read_only=True,
+                source_class="gateway-sockets",
+            ),
+            *(driver.monitor.MountPin.capture(
+                pins[name].source, pins[name].destination, read_only=True,
+                source_class="pinned-executable", sha256=pins[name].sha256,
+            ) for name in (
+                "supervisor", "codex", "scourge", "teapot",
+                "request-reference", "investigation",
+            )),
+        )
+        ordered = driver.mount_manifest_in_boundary_order(argv, mount_pins)
+        self.assertEqual(
+            [pin.destination for pin in ordered],
+            [
+                "/workspace", "/runtime", "/gateway",
+                boundary.SUPERVISOR_CONTAINER_PATH,
+                boundary.CODEX_CONTAINER_PATH,
+                boundary.SCOURGE_CONTAINER_PATH,
+                boundary.TEAPOT_CONTAINER_PATH,
+                boundary.INVESTIGATION_CONTAINER_PATH,
+                pins["request-reference"].destination,
+            ],
+        )
+        with self.assertRaisesRegex(RuntimeError, "qualification mount manifest departure"):
+            driver.mount_manifest_in_boundary_order(argv, mount_pins[:-1])
+
+        handle.close_transport()
+        handle.close_transport()
+        with self.assertRaises(OSError):
+            os.fstat(9)
+        os.fstat(handle.evaluator_fd)
+        evaluator_fd = handle.evaluator_fd
+        handle.close()
+        replacement_source = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            replacement = os.dup2(replacement_source, evaluator_fd)
+            handle.close()
+            os.fstat(replacement)
+        finally:
+            os.close(replacement_source)
+            if replacement != replacement_source:
+                os.close(replacement)
+
+    def test_protected_root_rejects_nonexact_mode_type_symlink_and_occupied_fd9(self):
+        make_fd9_available(self)
+        protected = self.root / "protected-referee"
+        protected.mkdir(mode=0o700)
+        for mode in (0o1700, 0o2700, 0o3700):
+            protected.chmod(mode)
+            with self.subTest(mode=oct(mode)), self.assertRaisesRegex(
+                boundary.BoundaryError, "unsafe-protected-root"
+            ):
+                boundary.ProtectedRootFd.open(protected)
+        protected.chmod(0o700)
+        wrong_type = self.root / "protected-file"
+        wrong_type.write_bytes(b"not a directory")
+        with self.assertRaises(boundary.BoundaryError):
+            boundary.ProtectedRootFd.open(wrong_type)
+        alias = self.root / "protected-alias"
+        alias.symlink_to(protected, target_is_directory=True)
+        with self.assertRaises(boundary.BoundaryError):
+            boundary.ProtectedRootFd.open(alias)
+
+        occupied = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+        if occupied == 9:
+            replacement = fcntl.fcntl(
+                occupied, fcntl.F_DUPFD_CLOEXEC, boundary.PROTECTED_ROOT_FD + 1
+            )
+            os.close(occupied)
+            occupied = replacement
+        os.dup2(occupied, 9)
+        try:
+            with self.assertRaisesRegex(
+                boundary.BoundaryError, "protected-root-fd-occupied"
+            ):
+                boundary.ProtectedRootFd.open(protected)
+            os.fstat(9)
+        finally:
+            os.close(9)
+            os.close(occupied)
+
+        source_is_nine = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os,sys; sys.path.insert(0, sys.argv[1]); "
+                    "import native_codex_boundary as b; "
+                    "base=os.open('/dev/null', os.O_RDONLY|os.O_CLOEXEC); "
+                    "[(None if fd==base else os.dup2(base,fd,inheritable=False)) "
+                    "for fd in range(3,9)]; "
+                    "h=b.ProtectedRootFd.open(sys.argv[2]); "
+                    "assert h.transport_fd==9 and h.evaluator_fd>=10; h.close()"
+                ),
+                os.fspath(LIB),
+                os.fspath(protected),
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(source_is_nine.returncode, 0, source_is_nine.stderr.decode())
 
     def test_effective_environment_rejects_cached_image_and_credential_inheritance(self):
         expected = boundary.worker_environment(proxy_port=19080)

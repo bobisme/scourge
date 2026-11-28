@@ -1,0 +1,121 @@
+{
+  "history_rows": [
+    {
+      "event": {
+        "attempt": "v43",
+        "attempt_nonce": "dddf4855f3b342d006177ac4e6802a08f21a0e1d80569c29c3e029e8574a9a85",
+        "event": "attempt_started",
+        "observed_at": "2026-11-26T22:55:45+00:00",
+        "producer_manifest_sha256": "1718570ee084cb11127ca353854a25a5ec78cd846e1b445ab472bbdaaa17c3c9",
+        "producer_revision": "c3678c7bd84ee5c3d8edfc1432a38ae98cc0486f"
+      },
+      "previous_event_sha256": "f19bd07e5917c993bce917556ba12754dcc506305ff93d331bdf02091992d048",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 11
+    },
+    {
+      "event": {
+        "artifact_manifest_sha256": "35ffa87400080ef11082d6121219a19ac26b0c1d681c7cb80687c6e1d62f0d2e",
+        "artifact_root": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v43.json.artifacts",
+        "attempt": "v43",
+        "attempt_nonce": "dddf4855f3b342d006177ac4e6802a08f21a0e1d80569c29c3e029e8574a9a85",
+        "candidate_bytes": 29901196,
+        "candidate_path": "/home/bob/src/scourge/.maw/evidence/.bn-6zcm-native-qualification-v43.json.v43.candidate",
+        "candidate_sha256": "d15c0f858a0b4b81af217a0dfb440006e12afab87b9bea3b6bf3528202444405",
+        "container_absence_sha256": "0263900c5d3916bbf9fa57e015f7ad25cfc5f2e22ab75db74ad9d90e0d19a39a",
+        "container_identity": {
+          "id": "e1936656c41098e0a87d56b7b1a05569bac864b10aead06089105d41924afbbb",
+          "name": "scourge-bn6zcm-native"
+        },
+        "event": "publication_prepared",
+        "official_output": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v43.json",
+        "receipt_core_sha256": "834445d11fe6c27dd3488189c6326c745b8913348755381b9888b81e651daf3c"
+      },
+      "previous_event_sha256": "f5cfb26f0dfa5afa7ad88793b6418e4937f79515181bfd11e50fa5833b416441",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 12
+    },
+    {
+      "event": {
+        "artifact_manifest_sha256": "35ffa87400080ef11082d6121219a19ac26b0c1d681c7cb80687c6e1d62f0d2e",
+        "attempt": "v43",
+        "attempt_nonce": "dddf4855f3b342d006177ac4e6802a08f21a0e1d80569c29c3e029e8574a9a85",
+        "disposition": "accepted",
+        "event": "attempt_finished",
+        "reason": "durable_receipt_published",
+        "receipt_core_sha256": "834445d11fe6c27dd3488189c6326c745b8913348755381b9888b81e651daf3c",
+        "receipt_path": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v43.json",
+        "receipt_sha256": "d15c0f858a0b4b81af217a0dfb440006e12afab87b9bea3b6bf3528202444405",
+        "teardown": {"container_absent": true}
+      },
+      "previous_event_sha256": "3cfa3de7ce44ed2d8fc682049efcdd2130d0297bb4b73e492e6b69bb2bd0dae3",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 13
+    }
+  ],
+  "receipt": {
+    "collector": {
+      "container_absent": true,
+      "container_identity": {
+        "id": "e1936656c41098e0a87d56b7b1a05569bac864b10aead06089105d41924afbbb",
+        "name": "scourge-bn6zcm-native"
+      },
+      "demo_preparation": {"contract": "historical-teapot-proxy-start-stop-v1"}
+    },
+    "producer": {
+      "assignment_sha256": "b7342c78cf9d74de9edf4e6a9ef5c844f20ebcc57088f9f0244b44f527eea35d",
+      "manifest": {
+        "git_commit": "c3678c7bd84ee5c3d8edfc1432a38ae98cc0486f",
+        "git_tree": "36d4e51a9a55775c15f1079dc4e5b02fa8b56543",
+        "scourge_build_receipt_sha256": "9c4353b02893279b07a275b0a86ce7c410753a5f5aed77604dc5bc8817f62db6"
+      },
+      "manifest_sha256": "35e833a7721a60e19f7d87368f871439f7351ac0f13ca4e7ed9707211ac5c6fe"
+    },
+    "protected_preparation": {
+      "files": [
+        "accounting.json", "engagement.toml", "identity-alice.json",
+        "identity-alice_same.json", "identity-alice_verify.json",
+        "identity-alice_verify_same.json", "identity-bob.json",
+        "identity-bob_verify.json", "identity-scourge_anonymous.json",
+        "manifest-history.json", "manifest-r1.json", "pass.toml",
+        "preparation.json", "reset.json", "session-access.json",
+        "settlement.json", "target.json", "transaction.json", "workspace.json"
+      ],
+      "preparation_sha256": "fc5ab12c91006a9318f69e509d6820568bfd296c5381f65dfe378cd475db7b46",
+      "settlement_sha256": "83743029e45d19762fc228e291e8a5a1d21d068465b8acb604f67dd09be8c7ac"
+    },
+    "publication": {
+      "artifact_manifest_sha256": "35ffa87400080ef11082d6121219a19ac26b0c1d681c7cb80687c6e1d62f0d2e",
+      "artifact_root": "private-attempt-artifact-root",
+      "attempt": "v43",
+      "attempt_nonce": "dddf4855f3b342d006177ac4e6802a08f21a0e1d80569c29c3e029e8574a9a85",
+      "candidate_and_output_excluded_from_artifact_manifest": true,
+      "container_absence_sha256": "0263900c5d3916bbf9fa57e015f7ad25cfc5f2e22ab75db74ad9d90e0d19a39a",
+      "container_identity": {
+        "id": "e1936656c41098e0a87d56b7b1a05569bac864b10aead06089105d41924afbbb",
+        "name": "scourge-bn6zcm-native"
+      },
+      "journal_prefix_sha256": "d05622564b7bd751e88fbae1c30b71e8df5ad1f890c2f3823e118369eb873224",
+      "receipt_core_sha256": "834445d11fe6c27dd3488189c6326c745b8913348755381b9888b81e651daf3c",
+      "schema": "scourge.skeleton-receipt-publication.v1"
+    },
+    "schema": "scourge.skeleton-process-monitor-native-qualification",
+    "schema_version": 1,
+    "scourge_build": {
+      "receipt_sha256": "9c4353b02893279b07a275b0a86ce7c410753a5f5aed77604dc5bc8817f62db6"
+    },
+    "sources": {
+      "scourge": {
+        "build_receipt_sha256": "9c4353b02893279b07a275b0a86ce7c410753a5f5aed77604dc5bc8817f62db6",
+        "bytes": 155519568,
+        "mode": "0500",
+        "retained_path": "tools/scourge",
+        "sha256": "3cb8df4dd6e661e0e981033d94d90358ef407e94f41dee5ae9bf30ca6cfcf7cb"
+      }
+    },
+    "status": "settled",
+    "valid": true
+  },
+  "receipt_sha256": "d15c0f858a0b4b81af217a0dfb440006e12afab87b9bea3b6bf3528202444405",
+  "source": "exact projection of retained bn-6zcm v43 receipt and canonical history rows"
+}

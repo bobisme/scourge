@@ -21,9 +21,9 @@ mod coordination;
 mod demo;
 pub mod managed_guide;
 pub use demo::{
-    DemoAnchor, DemoControl, DemoPublishError, DemoWorkspace, check_demo_root, create_demo_root,
-    demo_fallback_control, demo_pending, demo_root_is_current, demo_supervisor_lease,
-    normalize_demo_path,
+    DemoAnchor, DemoAuthority, DemoControl, DemoPublishError, DemoWorkspace, check_demo_root,
+    create_demo_root, demo_fallback_control, demo_pending, demo_root_is_current,
+    demo_supervisor_lease, normalize_demo_path,
 };
 
 const LIMIT: u64 = 1_048_576;
@@ -82,7 +82,7 @@ pub struct Authority {
     pub verifier_runtime: BTreeMap<String, VerifierRuntimeAuthority>,
     /// Private runtime ownership receipt for the built-in tutorial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub demo: Option<DemoControl>,
+    pub demo: Option<DemoAuthority>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,12 +360,17 @@ fn valid_authority(a: &Authority) -> bool {
             })
     });
     ordinary
-        && a.demo.as_ref().is_none_or(|control| {
-            control.socket.is_absolute()
-                && !control
-                    .socket
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        && a.demo.as_ref().is_none_or(|authority| {
+            authority.ordinary_control().is_some_and(|control| {
+                control.socket.is_absolute()
+                    && !control
+                        .socket
+                        .components()
+                        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+            }) || matches!(
+                authority,
+                DemoAuthority::Evaluator(value) if value.evaluator_owned
+            )
         })
         && teapot
         && a.verifier_runtime

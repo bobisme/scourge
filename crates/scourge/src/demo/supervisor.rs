@@ -47,6 +47,7 @@ struct Bootstrap {
     state: PathBuf,
     expires: i64,
     token: Uuid,
+    evaluator_owned: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +71,7 @@ impl Supervisor {
         state: &Path,
         expires: OffsetDateTime,
         token: Uuid,
+        evaluator_owned: bool,
     ) -> io::Result<(Self, Fixture)> {
         let mut child = OwnedChild::spawn(
             Command::new(env::current_exe()?)
@@ -92,6 +94,7 @@ impl Supervisor {
             state: state.to_owned(),
             expires: expires.unix_timestamp(),
             token,
+            evaluator_owned,
         })?;
         let fixture: Fixture = process::receive(&mut service.output, BOOT)?;
         if fixture.address.ip() != Ipv4Addr::LOCALHOST
@@ -172,6 +175,7 @@ fn child_main() -> io::Result<()> {
         socket: socket.clone(),
         token: spec.token,
         expires: spec.expires,
+        evaluator_owned: spec.evaluator_owned,
     };
     let stop = UnixListener::bind(&socket)?;
     stop.set_nonblocking(true)?;
@@ -417,6 +421,7 @@ mod tests {
             socket: path,
             expires: 4_102_444_800,
             token: Uuid::new_v4(),
+            evaluator_owned: false,
         }
     }
 

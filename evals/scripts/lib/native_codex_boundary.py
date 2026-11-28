@@ -9,7 +9,8 @@ independently testable without starting a model or contacting a network.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +30,10 @@ WORKER_HOSTNAME = "scourge-worker"
 PRODUCTION_IMAGE_ID = "43f84a0b210f98845ef003912981774c95efe439eaa4b1cb62cf803fd46fc82a"
 CODEX_CONTAINER_PATH = "/opt/scourge-bin/codex"
 SUPERVISOR_CONTAINER_PATH = "/opt/scourge-bin/native-codex-supervisor"
+SCOURGE_CONTAINER_PATH = "/opt/scourge-bin/scourge"
+TEAPOT_CONTAINER_PATH = "/opt/scourge-bin/teapot"
+INVESTIGATION_CONTAINER_PATH = "/opt/scourge-bin/investigation"
+PROTECTED_ROOT_FD = 9
 MANAGED_START = "<!-- scourge:managed-start -->"
 MANAGED_END = "<!-- scourge:managed-end -->"
 REQUIRED_PROTECTED_PATHS = (
@@ -101,6 +106,150 @@ class PinnedExecutable:
     sha256: str
 
 
+@dataclass
+class ProtectedRootFd:
+    """Open host-only identity for the evaluator referee directory."""
+
+    path: Path
+    evaluator_fd: int = field(repr=False)
+    transport_fd: int = field(repr=False)
+    device: int
+    inode: int
+    owner_uid: int
+    owner_gid: int
+    mode: int
+    kind: str = "directory"
+
+    @classmethod
+    def open(cls, path: os.PathLike[str] | str) -> "ProtectedRootFd":
+        root = _canonical(path, kind="directory")
+        evaluator: int | None = None
+        transport: int | None = None
+        try:
+            opened = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+            if opened == PROTECTED_ROOT_FD:
+                # Keep a distinct evaluator reference after the one-shot
+                # transport descriptor is closed immediately after Popen.
+                transport = opened
+                evaluator = fcntl.fcntl(
+                    opened, fcntl.F_DUPFD_CLOEXEC, PROTECTED_ROOT_FD + 1
+                )
+            else:
+                evaluator = opened
+                transport = fcntl.fcntl(
+                    evaluator, fcntl.F_DUPFD_CLOEXEC, PROTECTED_ROOT_FD
+                )
+            if transport != PROTECTED_ROOT_FD:
+                raise BoundaryError("protected-root-fd-occupied")
+            info = os.fstat(transport)
+            named = root.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_gid != os.getegid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)
+            ):
+                raise BoundaryError("unsafe-protected-root")
+            value = cls(
+                root,
+                evaluator,
+                transport,
+                info.st_dev,
+                info.st_ino,
+                info.st_uid,
+                info.st_gid,
+                stat.S_IMODE(info.st_mode),
+            )
+            evaluator = None
+            transport = None
+            return value
+        except OSError as error:
+            raise BoundaryError("protected-root-open-failed") from error
+        finally:
+            if evaluator is not None:
+                os.close(evaluator)
+            if transport is not None and transport != evaluator:
+                os.close(transport)
+
+    def validate(self) -> None:
+        if self.evaluator_fd < 0 or self.kind != "directory":
+            raise BoundaryError("invalid-protected-root-fd")
+        try:
+            info = os.fstat(self.evaluator_fd)
+            named = self.path.lstat()
+        except OSError as error:
+            raise BoundaryError("protected-root-identity-changed") from error
+        observed = (
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_gid,
+            stat.S_IMODE(info.st_mode),
+        )
+        expected = (
+            self.device,
+            self.inode,
+            self.owner_uid,
+            self.owner_gid,
+            self.mode,
+        )
+        if (
+            self.path.resolve(strict=True) != self.path
+            or not stat.S_ISDIR(info.st_mode)
+            or observed != expected
+            or (named.st_dev, named.st_ino) != (self.device, self.inode)
+            or self.owner_uid != os.geteuid()
+            or self.owner_gid != os.getegid()
+            or self.mode != 0o700
+        ):
+            raise BoundaryError("protected-root-identity-changed")
+
+        if self.transport_fd >= 0:
+            try:
+                transport = os.fstat(self.transport_fd)
+            except OSError as error:
+                raise BoundaryError("protected-root-transport-changed") from error
+            if self.transport_fd != PROTECTED_ROOT_FD or (
+                transport.st_dev,
+                transport.st_ino,
+                transport.st_uid,
+                transport.st_gid,
+                stat.S_IMODE(transport.st_mode),
+            ) != expected:
+                raise BoundaryError("protected-root-transport-changed")
+
+    def close_transport(self) -> None:
+        fd, self.transport_fd = self.transport_fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.close_transport()
+        fd, self.evaluator_fd = self.evaluator_fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@dataclass(frozen=True)
+class ProtectedDemoLifecycle:
+    """Exact evaluator-owned demo binaries and protected root."""
+
+    scourge: PinnedExecutable
+    teapot: PinnedExecutable
+    investigation: PinnedExecutable
+    protected_root: ProtectedRootFd
+
+
 @dataclass(frozen=True)
 class SupervisedCodex:
     """The complete compiled-supervisor/Codex production entrypoint."""
@@ -108,6 +257,7 @@ class SupervisedCodex:
     supervisor: PinnedExecutable
     codex: PinnedExecutable
     codex_argv: tuple[str, ...]
+    protected_demo: ProtectedDemoLifecycle | None = None
 
 
 def _json_bytes(value: object) -> bytes:
@@ -455,7 +605,9 @@ def _pinned_executable(value: PinnedExecutable, destination: str) -> Path:
     return source
 
 
-def _supervised_command(value: SupervisedCodex) -> tuple[list[tuple[Path, str]], str, list[str]]:
+def _supervised_command(
+    value: SupervisedCodex,
+) -> tuple[list[tuple[Path, str]], str, list[str], ProtectedRootFd | None]:
     supervisor = _pinned_executable(value.supervisor, SUPERVISOR_CONTAINER_PATH)
     codex = _pinned_executable(value.codex, CODEX_CONTAINER_PATH)
     command = list(value.codex_argv)
@@ -486,21 +638,41 @@ def _supervised_command(value: SupervisedCodex) -> tuple[list[tuple[Path, str]],
         )
     ):
         raise BoundaryError("invalid-supervised-codex-command")
-    return (
-        [
-            (supervisor, SUPERVISOR_CONTAINER_PATH),
-            (codex, CODEX_CONTAINER_PATH),
-        ],
-        SUPERVISOR_CONTAINER_PATH,
-        [
-            "--self-sha256",
-            value.supervisor.sha256,
-            "--codex-sha256",
-            value.codex.sha256,
-            "--",
-            *command,
-        ],
-    )
+    mounts = [
+        (supervisor, SUPERVISOR_CONTAINER_PATH),
+        (codex, CODEX_CONTAINER_PATH),
+    ]
+    wrapper = [
+        "--self-sha256",
+        value.supervisor.sha256,
+        "--codex-sha256",
+        value.codex.sha256,
+    ]
+    protected_root = None
+    if value.protected_demo is not None:
+        lifecycle = value.protected_demo
+        if not isinstance(lifecycle, ProtectedDemoLifecycle):
+            raise BoundaryError("invalid-protected-demo")
+        scourge = _pinned_executable(lifecycle.scourge, SCOURGE_CONTAINER_PATH)
+        teapot = _pinned_executable(lifecycle.teapot, TEAPOT_CONTAINER_PATH)
+        investigation = _pinned_executable(
+            lifecycle.investigation, INVESTIGATION_CONTAINER_PATH
+        )
+        lifecycle.protected_root.validate()
+        protected_root = lifecycle.protected_root
+        mounts.extend([
+            (scourge, SCOURGE_CONTAINER_PATH),
+            (teapot, TEAPOT_CONTAINER_PATH),
+            (investigation, INVESTIGATION_CONTAINER_PATH),
+        ])
+        wrapper.extend([
+            "--protected-demo",
+            "--scourge-sha256", lifecycle.scourge.sha256,
+            "--teapot-sha256", lifecycle.teapot.sha256,
+            "--investigation-sha256", lifecycle.investigation.sha256,
+        ])
+    wrapper.extend(["--", *command])
+    return mounts, SUPERVISOR_CONTAINER_PATH, wrapper, protected_root
 
 
 def build_podman_argv(
@@ -537,10 +709,13 @@ def build_podman_argv(
     if not _HEX_IMAGE.fullmatch(image_id):
         raise BoundaryError("invalid-image-id")
     supervised_rows: list[tuple[Path, str]] = []
+    protected_root_fd: ProtectedRootFd | None = None
     if supervised_codex is not None:
         if entrypoint is not None or command or image_id != PRODUCTION_IMAGE_ID:
             raise BoundaryError("invalid-supervised-worker-shape")
-        supervised_rows, entrypoint, command = _supervised_command(supervised_codex)
+        supervised_rows, entrypoint, command, protected_root_fd = _supervised_command(
+            supervised_codex
+        )
     if not _SAFE_NAME.fullmatch(name):
         raise BoundaryError("invalid-container-name")
     cidfile_path = Path(cidfile)
@@ -574,6 +749,10 @@ def build_podman_argv(
     ):
         raise BoundaryError("gateway-socket-set-not-exact")
     protected = [_canonical_protected(path) for path in protected_roots]
+    if protected_root_fd is not None:
+        if protected_root_fd.path not in protected:
+            raise BoundaryError("unbound-protected-root")
+        protected_root_fd.validate()
     sources = [path for path, _destination in writable] + [gateway_path]
     ro_rows: list[tuple[Path, str]] = []
     destinations = {PurePosixPath("/workspace"), PurePosixPath("/runtime"), PurePosixPath("/gateway")}
@@ -646,6 +825,7 @@ def build_podman_argv(
         "--pids-limit=128",
         "--userns=keep-id",
         f"--hostname={WORKER_HOSTNAME}",
+        *([f"--preserve-fd={PROTECTED_ROOT_FD}"] if protected_root_fd is not None else []),
         "--name",
         name,
         "--cidfile",
@@ -711,9 +891,28 @@ def podman_manifest(argv: Sequence[str]) -> dict[str, object]:
     ]
     supervisor_digest = command[1] if len(command) > 1 else None
     codex_digest = command[3] if len(command) > 3 else None
+    protected_demo = command[4:5] == ["--protected-demo"]
+    delimiter = 11 if protected_demo else 4
+    protected_pins_valid = bool(
+        not protected_demo
+        or (
+            len(command) > 12
+            and command[5] == "--scourge-sha256"
+            and command[7] == "--teapot-sha256"
+            and command[9] == "--investigation-sha256"
+            and all(
+                isinstance(command[index], str) and _HEX_IMAGE.fullmatch(command[index])
+                for index in (6, 8, 10)
+            )
+            and mount_destinations.count(SCOURGE_CONTAINER_PATH) == 1
+            and mount_destinations.count(TEAPOT_CONTAINER_PATH) == 1
+            and mount_destinations.count(INVESTIGATION_CONTAINER_PATH) == 1
+        )
+    )
+    preserve_fd = f"--preserve-fd={PROTECTED_ROOT_FD}"
     supervised_contract_valid = bool(
         entrypoint == SUPERVISOR_CONTAINER_PATH
-        and len(command) >= 7
+        and len(command) >= delimiter + 3
         and command[0] == "--self-sha256"
         and command.count("--self-sha256") == 1
         and isinstance(supervisor_digest, str)
@@ -722,17 +921,23 @@ def podman_manifest(argv: Sequence[str]) -> dict[str, object]:
         and command.count("--codex-sha256") == 1
         and isinstance(codex_digest, str)
         and _HEX_IMAGE.fullmatch(codex_digest)
-        and command[4:6] == ["--", CODEX_CONTAINER_PATH]
+        and protected_pins_valid
+        and command[delimiter:delimiter + 2] == ["--", CODEX_CONTAINER_PATH]
         and command.count("--") == 1
         and command.count(CODEX_CONTAINER_PATH) == 1
         and command[-1] == "-"
+        and options.count(preserve_fd) == (1 if protected_demo else 0)
         and mount_destinations.count(SUPERVISOR_CONTAINER_PATH) == 1
         and mount_destinations.count(CODEX_CONTAINER_PATH) == 1
         and all(
             row.endswith(",ro=true")
             for row in mounts
             if any(f"dst={destination}" in row for destination in (
-                SUPERVISOR_CONTAINER_PATH, CODEX_CONTAINER_PATH
+                SUPERVISOR_CONTAINER_PATH, CODEX_CONTAINER_PATH,
+                *(() if not protected_demo else (
+                    SCOURGE_CONTAINER_PATH, TEAPOT_CONTAINER_PATH,
+                    INVESTIGATION_CONTAINER_PATH,
+                )),
             ))
         )
     )
@@ -786,8 +991,11 @@ def podman_manifest(argv: Sequence[str]) -> dict[str, object]:
             if supervised_contract_valid else None,
             "codex_sha256": codex_digest if supervised_contract_valid else None,
             "codex_argv_sha256": hashlib.sha256(
-                b"\0".join(value.encode() for value in command[5:])
+                b"\0".join(value.encode() for value in command[delimiter + 1:])
             ).hexdigest() if supervised_contract_valid else None,
+            "protected_demo": protected_demo if supervised_contract_valid else None,
+            "preserve_fd": PROTECTED_ROOT_FD
+            if supervised_contract_valid and protected_demo else None,
             "prompt_transport": "bounded-container-stdin"
             if supervised_contract_valid else None,
         },

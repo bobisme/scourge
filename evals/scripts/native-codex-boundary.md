@@ -130,6 +130,42 @@ The checked build compiles identical source from two different isolated roots
 using the same repository-relative source argument and requires byte-identical
 outputs, so the pin does not depend on the maw checkout's absolute path.
 
+An evaluator-owned demo adds exactly three read-only executable mounts for the
+pinned Scourge, historical `6d15...` Teapot, and Investigation binaries. The
+host opens the canonical current-owner mode-0700 referee root outside every
+mount, retains the original close-on-exec descriptor, and reserves a separate
+descriptor 9 using a non-clobbering duplicate. The only extra Podman option is
+the source-verified singular `--preserve-fd=9`; `--preserve-fds`, a different
+number, another inherited descriptor, an alternate mount, or any referee path
+in argv/environment is refused. The monitor passes only descriptor 9 through
+the exact strace process, closes that transport duplicate immediately after
+`Popen`, and retains only device, inode, UID, GID, full mode, flags, PID and
+start ticks. It never calls `readlink` on the protected descriptor or retains
+its `/proc` target.
+
+The static supervisor then runs the exact evaluator start before it creates
+bridge threads or Codex, closes both evaluator descriptors, proves descriptor
+9 and every visible alias to that inode absent, and only then starts Codex. A
+fresh PID-1-authenticated socketpair carries PID 1's in-memory copy of the stop
+capability to the exact evaluator stop afterward; the owned fixture keeps its
+own raw control only in process memory. Persisted evaluator authority contains
+only its ownership marker and a domain-separated control commitment, never the
+raw socket, expiry or token. The supervisor additionally scans both mounted
+state and workspace trees for every raw capability spelling before Codex.
+Protected mode gives Codex a separate
+600-second ceiling so its 180-second start and 30-second stop budgets fit below
+the collector's unchanged 900-second outer limit; the ordinary no-lifecycle
+supervisor retains its existing 900-second Codex ceiling and argv. The outer
+collector sends TERM and permits 45 seconds for evaluator cleanup before KILL.
+Accepted evidence requires the original fixture and engine identities gone,
+all escaped post-Codex worker descendants gone, and exact start/Codex/stop
+order. Fallback kill is cleanup evidence, never a successful lifecycle.
+The qualification receipt scopes `valid` to those protected-lifecycle
+properties on the derived offline fake fixture. Existing relay, credential,
+and builder observations remain context-only negative checks; they are not
+claims about provider authentication, rate limits, service availability,
+production-image parity, or deployment readiness.
+
 `--interactive` appears before the image and the supervised Codex command ends
 with `-`, allowing the collector to deliver one nonempty UTF-8 prompt of at
 most 256 KiB. The supervisor verifies the exact effective environment, both

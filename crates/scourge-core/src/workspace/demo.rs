@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -18,6 +19,78 @@ pub struct DemoControl {
     pub socket: PathBuf,
     pub expires: i64,
     pub token: Uuid,
+    /// Protected evaluator lifecycles may only be stopped by the pinned PID 1
+    /// supervisor.  Ordinary tutorial controls omit this field on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evaluator_owned: bool,
+}
+
+/// Persisted tutorial authority. Ordinary controls keep their historical
+/// untagged wire shape; evaluator-owned controls persist only a
+/// domain-separated commitment and ownership marker.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum DemoAuthority {
+    Ordinary(DemoControl),
+    Evaluator(EvaluatorDemoAuthority),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluatorDemoAuthority {
+    pub evaluator_owned: bool,
+    pub control_commitment: Sha256Digest,
+}
+
+impl DemoControl {
+    fn commitment(&self) -> Sha256Digest {
+        let path = self.socket.as_os_str().as_bytes();
+        let mut value = Vec::with_capacity(64 + path.len());
+        value.extend_from_slice(b"scourge evaluator demo control v1\0");
+        value.extend_from_slice(&self.expires.to_be_bytes());
+        value.extend_from_slice(self.token.as_bytes());
+        value.extend_from_slice(&(path.len() as u64).to_be_bytes());
+        value.extend_from_slice(path);
+        Sha256Digest::of(&value)
+    }
+
+    pub fn authority(&self) -> DemoAuthority {
+        if self.evaluator_owned {
+            DemoAuthority::Evaluator(EvaluatorDemoAuthority {
+                evaluator_owned: true,
+                control_commitment: self.commitment(),
+            })
+        } else {
+            DemoAuthority::Ordinary(self.clone())
+        }
+    }
+}
+
+impl DemoAuthority {
+    pub fn evaluator_owned(&self) -> bool {
+        match self {
+            Self::Ordinary(control) => control.evaluator_owned,
+            Self::Evaluator(authority) => authority.evaluator_owned,
+        }
+    }
+
+    pub fn ordinary_control(&self) -> Option<&DemoControl> {
+        match self {
+            Self::Ordinary(control) if !control.evaluator_owned => Some(control),
+            _ => None,
+        }
+    }
+
+    pub fn into_ordinary_control(self) -> Option<DemoControl> {
+        match self {
+            Self::Ordinary(control) if !control.evaluator_owned => Some(control),
+            _ => None,
+        }
+    }
+
+    pub fn matches_control(&self, control: &DemoControl) -> bool {
+        self == &control.authority()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -257,7 +330,13 @@ pub fn demo_pending(root: &Path, state: &Path, control: &DemoControl) -> Option<
     let state_dir = state_dir_with(state, false, &mut |_| Ok(())).ok()?;
     independent_state(&dir, &state_dir).ok()?;
     let intent = load_intent(&root, &dir, &state_dir).ok()??;
-    let matches = !intent.retired && intent.binding?.authority.demo.as_ref() == Some(control);
+    let matches = !intent.retired
+        && intent
+            .binding?
+            .authority
+            .demo
+            .as_ref()
+            .is_some_and(|authority| authority.matches_control(control));
     matches.then(|| DemoAnchor {
         path: root,
         root: dir,
@@ -277,7 +356,7 @@ pub fn demo_fallback_control(root: &Path, state: &Path) -> Option<(PathBuf, Demo
     let state_dir = state_dir_with(state, false, &mut |_| Ok(())).ok()?;
     independent_state(&dir, &state_dir).ok()?;
     let intent = load_intent(&root, &dir, &state_dir).ok()??;
-    let control = intent.binding?.authority.demo?;
+    let control = intent.binding?.authority.demo?.into_ordinary_control()?;
     (!intent.retired).then_some((root, control))
 }
 
@@ -316,7 +395,7 @@ impl DemoAnchor {
                     .binding
                     .as_ref()
                     .and_then(|binding| binding.authority.demo.as_ref())
-                    != Some(&self.control)
+                    .is_none_or(|authority| !authority.matches_control(&self.control))
                 || !present(&self.state, &key(&self.path, &intent.config))?
             {
                 return Ok(false);
@@ -812,7 +891,7 @@ mod tests {
     fn authority(control: DemoControl) -> Authority {
         Authority {
             verifier_runtime: [(ENGAGEMENT.to_owned(), runtime_for(DECLARATION))].into(),
-            demo: Some(control),
+            demo: Some(control.authority()),
             ..Authority::default()
         }
     }
@@ -841,10 +920,115 @@ mod tests {
             socket: temp.path().join("control.sock"),
             expires: 4_102_444_800,
             token: Uuid::new_v4(),
+            evaluator_owned: false,
         };
         demo.prepare(ENGAGEMENT, DECLARATION, authority(control.clone()))
             .unwrap();
         (temp, root, state, home, control, demo)
+    }
+
+    fn tree_bytes(root: &Path) -> Vec<u8> {
+        fn collect(path: &Path, output: &mut Vec<u8>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, output);
+                } else if path.is_file() {
+                    output.extend(fs::read(path).unwrap());
+                }
+            }
+        }
+        let mut output = Vec::new();
+        collect(root, &mut output);
+        output
+    }
+
+    #[test]
+    fn evaluator_authority_persists_only_commitment_and_matches_exact_control() {
+        let (_temp, root, state) = empty();
+        let ordinary = DemoControl {
+            socket: state.join("ordinary.sock"),
+            expires: 4_102_444_800,
+            token: Uuid::new_v4(),
+            evaluator_owned: false,
+        };
+        let ordinary_bytes = serde_json::to_vec(&ordinary).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&ordinary.authority()).unwrap(),
+            ordinary_bytes,
+            "ordinary demo authority wire shape must remain unchanged",
+        );
+        assert_eq!(
+            serde_json::from_slice::<DemoAuthority>(&ordinary_bytes)
+                .unwrap()
+                .ordinary_control(),
+            Some(&ordinary),
+        );
+        let mut demo = check_demo_root(&root, &state).unwrap();
+        demo.reserve().unwrap();
+        let control = DemoControl {
+            socket: state.join("raw-evaluator-stop.sock"),
+            expires: 4_102_444_801,
+            token: Uuid::new_v4(),
+            evaluator_owned: true,
+        };
+        let persisted = control.authority();
+        assert!(persisted.evaluator_owned());
+        assert!(persisted.ordinary_control().is_none());
+        assert!(persisted.matches_control(&control));
+        let encoded = serde_json::to_vec(&persisted).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            [
+                "control_commitment".to_owned(),
+                "evaluator_owned".to_owned()
+            ]
+            .into()
+        );
+        for secret in [
+            control.socket.as_os_str().as_bytes().to_vec(),
+            control.expires.to_string().into_bytes(),
+            control.token.to_string().into_bytes(),
+            control.token.simple().to_string().into_bytes(),
+        ] {
+            assert!(!encoded.windows(secret.len()).any(|row| row == secret));
+        }
+
+        demo.prepare(ENGAGEMENT, DECLARATION, authority(control.clone()))
+            .unwrap();
+        assert!(demo_pending(&root, &state, &control).is_some());
+        for changed in [
+            DemoControl {
+                token: Uuid::new_v4(),
+                ..control.clone()
+            },
+            DemoControl {
+                expires: control.expires + 1,
+                ..control.clone()
+            },
+            DemoControl {
+                socket: state.join("other.sock"),
+                ..control.clone()
+            },
+        ] {
+            assert!(demo_pending(&root, &state, &changed).is_none());
+        }
+        demo.publish_mode(ENGAGEMENT, false).unwrap();
+        let retained = [tree_bytes(&state), tree_bytes(&root)].concat();
+        for secret in [
+            control.socket.as_os_str().as_bytes().to_vec(),
+            control.expires.to_string().into_bytes(),
+            control.token.to_string().into_bytes(),
+            control.token.simple().to_string().into_bytes(),
+        ] {
+            assert!(!retained.windows(secret.len()).any(|row| row == secret));
+        }
     }
 
     fn coordination_stages(root: &Path) -> Vec<PathBuf> {
@@ -892,6 +1076,7 @@ mod tests {
                 socket: state.join("control.sock"),
                 expires: 4_102_444_800,
                 token: Uuid::new_v4(),
+                evaluator_owned: false,
             };
             retry
                 .prepare(ENGAGEMENT, DECLARATION, authority(control))
@@ -907,6 +1092,7 @@ mod tests {
             socket: state.join("control.sock"),
             expires: 4_102_444_800,
             token: Uuid::new_v4(),
+            evaluator_owned: false,
         };
         assert!(
             demo.prepare_with(
@@ -1061,6 +1247,7 @@ mod tests {
             socket: state.join("control.sock"),
             expires: 4_102_444_800,
             token: Uuid::new_v4(),
+            evaluator_owned: false,
         };
         demo.prepare(ENGAGEMENT, DECLARATION, authority(control.clone()))
             .unwrap();

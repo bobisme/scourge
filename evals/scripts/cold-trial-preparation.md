@@ -56,6 +56,45 @@ their verifier counterparts. The other cells use distinct Alice and Bob
 subjects. The normal `scourge demo` command remains the tutorial path and still
 installs the guide and returns the example lead command.
 
+## Evaluator-owned native lifecycle
+
+The native Codex harness has a separate hidden lifecycle. It is not a public
+CLI capability and a worker cannot opt into it by spelling a flag. Before the
+container starts, the host opens the existing private referee directory and
+holds that original descriptor through final settlement. It creates a distinct
+fixed transport descriptor 9 without overwriting another descriptor and passes
+only descriptor 9 through the pinned `strace`/Podman/crun chain. The referee
+path is outside every worker mount and is never placed in argv, environment, a
+receipt, or retained worker evidence.
+
+Container PID 1 gives the pre-Codex Scourge start process descriptor 9 plus one
+one-shot Unix socket endpoint at descriptor 10. Scourge marks both descriptors
+close-on-exec before setup, authenticates the other endpoint as PID 1 with the
+current user-namespace UID and GID, and accepts the root identity only from the
+fixed control record on that channel. It then requires the descriptor to be an
+exact current-owner directory with full mode `0700` and the committed device
+and inode. The owned fixture child keeps its runtime control in memory. The
+evaluator copy returns only over that same private channel and is retained only
+in PID 1 memory. Worker-readable authority stores only an
+ownership marker and a domain-separated commitment over the socket, expiry and
+token; it also omits the fixture runtime directory that would reveal the
+socket's parent. Fresh start and stop both recompute that commitment from the
+in-memory capability. PID 1 scans the mounted state and workspace bytes for the
+raw socket, expiry and binary/text token forms before Codex starts. Descriptor
+9 and every alias to its inode are closed and inventoried before that scan.
+
+After Codex settles, PID 1 terminates any untrusted descendant that escaped the
+Codex process group, opens a fresh authenticated descriptor-10 channel, and
+issues the exact evaluator stop. Successful stop output alone is not accepted:
+the originally authenticated fixture and historical Teapot engine PID/start
+identities must both disappear. A failed or spoofed stop triggers bounded
+fallback termination and makes the qualification fail. The worker can still
+signal same-UID fixture processes and can attack availability of a pathname
+control socket; such early teardown is detected and rejected, not claimed to
+be prevented. Catchable timeout, signal, model/route failure, and ordinary
+cleanup paths attempt the exact stop. Uncatchable SIGKILL, OOM, host power loss,
+or kernel failure can only be handled by later absence recovery.
+
 Stop every prepared runtime with the exact `demo.stop_argv` returned by the
 start response. A pending transaction is written before target setup. A crash
 retains that marker and every durable partial artifact. Restart can settle a

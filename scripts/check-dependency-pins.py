@@ -15,6 +15,7 @@ PINS = {
     "futures-util": "=0.3.34",
     "http-body-util": "=0.1.5",
     "libfuzzer-sys": "=0.4.13",
+    "libc": "=0.2.191",
     "regex": "=1.12.3",
     "rusqlite": "=0.43.0",
     "rustix": "=1.1.6",

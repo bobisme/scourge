@@ -21,7 +21,7 @@ through the workspace table.
 | SHA-256 | `sha2 0.11.1` | The plan requires SHA-256 for immutable bytes; this matches pinned Teapot and Hallpass. Investigation's older implementation remains behind JSON. |
 | Binary evidence | `base64 0.22.1` | Decodes the pinned Investigation CLI's padded RFC 4648 excerpts without changing retained bytes. |
 | Process I/O | `tokio 1.54.1` | The fixture already uses it; Scourge adapters can add `process`, `io-util` and `time` features and use Tokio's cancellation APIs without inventing a subprocess framework. |
-| Durable local filesystem | `rustix 1.1.6` | Exact Linux file/process operations for later fsync and process-boundary work; matches the sibling tools' selected release. |
+| Durable local filesystem and descriptor handoff | `rustix 1.1.6`, `libc 0.2.191` | Exact Linux file/process operations for fsync and process-boundary work. The small direct `libc` surface performs raw `F_DUPFD_CLOEXEC` plus one-shot `close` before an inherited evaluator descriptor is represented by Rust's owned-descriptor types; this is the only safe entry from a potentially closed hostile raw descriptor. |
 | IDs | `uuid 1.29.3` | Existing fixture v4 IDs and later time-ordered run IDs can share one maintained crate; each member enables only `v4` or `v7` as needed. |
 | Time and TOML | `time 0.3.55`, `toml 1.2.1` | Match pinned Teapot and Hallpass for approval windows and operator-authored configuration. |
 | Declaration validation | `regex 1.12.3`, `serde_path_to_error 0.1.20`, `toml_parser 1.1.6` | Enforce the frozen prose restrictions and locate malformed stanzas without including input values in diagnostics. The TOML diagnostics reuse the grammar parser already selected by `toml`. |

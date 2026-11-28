@@ -4,11 +4,13 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::fd::{FromRawFd, OwnedFd},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rustix::fs::{self as rfs, Dir, FileType, Mode, OFlags, RenameFlags};
@@ -22,12 +24,18 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::instrument::{AUTHENTICATED_SESSIONS, IdentityFlow, PREPARED_SESSIONS, PassCounter};
+use scourge_core::workspace::DemoControl;
 
 const SCHEMA: &str = "scourge.skeleton-preparation.v1";
 const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 const TEAPOT_SHA256: &str = "6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458";
 const INVESTIGATION_SHA256: &str =
     "c368ab4d8e0511524674692b039c4f248cee2b5676d143a23f5ab9025a31d4fc";
+const EVALUATOR_CONTROL_MAGIC: &[u8; 8] = b"SCGPR001";
+const EVALUATOR_CAPABILITY_MAGIC: &[u8; 8] = b"SCGCP001";
+const EVALUATOR_STOP_MAGIC: &[u8; 8] = b"SCGST001";
+const MAX_CONTROL_PATH: usize = 512;
+const MIN_EVALUATOR_DUP_FD: i32 = 11;
 const PREPARED_ARTIFACTS: [&str; 17] = [
     "transaction.json",
     "reset.json",
@@ -56,6 +64,7 @@ pub(super) struct ProtectedRoot {
     managed_guide: bool,
     transaction: RefCell<TransactionState>,
     artifacts: RefCell<BTreeMap<String, ProtectedArtifact>>,
+    evaluator_control: RefCell<Option<std::os::unix::net::UnixStream>>,
 }
 
 pub(super) struct PreparedMaterials<'a> {
@@ -241,7 +250,183 @@ struct SettlementReceipt {
     protected_files: BTreeMap<String, Sha256Digest>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvaluatorRootRecord {
+    device: u64,
+    inode: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+fn read_evaluator_root_record(reader: &mut impl Read) -> io::Result<EvaluatorRootRecord> {
+    let mut record = [0_u8; 40];
+    reader.read_exact(&mut record)?;
+    let mut trailing = [0_u8; 1];
+    if reader.read(&mut trailing)? != 0 || &record[..8] != EVALUATOR_CONTROL_MAGIC {
+        return Err(invalid());
+    }
+    let value = EvaluatorRootRecord {
+        device: u64::from_be_bytes(record[8..16].try_into().map_err(|_| invalid())?),
+        inode: u64::from_be_bytes(record[16..24].try_into().map_err(|_| invalid())?),
+        uid: u32::from_be_bytes(record[24..28].try_into().map_err(|_| invalid())?),
+        gid: u32::from_be_bytes(record[28..32].try_into().map_err(|_| invalid())?),
+        mode: u32::from_be_bytes(record[32..36].try_into().map_err(|_| invalid())?),
+    };
+    let kind = u32::from_be_bytes(record[36..40].try_into().map_err(|_| invalid())?);
+    if kind != 1 || value.device == 0 || value.inode == 0 || value.mode != 0o700 {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn read_evaluator_stop_record(reader: &mut impl Read) -> io::Result<DemoControl> {
+    let mut fixed = [0_u8; 34];
+    reader.read_exact(&mut fixed)?;
+    if &fixed[..8] != EVALUATOR_STOP_MAGIC {
+        return Err(invalid());
+    }
+    let expires = i64::from_be_bytes(fixed[8..16].try_into().map_err(|_| invalid())?);
+    let token = Uuid::from_slice(&fixed[16..32]).map_err(|_| invalid())?;
+    let length = u16::from_be_bytes(fixed[32..34].try_into().map_err(|_| invalid())?) as usize;
+    if length == 0 || length > MAX_CONTROL_PATH {
+        return Err(invalid());
+    }
+    let mut path = vec![0_u8; length];
+    reader.read_exact(&mut path)?;
+    let mut trailing = [0_u8; 1];
+    if reader.read(&mut trailing)? != 0 || path.contains(&0) {
+        return Err(invalid());
+    }
+    let socket = PathBuf::from(std::str::from_utf8(&path).map_err(|_| invalid())?);
+    if !socket.is_absolute() {
+        return Err(invalid());
+    }
+    Ok(DemoControl {
+        socket,
+        expires,
+        token,
+        evaluator_owned: true,
+    })
+}
+
+fn evaluator_peer_is_supervisor(pid: i32, uid: u32, gid: u32) -> bool {
+    pid == rustix::process::Pid::INIT.as_raw_pid()
+        && uid == rustix::process::geteuid().as_raw()
+        && gid == rustix::process::getegid().as_raw()
+}
+
+/// Duplicate one hostile inherited descriptor before representing it as a
+/// Rust borrowed or owned descriptor. `BorrowedFd::borrow_raw` and
+/// `FromRawFd` both require an already-valid descriptor, which the hidden CLI
+/// boundary cannot assume. The raw `fcntl` is therefore the validity probe and
+/// the ownership transfer in one kernel operation.
+fn duplicate_and_retire_evaluator_fd(fd: i32) -> io::Result<OwnedFd> {
+    // SAFETY: fcntl accepts an untrusted integer and reports EBADF for a closed
+    // descriptor. On success the kernel returns a new, owned CLOEXEC
+    // descriptor; no Rust descriptor contract is assumed for `fd` here.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, MIN_EVALUATOR_DUP_FD) };
+    let duplicate_error = (duplicate < 0).then(io::Error::last_os_error);
+
+    // SAFETY: close likewise accepts an untrusted integer. This is deliberately
+    // attempted exactly once even after a failed duplication so the fixed
+    // inherited slot is retired on every path. Retrying close after EINTR could
+    // close an unrelated descriptor that reused the number.
+    let closed = unsafe { libc::close(fd) };
+    let close_error = (closed < 0).then(io::Error::last_os_error);
+
+    if let Some(error) = duplicate_error {
+        return Err(error);
+    }
+    if duplicate == fd {
+        return Err(invalid());
+    }
+    // SAFETY: successful F_DUPFD_CLOEXEC returned a fresh descriptor distinct
+    // from the retired source. Ownership begins only after that proof.
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+    if let Some(error) = close_error {
+        drop(owned);
+        return Err(error);
+    }
+    Ok(owned)
+}
+
+fn take_evaluator_start_fds(fd: i32, control_fd: i32) -> io::Result<(OwnedFd, OwnedFd)> {
+    let directory = duplicate_and_retire_evaluator_fd(fd);
+    let control = duplicate_and_retire_evaluator_fd(control_fd);
+    match (directory, control) {
+        (Ok(directory), Ok(control)) => Ok((directory, control)),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
 impl ProtectedRoot {
+    /// Take ownership of the fixed evaluator descriptor without resolving or
+    /// retaining its host pathname.  The host boundary is responsible for
+    /// proving path/mount disjointness; this boundary revalidates the exact
+    /// kernel object and makes it non-inheritable before any child can spawn.
+    pub(super) fn from_evaluator_fds(
+        fd: i32,
+        control_fd: i32,
+        workspace: &Path,
+        state: &Path,
+        managed_guide: bool,
+    ) -> io::Result<Self> {
+        if fd != 9 || control_fd != 10 {
+            return Err(invalid());
+        }
+        let (directory, control) = take_evaluator_start_fds(fd, control_fd)?;
+        let directory = File::from(directory);
+        let mut control = std::os::unix::net::UnixStream::from(control);
+        control.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let peer = rustix::net::sockopt::socket_peercred(&control)?;
+        if !evaluator_peer_is_supervisor(
+            peer.pid.as_raw_pid(),
+            peer.uid.as_raw(),
+            peer.gid.as_raw(),
+        ) {
+            return Err(invalid());
+        }
+        let expected = read_evaluator_root_record(&mut control)?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir()
+            || FileType::from_raw_mode(metadata.mode()) != FileType::Directory
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.gid() != rustix::process::getegid().as_raw()
+            || metadata.permissions().mode() & 0o7777 != 0o700
+            || metadata.dev() != expected.device
+            || metadata.ino() != expected.inode
+            || metadata.uid() != expected.uid
+            || metadata.gid() != expected.gid
+            || metadata.permissions().mode() & 0o7777 != expected.mode
+        {
+            return Err(invalid());
+        }
+        let identity = RootIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        if directory_identity(state)? == identity
+            || (workspace.exists() && directory_identity(workspace)? == identity)
+        {
+            return Err(invalid());
+        }
+        let mut root = Self {
+            directory,
+            identity,
+            workspace: workspace.to_owned(),
+            workspace_identity: RefCell::new(None),
+            managed_guide,
+            transaction: RefCell::new(TransactionState::Fresh {
+                token: Uuid::new_v4(),
+            }),
+            artifacts: RefCell::new(BTreeMap::new()),
+            evaluator_control: RefCell::new(Some(control)),
+        };
+        root.load_existing()?;
+        Ok(root)
+    }
+
     pub(super) fn open(
         path: &Path,
         workspace: &Path,
@@ -282,6 +467,7 @@ impl ProtectedRoot {
                 token: Uuid::new_v4(),
             }),
             artifacts: RefCell::new(BTreeMap::new()),
+            evaluator_control: RefCell::new(None),
         };
         root.load_existing()?;
         Ok(root)
@@ -293,6 +479,43 @@ impl ProtectedRoot {
 
     pub(super) fn can_settle(&self) -> bool {
         self.validate_current_state().is_ok()
+    }
+
+    pub(super) fn publish_evaluator_control(&self, control: &DemoControl) -> io::Result<()> {
+        let Some(mut channel) = self.evaluator_control.borrow_mut().take() else {
+            return Err(invalid());
+        };
+        let path = control.socket.to_str().ok_or_else(invalid)?.as_bytes();
+        if path.is_empty() || path.len() > MAX_CONTROL_PATH || !control.socket.is_absolute() {
+            return Err(invalid());
+        }
+        channel.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut record = Vec::with_capacity(34 + path.len());
+        record.extend_from_slice(EVALUATOR_CAPABILITY_MAGIC);
+        record.extend_from_slice(&control.expires.to_be_bytes());
+        record.extend_from_slice(control.token.as_bytes());
+        record.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        record.extend_from_slice(path);
+        channel.write_all(&record)?;
+        channel.shutdown(std::net::Shutdown::Write)
+    }
+
+    pub(super) fn evaluator_stop_control(control_fd: i32) -> io::Result<DemoControl> {
+        if control_fd != 10 {
+            return Err(invalid());
+        }
+        let channel = duplicate_and_retire_evaluator_fd(control_fd)?;
+        let mut channel = std::os::unix::net::UnixStream::from(channel);
+        channel.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let peer = rustix::net::sockopt::socket_peercred(&channel)?;
+        if !evaluator_peer_is_supervisor(
+            peer.pid.as_raw_pid(),
+            peer.uid.as_raw(),
+            peer.gid.as_raw(),
+        ) {
+            return Err(invalid());
+        }
+        read_evaluator_stop_record(&mut channel)
     }
 
     pub(super) fn begin(&self) -> io::Result<()> {
@@ -1279,7 +1502,158 @@ fn invalid() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{
+        os::{
+            fd::{AsRawFd, IntoRawFd},
+            unix::fs::{PermissionsExt, symlink},
+        },
+        process::Command,
+    };
+
+    const FIXED_FD_HARNESS: &str = "SCOURGE_TEST_EVALUATOR_FIXED_FDS";
+
+    fn raw_fd_is_open(fd: i32) -> bool {
+        // SAFETY: raw fcntl is intentionally used by the test to inspect
+        // hostile descriptor integers without first borrowing them.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    fn close_raw_fd(fd: i32) {
+        // SAFETY: the isolated child harness owns the descriptor table and
+        // intentionally closes each fixed slot at most once here.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    fn install_aliases_at(file: File, targets: &[i32]) {
+        let source = file.into_raw_fd();
+        for &target in targets {
+            if source != target {
+                // SAFETY: the isolated child harness has retired every target
+                // before installing this controlled test descriptor.
+                assert_eq!(unsafe { libc::dup2(source, target) }, target);
+            }
+        }
+        if !targets.contains(&source) {
+            close_raw_fd(source);
+        }
+    }
+
+    #[test]
+    fn evaluator_fixed_fd_harness() {
+        let Ok(mode) = std::env::var(FIXED_FD_HARNESS) else {
+            return;
+        };
+        for fd in [9, 10, 11] {
+            close_raw_fd(fd);
+        }
+
+        match mode.as_str() {
+            "closed-9" => {
+                install_aliases_at(File::open("/dev/null").unwrap(), &[10]);
+                let roots = Roots::new();
+                assert!(
+                    ProtectedRoot::from_evaluator_fds(
+                        9,
+                        10,
+                        &roots.workspace,
+                        &roots.state,
+                        false,
+                    )
+                    .is_err()
+                );
+                assert!(!raw_fd_is_open(9));
+                assert!(!raw_fd_is_open(10));
+            }
+            "closed-10" => {
+                install_aliases_at(File::open("/dev/null").unwrap(), &[9]);
+                let roots = Roots::new();
+                assert!(
+                    ProtectedRoot::from_evaluator_fds(
+                        9,
+                        10,
+                        &roots.workspace,
+                        &roots.state,
+                        false,
+                    )
+                    .is_err()
+                );
+                assert!(!raw_fd_is_open(9));
+                assert!(!raw_fd_is_open(10));
+            }
+            "wrong-type-alias" => {
+                install_aliases_at(File::open("/dev/null").unwrap(), &[9, 10]);
+                let roots = Roots::new();
+                assert!(
+                    ProtectedRoot::from_evaluator_fds(
+                        9,
+                        10,
+                        &roots.workspace,
+                        &roots.state,
+                        false,
+                    )
+                    .is_err()
+                );
+                assert!(!raw_fd_is_open(9));
+                assert!(!raw_fd_is_open(10));
+            }
+            "stop-closed" => {
+                assert!(ProtectedRoot::evaluator_stop_control(10).is_err());
+                assert!(!raw_fd_is_open(10));
+            }
+            "stop-wrong-type" => {
+                install_aliases_at(File::open("/dev/null").unwrap(), &[10]);
+                assert!(ProtectedRoot::evaluator_stop_control(10).is_err());
+                assert!(!raw_fd_is_open(10));
+            }
+            "source-equals-min-and-reuse" => {
+                install_aliases_at(File::open("/dev/null").unwrap(), &[11]);
+                let duplicate = duplicate_and_retire_evaluator_fd(11).unwrap();
+                assert_ne!(duplicate.as_raw_fd(), 11);
+                assert!(!raw_fd_is_open(11));
+                assert_ne!(
+                    // F_DUPFD_CLOEXEC must make the newly owned descriptor
+                    // non-inheritable before it reaches a Rust owner.
+                    unsafe { libc::fcntl(duplicate.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+                    0
+                );
+
+                install_aliases_at(File::open("/dev/null").unwrap(), &[11]);
+                assert!(raw_fd_is_open(11));
+                drop(duplicate);
+                assert!(raw_fd_is_open(11));
+                close_raw_fd(11);
+            }
+            _ => panic!("unknown evaluator fixed-fd harness mode"),
+        }
+    }
+
+    #[test]
+    fn evaluator_fixed_descriptors_fail_closed_without_unsafe_ownership() {
+        let executable = std::env::current_exe().unwrap();
+        for mode in [
+            "closed-9",
+            "closed-10",
+            "wrong-type-alias",
+            "stop-closed",
+            "stop-wrong-type",
+            "source-equals-min-and-reuse",
+        ] {
+            let output = Command::new(&executable)
+                .arg("evaluator_fixed_fd_harness")
+                .arg("--nocapture")
+                .env(FIXED_FD_HARNESS, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
 
     struct Roots {
         _temp: tempfile::TempDir,
@@ -1307,6 +1681,97 @@ mod tests {
         fn open(&self) -> ProtectedRoot {
             ProtectedRoot::open(&self.referee, &self.workspace, &self.state, false).unwrap()
         }
+    }
+
+    fn evaluator_root_record(mode: u32) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(EVALUATOR_CONTROL_MAGIC);
+        value.extend_from_slice(&11_u64.to_be_bytes());
+        value.extend_from_slice(&12_u64.to_be_bytes());
+        value.extend_from_slice(&rustix::process::geteuid().as_raw().to_be_bytes());
+        value.extend_from_slice(&rustix::process::getegid().as_raw().to_be_bytes());
+        value.extend_from_slice(&mode.to_be_bytes());
+        value.extend_from_slice(&1_u32.to_be_bytes());
+        value
+    }
+
+    fn evaluator_stop_record(path: &[u8]) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(EVALUATOR_STOP_MAGIC);
+        value.extend_from_slice(&123_i64.to_be_bytes());
+        value.extend_from_slice(Uuid::nil().as_bytes());
+        value.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        value.extend_from_slice(path);
+        value
+    }
+
+    #[test]
+    fn evaluator_root_record_framing_is_exact_and_one_shot() {
+        let valid = evaluator_root_record(0o700);
+        assert_eq!(
+            read_evaluator_root_record(&mut io::Cursor::new(&valid)).unwrap(),
+            EvaluatorRootRecord {
+                device: 11,
+                inode: 12,
+                uid: rustix::process::geteuid().as_raw(),
+                gid: rustix::process::getegid().as_raw(),
+                mode: 0o700,
+            },
+        );
+        for mut invalid_record in [
+            valid[..valid.len() - 1].to_vec(),
+            [valid.as_slice(), b"x"].concat(),
+        ] {
+            assert!(read_evaluator_root_record(&mut io::Cursor::new(&mut invalid_record)).is_err());
+        }
+        let mut wrong_magic = valid.clone();
+        wrong_magic[..8].copy_from_slice(b"SCGPR000");
+        assert!(read_evaluator_root_record(&mut io::Cursor::new(wrong_magic)).is_err());
+        for mode in [0o600, 0o1700, 0o2700, 0o3700] {
+            assert!(
+                read_evaluator_root_record(&mut io::Cursor::new(evaluator_root_record(mode)))
+                    .is_err()
+            );
+        }
+        let mut replay = io::Cursor::new(valid);
+        assert!(read_evaluator_root_record(&mut replay).is_ok());
+        assert!(read_evaluator_root_record(&mut replay).is_err());
+    }
+
+    #[test]
+    fn evaluator_peer_requires_exact_pid1_and_current_user_namespace_ids() {
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        assert!(evaluator_peer_is_supervisor(1, uid, gid));
+        assert!(!evaluator_peer_is_supervisor(2, uid, gid));
+        assert!(!evaluator_peer_is_supervisor(1, uid.saturating_add(1), gid));
+        assert!(!evaluator_peer_is_supervisor(1, uid, gid.saturating_add(1)));
+    }
+
+    #[test]
+    fn evaluator_stop_record_rejects_magic_truncation_oversize_and_trailing_data() {
+        let valid = evaluator_stop_record(b"/tmp/demo-control.sock");
+        let parsed = read_evaluator_stop_record(&mut io::Cursor::new(&valid)).unwrap();
+        assert_eq!(parsed.socket, Path::new("/tmp/demo-control.sock"));
+        assert!(parsed.evaluator_owned);
+
+        let mut wrong_magic = valid.clone();
+        wrong_magic[..8].copy_from_slice(b"SCGST000");
+        let mut oversized = valid[..34].to_vec();
+        oversized[32..34].copy_from_slice(&((MAX_CONTROL_PATH + 1) as u16).to_be_bytes());
+        for invalid_record in [
+            valid[..valid.len() - 1].to_vec(),
+            [valid.as_slice(), b"x"].concat(),
+            wrong_magic,
+            oversized,
+            evaluator_stop_record(b"relative.sock"),
+            evaluator_stop_record(b"/tmp/nul\0socket"),
+        ] {
+            assert!(read_evaluator_stop_record(&mut io::Cursor::new(invalid_record)).is_err());
+        }
+        let mut replay = io::Cursor::new(valid);
+        assert!(read_evaluator_stop_record(&mut replay).is_ok());
+        assert!(read_evaluator_stop_record(&mut replay).is_err());
     }
 
     #[derive(Clone, Copy)]

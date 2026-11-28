@@ -3,17 +3,20 @@
 
 The trusted host launcher first materializes this exact committed Git blob in a
 fresh private directory, then invokes that copy with ``/usr/bin/python3 -I -S
--B``.  Thus no checkout Python is imported or executed before committed
-identity, a completely clean worktree, and import-shadow absence are proved.
+-B``. Thus no checkout Python is imported or executed before committed
+identity, clean source status, and import-shadow absence are proved.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
@@ -21,7 +24,7 @@ import sys
 
 GIT = "/usr/bin/git"
 PYTHON = "/usr/bin/python3"
-BOOTSTRAP_SCHEMA = "scourge.skeleton-native-bootstrap.v2"
+BOOTSTRAP_SCHEMA = "scourge.skeleton-native-bootstrap.v3"
 CONTROL_SOURCES = (
     "evals/scripts/bootstrap-skeleton-process-monitor-native.py",
     "evals/scripts/qualify-skeleton-process-monitor-native.py",
@@ -32,6 +35,7 @@ CONTROL_SOURCES = (
     "evals/scripts/fixtures/native-codex-supervisor.rs",
 )
 IMPORTABLE_SUFFIXES = (".py", ".pyc", ".so", ".pyd")
+SEAL_REVIEW_LOG = re.compile(rb"\.seal/reviews/(cr-[a-z0-9]{3,64})/events\.jsonl")
 TRUSTED_LAUNCHER_SCRIPT = (
     'repo=$1; expected=$2; output=$3; preparation=$4; reference=$5; '
     'investigation=$6; attempt=$7; history=$8; prior=$9; dispatch=${10}; '
@@ -41,11 +45,18 @@ TRUSTED_LAUNCHER_SCRIPT = (
     'artifacts="${output}.artifacts"; control="$artifacts/control"; '
     'stage_root="$control/bootstrap-stage"; '
     'stage="$stage_root/bootstrap-skeleton-process-monitor-native.py"; '
-    'launcher="$control/launcher.cmdline"; test ! -e "$output"; '
+    'launcher="$control/launcher.cmdline"; '
+    'launcher_fd9="$control/launcher-fd9.json"; test ! -e "$output"; '
     'test ! -e "$artifacts"; /usr/bin/mkdir -m 0700 -- "$artifacts"; '
     '/usr/bin/mkdir -m 0700 -- "$control"; /usr/bin/mkdir -m 0700 -- '
     '"$stage_root"; /usr/bin/dd if="/proc/$$/cmdline" of="$launcher" '
     'status=none; /usr/bin/chmod 0400 -- "$launcher"; '
+    'if test -L "/proc/$$/fd/9"; then fd9_present=true; '
+    'else fd9_present=false; fi; /usr/bin/printf '
+    '"{\\"fd\\":9,\\"present_before_exec\\":%s,'
+    '\\"closed_for_qualifier\\":true,\\"target_redacted\\":true}\\n" '
+    '"$fd9_present" > "$launcher_fd9"; '
+    '/usr/bin/chmod 0400 -- "$launcher_fd9"; '
     'blob=$(/usr/bin/git -C "$repo" rev-parse '
     '"$expected:evals/scripts/bootstrap-skeleton-process-monitor-native.py"); '
     'set -C; /usr/bin/git -C "$repo" cat-file blob "$blob" > "$stage"; '
@@ -57,7 +68,7 @@ TRUSTED_LAUNCHER_SCRIPT = (
     '--output "$output" --preparation-teapot "$preparation" '
     '--request-reference-teapot "$reference" --investigation "$investigation" '
     '--attempt "$attempt" --attempt-history "$history" '
-    '--prior-receipt "$prior" --legacy-dispatch-failure-log "$dispatch"'
+    '--prior-receipt "$prior" --legacy-dispatch-failure-log "$dispatch" 9>&-'
 )
 
 
@@ -74,6 +85,84 @@ def run_git(repo: Path, *arguments: str) -> bytes:
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"},
     ).stdout
+
+
+def _seal_review_snapshot(
+    repo: Path, tracked: set[str], untracked: set[str],
+) -> dict[str, list[list[int]]]:
+    def identity(info: os.stat_result) -> list[int]:
+        return [info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns]
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    leaf_flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    expected = tracked | untracked
+    snapshot: dict[str, list[list[int]]] = {}
+    try:
+        with ExitStack() as parents:
+            parent = os.open(repo, directory_flags)
+            parents.callback(os.close, parent)
+            chain = [identity(os.fstat(parent))]
+            for name in (".seal", "reviews"):
+                try:
+                    fd = os.open(name, directory_flags, dir_fd=parent)
+                except FileNotFoundError:
+                    if not expected:
+                        return {}
+                    raise
+                parents.callback(os.close, fd)
+                chain.append(identity(os.fstat(fd)))
+                parent = fd
+            if set(os.listdir(parent)) != expected:
+                raise RuntimeError("unexpected Seal review directory inventory")
+            for review in sorted(expected):
+                with ExitStack() as entry:
+                    review_fd = os.open(review, directory_flags, dir_fd=parent)
+                    entry.callback(os.close, review_fd)
+                    if os.listdir(review_fd) != ["events.jsonl"]:
+                        raise RuntimeError("unexpected Seal review file inventory")
+                    log_fd = os.open("events.jsonl", leaf_flags, dir_fd=review_fd)
+                    entry.callback(os.close, log_fd)
+                    log = os.fstat(log_fd)
+                    if not stat.S_ISREG(log.st_mode) or log.st_nlink != 1:
+                        raise RuntimeError("unsafe Seal review log")
+                    if review in untracked:
+                        snapshot[review] = [*chain, identity(os.fstat(review_fd)), identity(log)]
+    except OSError as error:
+        raise RuntimeError("unsafe Seal review path") from error
+    return snapshot
+
+
+def producer_seal_logs(repo: Path) -> dict[str, list[list[int]]]:
+    # Keep this policy identical in the isolated bootstrap and private qualifier.
+    status_args = ("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                   "--ignore-submodules=none")
+    status = run_git(repo, *status_args)
+    if status and not status.endswith(b"\0"):
+        raise RuntimeError("truncated producer worktree status")
+    untracked = set()
+    for row in status.split(b"\0")[:-1]:
+        match = SEAL_REVIEW_LOG.fullmatch(row[3:]) if row.startswith(b"?? ") else None
+        if match is None:
+            raise RuntimeError("unexpected producer worktree status")
+        untracked.add(match[1].decode("ascii"))
+    # Git omits certain nonregular paths from its untracked output. Reconcile
+    # the exact review file inventory against the index and the allowed rows.
+    index = run_git(repo, "ls-files", "-z", "--", ".seal/reviews")
+    if index and not index.endswith(b"\0"):
+        raise RuntimeError("truncated Seal review index")
+    tracked = set()
+    for path in index.split(b"\0")[:-1]:
+        match = SEAL_REVIEW_LOG.fullmatch(path)
+        if match is None:
+            raise RuntimeError("unexpected tracked Seal review path")
+        tracked.add(match[1].decode("ascii"))
+    snapshot = _seal_review_snapshot(repo, tracked, untracked)
+    if (run_git(repo, *status_args) != status
+            or _seal_review_snapshot(repo, tracked, untracked) != snapshot):
+        raise RuntimeError("producer worktree changed during Seal review check")
+    return snapshot
 
 
 def ignored_import_shadows(repo: Path) -> list[str]:
@@ -283,9 +372,7 @@ def main(argv: list[str]) -> int:
         raise RuntimeError("source repository requires one canonical absolute spelling")
     if Path(run_git(repo, "rev-parse", "--show-toplevel").decode().strip()) != repo:
         raise RuntimeError("bootstrap repository root mismatch")
-    status = run_git(repo, "status", "--porcelain=v1", "--untracked-files=all")
-    if status:
-        raise RuntimeError("producer tree must be fully committed and clean")
+    seal_logs = producer_seal_logs(repo)
     shadows = ignored_import_shadows(repo)
     if shadows:
         raise RuntimeError(f"ignored import shadow refused: {shadows!r}")
@@ -326,6 +413,30 @@ def main(argv: list[str]) -> int:
     launcher_identity, launcher_cmdline = held_file_identity(
         launcher_path, expected_mode=0o400
     )
+    launcher_fd9_path = control / "launcher-fd9.json"
+    launcher_fd9_identity, launcher_fd9_data = held_file_identity(
+        launcher_fd9_path, expected_mode=0o400
+    )
+    try:
+        launcher_fd9 = json.loads(launcher_fd9_data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("invalid launcher FD9 observation") from error
+    if (set(launcher_fd9) != {
+            "fd", "present_before_exec", "closed_for_qualifier",
+            "target_redacted",
+    }
+            or launcher_fd9.get("fd") != 9
+            or type(launcher_fd9.get("present_before_exec")) is not bool
+            or launcher_fd9.get("closed_for_qualifier") is not True
+            or launcher_fd9.get("target_redacted") is not True):
+        raise RuntimeError("invalid launcher FD9 observation")
+    try:
+        os.fstat(9)
+    except OSError as error:
+        if error.errno != errno.EBADF:
+            raise RuntimeError("launcher FD9 closure is ambiguous") from error
+    else:
+        raise RuntimeError("launcher FD9 survived private bootstrap exec")
     expected_launcher_argv = [
         "/bin/bash", "-eu", "-o", "pipefail", "-c", TRUSTED_LAUNCHER_SCRIPT,
         "--", os.fspath(repo), args.expected_commit, args.output,
@@ -335,7 +446,9 @@ def main(argv: list[str]) -> int:
     ]
     validate_exact_argv(launcher_cmdline, expected_launcher_argv, "trusted launcher")
     if (list(artifacts.iterdir()) != [control]
-            or set(control.iterdir()) != {stage_root, launcher_path}
+            or set(control.iterdir()) != {
+                stage_root, launcher_path, launcher_fd9_path,
+            }
             or list(stage_root.iterdir()) != [script]):
         raise RuntimeError("private bootstrap staging inventory mismatch")
     runtime_source = mkdir_private(control, "runtime-source")
@@ -375,8 +488,8 @@ def main(argv: list[str]) -> int:
             ),
         })
 
-    if run_git(repo, "status", "--porcelain=v1", "--untracked-files=all"):
-        raise RuntimeError("producer tree changed while private sources were staged")
+    if producer_seal_logs(repo) != seal_logs:
+        raise RuntimeError("producer Seal logs changed while private sources were staged")
     if ignored_import_shadows(repo):
         raise RuntimeError("import shadow appeared while private sources were staged")
     if (run_git(repo, "rev-parse", "HEAD").decode("ascii").strip() != commit
@@ -389,7 +502,7 @@ def main(argv: list[str]) -> int:
         "git_tree": tree,
         "operator_expected_commit": args.expected_commit,
         "source_repo": os.fspath(repo),
-        "full_status_clean": True,
+        "untracked_seal_logs": seal_logs,
         "ignored_import_shadows": [],
         "bootstrap": {
             "source": CONTROL_SOURCES[0],
@@ -403,6 +516,10 @@ def main(argv: list[str]) -> int:
                 "argv": expected_launcher_argv,
                 "argv_sha256": hashlib.sha256(launcher_cmdline).hexdigest(),
                 "cmdline": launcher_identity,
+                "fd9": {
+                    **launcher_fd9,
+                    "observation": launcher_fd9_identity,
+                },
                 "root_owned_tools_only_before_bootstrap": True,
             },
             "isolated": True,

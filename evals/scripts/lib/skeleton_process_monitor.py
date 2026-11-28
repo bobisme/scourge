@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
+import fcntl
 import hashlib
 import hmac
 import json
@@ -96,6 +97,7 @@ _CREDENTIAL_ENVIRONMENT_NAME = re.compile(
 _PREFIX = re.compile(r"(?P<pid>[1-9][0-9]*) (?P<stamp>[0-9]+\.[0-9]{6}) (?P<body>.*)\Z")
 _EXIT = re.compile(r"\+\+\+ exited with (?P<code>[0-9]+) \+\+\+\Z")
 _KILLED = re.compile(r"\+\+\+ killed by (?P<signal>SIG[A-Z0-9]+).*")
+_EXIT_GROUP = re.compile(r"exit_group\((?P<code>[0-9]+)\s*\)\s+=\s+\?\Z")
 _SIGNAL_DELIVERY = re.compile(
     r"--- (?P<signal>SIG[A-Z0-9]+) \{(?P<fields>.*)\} ---\Z"
 )
@@ -436,6 +438,41 @@ class MountPin:
 
 
 @dataclass(frozen=True)
+class ProtectedRootPin:
+    """Redacted identity of the host-held evaluator root; never a pathname."""
+
+    device: int
+    inode: int
+    owner_uid: int
+    owner_gid: int
+    mode: int
+    kind: str = "directory"
+    transport_fd: int = 9
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.device) is not int or self.device <= 0
+            or type(self.inode) is not int or self.inode <= 0
+            or type(self.owner_uid) is not int or self.owner_uid < 0
+            or type(self.owner_gid) is not int or self.owner_gid < 0
+            or self.mode != 0o700 or self.kind != "directory"
+            or self.transport_fd != 9
+        ):
+            raise MonitorError("invalid-protected-root-pin")
+
+    def json(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "device": self.device,
+            "inode": self.inode,
+            "owner_uid": self.owner_uid,
+            "owner_gid": self.owner_gid,
+            "mode": self.mode,
+            "transport_fd": self.transport_fd,
+        }
+
+
+@dataclass(frozen=True)
 class SupervisorPin:
     """Exact production PID 1 and its two loopback-to-UDS routes."""
 
@@ -449,6 +486,10 @@ class SupervisorPin:
     proxy_socket: str = "/gateway/proxy.sock"
     child_reaper_contract: str = "container-pid1-v1"
 
+    @property
+    def protected_demo(self) -> bool:
+        return len(self.argv) > 5 and self.argv[5] == "--protected-demo"
+
     def __post_init__(self) -> None:
         for value in (self.exec_path, self.model_socket, self.proxy_socket):
             path = PurePosixPath(value)
@@ -459,12 +500,24 @@ class SupervisorPin:
                 or any(not isinstance(word, str) or not word or "\0" in word
                        for word in (*self.argv, *self.codex_argv))):
             raise MonitorError("invalid-supervisor-argv")
-        if (len(self.argv) < 7
+        delimiter = 12 if self.protected_demo else 5
+        protected_valid = bool(
+            not self.protected_demo
+            or (
+                len(self.argv) >= 14
+                and self.argv[6] == "--scourge-sha256"
+                and self.argv[8] == "--teapot-sha256"
+                and self.argv[10] == "--investigation-sha256"
+                and all(_DIGEST.fullmatch(self.argv[index]) for index in (7, 9, 11))
+            )
+        )
+        if (len(self.argv) < delimiter + 2
                 or self.argv[1:3] != ("--self-sha256", self.sha256)
                 or self.argv[3] != "--codex-sha256"
                 or _DIGEST.fullmatch(self.argv[4]) is None
-                or self.argv[5] != "--"
-                or self.argv[6:] != self.codex_argv):
+                or not protected_valid
+                or self.argv[delimiter] != "--"
+                or self.argv[delimiter + 1:] != self.codex_argv):
             raise MonitorError("invalid-supervisor-wrapper")
         if (self.model_port != 18080 or type(self.proxy_port) is not int
                 or not 1 <= self.proxy_port <= 65535 or self.proxy_port == self.model_port
@@ -482,6 +535,7 @@ class SupervisorPin:
                 "proxy": {"port": self.proxy_port, "socket": self.proxy_socket},
             },
             "child_reaper_contract": self.child_reaper_contract,
+            "protected_demo": self.protected_demo,
         }
 
     def stable_json(self) -> dict[str, object]:
@@ -492,6 +546,7 @@ class SupervisorPin:
             "model_socket": self.model_socket,
             "proxy_socket": self.proxy_socket,
             "child_reaper_contract": self.child_reaper_contract,
+            "protected_demo": self.protected_demo,
         }
 
 
@@ -508,6 +563,7 @@ class MonitorConfig:
     mount_root: str | None = None
     protected_mount_roots: tuple[str, ...] = ()
     supervisor: SupervisorPin | None = None
+    protected_root: ProtectedRootPin | None = None
     worker_environment: tuple[tuple[str, str], ...] = ()
     teapot_path: str | None = None
     teapot_sha256: str | None = None
@@ -656,6 +712,26 @@ class MonitorConfig:
                     or self.supervisor.argv[4] != self.pins[self.codex_path].sha256
                     or worker.get("M0_PROXY_PORT") != str(self.supervisor.proxy_port)):
                 raise MonitorError("supervisor-pin-mismatch")
+            if self.supervisor.protected_demo != (self.protected_root is not None):
+                raise MonitorError("protected-supervisor-contract-mismatch")
+            if self.supervisor.protected_demo:
+                if (self.preparation_teapot_path is None
+                        or self.investigation_path is None
+                        or self.supervisor.argv[7] != self.pins[self.scourge_path].sha256
+                        or self.supervisor.argv[9]
+                        != self.pins[self.preparation_teapot_path].sha256
+                        or self.supervisor.argv[11]
+                        != self.pins[self.investigation_path].sha256):
+                    raise MonitorError("protected-supervisor-pin-mismatch")
+                assert self.protected_root is not None
+                if any(
+                    (mount.device, mount.inode)
+                    == (self.protected_root.device, self.protected_root.inode)
+                    for mount in self.mounts
+                ):
+                    raise MonitorError("protected-root-mounted")
+        elif self.protected_root is not None:
+            raise MonitorError("protected-root-without-supervisor")
 
     @property
     def pins(self) -> dict[str, ExecutablePin]:
@@ -676,6 +752,9 @@ class MonitorConfig:
                 {"name": name, "value": value} for name, value in self.worker_environment
             ],
             "supervisor": None if self.supervisor is None else self.supervisor.json(),
+            "protected_root": (
+                None if self.protected_root is None else self.protected_root.json()
+            ),
             "codex_path": self.codex_path,
             "scourge_path": self.scourge_path,
             "teapot_path": self.teapot_path,
@@ -750,7 +829,14 @@ def freeze_monitor(config: MonitorConfig) -> dict[str, object]:
     }
 
 
-def freeze_launch(config: MonitorConfig, monitor_sha256: str, prompt: bytes) -> dict[str, object]:
+def freeze_launch(
+    config: MonitorConfig,
+    monitor_sha256: str,
+    prompt: bytes,
+    *,
+    attempt_id: str | None = None,
+    assignment_sha256: str | None = None,
+) -> dict[str, object]:
     if not isinstance(prompt, bytes) or not prompt or len(prompt) > config.max_prompt_bytes:
         raise MonitorError("invalid-trusted-prompt")
     prompt_sha256 = digest(prompt)
@@ -761,6 +847,16 @@ def freeze_launch(config: MonitorConfig, monitor_sha256: str, prompt: bytes) -> 
         "prompt_sha256": prompt_sha256,
         "prompt_size_bytes": len(prompt),
     }
+    if config.protected_root is not None:
+        if attempt_id is None or assignment_sha256 is None:
+            raise MonitorError("unbound-protected-root-launch")
+        _ordinary_id(attempt_id, "attempt")
+        value["protected_root_binding"] = {
+            "attempt_id": attempt_id,
+            "assignment_sha256": _expected_digest(assignment_sha256, "assignment"),
+            "identity": config.protected_root.json(),
+            "session_contract": "evaluator-protected-demo-v1",
+        }
     return {**value, "launch_sha256": digest(LAUNCH_DOMAIN + canonical(value))}
 
 
@@ -827,6 +923,20 @@ class SignalEvent:
         }
 
 
+@dataclass(frozen=True)
+class ExitGroupEvent:
+    stamp: float
+    code: int
+    exec_epoch: int
+
+    def json(self) -> dict[str, object]:
+        return {
+            "timestamp": self.stamp,
+            "code": self.code,
+            "exec_epoch": self.exec_epoch,
+        }
+
+
 @dataclass
 class Process:
     pid: int
@@ -845,6 +955,7 @@ class Process:
     unsupported_stdout: list[str] = field(default_factory=list)
     parse_failures: list[str] = field(default_factory=list)
     signal_events: list[SignalEvent] = field(default_factory=list)
+    exit_group: ExitGroupEvent | None = None
 
     @property
     def final(self) -> ExecImage | None:
@@ -1105,10 +1216,10 @@ def _terminal_vanish_candidate(root_pid: int, health: Mapping[str, int]) -> bool
     )
 
 
-def _verify_terminal_vanish(root_pid: int, health: Mapping[str, int], returncode: int) -> None:
-    if health.get("strace_terminal_vanished", 0) and (
-        returncode != 0 or Path(f"/proc/{root_pid}").exists()
-    ):
+def _verify_terminal_vanish(
+    root_pid: int, _health: Mapping[str, int], _returncode: int
+) -> None:
+    if Path(f"/proc/{root_pid}").exists():
         raise MonitorError("unproved-strace-terminal-state")
 
 
@@ -1913,6 +2024,10 @@ def parse_trace(data: bytes, *, max_bytes: int = MAX_TRACE_BYTES) -> ParsedTrace
         if process.ended is not None:
             raise MonitorError("reused-process-id", str(pid))
         process.started = stamp if process.started is None else min(process.started, stamp)
+        syscall_stamp = stamp
+        if ((pid, "exit_group") in pending
+                and re.fullmatch(r"<\.\.\. exit_group resumed>.*", body) is None):
+            raise MonitorError("pending-exit-group-activity", str(pid))
         if "<unfinished ...>" in body:
             name = body.split("(", 1)[0]
             key = (pid, name)
@@ -1920,7 +2035,6 @@ def parse_trace(data: bytes, *, max_bytes: int = MAX_TRACE_BYTES) -> ParsedTrace
                 raise MonitorError("nested-unfinished-syscall", f"{pid}:{name}")
             pending[key] = (body.replace("<unfinished ...>", ""), stamp)
             continue
-        syscall_stamp = stamp
         resumed = re.match(r"<\.\.\. ([a-zA-Z0-9_]+) resumed>(.*)", body)
         if resumed:
             key = (pid, resumed.group(1))
@@ -1930,6 +2044,19 @@ def parse_trace(data: bytes, *, max_bytes: int = MAX_TRACE_BYTES) -> ParsedTrace
                 continue
             initial, syscall_stamp = pending_row
             body = initial + resumed.group(2)
+        terminal_marker = _EXIT.fullmatch(body) or _KILLED.fullmatch(body)
+        if body.startswith("exit_group"):
+            exit_group = _EXIT_GROUP.fullmatch(body)
+            if exit_group is None:
+                raise MonitorError("malformed-exit-group", str(pid))
+            if process.exit_group is not None:
+                raise MonitorError("duplicate-exit-group", str(pid))
+            process.exit_group = ExitGroupEvent(
+                syscall_stamp, int(exit_group.group("code")), len(process.execs)
+            )
+            continue
+        if process.exit_group is not None and terminal_marker is None:
+            raise MonitorError("post-exit-group-activity", str(pid))
         child = _clone_child(body)
         if child is not None:
             child_pid, namespace_pid, is_thread, clone_flags = child
@@ -1993,6 +2120,9 @@ def parse_trace(data: bytes, *, max_bytes: int = MAX_TRACE_BYTES) -> ParsedTrace
         if exited:
             process.ended = stamp
             process.exit_code = int(exited.group("code"))
+            if (process.exit_group is not None
+                    and process.exit_code != process.exit_group.code & 0xff):
+                raise MonitorError("exit-group-final-status", str(pid))
             continue
         killed = _KILLED.fullmatch(body)
         if killed:
@@ -2508,8 +2638,10 @@ def _codex_process_setup(
     signal_writes = [
         row for row in process.nonstdout_writes if row.exec_epoch == 1
     ]
-    if (not 4 < first_number <= config.codex_setup_fd_ceiling
-            or second_number != 4 or first_number == second_number
+    if (str(first_number) != first_fd or str(second_number) != second_fd
+            or not 4 < first_number <= config.codex_setup_fd_ceiling
+            or not 4 < second_number <= config.codex_setup_fd_ceiling
+            or first_number == second_number
             or len(signal_writes) != 1):
         raise MonitorError("codex-process-setup-fd", str(process.pid))
     signal_write = signal_writes[0]
@@ -2525,16 +2657,22 @@ def _codex_process_setup(
         row for row in rows
         if row.process_setup_topology_status != "not-applicable"
     ]
-    if (len(marker_rows) > 2 or any(
+    unavailable_statuses = {
+        f"unavailable-fd-{first_number}", f"unavailable-fd-{second_number}",
+    }
+    if (not marker_rows or len(marker_rows) > 2 or any(
         row.process_setup_observations < 1
-        or (row.process_setup_topology_status != "observed"
-            and not row.process_setup_topology_status.startswith("unavailable-fd-"))
-        or (row.process_setup_topology_status == "observed") != bool(row.process_setup_fds)
+        or row.process_setup_topology_status
+        not in {"observed", *unavailable_statuses}
+        or (row.process_setup_topology_status == "observed")
+        != bool(row.process_setup_fds)
         for row in marker_rows
     )):
         raise MonitorError("codex-process-setup-fd", str(process.pid))
     first = setup_rows[0] if setup_rows else None
     second = rows[-1]
+    if first is None and any(row.process_setup_fds for row in rows):
+        raise MonitorError("codex-process-setup-fd", str(process.pid))
     if first is not None:
         if (len(first.process_setup_fds) != 2
                 or first.process_setup_observations < 2
@@ -2741,7 +2879,7 @@ def _reparented_demo_fixture_signal(
     child: Process,
     recipient_group: set[int],
     recipient_is_supervisor: bool,
-    codex_group: set[int] | None,
+    codex_origin: tuple[int, set[int]] | None,
     pins: Mapping[str, ExecutablePin],
     config: MonitorConfig,
     snapshots: Sequence[ExecSnapshot],
@@ -2752,8 +2890,11 @@ def _reparented_demo_fixture_signal(
     the fixture.  The still-running ``--_scourge-demo-fixture`` child is then
     reparented to the pinned supervisor's documented container-PID-1 reaper
     group and produces one normal SIGCHLD when authenticated demo-stop
-    completes.  Its original clone lineage must independently reach the one
-    authenticated Codex TGID.  No other orphan class is admitted.
+    completes.  In the legacy topology its original clone lineage must reach
+    the one authenticated Codex TGID.  In protected-demo mode the exact start
+    process is instead a direct supervisor child and its fixture must span the
+    independently direct-parented Codex lifetime.  No other orphan class is
+    admitted.
     Executable pins and settled exits are independently checked for every
     process immediately after signal reconciliation.
     """
@@ -2762,12 +2903,16 @@ def _reparented_demo_fixture_signal(
     parent = trace.processes.get(child.parent)
     image = child.final
     parent_image = None if parent is None else parent.final
+    codex_leader, codex_group = (
+        codex_origin if codex_origin is not None else (None, None)
+    )
+    codex = None if codex_leader is None else trace.processes.get(codex_leader)
     scourge_pin = pins.get(config.scourge_path)
     try:
         child_snapshot = _final_snapshot(child, snapshots)
     except MonitorError:
         child_snapshot = None
-    return bool(
+    exact_fixture = bool(
         recipient_is_supervisor
         and codex_group is not None
         and config.preparation_root is not None
@@ -2786,13 +2931,40 @@ def _reparented_demo_fixture_signal(
         and child_snapshot.regular
         and not child_snapshot.mode & 0o022
         and parent_image.path == config.scourge_path
-        and _demo_start_argv(parent_image.argv, config)
         and parent.exit_code == 0
         and child.exit_code == 0
         and parent.ended is not None
         and child.ended is not None
         and parent.ended < child.ended
-        and _descends_from_group(trace, parent, codex_group)
+    )
+    if not exact_fixture:
+        return False
+    if config.supervisor is None or not config.supervisor.protected_demo:
+        return bool(
+            _demo_start_argv(parent_image.argv, config)
+            and _descends_from_group(trace, parent, codex_group)
+        )
+    try:
+        parent_snapshot = _final_snapshot(parent, snapshots)
+    except MonitorError:
+        return False
+    return bool(
+        codex is not None
+        and parent.parent in recipient_group
+        and len(parent.execs) == 1
+        and not parent.failed_execs
+        and parent_image.syscall == "execve"
+        and _protected_demo_start_argv(parent_image.argv, config)
+        and parent_snapshot.target == config.scourge_path
+        and parent_snapshot.sha256 == scourge_pin.sha256
+        and parent_snapshot.regular
+        and not parent_snapshot.mode & 0o022
+        and parent.started is not None
+        and child.started is not None
+        and codex.started is not None
+        and codex.ended is not None
+        and parent.started < child.started < parent.ended < codex.started
+        and codex.started < codex.ended < child.ended
     )
 
 
@@ -2852,21 +3024,27 @@ def _reconcile_signals(
                         config.supervisor.argv, config.supervisor.sha256, snapshots,
                     )
                 leader_process = trace.processes[leader]
-                origin_groups = [candidate_group
-                                 for codex_leader, candidate_group in codex_groups
-                                 if trace.processes[codex_leader].parent in group
-                                 and trace.processes[codex_leader].started is not None
-                                 and trace.processes[codex_leader].ended is not None
-                                 and leader_process.started is not None
-                                 and leader_process.ended is not None
-                                 and trace.processes[codex_leader].started
-                                 >= leader_process.started
-                                 and trace.processes[codex_leader].ended
-                                 <= leader_process.ended
-                                 and _descends_from_group(trace, child, candidate_group)]
-                codex_group = origin_groups[0] if len(origin_groups) == 1 else None
+                protected_demo = bool(
+                    config.supervisor is not None
+                    and config.supervisor.protected_demo
+                )
+                origins = [(codex_leader, candidate_group)
+                           for codex_leader, candidate_group in codex_groups
+                           if trace.processes[codex_leader].parent in group
+                           and trace.processes[codex_leader].started is not None
+                           and trace.processes[codex_leader].ended is not None
+                           and leader_process.started is not None
+                           and leader_process.ended is not None
+                           and trace.processes[codex_leader].started
+                           >= leader_process.started
+                           and trace.processes[codex_leader].ended
+                           <= leader_process.ended
+                           and (protected_demo or _descends_from_group(
+                               trace, child, candidate_group
+                           ))]
+                codex_origin = origins[0] if len(origins) == 1 else None
                 reparented_demo = _reparented_demo_fixture_signal(
-                    trace, child, group, recipient_is_supervisor, codex_group,
+                    trace, child, group, recipient_is_supervisor, codex_origin,
                     pins, config, snapshots,
                 )
                 if (not directly_parented and not reparented_demo
@@ -3134,6 +3312,259 @@ class CapturedStdout:
     investigation: dict[int, bytes]
 
 
+def _protected_demo_start_argv(argv: Sequence[str], config: MonitorConfig) -> bool:
+    return bool(
+        config.preparation_teapot_path is not None
+        and config.investigation_path is not None
+        and list(argv) == [
+            config.scourge_path, "--format", "json", "demo", "/workspace/demo",
+            "--teapot", config.preparation_teapot_path,
+            "--investigation", config.investigation_path,
+            "--managed-guide", "false", "--evaluator-owned",
+        ]
+    )
+
+
+def _protected_demo_stop_argv(argv: Sequence[str], config: MonitorConfig) -> bool:
+    return list(argv) == [
+        config.scourge_path, "--format", "json", "demo", "--stop",
+        "--evaluator-owned", "--", "/workspace/demo",
+    ]
+
+
+def _one_json_response(data: bytes, result: str) -> dict[str, object]:
+    values = _exact_json_lines(data, 1, result)
+    value = values[0]
+    if value.get("result") != result or value.get("error") is not None:
+        raise MonitorError("protected-demo-response", result)
+    return value
+
+
+def _protected_process_identity(
+    trace: ParsedTrace,
+    process: Process,
+    snapshots: Sequence[ExecSnapshot],
+) -> dict[str, int]:
+    """Bind one container PID to the exact host PID/start-tick lifetime."""
+
+    namespace_pid = process.namespace_pid
+    snapshot = _final_snapshot(process, snapshots)
+    start_ticks = snapshot.process_start_ticks
+    if (type(namespace_pid) is not int or namespace_pid <= 0
+            or type(start_ticks) is not int or start_ticks <= 0
+            or any(
+                candidate.pid != process.pid
+                and candidate.namespace_pid == namespace_pid
+                for candidate in trace.processes.values()
+            )):
+        raise MonitorError("protected-process-identity", str(process.pid))
+    return {
+        "host_process_id": process.pid,
+        "container_namespace_process_id": namespace_pid,
+        "process_start_ticks": start_ticks,
+    }
+
+
+def _required_exit_group(process: Process, role: str) -> ExitGroupEvent:
+    event = process.exit_group
+    if (event is None or event.code != 0
+            or event.exec_epoch != len(process.execs)):
+        raise MonitorError("protected-exit-group", role)
+    return event
+
+
+def _protected_lifecycle_projection(
+    trace: ParsedTrace,
+    children: Mapping[int, Sequence[int]],
+    supervisor_group: set[int],
+    codex_pid: int,
+    codex_group: set[int],
+    pins: Mapping[str, ExecutablePin],
+    config: MonitorConfig,
+    snapshots: Sequence[ExecSnapshot],
+) -> tuple[dict[str, object], dict[int, bytes], dict[int, bytes], dict[int, bytes]]:
+    direct = {
+        child for member in supervisor_group for child in children.get(member, ())
+        if not trace.processes[child].thread
+    }
+    starts = [pid for pid in direct if trace.processes[pid].final is not None
+              and _protected_demo_start_argv(trace.processes[pid].final.argv, config)]
+    stops = [pid for pid in direct if trace.processes[pid].final is not None
+             and _protected_demo_stop_argv(trace.processes[pid].final.argv, config)]
+    if len(starts) != 1 or len(stops) != 1 or direct != {codex_pid, starts[0], stops[0]}:
+        raise MonitorError("protected-supervisor-child-topology")
+    start = trace.processes[starts[0]]
+    stop = trace.processes[stops[0]]
+    codex = trace.processes[codex_pid]
+    if (start.started is None or start.ended is None or codex.started is None
+            or codex.ended is None or stop.started is None or stop.ended is None
+            or not (start.started < start.ended <= codex.started
+                    < codex.ended <= stop.started < stop.ended)
+            or start.exit_code != 0 or stop.exit_code != 0
+            or start.signal is not None or stop.signal is not None):
+        raise MonitorError("protected-lifecycle-order")
+    start_tree = _descendants(children, [start.pid])
+    stop_tree = _descendants(children, [stop.pid])
+    if start_tree & (codex_group | stop_tree) or stop_tree & codex_group:
+        raise MonitorError("protected-lifecycle-tree-overlap")
+    _settled(trace, start_tree | stop_tree, pins, config, snapshots)
+    fixture = []
+    engine_start = []
+    engine_stop = []
+    executions = []
+    scourge_outputs: dict[int, bytes] = {}
+    teapot_outputs: dict[int, bytes] = {}
+    investigation_outputs: dict[int, bytes] = {}
+    for pid in sorted(start_tree | stop_tree, key=lambda row: (trace.processes[row].started or 0, row)):
+        process = trace.processes[pid]
+        if process.thread and not process.execs:
+            continue
+        pin, role, snapshot = _validate_image(process, pins, config, snapshots)
+        group = _thread_group(trace, children, pid)
+        row = _execution(trace, process, pin, group, pins, role, snapshot, snapshots)
+        image = process.final
+        assert image is not None
+        if pid == start.pid:
+            row.update(role="support", infrastructure_role="protected-demo-start")
+            scourge_outputs[pid] = _stdout(
+                trace, group, final_epoch=True, epoch_start=image.stamp
+            )
+        elif pid == stop.pid:
+            row.update(role="support", infrastructure_role="protected-demo-stop")
+            scourge_outputs[pid] = _stdout(
+                trace, group, final_epoch=True, epoch_start=image.stamp
+            )
+        elif image.path == config.scourge_path and image.argv == [
+            config.scourge_path, "--_scourge-demo-fixture"
+        ]:
+            row.update(role="support", infrastructure_role="protected-demo-fixture")
+            fixture.append(pid)
+        elif role == "teapot-preparation":
+            row["role"] = "support"
+            row["infrastructure_role"] = "protected-demo-teapot"
+            teapot_outputs[pid] = _stdout(
+                trace, group, final_epoch=True, epoch_start=image.stamp
+            )
+            args = image.argv[4:]
+            if (len(args) == 7 and args[:4] == [
+                "proxy", "start", "--listen", "127.0.0.1:0"
+            ] and args[4:6] == ["--lock-policy", "--pass"]):
+                engine_start.append(pid)
+            elif args == ["proxy", "stop"]:
+                engine_stop.append(pid)
+        elif role == "investigation":
+            row["role"] = "support"
+            row["infrastructure_role"] = "protected-demo-investigation"
+            investigation_outputs[pid] = _stdout(
+                trace, group, final_epoch=True, epoch_start=image.stamp
+            )
+        else:
+            raise MonitorError("unexpected-protected-lifecycle-process", str(pid))
+        if process.exit_code != 0 or process.signal is not None:
+            raise MonitorError("failed-protected-lifecycle-process", str(pid))
+        executions.append(row)
+    if len(fixture) != 1 or len(engine_start) != 1 or len(engine_stop) != 1:
+        raise MonitorError("protected-fixture-engine-topology")
+    fixture_process = trace.processes[fixture[0]]
+    engine_start_process = trace.processes[engine_start[0]]
+    engine_stop_process = trace.processes[engine_stop[0]]
+    if (fixture_process.parent != start.pid
+            or engine_start_process.parent != fixture[0]
+            or engine_stop_process.parent != fixture[0]
+            or fixture_process.ended is None):
+        raise MonitorError("protected-fixture-engine-lineage")
+    fixture_exit = _required_exit_group(fixture_process, "fixture")
+    stop_exit = _required_exit_group(stop, "stop")
+    stop_group = _thread_group(trace, children, stop.pid)
+    stop_stdout_events = sorted([
+        event
+        for pid in stop_group
+        for event in trace.processes[pid].stdout
+        if (event.exec_epoch == len(trace.processes[pid].execs)
+            and stop.final is not None and event.stamp >= stop.final.stamp)
+    ], key=lambda event: event.stamp)
+    if not stop_stdout_events:
+        raise MonitorError("protected-stop-success-causality")
+    stop_success_stamp = stop_stdout_events[0].stamp
+    supervisor_pid = _thread_leader(trace, start.parent)
+    supervisor = trace.processes[supervisor_pid]
+    if (engine_start_process.ended is None or engine_stop_process.ended is None
+            or not (engine_start_process.ended < fixture_exit.stamp
+                    and engine_stop_process.ended < fixture_exit.stamp
+                    and engine_start_process.ended < stop_success_stamp
+                    and engine_stop_process.ended < stop_success_stamp
+                    and stop_success_stamp < stop_exit.stamp)
+            or stop.ended is None or supervisor.ended is None
+            or not (fixture_process.ended < supervisor.ended
+                    and stop.ended < supervisor.ended)):
+        raise MonitorError("protected-stop-success-causality")
+    fixture_identity = _protected_process_identity(
+        trace, fixture_process, snapshots
+    )
+    engine_start_identity = _protected_process_identity(
+        trace, engine_start_process, snapshots
+    )
+    if (fixture_identity["host_process_id"]
+            == engine_start_identity["host_process_id"]
+            or fixture_identity["container_namespace_process_id"]
+            == engine_start_identity["container_namespace_process_id"]
+            or (fixture_identity["container_namespace_process_id"],
+                fixture_identity["process_start_ticks"])
+            == (engine_start_identity["container_namespace_process_id"],
+                engine_start_identity["process_start_ticks"])):
+        raise MonitorError("protected-process-identity-collision")
+    start_value = _one_json_response(scourge_outputs[start.pid], "demo-ready")
+    stop_value = _one_json_response(scourge_outputs[stop.pid], "demo-stopped")
+    expected_stop_argv = [
+        "scourge", "--format", "json", "demo", "--stop",
+        "--evaluator-owned", "--", "/workspace/demo"
+    ]
+    demo = start_value.get("demo")
+    if not isinstance(demo, dict) or demo.get("stop_argv") != expected_stop_argv:
+        raise MonitorError("protected-stop-argv-receipt")
+    engine = _demo_engine_output_receipt(
+        trace, children, engine_start_process, engine_stop_process, stop,
+    )
+    engine["start_identity"] = engine_start_identity
+    final_markers = sorted((
+        (fixture_process.ended, "fixture"),
+        (stop.ended, "stop"),
+    ))
+    return ({
+        "contract": "evaluator-protected-demo-v1",
+        "start_process_id": start.pid,
+        "fixture_process_id": fixture[0],
+        "codex_process_id": codex_pid,
+        "stop_process_id": stop.pid,
+        "start_stdout_sha256": digest(scourge_outputs[start.pid]),
+        "stop_stdout_sha256": digest(scourge_outputs[stop.pid]),
+        "start_response": {"result": start_value["result"], "stop_argv_exact": True},
+        "stop_response": {"result": stop_value["result"]},
+        "fixture_identity": fixture_identity,
+        "termination_causality": {
+            "engine_start_final_timestamp": engine_start_process.ended,
+            "engine_stop_final_timestamp": engine_stop_process.ended,
+            "fixture_exit_group": fixture_exit.json(),
+            "stop_success_stdout_first_timestamp": stop_success_stamp,
+            "stop_exit_group": stop_exit.json(),
+            "fixture_final_timestamp": fixture_process.ended,
+            "fixture_final_exit_code": fixture_process.exit_code,
+            "stop_final_timestamp": stop.ended,
+            "stop_final_exit_code": stop.exit_code,
+            "supervisor_final_timestamp": supervisor.ended,
+            "final_marker_notification_order": [
+                role for _stamp, role in final_markers
+            ],
+            "final_marker_notification_inversion":
+                fixture_process.ended > stop.ended,
+        },
+        "engine": engine,
+        "order": ["demo-start", "codex", "demo-stop"],
+        "fixture_engine_quiescent": True,
+        "executions": executions,
+    }, scourge_outputs, teapot_outputs, investigation_outputs)
+
+
 def _codex_bootstrap(
     trace: ParsedTrace,
     children: Mapping[int, Sequence[int]],
@@ -3227,6 +3658,7 @@ def project_trace(
     raw_trace_sha256: str,
     producer_manifest_sha256: str = "0" * 64,
     monitor_key_commitment: str = "0" * 64,
+    attempt_nonce: str | None = None,
     exec_snapshots: Sequence[ExecSnapshot] = (),
 ) -> tuple[dict[str, object], CapturedStdout]:
     """Project a complete trace or fail closed.
@@ -3244,6 +3676,8 @@ def project_trace(
     _expected_digest(raw_trace_sha256, "raw trace")
     _expected_digest(producer_manifest_sha256, "producer manifest")
     _expected_digest(monitor_key_commitment, "monitor key commitment")
+    if attempt_nonce is not None:
+        _expected_digest(attempt_nonce, "attempt nonce")
     if (not config.qualification_child_pins
             and (producer_manifest_sha256 == "0" * 64
                  or monitor_key_commitment == "0" * 64)):
@@ -3282,6 +3716,9 @@ def project_trace(
         )
     codex_pid, codex_group = codex_candidates[0]
     _settled(trace, codex_group, pins, config, exec_snapshots)
+    scourge_outputs: dict[int, bytes] = {}
+    teapot_outputs: dict[int, bytes] = {}
+    investigation_outputs: dict[int, bytes] = {}
     infrastructure: dict[str, object]
     if config.supervisor is None:
         if not config.qualification_child_pins:
@@ -3295,14 +3732,6 @@ def project_trace(
                 or tuple(supervisor_process.final.argv) != config.supervisor.argv):
             raise MonitorError("supervisor-lineage-mismatch")
         supervisor_group = _thread_group(trace, children, supervisor_process.pid)
-        direct_children = {
-            child
-            for member in supervisor_group
-            for child in children.get(member, ())
-            if not trace.processes[child].thread
-        }
-        if direct_children != {codex_pid}:
-            raise MonitorError("supervisor-child-mismatch", repr(sorted(direct_children)))
         _settled(trace, supervisor_group, pins, config, exec_snapshots)
         if (supervisor_process.exit_code != trace.processes[codex_pid].exit_code
                 or supervisor_process.exit_code != 0):
@@ -3323,11 +3752,36 @@ def project_trace(
         )
         supervisor_row.update(role="support", infrastructure_role="supervisor")
         codex_row.update(role="support", infrastructure_role="codex")
+        lifecycle = None
+        lifecycle_rows: list[dict[str, object]] = []
+        if config.supervisor.protected_demo:
+            lifecycle, lifecycle_scourge, lifecycle_teapot, lifecycle_investigation = (
+                _protected_lifecycle_projection(
+                    trace, children, supervisor_group, codex_pid, codex_group,
+                    pins, config, exec_snapshots,
+                )
+            )
+            lifecycle_rows = lifecycle.pop("executions")  # type: ignore[assignment]
+            scourge_outputs.update(lifecycle_scourge)
+            teapot_outputs.update(lifecycle_teapot)
+            investigation_outputs.update(lifecycle_investigation)
+        else:
+            direct_children = {
+                child for member in supervisor_group for child in children.get(member, ())
+                if not trace.processes[child].thread
+            }
+            if direct_children != {codex_pid}:
+                raise MonitorError("supervisor-child-mismatch", repr(sorted(direct_children)))
         infrastructure = {
-            "mode": "two-socket-supervisor",
+            "mode": (
+                "protected-demo-supervisor" if lifecycle is not None
+                else "two-socket-supervisor"
+            ),
             "forwarding": config.supervisor.json()["forwarding"],
-            "executions": [supervisor_row, codex_row],
+            "executions": [supervisor_row, codex_row, *lifecycle_rows],
         }
+        if lifecycle is not None:
+            infrastructure["protected_demo"] = lifecycle
     session_id, native = _native_commands(raw)
 
     roots = []
@@ -3346,9 +3800,6 @@ def project_trace(
         raise MonitorError("command-tree-count-mismatch", f"{len(roots)} != {len(native)}")
 
     commands: list[dict[str, object]] = []
-    scourge_outputs: dict[int, bytes] = {}
-    teapot_outputs: dict[int, bytes] = {}
-    investigation_outputs: dict[int, bytes] = {}
     prior_end = 0.0
     for root, item in zip(roots, native):
         tree = _descendants(children, [root])
@@ -3402,8 +3853,14 @@ def project_trace(
                     "exec_stop": (
                         None if setup_snapshot is None else setup_snapshot.json()
                     ),
-                    "first_fd": process.execs[0].argv[2],
-                    "second_literal": process.execs[0].argv[3],
+                    "first_fd": {
+                        "literal": process.execs[0].argv[2],
+                        "number": int(process.execs[0].argv[2]),
+                    },
+                    "second_fd": {
+                        "literal": process.execs[0].argv[3],
+                        "number": int(process.execs[0].argv[3]),
+                    },
                     "signal": setup_signal.json(),
                     "live_topology": (
                         "unobserved" if setup_snapshot is None else "observed-matching"
@@ -3654,6 +4111,10 @@ def project_trace(
         row["role"] == "teapot-preparation"
         for command_row in commands for row in command_row["executions"]
     )
+    historical_count += sum(
+        row.get("infrastructure_role") == "protected-demo-teapot"
+        for row in infrastructure.get("executions", [])
+    )
     request_reference_count = sum(
         row["role"] == "teapot"
         for command_row in commands for row in command_row["executions"]
@@ -3825,6 +4286,8 @@ def validate_podman_argv(argv: Sequence[str], config: MonitorConfig) -> PodmanLa
         "--security-opt=no-new-privileges", "--pids-limit=128", "--userns=keep-id",
         "--hostname=scourge-worker",
     ]
+    if config.protected_root is not None:
+        prefix.append("--preserve-fd=9")
     if list(argv[:len(prefix)]) != prefix:
         raise MonitorError("unexpected-podman-command")
     index = len(prefix)
@@ -4253,6 +4716,88 @@ class MonitorResult:
     container_name: str
 
 
+def _protected_fd_observation(handle: object, pin: ProtectedRootPin) -> dict[str, object]:
+    try:
+        handle.validate()  # type: ignore[attr-defined]
+        fd = handle.transport_fd  # type: ignore[attr-defined]
+        info = os.fstat(fd)
+        descriptor_flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+        status_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        _parent, start_ticks = _proc_parent_and_start(os.getpid())
+    except (AttributeError, OSError, ValueError, MonitorError) as error:
+        raise MonitorError("protected-fd-observation-failed") from error
+    observed = (
+        info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+        stat.S_IMODE(info.st_mode), stat.S_ISDIR(info.st_mode), fd,
+    )
+    expected = (
+        pin.device, pin.inode, pin.owner_uid, pin.owner_gid,
+        pin.mode, True, pin.transport_fd,
+    )
+    if observed != expected:
+        raise MonitorError("protected-fd-identity-mismatch")
+    return {
+        "schema": "scourge.protected-root-fd-observation.v1",
+        "fd": fd,
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "owner_uid": info.st_uid,
+        "owner_gid": info.st_gid,
+        "mode": stat.S_IMODE(info.st_mode),
+        "kind": "directory",
+        "descriptor_flags": descriptor_flags,
+        "status_flags": status_flags,
+        "process_id": os.getpid(),
+        "process_start_ticks": start_ticks,
+    }
+
+
+def _terminate_monitored_process(process: subprocess.Popen[bytes]) -> bool:
+    """Request evaluator cleanup before the outer monitor resorts to KILL."""
+    if process.poll() is not None:
+        return False
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=45)
+        return False
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        return True
+
+
+def _write_monitor_start_marker(
+    private: PrivateRoot, attempt_id: str, attempt_nonce: str, trace_name: str
+) -> Path:
+    """Bind one exclusively created trace inode to the current attempt nonce."""
+
+    _ordinary_id(attempt_id, "attempt")
+    _expected_digest(attempt_nonce, "attempt nonce")
+    if trace_name != f"{attempt_id}.strace":
+        raise MonitorError("invalid-monitor-start-trace")
+    trace_info = os.stat(trace_name, dir_fd=private.fd, follow_symlinks=False)
+    if (not stat.S_ISREG(trace_info.st_mode)
+            or trace_info.st_uid != os.geteuid()
+            or trace_info.st_gid != os.getegid()
+            or stat.S_IMODE(trace_info.st_mode) != 0o600
+            or trace_info.st_nlink != 1):
+        raise MonitorError("unsafe-monitor-start-trace")
+    return private.write(f"{attempt_id}.start.json", canonical({
+        "schema": "scourge.skeleton-monitor-start.v1",
+        "attempt_id": attempt_id,
+        "attempt_nonce": attempt_nonce,
+        "trace": {
+            "name": trace_name,
+            "device": trace_info.st_dev,
+            "inode": trace_info.st_ino,
+            "mode": stat.S_IMODE(trace_info.st_mode),
+            "link_count": trace_info.st_nlink,
+            "owner_uid": trace_info.st_uid,
+            "owner_gid": trace_info.st_gid,
+        },
+    }) + b"\n")
+
+
 def run_monitored(
     podman_argv: Sequence[str],
     *,
@@ -4266,8 +4811,10 @@ def run_monitored(
     retained_path: str,
     producer_manifest_sha256: str = "0" * 64,
     monitor_key_commitment: str = "0" * 64,
+    attempt_nonce: str | None = None,
     forbidden_canaries: Sequence[bytes] = (),
     timeout_seconds: float = 900.0,
+    protected_root_handle: object | None = None,
 ) -> MonitorResult:
     """Run and settle one foreground worker under the pinned monitor."""
     launch = validate_podman_argv(podman_argv, config)
@@ -4283,6 +4830,14 @@ def run_monitored(
         raise MonitorError("unbound-producer-provenance")
     if not isinstance(timeout_seconds, (int, float)) or not (0 < timeout_seconds <= 3600):
         raise MonitorError("invalid-monitor-timeout")
+    if (config.protected_root is None) != (protected_root_handle is None):
+        raise MonitorError("protected-root-handle-mismatch")
+    if config.protected_root is not None and attempt_nonce is None:
+        raise MonitorError("missing-protected-attempt-nonce")
+    protected_observation = (
+        None if config.protected_root is None
+        else _protected_fd_observation(protected_root_handle, config.protected_root)
+    )
     private = PrivateRoot.open(Path(private_control_root))
     retained = None
     evidence = None
@@ -4293,7 +4848,13 @@ def run_monitored(
         retained = _open_private_relative(evidence, retained_path)
         key = read_monitor_key(key_path)
         monitor = freeze_monitor(config)
-        launch_pin = freeze_launch(config, monitor["monitor_sha256"], prompt)
+        launch_pin = freeze_launch(
+            config,
+            monitor["monitor_sha256"],
+            prompt,
+            attempt_id=attempt_id,
+            assignment_sha256=assignment_sha256,
+        )
         trace_name = f"{attempt_id}.strace"
         raw_name = f"{attempt_id}.jsonl"
         stderr_name = f"{attempt_id}.stderr"
@@ -4303,6 +4864,10 @@ def run_monitored(
         stderr_path = private.child(stderr_name)
         trace_fd = private.create_fd(trace_name)
         os.close(trace_fd)
+        if attempt_nonce is not None:
+            _write_monitor_start_marker(
+                private, attempt_id, attempt_nonce, trace_name
+            )
         raw_fd = private.create_fd(raw_name)
         stderr_fd = private.create_fd(stderr_name)
         command = [
@@ -4321,6 +4886,8 @@ def run_monitored(
         if _podman_control(config, ["container", "exists", launch.name], environment) != 1:
             raise MonitorError("container-name-not-absent")
     except BaseException:
+        if protected_root_handle is not None:
+            protected_root_handle.close_transport()  # type: ignore[attr-defined]
         for fd in (raw_fd, stderr_fd):
             if fd is not None:
                 try:
@@ -4348,15 +4915,20 @@ def run_monitored(
     container_settled = False
     owned_cid = None
     try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            close_fds=True,
-            env=environment,
-        )
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(() if config.protected_root is None else (9,)),
+                env=environment,
+            )
+        finally:
+            if protected_root_handle is not None:
+                protected_root_handle.close_transport()  # type: ignore[attr-defined]
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None
         cid_thread = threading.Thread(
             target=_watch_owned_cid,
@@ -4395,8 +4967,7 @@ def run_monitored(
         try:
             returncode = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as error:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            _terminate_monitored_process(process)
             watcher_stop.set()
             watcher.join(timeout=5)
             cid_thread.join(timeout=5)
@@ -4468,6 +5039,7 @@ def run_monitored(
             raw_trace_sha256=digest(trace_bytes),
             producer_manifest_sha256=producer_manifest_sha256,
             monitor_key_commitment=monitor_key_commitment,
+            attempt_nonce=attempt_nonce,
             exec_snapshots=ordered_snapshots,
         )
         # Wall time is supplemental only; signed elapsed time comes from trace.
@@ -4519,6 +5091,9 @@ def run_monitored(
             "id": owned_cid,
             "name": launch.name,
         }
+        if protected_observation is not None:
+            projected["protected_root_fd"] = protected_observation
+            projected["protected_root_binding"] = launch_pin["protected_root_binding"]
         envelope = authenticate_trace(projected, key)
         call_paths = []
         teapot_paths = []
@@ -4609,8 +5184,10 @@ def run_monitored(
         if cid_thread is not None and cid_thread.is_alive():
             cid_thread.join(timeout=5)
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            # Give the PID 1 supervisor its bounded catchable-signal cleanup
+            # path on every monitor exception, not only the nominal timeout.
+            # SIGKILL remains the final fallback after the exact grace window.
+            _terminate_monitored_process(process)
         cleanup_error = None
         if process is not None and not container_settled:
             try:

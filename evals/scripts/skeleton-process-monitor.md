@@ -358,11 +358,21 @@ its exact `/proc/$$/cmdline`, materializes the bootstrap blob at that commit as
 mode `0500`, then invokes `/usr/bin/python3 -I -S -B` on that private file.
 The stdlib-only bootstrap requires the exact fixed launcher argv/cmdline,
 expected commit, blob OID/SHA-256 and held no-follow fstat before it checks the
-complete checkout status, commit/tree, committed control blobs and ignored
-import shadows. It copies those blobs into a fresh private runtime source root
-and executes only the copied qualifier/modules. The qualifier independently
-reopens and rehashes the retained launcher cmdline, bootstrap and committed
-blobs. Modified or restored checkout Just/bootstrap bytes cannot influence
+checkout status, commit/tree, committed control blobs and ignored import
+shadows. Tracked and staged paths must be clean. The only exception for
+Git-reported untracked paths is a regular single-link Seal event log at
+`.seal/reviews/cr-<lowercase alphanumeric ID>/events.jsonl`. The bootstrap and
+qualifier reconcile the review directory with the index and untracked status
+records through no-follow directory descriptors. The private bootstrap receipt
+binds the identities of the untracked logs and their directories before staging,
+after staging and at qualifier readback. Log contents are never read or copied
+by this check. Git administrative state and the source worktree remain in the
+trusted host boundary.
+
+The bootstrap copies the control blobs into a fresh private runtime source root
+and executes the copied qualifier and modules. The qualifier independently
+reopens and rehashes the retained launcher cmdline, bootstrap and committed blobs.
+Modified or restored checkout Just/bootstrap bytes cannot influence
 accepted evidence. Those exact launcher bytes and host paths remain only in
 the private bootstrap receipt. The public producer manifest retains their
 SHA-256s and identity metadata, replaces the private bootstrap/cmdline paths
@@ -415,28 +425,84 @@ corroboration is kept separate from the immutable rejected event.
 
 The v42 predicate and teardown completed, and the broader held-dirfd directory
 manifest passed. Publication still refused because Cargo had made the final
-`build-target/debug/scourge` output and its one deterministic private
-`debug/build/scourge/d2b4a4cdecdcb55f/out/scourge` path two names for the same
+`build-target/debug/scourge` output and one private Cargo build-output path two
+names for the same
 inode. No other hard links, symlinks, special files, or writable files existed;
 the immutable v42 event remains rejected and host Podman absence is separate
-corroboration. The current isolated build handles only that exact Cargo pair:
-it holds both names, requires the same owner/mode/dev/inode, `nlink=2`, exact
-two-name in-tree alias inventory and byte digest, copies to an `O_EXCL`
-same-directory `0500` temporary, fsyncs it, atomically replaces only the
-primary output and fsyncs the parent. Both names must then be distinct
-single-link inodes with the same bytes and exact safe modes. The build receipt
-domain-binds the pre/post fstats, paths, digest and operation; its independent
-verifier reopens both names and rechecks the final one-name inode inventories.
+corroboration. V49 later proved why the build-directory component cannot be
+pinned as a deterministic value: the isolated Rust build succeeded with
+`debug/build/scourge/5c3cdde7b22d8916/out/scourge`, while the old dealiaser
+still tried the earlier Cargo hash and rejected before protected-FD transport,
+container launch, lifecycle, Codex, candidate, or publication. Its partial
+binary aliases and immutable rejected rows are retained as rejected evidence,
+not as an accepted build receipt; immutable container absence remains unknown
+and the lead's later absence observation is separate corroboration.
+
+The current isolated build starts from the already-open
+`build-target/debug/scourge` inode and discovers its complete in-tree link set.
+It requires exactly two names: that primary and one alias matching only
+`debug/build/scourge/[0-9a-f]{16}/out/scourge`. Before opening the target root,
+it holds `/` as a trusted anchor, opens every absolute parent component with
+`O_DIRECTORY|O_NOFOLLOW`, pre-stats the final `build-target` name through its
+held parent and compares that with the opened directory FD. The entire absolute
+chain records full initial fstats, including ctime and mtime, and requires both
+the held descriptors and freshly reopened current names to match those rows at
+every checkpoint. The final name must also reopen to the held target root
+immediately before replacement and after the parent fsync and post-check. Thus
+neither a basename swap, a detached/recreated ancestor nor a rename-away-and-
+back ABA can produce a receipt on this Linux host. Each checkpoint repeats the
+basename stat/open/fstat snapshot after its trailing parent-chain validation.
+The receipt represents that final successful namespace snapshot; it does not
+claim to prove a concurrent mutation that occurs after the helper has returned.
+
+That proof has an explicit trusted-host boundary. The protected-v2 claim scope
+requires the evidence-root absolute parents and host mount namespace to remain
+trusted and not be concurrently mount-replaced during build/dealias. The
+untrusted worker and container start afterward and receive no host mount
+authority. Inode and full-fstat snapshots detect the tested rename ABA, but
+cannot prove absence of a privileged bind-mount-over/unmount ABA between
+snapshots. Such privileged mount-namespace mutation, and Cargo target mutation
+after the final successful build/dealias snapshot, are outside the qualified
+claim.
+
+Within that held target root it reopens both binary names through dirfds with
+`O_NOFOLLOW`, holds every directory in the alias-parent chain, and requires
+every current directory name to reopen the same held inode at the same critical
+boundaries. The target-root fstat must remain unchanged throughout. It requires
+the same owner/mode/dev/inode, `nlink=2`, exact two-name alias inventory and byte
+digest before replacement, then copies to an `O_EXCL` same-directory `0500`
+temporary. That temporary FD remains held through the atomic replacement; the
+published primary must be that exact temporary inode before the same current
+parent is fsynced. Both names must then be distinct single-link inodes with the
+same bytes and exact safe modes.
+
+The build receipt domain-binds the discovered literal alias, pre/post fstats,
+paths, digest and operation. Its independent verifier validates the alias
+grammar, reopens that exact recorded path and rechecks the final one-name inode
+inventories. The live post alias must be the original pre inode with the same
+device, owners, size and mtime; only its link count changes from two to one and
+its ctime may advance. The new primary stays on the same device with the same
+owners and size but has a distinct inode, mode `0500` and one link. Ctime is
+typed and the surviving inode's ctime cannot precede its recorded pre value,
+but historical ctime is not independently reconstructible: its exact value is
+trusted only through the outer protected receipt binding. Exact frozen v43/v45
+receipts retain those same valid relations and still verify against their
+retained artifacts.
 Every other hard-link topology remains a refusal.
 
-V43 is the sole accepted event created before publication-pair fstats were
-added to terminal v2 events. Compatibility is limited to `attempt=v43` and the
-exact immutable accepted-event SHA-256
-`bb0332149c7677873283672c9d4029b5aacb6d6a9e83e03f2bc10774a4234810`;
-that event's previous digest binds its prepared/start chain, and readback still
-reopens and proves the live two-link candidate/output topology and full
-artifact graph. No other old or new event without a matching signed pair row
-is admitted.
+Contractless accepted-history compatibility is an exact two-entry frozen
+table, not a legacy-v1 schema allowance. V43 is the sole accepted event created
+before publication-pair fstats were added to terminal v2 events; its immutable
+accepted-event SHA-256 is
+`bb0332149c7677873283672c9d4029b5aacb6d6a9e83e03f2bc10774a4234810`.
+V45 has immutable accepted-event SHA-256
+`e2f31c5477778c9e7b33eff2bec84e877f778fbf602ced9d7d16fc62cdca06a1`
+and must retain its exact recorded publication pair. Each entry binds all three
+event hashes, the exact receipt, producer/tree/build/Scourge identities,
+protected preparation, journal prefix, artifact manifest, container identity
+and publication commitments. Readback reopens and proves the live two-link
+candidate/output topology and full artifact graph. No mutation, generic v1
+receipt, or other contractless event is admitted.
 
 V44 is retained as a rejected timing witness, not acceptance evidence. Its
 fixture produced the engine PID, then its old 45-second commit receive expired
@@ -459,28 +525,45 @@ absent `/.cargo`, so no checkout, home, or ancestor Cargo configuration joins
 the trust root. The complete
 Rust 1.100 toolchain/sysroot is pre-manifested, copied into a private read-only
 tree, post-manifested, and invoked by private absolute cargo/rustc paths. The
-offline locked build uses a fresh target, no incremental compiler or wrapper,
-a minimal recorded environment, and a bounded exec trace whose pinned strace
-executable is identity-checked before and after the build and whose private
-toolchain, fresh-target build scripts and root-owned linker/assembler identities
-are all retained and rehashed. The build exec trace is one file capped at
-8 MiB, 10,000 lines and 5,000 successful execs. Cargo is bound to one job by
-both `--jobs=1` and `CARGO_BUILD_JOBS=1`. The trace covers both `execve` and
-`execveat` with exact `signal=none` and 250 ms `delay_exit` injection for both
-exec syscalls. The injection changes timing only, never a syscall result. The
-signed command, environment and independent verifier all bind those controls.
-The parser exhaustively correlates same-line and PID-keyed unfinished/resumed
+offline locked build allows at most two collection attempts. They share only
+the frozen source export, private read-only toolchain/sysroot and private
+read-only vendor tree; each has distinct private target, home, Cargo home,
+temporary, trace, stdout and stderr roots. Every attempt uses no incremental
+compiler or wrapper, a minimal root-neutral recorded environment, and a bounded
+exec trace whose pinned strace executable is identity-checked before and after
+the build. Cargo is bound to one job by both `--jobs=1` and
+`CARGO_BUILD_JOBS=1`. Each trace is capped at 8 MiB, 10,000 lines and 5,000
+successful execs and covers both `execve` and `execveat` with exact
+`signal=none` and 1 ms `delay_exit` injection. This timing-only provenance
+marker is distinct from, and does not change, the production collector's
+250 ms runtime observation boundary. The injection changes timing only, never
+a syscall result. The signed commands, environments and independent verifier
+all bind the exact 1 ms build controls.
+
+The exhaustive parser correlates same-line and PID-keyed unfinished/resumed
 records, rejects malformed/unmatched/incomplete records and every successful
-`execveat`, and refuses detached, signal, or any other out-of-grammar line. It
-independently reparses the raw bytes before
-settlement. Thus a
-split record cannot hide a build script from the typed executable manifest.
-Its domain-separated build
-receipt binds source
-export, Cargo inputs, archives/vendor, toolchain/sysroot, external executables,
-complete logs, output fstat/digest and staged `0500` Scourge bytes into the
-assignment and authenticated trace; callers cannot supply or relabel a Scourge
-binary.
+`execveat`, and refuses signal or any other out-of-grammar line. A second
+attempt is permitted only when the first build returned zero and its sole
+parser failure is one or more exact strace detached records. Removing those
+exact lines and reparsing is diagnostic classification only: the filtered
+bytes and records are never evidence, and that attempt's binary is never
+eligible for de-aliasing or staging. Any additional parser error, build error
+or shared-input drift is terminal. The verifier independently reparses every
+preserved raw trace and requires exactly one exhaustive clean attempt. Thus a
+split or detached record cannot hide a build script from the typed executable
+manifest.
+
+The v4 domain-separated build receipt binds the ordered contiguous collection
+attempts, their distinct roots, commands, environments, source/toolchain/vendor
+snapshots, complete raw logs, parser outcomes and binary identities. It binds
+one accepted index and requires that accepted target and inode differ from
+every rejected attempt. Only the held, no-follow accepted inode may be
+de-aliased, staged and rehashed as `0500` Scourge bytes. That output fstat and
+digest remain bound into the assignment and authenticated trace; callers
+cannot supply or relabel a Scourge binary. The exact frozen v43/v45 v3 receipts
+retain their historical 250 ms build-trace contract only through their frozen
+receipt identities; the later retained v50/v51/v52 v3 receipts keep their exact
+1 ms contract. Current builds emit v4.
 
 It uses the exact static supervisor and installed Codex 0.172, the historical
 `6d15...` Teapot plus exact Investigation for the real protected-demo path,
@@ -496,3 +579,72 @@ fakes; no provider, model, credential, or external network is used.
 The trace HMAC is supplemented by a distinct evidence-binding HMAC over the
 envelope digest, events digest, and complete sorted path/size/digest manifest
 for every exported call and child-original artifact.
+
+### Evaluator-protected lifecycle projection
+
+When the frozen supervisor wrapper contains the protected-demo contract, the
+launch HMAC additionally binds the attempt, assignment, session contract and a
+path-free protected-root identity. The Podman grammar then requires exactly
+`--preserve-fd=9`; ordinary bn-3plk/bn-6zcm launches remain unchanged and
+reject any preserved descriptor. The collector's descriptor observation is
+redacted metadata only and is checked against the host-held handle immediately
+before spawn.
+
+FD 9 is reserved exclusively for the evaluator's protected-root transport.
+The trusted launcher closes any ambient FD 9 on the final Python `exec`; a
+launcher or logger must therefore keep its evidence descriptor elsewhere and
+must not pass FD 9 into the qualifier. `ProtectedRootFd` still refuses an
+occupied FD 9 if another entry path violates that rule. The qualifier opens
+and no-follow revalidates the launcher's redacted FD 9 observation; only a
+relative public evidence reference is retained. It then validates the protected
+root before constructing the relay owner. The relay-owned operation starts and
+readiness-checks both exact Unix sockets before it builds or validates the
+Podman boundary, constructs monitor configuration, or reaches `Popen`.
+Relay ownership records each successful thread start, and every
+readiness or monitored-run exit sets the shared stop event and boundedly joins
+exactly those non-daemon threads before the protected handle is closed. Join,
+operation, relay-server and protected-close failures retain their explicit
+precedence and all secondary exceptions. The monitor creates a private,
+attempt-nonce-bound start marker after exclusively creating the trace and before
+`Popen`. Rejection history calls a trace started only when the exact trace inode
+and marker are reopened through a stable no-symlink absolute parent chain; a
+historical trace copied under the current basename is insufficient. The
+retained v54 rejection records that its historical dispatcher
+violated the launcher rule and that its immutable `trace_started=true` field was
+derived from an older retained trace, not the absent exact v54 monitor trace.
+The retained v55 rejection separately binds the clean accepted v4 build and
+empty gateway at the pre-monitor ordering failure; its immutable event reports
+`trace_started=false` and leaves container absence unknown, while later host
+container/process absence is labelled only as independent corroboration.
+
+The trace projection accepts exactly three direct supervisor children in this
+order: evaluator Scourge start, Codex, evaluator Scourge stop. It separately
+authenticates the long-lived Scourge fixture and historical Teapot start/stop
+children, their raw stdout, exact executable pins, container namespace PIDs,
+host PIDs, `/proc` start ticks, exact `exit_group(0)` requests, PID lineage and
+final quiescence. Engine finals must precede both the fixture termination request
+and the exact final-epoch stop-success output. Stop success must precede the stop
+process's own termination request. The fixture may send its authenticated stopped
+proof after joining its serving thread and before requesting its own process exit,
+so those two termination requests may occur in either order. Both fixture and
+stop terminal markers must precede the supervisor's
+terminal marker. Wrong lifecycle argv, an extra child, overlap with Codex,
+missing stop, wrong binary, fake stop output while the original runtime remains,
+or a kill-only teardown refuses the evidence. The Codex process-setup projection
+also binds the two distinct, bounded descriptor numbers from its authenticated
+argv rather than assuming a fixed descriptor allocation. This projection establishes
+protected-root confidentiality/integrity and fail-closed accepted-evidence
+integrity. It does not claim that a same-UID worker cannot signal or disrupt
+the visible fixture and engine.
+
+The native receipt makes that scope machine-readable. Its top-level `valid`
+means only that this protected lifecycle qualified on the derived offline fake
+fixture with `--network=none`, while the c03 request-reference lane remained a
+separate standalone probe. Its `host_namespace_assumption` requires trusted
+absolute evidence-root parents, no concurrent host mount replacement during
+build/dealias, a later worker/container start, and no worker host-mount
+authority. The inherited offline-relay, credential-boundary,
+and production-builder-difference sections are labelled negative-containment
+or fixture context. They do not qualify provider authentication, provider or
+model rate/availability behavior, production-image parity, or deployment
+readiness.

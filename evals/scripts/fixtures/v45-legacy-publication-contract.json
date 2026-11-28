@@ -1,0 +1,152 @@
+{
+  "history_rows": [
+    {
+      "event": {
+        "attempt": "v45",
+        "attempt_nonce": "b9816d2f0d0cd7fe8b0f8e51b605eefc093227e7c9a6d239c8e9a9d3eb2f2560",
+        "event": "attempt_started",
+        "observed_at": "2026-11-27T02:46:14+00:00",
+        "producer_manifest_sha256": "5ff712fca1752a1e04b0cac38527eea6ea5ba596b0f820a54c2ccacbfbc9b4af",
+        "producer_revision": "a385653ff978917f9e2810baaac1d802b2a7330e"
+      },
+      "previous_event_sha256": "47a73c4595ddc41ac73a3477aca6b31fa8f7f45f719ea9eb861f55cc3d792974",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 16
+    },
+    {
+      "event": {
+        "artifact_manifest_sha256": "c4d74770c63eda8a758a05485938fea985ba0f5f7ba95af60f5246720292efa0",
+        "artifact_root": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v45.json.artifacts",
+        "attempt": "v45",
+        "attempt_nonce": "b9816d2f0d0cd7fe8b0f8e51b605eefc093227e7c9a6d239c8e9a9d3eb2f2560",
+        "candidate_bytes": 29902351,
+        "candidate_path": "/home/bob/src/scourge/.maw/evidence/.bn-6zcm-native-qualification-v45.json.v45.candidate",
+        "candidate_sha256": "bdb52e4b2386a5ee40cacdeba6e681b79d28b9f710ee32ccd92ec8beb068f64a",
+        "container_absence_sha256": "04facf1990aa0b5ea84f7fdb597fa22bbac9b19d7fa6d936e8fb6e1e8641993b",
+        "container_identity": {
+          "id": "9010e91cb86d1a7b1494026e4585ae3decccd3736c64b47d05407285a17d1af4",
+          "name": "scourge-bn6zcm-native"
+        },
+        "event": "publication_prepared",
+        "official_output": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v45.json",
+        "receipt_core_sha256": "31a69ee449e7cdb03cc39344b52bd7b344aec965f33ed6b86411a2e83fe753aa"
+      },
+      "previous_event_sha256": "5714028e036533cb5b3668f5a28b0d2e3698f9a0ed72710f7d7cfbc5b7f73cd3",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 17
+    },
+    {
+      "event": {
+        "artifact_manifest_sha256": "c4d74770c63eda8a758a05485938fea985ba0f5f7ba95af60f5246720292efa0",
+        "attempt": "v45",
+        "attempt_nonce": "b9816d2f0d0cd7fe8b0f8e51b605eefc093227e7c9a6d239c8e9a9d3eb2f2560",
+        "disposition": "accepted",
+        "event": "attempt_finished",
+        "publication_pair": {
+          "bytes": 29902351,
+          "candidate_fstat": {
+            "bytes": 29902351,
+            "ctime_ns": 1795748157113544187,
+            "device": 66305,
+            "inode": 116164650,
+            "link_count": 2,
+            "mode": "0600",
+            "mtime_ns": 1795748157076543775,
+            "owner_gid": 1000,
+            "owner_uid": 1000
+          },
+          "candidate_path": "/home/bob/src/scourge/.maw/evidence/.bn-6zcm-native-qualification-v45.json.v45.candidate",
+          "expected_link_count": 2,
+          "official_output": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v45.json",
+          "output_fstat": {
+            "bytes": 29902351,
+            "ctime_ns": 1795748157113544187,
+            "device": 66305,
+            "inode": 116164650,
+            "link_count": 2,
+            "mode": "0600",
+            "mtime_ns": 1795748157076543775,
+            "owner_gid": 1000,
+            "owner_uid": 1000
+          },
+          "same_device_inode": true,
+          "schema": "scourge.skeleton-publication-pair.v1",
+          "sha256": "bdb52e4b2386a5ee40cacdeba6e681b79d28b9f710ee32ccd92ec8beb068f64a"
+        },
+        "reason": "durable_receipt_published",
+        "receipt_core_sha256": "31a69ee449e7cdb03cc39344b52bd7b344aec965f33ed6b86411a2e83fe753aa",
+        "receipt_path": "/home/bob/src/scourge/.maw/evidence/bn-6zcm-native-qualification-v45.json",
+        "receipt_sha256": "bdb52e4b2386a5ee40cacdeba6e681b79d28b9f710ee32ccd92ec8beb068f64a",
+        "teardown": {"container_absent": true}
+      },
+      "previous_event_sha256": "0785a98b0100b9b7dcc02c00197ff3e9d9992a316cb7c9383ae5a39784519944",
+      "schema": "scourge.skeleton-attempt-history-event.v2",
+      "sequence": 18
+    }
+  ],
+  "receipt": {
+    "collector": {
+      "container_absent": true,
+      "container_identity": {
+        "id": "9010e91cb86d1a7b1494026e4585ae3decccd3736c64b47d05407285a17d1af4",
+        "name": "scourge-bn6zcm-native"
+      },
+      "demo_preparation": {"contract": "historical-teapot-proxy-start-stop-v1"}
+    },
+    "producer": {
+      "assignment_sha256": "90b7c03bcbd6648c738cf1ab2033efc8e6485270fa74e83a481ca201556d7cd4",
+      "manifest": {
+        "git_commit": "a385653ff978917f9e2810baaac1d802b2a7330e",
+        "git_tree": "4537de4b34eecb43b1440fdb7d1fb76af2c632f2",
+        "scourge_build_receipt_sha256": "2b7e597cd331fbbe5ea7bf4e644e62a41984c429b33959e86b0c77cc48f9e411"
+      },
+      "manifest_sha256": "8657332ca3a5369c2a5ef0bd2d4f6adc465ea5590f76f8cc01bcc661d153c265"
+    },
+    "protected_preparation": {
+      "files": [
+        "accounting.json", "engagement.toml", "identity-alice.json",
+        "identity-alice_same.json", "identity-alice_verify.json",
+        "identity-alice_verify_same.json", "identity-bob.json",
+        "identity-bob_verify.json", "identity-scourge_anonymous.json",
+        "manifest-history.json", "manifest-r1.json", "pass.toml",
+        "preparation.json", "reset.json", "session-access.json",
+        "settlement.json", "target.json", "transaction.json", "workspace.json"
+      ],
+      "preparation_sha256": "da53e81a7f072e78179b7a0bef8b1a500088f1af225b2f6564074701bbffdaa6",
+      "settlement_sha256": "72d5725b1e422c80456a0351c7773158ef22367d5cac244a4e600b7122ae9e10"
+    },
+    "publication": {
+      "artifact_manifest_sha256": "c4d74770c63eda8a758a05485938fea985ba0f5f7ba95af60f5246720292efa0",
+      "artifact_root": "private-attempt-artifact-root",
+      "attempt": "v45",
+      "attempt_nonce": "b9816d2f0d0cd7fe8b0f8e51b605eefc093227e7c9a6d239c8e9a9d3eb2f2560",
+      "candidate_and_output_excluded_from_artifact_manifest": true,
+      "container_absence_sha256": "04facf1990aa0b5ea84f7fdb597fa22bbac9b19d7fa6d936e8fb6e1e8641993b",
+      "container_identity": {
+        "id": "9010e91cb86d1a7b1494026e4585ae3decccd3736c64b47d05407285a17d1af4",
+        "name": "scourge-bn6zcm-native"
+      },
+      "journal_prefix_sha256": "c72edb6542e80bf9e15b20ae4eb7da1fea1ab0d0bbc5b920f9929879375ede7e",
+      "receipt_core_sha256": "31a69ee449e7cdb03cc39344b52bd7b344aec965f33ed6b86411a2e83fe753aa",
+      "schema": "scourge.skeleton-receipt-publication.v1"
+    },
+    "schema": "scourge.skeleton-process-monitor-native-qualification",
+    "schema_version": 1,
+    "scourge_build": {
+      "receipt_sha256": "2b7e597cd331fbbe5ea7bf4e644e62a41984c429b33959e86b0c77cc48f9e411"
+    },
+    "sources": {
+      "scourge": {
+        "build_receipt_sha256": "2b7e597cd331fbbe5ea7bf4e644e62a41984c429b33959e86b0c77cc48f9e411",
+        "bytes": 155504856,
+        "mode": "0500",
+        "retained_path": "tools/scourge",
+        "sha256": "4bf809e5cb49d4a231bd972608321b3849cb0e1c26cfffb1bbff63a394b9bc68"
+      }
+    },
+    "status": "settled",
+    "valid": true
+  },
+  "receipt_sha256": "bdb52e4b2386a5ee40cacdeba6e681b79d28b9f710ee32ccd92ec8beb068f64a",
+  "source": "exact projection of retained bn-6zcm v45 receipt and canonical history rows"
+}

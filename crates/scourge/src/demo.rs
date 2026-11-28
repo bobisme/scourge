@@ -67,6 +67,10 @@ pub struct DemoArgs {
     /// receipts. Suppresses the tutorial lead suggestion.
     #[arg(long, value_name = "PATH", conflicts_with = "stop")]
     pub referee_root: Option<PathBuf>,
+    /// Evaluator-owned lifecycle marker. This hidden contract is accepted
+    /// only from the pinned container PID 1 supervisor.
+    #[arg(long, hide = true, conflicts_with = "referee_root")]
+    pub evaluator_owned: bool,
     /// Stop the development fixture and its Teapot engine.
     #[arg(long)]
     pub stop: bool,
@@ -87,8 +91,15 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
             "Use a valid demo workspace directory.",
         );
     };
+    if args.evaluator_owned && rustix::process::getppid() != Some(rustix::process::Pid::INIT) {
+        return refuse(
+            &context,
+            ErrorCode::UsageError,
+            "The evaluator lifecycle is available only to the pinned worker supervisor.",
+        );
+    }
     if args.stop {
-        return stop(context, &root, state);
+        return stop(context, &root, state, args.evaluator_owned);
     }
     if env::var_os("TEAPOT_ENFORCED").is_some() {
         return refuse(
@@ -105,6 +116,18 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
         );
     }
     let protected = match args.referee_root.as_deref() {
+        None if args.evaluator_owned => {
+            match ProtectedRoot::from_evaluator_fds(9, 10, &root, state, args.managed_guide) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    return refuse(
+                        &context,
+                        ErrorCode::UsageError,
+                        "Use the exact evaluator-provided private referee descriptor.",
+                    );
+                }
+            }
+        }
         Some(path) => match ProtectedRoot::open(path, &root, state, args.managed_guide) {
             Ok(value) => Some(value),
             Err(_) => {
@@ -137,6 +160,8 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
                     &mut reservation,
                     args.managed_guide,
                     protected.as_ref(),
+                    None,
+                    args.evaluator_owned,
                 ) {
                     return response;
                 }
@@ -197,6 +222,8 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
         &mut reservation,
         args.managed_guide,
         protected.as_ref(),
+        None,
+        args.evaluator_owned,
     ) {
         return response;
     }
@@ -235,6 +262,7 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
     let Prepared {
         supervisor,
         authority,
+        control,
     } = match prepare(
         &home,
         reservation.root(),
@@ -242,6 +270,7 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
         &teapot,
         &investigation,
         protected.as_ref(),
+        args.evaluator_owned,
     ) {
         Ok(value) => value,
         Err(error) => return error.response(&context),
@@ -267,6 +296,8 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
         &mut reservation,
         args.managed_guide,
         protected.as_ref(),
+        Some(&control),
+        args.evaluator_owned,
     ) {
         return response;
     }
@@ -305,9 +336,33 @@ fn resume(
     reservation: &mut workspace::DemoWorkspace,
     managed_guide: bool,
     protected: Option<&ProtectedRoot>,
+    evaluator_control: Option<&workspace::DemoControl>,
+    evaluator_owned: bool,
 ) -> Option<ResponseV1> {
     let authority = reservation.authority()?.clone();
-    let control = authority.demo.as_ref().expect("demo receipt");
+    let persisted = authority.demo.as_ref().expect("demo receipt");
+    if persisted.evaluator_owned() != evaluator_owned {
+        return Some(startup_failure(
+            context,
+            reservation,
+            ErrorCode::UsageError,
+            "This demo fixture belongs to a different lifecycle owner.",
+        ));
+    }
+    let control = match persisted
+        .ordinary_control()
+        .or_else(|| evaluator_control.filter(|control| persisted.matches_control(control)))
+    {
+        Some(value) => value,
+        None => {
+            return Some(startup_failure(
+                context,
+                reservation,
+                ErrorCode::IntegrityFailure,
+                "The evaluator runtime has no matching in-memory control capability.",
+            ));
+        }
+    };
     if reservation.retired() {
         return Some(startup_failure(
             context,
@@ -382,6 +437,17 @@ fn resume(
             "The demo workspace is committed, but its supervisor did not confirm activation.",
         ));
     }
+    if persisted.evaluator_owned()
+        && protected.is_none_or(|root| root.publish_evaluator_control(control).is_err())
+    {
+        let _ = supervisor::command(control, supervisor::Action::Stop);
+        return Some(startup_failure(
+            context,
+            reservation,
+            ErrorCode::IntegrityFailure,
+            "Could not transfer the evaluator-owned stop capability.",
+        ));
+    }
     let mut context = context.clone();
     context.workspace = reservation
         .root()
@@ -395,6 +461,7 @@ fn resume(
         origin,
         control.expires,
         protected.is_some(),
+        persisted.evaluator_owned(),
     ))
 }
 
@@ -404,17 +471,22 @@ fn ready(
     origin: &TargetOrigin,
     expires: i64,
     evaluation: bool,
+    evaluator_owned: bool,
 ) -> ResponseV1 {
     let mut response = context.success("demo-ready");
+    let mut stop_argv = vec!["demo", "--stop"];
+    if evaluator_owned {
+        stop_argv.push("--evaluator-owned");
+    }
+    stop_argv.extend([
+        "--",
+        context.workspace.as_ref().expect("validated path").as_str(),
+    ]);
     let stop = Context::default().action(
         ActionEffect::None,
-        [
-            "demo",
-            "--stop",
-            "--",
-            context.workspace.as_ref().expect("validated path").as_str(),
-        ]
-        .map(|value| value.parse().expect("valid argv")),
+        stop_argv
+            .into_iter()
+            .map(|value| value.parse().expect("valid argv")),
     );
     response.extensions.insert(
         "demo".into(),
@@ -459,7 +531,37 @@ fn ready(
     response
 }
 
-fn stop(mut context: Context, path: &Path, state: &Path) -> ResponseV1 {
+fn stop(mut context: Context, path: &Path, state: &Path, evaluator_owned: bool) -> ResponseV1 {
+    if evaluator_owned {
+        let control = match ProtectedRoot::evaluator_stop_control(10) {
+            Ok(value) => value,
+            Err(_) => {
+                return refuse(
+                    &context,
+                    ErrorCode::UsageError,
+                    "Use the evaluator supervisor's one-shot stop channel.",
+                );
+            }
+        };
+        if workspace::demo_pending(path, state, &control).is_none() {
+            return refuse(
+                &context,
+                ErrorCode::IntegrityFailure,
+                "The evaluator stop capability does not match the committed runtime.",
+            );
+        }
+        context.workspace = path.to_str().and_then(|value| value.parse().ok());
+        context.engagement = ENGAGEMENT.parse().ok();
+        return match supervisor::command(&control, supervisor::Action::Stop) {
+            Ok(()) => context.success("demo-stopped"),
+            Err(_) => context.failure(
+                ErrorCode::DependencyUnavailable,
+                "Could not confirm the demo fixture stopped.",
+                CommitStatus::Unknown,
+                Effect::None,
+            ),
+        };
+    }
     let cwd = match env::current_dir() {
         Ok(path) => path,
         Err(_) => {
@@ -472,11 +574,18 @@ fn stop(mut context: Context, path: &Path, state: &Path) -> ResponseV1 {
     };
     let (root, control) = match workspace::select(&cwd, Some(path), state) {
         Ok(bound) => {
-            let Some(control) = bound.authority.demo else {
+            let Some(authority) = bound.authority.demo else {
                 return refuse(
                     &context,
                     ErrorCode::WorkspaceUnbound,
                     "This workspace has no demo fixture.",
+                );
+            };
+            let Some(control) = authority.into_ordinary_control() else {
+                return refuse(
+                    &context,
+                    ErrorCode::UsageError,
+                    "This demo fixture belongs to the evaluator lifecycle.",
                 );
             };
             (bound.root, control)
@@ -488,6 +597,13 @@ fn stop(mut context: Context, path: &Path, state: &Path) -> ResponseV1 {
     };
     context.workspace = root.to_str().and_then(|path| path.parse().ok());
     context.engagement = ENGAGEMENT.parse().ok();
+    if control.evaluator_owned != evaluator_owned {
+        return refuse(
+            &context,
+            ErrorCode::UsageError,
+            "This demo fixture belongs to a different lifecycle owner.",
+        );
+    }
     match supervisor::command(&control, supervisor::Action::Stop) {
         Ok(()) => context.success("demo-stopped"),
         Err(_) => context.failure(
@@ -537,6 +653,7 @@ fn locate(explicit: Option<&Path>, name: &str, root: &Path) -> Option<PathBuf> {
 struct Prepared {
     supervisor: Supervisor,
     authority: Authority,
+    control: workspace::DemoControl,
 }
 
 fn prepare(
@@ -546,6 +663,7 @@ fn prepare(
     teapot: &[u8],
     investigation_bytes: &[u8],
     protected: Option<&ProtectedRoot>,
+    evaluator_owned: bool,
 ) -> Result<Prepared, SetupFailure> {
     let evidence_dir = home.join("evidence-root");
     let investigation = provision_investigation(&evidence_dir, investigation_bytes)?;
@@ -558,8 +676,9 @@ fn prepare(
         .map(ProtectedRoot::token)
         .transpose()?
         .unwrap_or_else(uuid::Uuid::new_v4);
-    let (mut supervisor, fixture) = Supervisor::start(home, root, state, expires, token)
-        .map_err(|_| SetupFailure::Stage("Could not start the owned loopback fixture."))?;
+    let (mut supervisor, fixture) =
+        Supervisor::start(home, root, state, expires, token, evaluator_owned)
+            .map_err(|_| SetupFailure::Stage("Could not start the owned loopback fixture."))?;
     let instrument = Instrument::new(home, &fixture.runtime);
     instrument
         .stage(teapot)
@@ -589,7 +708,7 @@ fn prepare(
     let counter_before = protected
         .map(|_| instrument.request_counter())
         .transpose()?;
-    let runtime = runtime(
+    let mut runtime = runtime(
         retained.clone(),
         investigation.clone(),
         &instrument,
@@ -624,19 +743,30 @@ fn prepare(
     }
     fs::File::open(home)?.sync_all()?;
     fs::File::open(state.join("scourge"))?.sync_all()?;
+    let control = workspace::DemoControl {
+        socket: fixture.runtime.join("stop.sock"),
+        expires: expires.unix_timestamp(),
+        token,
+        evaluator_owned,
+    };
+    let mut teapot_authority = instrument.paths;
+    if evaluator_owned {
+        // The evaluator stop socket shares the fixture runtime directory.
+        // Do not persist that path in either authority copy; the live child
+        // and PID 1 retain the raw capability in memory only.
+        teapot_authority.runtime_dir = None;
+        runtime.teapot.runtime_dir = None;
+    }
     let authority = Authority {
-        teapot_projects: [(PROJECT.to_owned(), instrument.paths)].into(),
+        teapot_projects: [(PROJECT.to_owned(), teapot_authority)].into(),
         verifier_runtime: [(ENGAGEMENT.to_owned(), runtime)].into(),
-        demo: Some(workspace::DemoControl {
-            socket: fixture.runtime.join("stop.sock"),
-            expires: expires.unix_timestamp(),
-            token,
-        }),
+        demo: Some(control.authority()),
         ..Authority::default()
     };
     Ok(Prepared {
         supervisor,
         authority,
+        control,
     })
 }
 
