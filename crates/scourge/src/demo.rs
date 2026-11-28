@@ -397,56 +397,112 @@ fn resume(
             "The protected cold-trial preparation remains pending and incomplete.",
         ));
     }
-    let guide = match reservation.publish_mode(ENGAGEMENT, managed_guide) {
+    let origin = &authority.verifier_runtime[ENGAGEMENT].origin;
+    Some(complete_startup(
+        Startup {
+            context,
+            reservation,
+            managed_guide,
+            protected,
+            persisted,
+            control,
+            origin,
+        },
+        |reservation, name, guide| reservation.publish_mode(name, guide),
+        supervisor::command,
+    ))
+}
+
+struct Startup<'a> {
+    context: &'a Context,
+    reservation: &'a mut workspace::DemoWorkspace,
+    managed_guide: bool,
+    protected: Option<&'a ProtectedRoot>,
+    persisted: &'a workspace::DemoAuthority,
+    control: &'a workspace::DemoControl,
+    origin: &'a TargetOrigin,
+}
+
+fn complete_startup(
+    startup: Startup<'_>,
+    mut publish: impl FnMut(
+        &mut workspace::DemoWorkspace,
+        &str,
+        bool,
+    ) -> Result<
+        Option<workspace::managed_guide::Receipt>,
+        workspace::DemoPublishError,
+    >,
+    mut command: impl FnMut(&workspace::DemoControl, supervisor::Action) -> io::Result<()>,
+) -> ResponseV1 {
+    let Startup {
+        context,
+        reservation,
+        managed_guide,
+        protected,
+        persisted,
+        control,
+        origin,
+    } = startup;
+    let guide = match publish(reservation, ENGAGEMENT, managed_guide) {
         Ok(receipt) => receipt,
         Err(workspace::DemoPublishError::Workspace(error)) => {
-            return Some(startup_failure(
+            if persisted.evaluator_owned() {
+                let _ = command(control, supervisor::Action::Stop);
+            }
+            return startup_failure(
                 context,
                 reservation,
                 error.code(),
                 "Could not publish the owned demo workspace. Retry the demo.",
-            ));
+            );
         }
         Err(workspace::DemoPublishError::Guide(error)) => {
             let failure = SetupFailure::Guide(error).response(context);
             let error = failure.error.expect("guide refusal");
-            return Some(startup_failure(
+            if persisted.evaluator_owned() {
+                let _ = command(control, supervisor::Action::Stop);
+            }
+            return startup_failure(
                 context,
                 reservation,
                 error.code,
                 "Check AGENTS.md before retrying the demo.",
-            ));
+            );
         }
     };
     if let Some(protected) = protected
         && protected.settle(reservation.root(), managed_guide).is_err()
     {
-        let _ = supervisor::command(control, supervisor::Action::Stop);
-        return Some(startup_failure(
+        let _ = command(control, supervisor::Action::Stop);
+        return startup_failure(
             context,
             reservation,
             ErrorCode::IntegrityFailure,
             "Could not settle the protected cold-trial preparation receipts.",
-        ));
+        );
     }
-    if supervisor::command(control, supervisor::Action::Activate).is_err() {
-        return Some(startup_failure(
+    if command(control, supervisor::Action::Activate).is_err() {
+        if persisted.evaluator_owned() {
+            let _ = command(control, supervisor::Action::Stop);
+        }
+        return startup_failure(
             context,
             reservation,
             ErrorCode::DependencyUnavailable,
             "The demo workspace is committed, but its supervisor did not confirm activation.",
-        ));
+        );
     }
     if persisted.evaluator_owned()
         && protected.is_none_or(|root| root.publish_evaluator_control(control).is_err())
     {
-        let _ = supervisor::command(control, supervisor::Action::Stop);
-        return Some(startup_failure(
+        let _ = command(control, supervisor::Action::Stop);
+        return startup_failure(
             context,
             reservation,
             ErrorCode::IntegrityFailure,
             "Could not transfer the evaluator-owned stop capability.",
-        ));
+        );
     }
     let mut context = context.clone();
     context.workspace = reservation
@@ -454,15 +510,14 @@ fn resume(
         .to_str()
         .and_then(|path| path.parse().ok());
     context.engagement = ENGAGEMENT.parse().ok();
-    let origin = &authority.verifier_runtime[ENGAGEMENT].origin;
-    Some(ready(
+    ready(
         context,
         guide,
         origin,
         control.expires,
         protected.is_some(),
         persisted.evaluator_owned(),
-    ))
+    )
 }
 
 fn ready(
@@ -597,13 +652,6 @@ fn stop(mut context: Context, path: &Path, state: &Path, evaluator_owned: bool) 
     };
     context.workspace = root.to_str().and_then(|path| path.parse().ok());
     context.engagement = ENGAGEMENT.parse().ok();
-    if control.evaluator_owned != evaluator_owned {
-        return refuse(
-            &context,
-            ErrorCode::UsageError,
-            "This demo fixture belongs to a different lifecycle owner.",
-        );
-    }
     match supervisor::command(&control, supervisor::Action::Stop) {
         Ok(()) => context.success("demo-stopped"),
         Err(_) => context.failure(
@@ -922,4 +970,88 @@ fn refuse(context: &Context, code: ErrorCode, message: &'static str) -> Response
         ["demo", "--help"].map(|value| value.parse().expect("valid argv")),
     ));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum StartFault {
+        WorkspacePublish,
+        GuidePublish,
+        Activate,
+    }
+
+    #[test]
+    fn failed_evaluator_start_sends_stop_but_ordinary_start_remains_retryable() {
+        for evaluator_owned in [false, true] {
+            for fault in [
+                StartFault::WorkspacePublish,
+                StartFault::GuidePublish,
+                StartFault::Activate,
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("workspace");
+                let state = temp.path().join("state");
+                fs::create_dir(&state).unwrap();
+                workspace::create_demo_root(&root).unwrap();
+                let mut reservation = workspace::check_demo_root(&root, &state).unwrap();
+                let control = workspace::DemoControl {
+                    socket: temp.path().join("stop.sock"),
+                    expires: 4_102_444_800,
+                    token: uuid::Uuid::new_v4(),
+                    evaluator_owned,
+                };
+                let persisted = control.authority();
+                let origin = TargetOrigin::parse("http://127.0.0.1:1").unwrap();
+                let mut actions = Vec::new();
+
+                let response = complete_startup(
+                    Startup {
+                        context: &Context::default(),
+                        reservation: &mut reservation,
+                        managed_guide: false,
+                        protected: None,
+                        persisted: &persisted,
+                        control: &control,
+                        origin: &origin,
+                    },
+                    |_, _, _| match fault {
+                        StartFault::WorkspacePublish => Err(
+                            workspace::DemoPublishError::Workspace(workspace::WorkspaceError::Io(
+                                io::Error::other("injected publish failure"),
+                            )),
+                        ),
+                        StartFault::GuidePublish => Err(workspace::DemoPublishError::Guide(
+                            workspace::managed_guide::Error::Edited,
+                        )),
+                        StartFault::Activate => Ok(None),
+                    },
+                    |_, action| {
+                        actions.push(action);
+                        if matches!(
+                            (fault, action),
+                            (StartFault::Activate, supervisor::Action::Activate)
+                        ) {
+                            Err(io::Error::other("injected activation failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+
+                assert!(response.error.is_some(), "{evaluator_owned} {fault:?}");
+                let mut expected = if matches!(fault, StartFault::Activate) {
+                    vec![supervisor::Action::Activate]
+                } else {
+                    Vec::new()
+                };
+                if evaluator_owned {
+                    expected.push(supervisor::Action::Stop);
+                }
+                assert_eq!(actions, expected, "{evaluator_owned} {fault:?}");
+            }
+        }
+    }
 }
