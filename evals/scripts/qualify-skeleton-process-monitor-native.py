@@ -1758,6 +1758,9 @@ def _seal_review_snapshot(
                 info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns,
                 info.st_ctime_ns]
 
+    def ancestor_identity(info: os.stat_result) -> list[int]:
+        return [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid]
+
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     leaf_flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
     expected = tracked | untracked
@@ -1766,7 +1769,7 @@ def _seal_review_snapshot(
         with ExitStack() as parents:
             parent = os.open(repo, directory_flags)
             parents.callback(os.close, parent)
-            chain = [identity(os.fstat(parent))]
+            chain = [ancestor_identity(os.fstat(parent))]
             for name in (".seal", "reviews"):
                 try:
                     fd = os.open(name, directory_flags, dir_fd=parent)
@@ -1775,7 +1778,8 @@ def _seal_review_snapshot(
                         return {}
                     raise
                 parents.callback(os.close, fd)
-                chain.append(identity(os.fstat(fd)))
+                chain.append(identity(os.fstat(fd)) if name == "reviews"
+                             else ancestor_identity(os.fstat(fd)))
                 parent = fd
             if set(os.listdir(parent)) != expected:
                 raise RuntimeError("unexpected Seal review directory inventory")

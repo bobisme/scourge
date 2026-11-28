@@ -750,7 +750,7 @@ class ProcessMonitorTest(unittest.TestCase):
         self.assertFalse(monitor._admit_tracer_id(4099, current))
         self.assertFalse(monitor._admit_tracer_id(4101, {4100}))
 
-    def test_terminal_strace_vanish_is_independent_of_exit_status_and_rejects_pid_reuse(self):
+    def test_terminal_strace_vanish_distinguishes_original_from_reused_pid(self):
         health = {
             "loop_count": 9,
             "last_healthy_identity_ns": 100,
@@ -759,20 +759,24 @@ class ProcessMonitorTest(unittest.TestCase):
         }
         with mock.patch.object(Path, "exists", return_value=False):
             self.assertTrue(monitor._terminal_vanish_candidate(123, health))
-            monitor._verify_terminal_vanish(123, health, 0)
-            monitor._verify_terminal_vanish(123, health, 70)
-            monitor._verify_terminal_vanish(123, {}, 0)
-            monitor._verify_terminal_vanish(123, {}, 70)
-        with mock.patch.object(Path, "exists", return_value=True):
+            monitor._verify_terminal_vanish(123, health)
+            monitor._verify_terminal_vanish(123, {})
+        with (mock.patch.object(Path, "exists", return_value=True),
+              mock.patch.object(monitor, "_proc_parent_and_start", return_value=(1, 77))):
             self.assertFalse(monitor._terminal_vanish_candidate(123, health))
             for observed_health in (health, {}):
-                for returncode in (0, 70):
-                    with self.assertRaisesRegex(
-                        monitor.MonitorError, "unproved-strace-terminal"
-                    ):
-                        monitor._verify_terminal_vanish(
-                            123, observed_health, returncode
-                        )
+                with self.assertRaisesRegex(
+                    monitor.MonitorError, "unproved-strace-terminal"
+                ):
+                    monitor._verify_terminal_vanish(123, observed_health)
+        with (mock.patch.object(Path, "exists", return_value=True),
+              mock.patch.object(monitor, "_proc_parent_and_start", return_value=(1, 88))):
+            monitor._verify_terminal_vanish(123, health)
+            with self.assertRaisesRegex(monitor.MonitorError, "unproved-strace-terminal"):
+                monitor._verify_terminal_vanish(123, {})
+        with (mock.patch.object(Path, "exists", return_value=True),
+              mock.patch.object(monitor, "_proc_parent_and_start", side_effect=FileNotFoundError)):
+            monitor._verify_terminal_vanish(123, health)
 
         task = mock.Mock()
         task.name = "123"
@@ -4609,6 +4613,34 @@ requests = 2000
             snapshot = bootstrap.producer_seal_logs(repo)
             self.assertEqual(set(snapshot), {"cr-1z52og", "cr-3374j4"})
             self.assertEqual(driver.producer_seal_logs(repo), snapshot)
+
+            # A top-level entry changes the repository directory timestamps,
+            # but neither the review directory nor either log's identity.
+            for module in modules:
+                before = module._seal_review_snapshot(
+                    repo, {"cr-old123"}, {"cr-1z52og", "cr-3374j4"}
+                )
+                unrelated = repo / "unrelated-top-level-entry"
+                unrelated.mkdir()
+                self.assertEqual(
+                    module._seal_review_snapshot(
+                        repo, {"cr-old123"}, {"cr-1z52og", "cr-3374j4"}
+                    ), before,
+                )
+                unrelated.rmdir()
+                first.write_bytes(b"edited review log\n")
+                self.assertNotEqual(
+                    module._seal_review_snapshot(
+                        repo, {"cr-old123"}, {"cr-1z52og", "cr-3374j4"}
+                    ), before,
+                )
+                first.unlink()
+                first.write_bytes(b"untracked\n")
+                self.assertNotEqual(
+                    module._seal_review_snapshot(
+                        repo, {"cr-old123"}, {"cr-1z52og", "cr-3374j4"}
+                    ), before,
+                )
 
             def refuse(message):
                 for module in modules:

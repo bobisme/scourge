@@ -1217,9 +1217,18 @@ def _terminal_vanish_candidate(root_pid: int, health: Mapping[str, int]) -> bool
 
 
 def _verify_terminal_vanish(
-    root_pid: int, _health: Mapping[str, int], _returncode: int
+    root_pid: int, health: Mapping[str, int]
 ) -> None:
-    if Path(f"/proc/{root_pid}").exists():
+    if not Path(f"/proc/{root_pid}").exists():
+        return
+    try:
+        _parent, start_ticks = _proc_parent_and_start(root_pid)
+    except (FileNotFoundError, ProcessLookupError):
+        # The original process disappeared between the directory and stat checks.
+        return
+    except (PermissionError, ValueError, IndexError) as error:
+        raise MonitorError("unproved-strace-terminal-state") from error
+    if start_ticks == health.get("strace_start_ticks") or not health.get("strace_start_ticks"):
         raise MonitorError("unproved-strace-terminal-state")
 
 
@@ -4990,7 +4999,7 @@ def run_monitored(
         if (watcher.is_alive() or cid_thread.is_alive()
                 or any(thread.is_alive() for thread in stream_threads)):
             raise MonitorError("monitor-thread-failed")
-        _verify_terminal_vanish(process.pid, watcher_health, returncode)
+        _verify_terminal_vanish(process.pid, watcher_health)
         if watcher_errors or stream_errors:
             raise MonitorError("monitor-resource-limit", repr(watcher_errors + stream_errors))
         if (watcher_health.get("loop_count", 0) < 2
