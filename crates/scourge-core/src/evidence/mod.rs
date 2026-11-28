@@ -4,7 +4,13 @@ mod capture;
 mod lineage;
 mod transport;
 
-use std::{fmt, ops::Range, path::Path, process::ExitStatus, time::Instant};
+use std::{
+    fmt,
+    ops::Range,
+    path::Path,
+    process::ExitStatus,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,6 +28,10 @@ const ACTOR: &str = "agent:scourge";
 const CASE_KEY: &str = "scourge/evidence/case-v1";
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXCERPT_BYTES: usize = 32 * 1024;
+// One input can require several Investigation show calls to establish its
+// complete current lineage. Bound each input independently, while also
+// bounding the whole pre-ingest walk (including the 256-input maximum).
+const RECORD_INPUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 type Result<T> = std::result::Result<T, EvidenceError>;
 
@@ -692,31 +702,12 @@ impl Evidence {
         if request.bytes.len() > MAX_ARTIFACT_BYTES {
             return Err(EvidenceError::TooLarge);
         }
-        let mut inputs = Vec::with_capacity(request.inputs.len());
-        let mut lineage = Vec::with_capacity(request.inputs.len());
-        let mut input_head = None;
-        let deadline = self.backend.deadline();
-        for reference in request.inputs {
-            let (artifact, head) =
-                self.artifact_snapshot_until(&reference.artifact_id, deadline)?;
-            if input_head.as_ref().is_some_and(|prior| *prior != head) {
-                return Err(EvidenceError::ChangedSnapshot);
-            }
-            input_head = Some(head);
-            if artifact.reference.digest != reference.digest {
-                return Err(EvidenceError::Integrity);
-            }
-            lineage.push(Lineage {
-                input: reference.clone(),
-                revision: artifact.revision,
-                transformation: request.transformation.into(),
-                version: request.version.into(),
-            });
-            inputs.push(json!({
-                "artifact_ref": {"id": reference.artifact_id, "revision": artifact.revision},
-                "digest": hash(&reference.digest),
-            }));
-        }
+        let (inputs, lineage) = record_inputs(
+            &request,
+            transport::COMMAND_TIMEOUT,
+            RECORD_INPUT_TIMEOUT,
+            |id, deadline| self.artifact_snapshot_until(id, deadline),
+        )?;
         let expected = Sha256Digest::of(request.bytes);
         let format = if request.kind == RecordKind::Redaction {
             "text/plain"
@@ -829,6 +820,50 @@ impl Evidence {
         matches_field(&reply["record"]["header"], "case_id", &self.case_id)?;
         Ok(reply)
     }
+}
+
+/// Check every input against one Investigation head, with a fresh per-input
+/// child deadline and an independent aggregate bound. Neither bound can turn
+/// a partial walk into an ingest: all snapshots and digests must pass first.
+fn record_inputs(
+    request: &RecordRequest<'_>,
+    per_input: Duration,
+    total: Duration,
+    mut artifact_snapshot: impl FnMut(&ArtifactId, Instant) -> Result<(Artifact, Value)>,
+) -> Result<(Vec<Value>, Vec<Lineage>)> {
+    let overall_deadline = Instant::now() + total;
+    let mut inputs = Vec::with_capacity(request.inputs.len());
+    let mut lineage = Vec::with_capacity(request.inputs.len());
+    let mut input_head = None;
+    for reference in request.inputs {
+        let now = Instant::now();
+        if now >= overall_deadline {
+            return Err(EvidenceError::timeout());
+        }
+        let deadline = (now + per_input).min(overall_deadline);
+        let (artifact, head) = artifact_snapshot(&reference.artifact_id, deadline)?;
+        if Instant::now() > overall_deadline {
+            return Err(EvidenceError::timeout());
+        }
+        if input_head.as_ref().is_some_and(|prior| *prior != head) {
+            return Err(EvidenceError::ChangedSnapshot);
+        }
+        input_head = Some(head);
+        if artifact.reference.digest != reference.digest {
+            return Err(EvidenceError::Integrity);
+        }
+        lineage.push(Lineage {
+            input: reference.clone(),
+            revision: artifact.revision,
+            transformation: request.transformation.into(),
+            version: request.version.into(),
+        });
+        inputs.push(json!({
+            "artifact_ref": {"id": reference.artifact_id, "revision": artifact.revision},
+            "digest": hash(&reference.digest),
+        }));
+    }
+    Ok((inputs, lineage))
 }
 
 #[derive(Clone, Deserialize)]
@@ -979,3 +1014,96 @@ pub const VERIFICATION_TRANSFORMATION: &str =
     "evaluate compiled oracle and build verification record";
 /// Version paired with [`VERIFICATION_TRANSFORMATION`].
 pub const VERIFICATION_TRANSFORMATION_VERSION: &str = "scourge.verification.v1";
+
+#[cfg(test)]
+mod record_input_tests {
+    use super::*;
+
+    fn references(count: u128) -> Vec<ArtifactRef> {
+        (1..=count)
+            .map(|index| ArtifactRef {
+                artifact_id: format!("art_{}", uuid::Uuid::from_u128(index))
+                    .parse()
+                    .unwrap(),
+                digest: Sha256Digest::of(&index.to_le_bytes()),
+            })
+            .collect()
+    }
+
+    fn checked_input(id: &ArtifactId, references: &[ArtifactRef]) -> (Artifact, Value) {
+        let reference = references
+            .iter()
+            .find(|reference| &reference.artifact_id == id)
+            .unwrap()
+            .clone();
+        (
+            Artifact {
+                reference,
+                revision: 1,
+                size_bytes: 0,
+                source_id: "src_test".into(),
+                lineage: Vec::new(),
+            },
+            json!({"head_hash": hash(&Sha256Digest::of(b"same head")), "sequence": 1}),
+        )
+    }
+
+    #[test]
+    fn delayed_inputs_can_exceed_one_child_deadline_without_exceeding_total() {
+        let references = references(44);
+        let request = RecordRequest {
+            key: "delayed-inputs",
+            kind: RecordKind::VerificationRecord,
+            bytes: b"{}",
+            inputs: &references,
+            transformation: "test",
+            version: "1",
+        };
+        let started = Instant::now();
+        let (inputs, lineage) = record_inputs(
+            &request,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            |id, deadline| {
+                std::thread::sleep(Duration::from_millis(10));
+                if Instant::now() >= deadline {
+                    return Err(EvidenceError::timeout());
+                }
+                Ok(checked_input(id, &references))
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() > Duration::from_millis(100));
+        assert_eq!(inputs.len(), 44);
+        assert_eq!(lineage.len(), 44);
+    }
+
+    #[test]
+    fn aggregate_deadline_refuses_delayed_backend_before_partial_ingest() {
+        let references = references(4);
+        let request = RecordRequest {
+            key: "slow-inputs",
+            kind: RecordKind::VerificationRecord,
+            bytes: b"{}",
+            inputs: &references,
+            transformation: "test",
+            version: "1",
+        };
+        let mut calls = 0;
+        let result = record_inputs(
+            &request,
+            Duration::from_millis(250),
+            Duration::from_millis(140),
+            |id, deadline| {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(60));
+                if Instant::now() >= deadline {
+                    return Err(EvidenceError::timeout());
+                }
+                Ok(checked_input(id, &references))
+            },
+        );
+        assert!(matches!(result, Err(EvidenceError::BackendTimeout { .. })));
+        assert!(calls < references.len());
+    }
+}

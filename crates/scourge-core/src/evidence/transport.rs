@@ -35,7 +35,7 @@ const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_CONTROL_BYTES: usize = 512 * 1024;
 const MAX_ATTACH_CONTROL_BYTES: usize = 64 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const STAGING_WAIT: Duration = Duration::from_secs(2);
 
