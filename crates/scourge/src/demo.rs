@@ -598,24 +598,7 @@ fn stop(mut context: Context, path: &Path, state: &Path, evaluator_owned: bool) 
                 );
             }
         };
-        if workspace::demo_pending(path, state, &control).is_none() {
-            return refuse(
-                &context,
-                ErrorCode::IntegrityFailure,
-                "The evaluator stop capability does not match the committed runtime.",
-            );
-        }
-        context.workspace = path.to_str().and_then(|value| value.parse().ok());
-        context.engagement = ENGAGEMENT.parse().ok();
-        return match supervisor::command(&control, supervisor::Action::Stop) {
-            Ok(()) => context.success("demo-stopped"),
-            Err(_) => context.failure(
-                ErrorCode::DependencyUnavailable,
-                "Could not confirm the demo fixture stopped.",
-                CommitStatus::Unknown,
-                Effect::None,
-            ),
-        };
+        return stop_evaluator(context, path, state, &control);
     }
     let cwd = match env::current_dir() {
         Ok(path) => path,
@@ -657,6 +640,32 @@ fn stop(mut context: Context, path: &Path, state: &Path, evaluator_owned: bool) 
         Err(_) => context.failure(
             ErrorCode::DependencyUnavailable,
             "Could not confirm the demo fixture stopped. Retry the stop command.",
+            CommitStatus::Unknown,
+            Effect::None,
+        ),
+    }
+}
+
+fn stop_evaluator(
+    mut context: Context,
+    path: &Path,
+    state: &Path,
+    control: &workspace::DemoControl,
+) -> ResponseV1 {
+    if workspace::demo_pending(path, state, control).is_none() {
+        return refuse(
+            &context,
+            ErrorCode::IntegrityFailure,
+            "The evaluator stop capability does not match the committed runtime.",
+        );
+    }
+    context.workspace = path.to_str().and_then(|value| value.parse().ok());
+    context.engagement = ENGAGEMENT.parse().ok();
+    match supervisor::command(control, supervisor::Action::Stop) {
+        Ok(()) => context.success("demo-stopped"),
+        Err(_) => context.failure(
+            ErrorCode::DependencyUnavailable,
+            "Could not confirm the demo fixture stopped.",
             CommitStatus::Unknown,
             Effect::None,
         ),
@@ -975,6 +984,154 @@ fn refuse(context: &Context, code: ErrorCode, message: &'static str) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepared_owner(
+        evaluator_owned: bool,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        workspace::DemoControl,
+        workspace::DemoWorkspace,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        workspace::create_demo_root(&root).unwrap();
+        let mut reservation = workspace::check_demo_root(&root, &state).unwrap();
+        reservation.reserve().unwrap();
+        let control = workspace::DemoControl {
+            socket: temp.path().join("stop.sock"),
+            expires: 4_102_444_800,
+            token: uuid::Uuid::new_v4(),
+            evaluator_owned,
+        };
+        let draft = EngagementDraft::parse_toml(DECLARATION).unwrap();
+        let reference = draft.settings().pass_ref.clone();
+        let digest = scourge_core::canonical::Sha256Digest::of(b"pass");
+        let manifest = draft
+            .accept(PassPin {
+                reference: &reference,
+                digest: &digest,
+            })
+            .unwrap();
+        let teapot = workspace::TeapotProjectAuthority {
+            executable: "/never-open/teapot".into(),
+            project: "/never-open/project".into(),
+            home: "/never-open/home".into(),
+            config_home: None,
+            data_home: None,
+            state_home: None,
+            cache_home: None,
+            runtime_dir: None,
+            wrapper: false,
+        };
+        let runtime = VerifierRuntimeAuthority {
+            manifest: ManifestAuthority {
+                revision: manifest.revision(),
+                digest: manifest.digest().clone(),
+                canonical_bytes: manifest.canonical_bytes().to_vec(),
+                artifact: ManifestArtifactPin {
+                    kind: ManifestArtifactKind::EngagementManifest,
+                    reference: scourge_core::wire::Artifact {
+                        artifact_id: "art_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+                        digest: manifest.digest().clone(),
+                    },
+                    revision: 1,
+                    size_bytes: manifest.canonical_bytes().len(),
+                    source_id: "src_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+                },
+            },
+            pass: PassAuthority {
+                path: "/never-open/pass".into(),
+                digest,
+            },
+            teapot,
+            engine: BoundEngine {
+                instance: "engine".parse().unwrap(),
+                project_id: "project".parse().unwrap(),
+                enforced: true,
+                policy_locked: true,
+            },
+            investigation: InvestigationAuthority {
+                executable: "/never-open/investigation".into(),
+                case_root: "/never-open/evidence".into(),
+                workspace_root: "/never-open/evidence/workspace".into(),
+                import_root: "/never-open/import".into(),
+                scratch_root: "/never-open/scratch".into(),
+            },
+            target: manifest.target_version().clone(),
+            origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+            environment_kind: EnvironmentKind::Simulated,
+            custody: Custody::Shared,
+            target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+            principal_slots: Default::default(),
+        };
+        let authority = Authority {
+            verifier_runtime: [(ENGAGEMENT.to_owned(), runtime)].into(),
+            demo: Some(control.authority()),
+            ..Authority::default()
+        };
+        reservation
+            .prepare(ENGAGEMENT, DECLARATION, authority)
+            .unwrap();
+        (temp, root, state, control, reservation)
+    }
+
+    #[test]
+    fn resume_refuses_a_persisted_lifecycle_owner_mismatch() {
+        for persisted_evaluator_owned in [false, true] {
+            let (_temp, _root, _state, control, mut reservation) =
+                prepared_owner(persisted_evaluator_owned);
+            let response = resume(
+                &Context::default(),
+                &mut reservation,
+                false,
+                None,
+                Some(&control),
+                !persisted_evaluator_owned,
+            )
+            .unwrap();
+            assert_eq!(response.error.unwrap().code, ErrorCode::UsageError);
+        }
+    }
+
+    #[test]
+    fn evaluator_stop_refuses_each_mismatched_control_commitment() {
+        let (_temp, root, state, control, _reservation) = prepared_owner(true);
+        // The matching commitment reaches the socket command, which fails
+        // because this test intentionally did not start a supervisor.
+        assert_eq!(
+            stop_evaluator(Context::default(), &root, &state, &control)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::DependencyUnavailable,
+        );
+        for changed in [
+            workspace::DemoControl {
+                token: uuid::Uuid::new_v4(),
+                ..control.clone()
+            },
+            workspace::DemoControl {
+                socket: root.join("wrong.sock"),
+                ..control.clone()
+            },
+            workspace::DemoControl {
+                expires: control.expires + 1,
+                ..control.clone()
+            },
+        ] {
+            assert_eq!(
+                stop_evaluator(Context::default(), &root, &state, &changed)
+                    .error
+                    .unwrap()
+                    .code,
+                ErrorCode::IntegrityFailure,
+            );
+        }
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum StartFault {

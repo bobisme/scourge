@@ -1,7 +1,15 @@
 use std::{
-    fs,
+    fs::{self, File},
+    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -90,6 +98,30 @@ fn demo_refuses_unqualified_executable_without_creating_state_or_executing_it() 
     assert!(!fixture.state.exists());
     assert!(!fixture.workspace.exists());
     assert!(!fixture.root.path().join("started").exists());
+}
+
+#[test]
+fn real_cli_refuses_evaluator_owned_start_without_pid_one_parent() {
+    let fixture = Fixture::new();
+    let value = fixture.run(
+        &[
+            "--json",
+            "demo",
+            fixture.workspace.to_str().unwrap(),
+            "--evaluator-owned",
+        ],
+        2,
+    );
+    assert_eq!(value["error"]["code"], "USAGE_ERROR");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pinned worker supervisor")
+    );
+    assert_eq!(value["error"]["commit_status"], "not_committed");
+    assert!(!fixture.workspace.exists());
+    assert!(!fixture.state.exists());
 }
 
 #[test]
@@ -197,6 +229,173 @@ impl Drop for Running<'_> {
 
 fn qualified_path(key: &str) -> PathBuf {
     fs::canonicalize(std::env::var_os(key).unwrap_or_else(|| panic!("set {key}"))).unwrap()
+}
+
+// Native-only: the child test harness is PID 1 in a disposable user/PID
+// namespace, so the real Scourge process sees the required supervisor peer.
+#[test]
+#[ignore = "requires user/PID namespaces, exact qualified native binaries, and disposable loopback sockets"]
+fn real_evaluator_owned_demo_starts_and_stops_under_pid_one() {
+    if std::env::var_os("SCOURGE_TEST_PID1_DEMO_CHILD").is_none() {
+        let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--pid", "--fork", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "real_evaluator_owned_demo_starts_and_stops_under_pid_one",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("SCOURGE_TEST_PID1_DEMO_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    assert_eq!(std::process::id(), 1);
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.state).unwrap();
+    let referee = fixture.root.path().join("referee");
+    fs::create_dir(&referee).unwrap();
+    fs::set_permissions(&referee, fs::Permissions::from_mode(0o700)).unwrap();
+    let metadata = fs::metadata(&referee).unwrap();
+    let mut root_record = b"SCGPR001".to_vec();
+    root_record.extend_from_slice(&metadata.dev().to_be_bytes());
+    root_record.extend_from_slice(&metadata.ino().to_be_bytes());
+    root_record.extend_from_slice(&metadata.uid().to_be_bytes());
+    root_record.extend_from_slice(&metadata.gid().to_be_bytes());
+    root_record.extend_from_slice(&(metadata.mode() & 0o7777).to_be_bytes());
+    root_record.extend_from_slice(&1_u32.to_be_bytes());
+
+    let (status, start, capability) = evaluator_command(
+        &fixture,
+        &[
+            "--json",
+            "demo",
+            fixture.workspace.to_str().unwrap(),
+            "--evaluator-owned",
+            "--managed-guide",
+            "false",
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        &root_record,
+        Some(&referee),
+    );
+    assert_eq!(status, 0, "{start}");
+    assert_eq!(start["result"], "demo-ready");
+    assert_eq!(&capability[..8], b"SCGCP001");
+    let mut stop_record = capability;
+    stop_record[..8].copy_from_slice(b"SCGST001");
+    for wrong in [
+        {
+            let mut record = stop_record.clone();
+            record[16] ^= 1; // token
+            record
+        },
+        {
+            let mut record = stop_record.clone();
+            *record.last_mut().unwrap() ^= 1; // socket
+            record
+        },
+        {
+            let mut record = stop_record.clone();
+            record[15] ^= 1; // expiry
+            record
+        },
+    ] {
+        let (_, refusal, _) = evaluator_command(
+            &fixture,
+            &[
+                "--json",
+                "demo",
+                fixture.workspace.to_str().unwrap(),
+                "--stop",
+                "--evaluator-owned",
+            ],
+            &wrong,
+            None,
+        );
+        assert_eq!(refusal["error"]["code"], "INTEGRITY_FAILURE", "{refusal}");
+    }
+    let (status, stopped, _) = evaluator_command(
+        &fixture,
+        &[
+            "--json",
+            "demo",
+            fixture.workspace.to_str().unwrap(),
+            "--stop",
+            "--evaluator-owned",
+        ],
+        &stop_record,
+        None,
+    );
+    assert_eq!(status, 0, "{stopped}");
+    assert_eq!(stopped["result"], "demo-stopped");
+}
+
+fn high_fd(source: i32) -> File {
+    // SAFETY: fcntl returns a new owned descriptor, or a negative error.
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 20) };
+    assert!(fd >= 20, "{}", std::io::Error::last_os_error());
+    // SAFETY: fcntl returned this new descriptor and ownership moves to File.
+    unsafe { File::from_raw_fd(fd) }
+}
+
+fn evaluator_command(
+    fixture: &Fixture,
+    args: &[&str],
+    record: &[u8],
+    referee: Option<&Path>,
+) -> (i32, Value, Vec<u8>) {
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let channel = high_fd(child.as_raw_fd());
+    drop(child);
+    let directory = referee.map(|path| high_fd(File::open(path).unwrap().as_raw_fd()));
+    let channel_fd = channel.as_raw_fd();
+    let directory_fd = directory.as_ref().map(AsRawFd::as_raw_fd);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scourge"));
+    command
+        .env_clear()
+        .env("XDG_STATE_HOME", &fixture.state)
+        .args(args);
+    // SAFETY: this runs in the isolated child just before exec. dup2 installs
+    // the two explicit evaluator descriptors from owned high-numbered sources.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(fd) = directory_fd
+                && libc::dup2(fd, 9) != 9
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(channel_fd, 10) != 10 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(channel);
+    drop(directory);
+    parent
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    parent.write_all(record).unwrap();
+    parent.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut capability = Vec::new();
+    parent.read_to_end(&mut capability).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response: Value = scourge_core::wire::from_slice(&output.stdout).unwrap();
+    (output.status.code().unwrap(), response, capability)
 }
 
 fn assert_closed(address: SocketAddr) {
