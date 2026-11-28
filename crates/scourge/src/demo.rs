@@ -765,7 +765,7 @@ fn prepare(
     let counter_before = protected
         .map(|_| instrument.request_counter())
         .transpose()?;
-    let mut runtime = runtime(
+    let runtime = runtime(
         retained.clone(),
         investigation.clone(),
         &instrument,
@@ -801,19 +801,12 @@ fn prepare(
     fs::File::open(home)?.sync_all()?;
     fs::File::open(state.join("scourge"))?.sync_all()?;
     let control = workspace::DemoControl {
-        socket: fixture.runtime.join("stop.sock"),
+        socket: fixture.stop_socket,
         expires: expires.unix_timestamp(),
         token,
         evaluator_owned,
     };
-    let mut teapot_authority = instrument.paths;
-    if evaluator_owned {
-        // The evaluator stop socket shares the fixture runtime directory.
-        // Do not persist that path in either authority copy; the live child
-        // and PID 1 retain the raw capability in memory only.
-        teapot_authority.runtime_dir = None;
-        runtime.teapot.runtime_dir = None;
-    }
+    let teapot_authority = instrument.paths;
     let authority = Authority {
         teapot_projects: [(PROJECT.to_owned(), teapot_authority)].into(),
         verifier_runtime: [(ENGAGEMENT.to_owned(), runtime)].into(),

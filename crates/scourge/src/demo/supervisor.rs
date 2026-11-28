@@ -55,6 +55,7 @@ struct Bootstrap {
 pub(super) struct Fixture {
     pub(super) address: SocketAddr,
     pub(super) runtime: PathBuf,
+    pub(super) stop_socket: PathBuf,
     pub(super) cookies: [String; 6],
 }
 
@@ -100,6 +101,8 @@ impl Supervisor {
         if fixture.address.ip() != Ipv4Addr::LOCALHOST
             || fixture.address.port() == 0
             || !fixture.runtime.is_absolute()
+            || !fixture.stop_socket.is_absolute()
+            || !runtime_separated(evaluator_owned, &fixture.runtime, &fixture.stop_socket)
         {
             return Err(process::invalid());
         }
@@ -124,6 +127,16 @@ impl Supervisor {
     fn send(&mut self, request: &impl Serialize) -> io::Result<()> {
         process::send(self.input.as_mut().ok_or_else(process::invalid)?, request)
     }
+}
+
+fn runtime_separated(evaluator_owned: bool, runtime: &Path, stop_socket: &Path) -> bool {
+    if !evaluator_owned {
+        return true;
+    }
+    let Some(stop_dir) = stop_socket.parent() else {
+        return false;
+    };
+    !runtime.starts_with(stop_dir) && !stop_dir.starts_with(runtime)
 }
 
 impl Drop for Supervisor {
@@ -166,11 +179,25 @@ fn child_main() -> io::Result<()> {
     }
     // The native Unix control socket's platform length limit is independent
     // of the operator's state path or the workspace's name.
-    let runtime = tempfile::Builder::new()
+    let control_runtime = tempfile::Builder::new()
         .prefix("scourge-demo-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
-    let socket = runtime.path().join("stop.sock");
+    // Evaluator-owned authority may expose the engine runtime to workers,
+    // but it must not expose the directory that holds the stop socket.
+    let teapot_runtime = spec
+        .evaluator_owned
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("scourge-demo-teapot-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+        })
+        .transpose()?;
+    let runtime = teapot_runtime
+        .as_ref()
+        .map_or(control_runtime.path(), tempfile::TempDir::path);
+    let socket = control_runtime.path().join("stop.sock");
     let control = DemoControl {
         socket: socket.clone(),
         token: spec.token,
@@ -206,14 +233,15 @@ fn child_main() -> io::Result<()> {
         &mut output,
         &Fixture {
             address,
-            runtime: runtime.path().to_owned(),
+            runtime: runtime.to_owned(),
+            stop_socket: socket,
             cookies,
         },
     )?;
     if process::receive::<Stage>(&mut input, BOOT)? != Stage::Start {
         return Err(process::invalid());
     }
-    let instrument = Instrument::new(&home, runtime.path());
+    let instrument = Instrument::new(&home, runtime);
     let mut engine = instrument.start()?;
     process::send(&mut output, &engine.child().id())?;
     let engine = retain_after_commit(&mut input, COMMIT_STAGE, engine)?;
@@ -422,6 +450,31 @@ mod tests {
             expires: 4_102_444_800,
             token: Uuid::new_v4(),
             evaluator_owned: false,
+        }
+    }
+
+    #[test]
+    fn evaluator_runtime_rejects_both_directions_of_stop_directory_containment() {
+        assert!(runtime_separated(
+            true,
+            Path::new("/tmp/engine"),
+            Path::new("/tmp/stop/stop.sock"),
+        ));
+        for (runtime, stop) in [
+            ("/tmp/shared", "/tmp/shared/stop.sock"),
+            ("/tmp/stop/engine", "/tmp/stop/stop.sock"),
+            ("/tmp/engine", "/tmp/engine/stop/stop.sock"),
+        ] {
+            assert!(!runtime_separated(
+                true,
+                Path::new(runtime),
+                Path::new(stop)
+            ));
+            assert!(runtime_separated(
+                false,
+                Path::new(runtime),
+                Path::new(stop)
+            ));
         }
     }
 

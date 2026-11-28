@@ -289,6 +289,70 @@ fn real_evaluator_owned_demo_starts_and_stops_under_pid_one() {
     assert_eq!(status, 0, "{start}");
     assert_eq!(start["result"], "demo-ready");
     assert_eq!(&capability[..8], b"SCGCP001");
+    let stop_socket = Path::new(std::str::from_utf8(&capability[34..]).unwrap());
+    let bound = scourge_core::workspace::select(
+        fixture.root.path(),
+        Some(&fixture.workspace),
+        &fixture.state,
+    )
+    .unwrap();
+    let teapot_runtime = bound.authority.teapot_projects["project.teapot.development"]
+        .runtime_dir
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        bound.authority.verifier_runtime["demo"]
+            .teapot
+            .runtime_dir
+            .as_ref(),
+        Some(teapot_runtime),
+    );
+    assert!(!stop_socket.starts_with(teapot_runtime));
+    assert!(!teapot_runtime.starts_with(stop_socket.parent().unwrap()));
+    assert!(!tree_contains_bytes(
+        &fixture.state,
+        stop_socket.as_os_str().as_encoded_bytes()
+    ));
+    assert!(!tree_contains_bytes(
+        &fixture.workspace,
+        stop_socket.as_os_str().as_encoded_bytes()
+    ));
+    // This ordinary worker command has neither evaluator descriptor. It must
+    // find the Teapot engine from the committed workspace authority alone.
+    let workspace = fixture.workspace.to_str().unwrap();
+    let lead = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ],
+        0,
+    );
+    let lead_id = lead["lead"]["id"].as_str().unwrap();
+    let worker = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &fixture.state)
+        .args([
+            "--json",
+            "--workspace",
+            workspace,
+            "verify",
+            lead_id,
+            "--rounds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let worker_reply: Value = scourge_core::wire::from_slice(&worker.stdout).unwrap();
     let mut stop_record = capability;
     stop_record[..8].copy_from_slice(b"SCGST001");
     for wrong in [
@@ -336,6 +400,11 @@ fn real_evaluator_owned_demo_starts_and_stops_under_pid_one() {
     );
     assert_eq!(status, 0, "{stopped}");
     assert_eq!(stopped["result"], "demo-stopped");
+    assert_eq!(worker.status.code(), Some(0), "{worker_reply}");
+    assert!(
+        worker_reply["verification"]["record_id"].is_string(),
+        "{worker_reply}"
+    );
 }
 
 fn high_fd(source: i32) -> File {
@@ -344,6 +413,23 @@ fn high_fd(source: i32) -> File {
     assert!(fd >= 20, "{}", std::io::Error::last_os_error());
     // SAFETY: fcntl returned this new descriptor and ownership moves to File.
     unsafe { File::from_raw_fd(fd) }
+}
+
+fn tree_contains_bytes(root: &Path, needle: &[u8]) -> bool {
+    fs::read_dir(root).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() {
+            tree_contains_bytes(&path, needle)
+        } else if metadata.is_file() {
+            fs::read(&path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|part| part == needle)
+        } else {
+            false
+        }
+    })
 }
 
 fn evaluator_command(
