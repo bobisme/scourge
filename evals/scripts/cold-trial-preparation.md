@@ -75,13 +75,15 @@ fixed control record on that channel. It then requires the descriptor to be an
 exact current-owner directory with full mode `0700` and the committed device
 and inode. The owned fixture child keeps its runtime control in memory. The
 evaluator copy returns only over that same private channel and is retained only
-in PID 1 memory. Worker-readable authority stores only an
+in PID 1 memory. Worker-readable demo stop authority stores only an
 ownership marker and a domain-separated commitment over the socket, expiry and
-token; it also omits the fixture runtime directory that would reveal the
-socket's parent. Fresh start and stop both recompute that commitment from the
-in-memory capability. PID 1 scans the mounted state and workspace bytes for the
-raw socket, expiry and binary/text token forms before Codex starts. Descriptor
-9 and every alias to its inode are closed and inventoried before that scan.
+token. The stop socket and its containing control directory stay private; a
+separate Teapot runtime directory is persisted in worker-readable authority so
+later Scourge commands can reach the running engine. Fresh start and stop both
+recompute that commitment from the in-memory capability. PID 1 scans the
+mounted state and workspace bytes for the raw socket, expiry and binary/text
+token forms before Codex starts. Descriptor 9 and every alias to its inode are
+closed and inventoried before that scan.
 
 After Codex settles, PID 1 terminates any untrusted descendant that escaped the
 Codex process group, opens a fresh authenticated descriptor-10 channel, and
