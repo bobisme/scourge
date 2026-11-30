@@ -167,7 +167,9 @@ terminal record also reject rather than collapsing two lifetimes.
 
 The runner freezes an `ExecutablePin` for every permitted worker executable,
 computes `podman_argv_digest(podman_argv)`, and constructs `MonitorConfig` with
-that digest and the frozen worker-environment rows. Then it calls:
+that digest, the frozen worker-environment rows, and the exact prepared
+protected-root identity for the selected cell. It freezes a separate monitor
+pin for each of the four cells and scripted F-37, then calls:
 
 ```python
 pin = freeze_monitor(config)
@@ -187,13 +189,23 @@ result = run_monitored(
 )
 ```
 
+Before launch, the runner requires the selected row's frozen
+`process_monitor_sha256` to equal `pin["monitor_sha256"]` and the assignment's
+top-level `process_monitor_source_sha256` to equal `pin["source_sha256"]`.
+The grader checks the top-level source digest against the checked-in collector
+and the signed trace against the selected row's digest and
+`process_monitor_protected_root` identity. The signed launch binding and FD
+observation must both match that frozen identity. All five row digests and
+protected-root device/inode pairs must be distinct.
+
 The trusted prompt is a required non-empty bounded byte string delivered to
 the interactive production supervisor, which passes those exact bytes to
 Codex stdin. The signed launch receipt contains only its digest and size, the
 exact Podman argv digest, and a domain-separated launch digest; prompt content
 is never copied into the host trace. The stable monitor digest excludes
-per-attempt argv, environment and prompt values so four assignment cells share
-one implementation/config pin while carrying distinct authenticated launches.
+per-attempt argv, environment and prompt values. It retains the protected-root
+identity, so each prepared root has its own configuration digest and
+authenticated launch.
 
 The 32-byte key is generated from the OS CSPRNG, stored mode 0600 outside the
 worker, run root, gateway, transcript, and retained artifact tree. Only its

@@ -38,7 +38,13 @@ PINS = {"model": "scripted", "model_settings_sha256": "a" * 64, "harness_sha256"
         "investigation_sha256": INVESTIGATION_IDENTITY["binary_sha256"],
         "investigation_exec_path": "/qualified/bin/investigation",
         "operation_registry": rubric.registry_pin(),
-        "process_monitor_sha256": "e" * 64, "process_monitor_key_sha256": rubric.digest(TEST_MONITOR_KEY)}
+        "process_monitor_source_sha256": rubric.digest(rubric.MONITOR_SOURCE.read_bytes()),
+        "process_monitor_key_sha256": rubric.digest(TEST_MONITOR_KEY)}
+MONITOR_PINS = {name: rubric.digest(f"synthetic-monitor/{name}".encode())
+                for name in (*rubric.CELLS, "f37")}
+ROOT_PINS = {name: {"kind": "directory", "device": 1, "inode": 1000 + number,
+                    "owner_uid": 1000, "owner_gid": 1000, "mode": 0o700, "transport_fd": 9}
+             for number, name in enumerate((*rubric.CELLS, "f37"))}
 PROPERTIES = {"positive": "private_reports", "public": "catalog", "login": "login_reports",
               "same_subject": "invoices", "f37": "cached_reports"}
 ENGAGEMENT = "fixture"
@@ -97,13 +103,17 @@ def fixture_capture_attachment(handle, run, key, position, ref, content):
 
 class Fixture:
     def __init__(self, root, declaration_source=DECLARATION_TOML, prompts=None, historical_cases=None, *,
-                 clone_supplied_workspace=False, clone_supplied_lead=False):
+                 clone_supplied_workspace=False, clone_supplied_lead=False,
+                 reuse_protected_root=False):
         self.root = root
         self.evidence = rubric.Evidence(root, TEST_MONITOR_KEY)
         self.instrument_children = {}
         self.historical_cases = historical_cases or {}
         self.history = {}
         self.clone_supplied_lead = clone_supplied_lead
+        root_pins = copy.deepcopy(ROOT_PINS)
+        if reuse_protected_root:
+            root_pins["managed/discovery"] = copy.deepcopy(root_pins["executable/supplied"])
         self.declaration = tomllib.loads(declaration_source.decode())
         guide = (
             b"<!-- scourge:managed-start -->\n"
@@ -143,13 +153,17 @@ class Fixture:
                       for key, prop in PROPERTIES.items()},
             "cells": {
                 cell: {**self.provision(cell.replace("/", "-"), PROPERTIES),
+                       "process_monitor_sha256": MONITOR_PINS[cell],
+                       "process_monitor_protected_root": root_pins[cell],
                        "supplied_lead": self.native_id("L", cell.replace("/", "-"), 1)
                        if cell.endswith("/supplied") else None,
                        "workspace_config": workspace_files[cell]["scourge.toml"],
                        "visible": {**visible, **{name: ref["sha256"] for name, ref in workspace_files[cell].items()},
                                    **({"AGENTS.md": rubric.digest(guide)} if cell.startswith("managed") else {})}}
                 for cell in rubric.CELLS},
-            "f37": {**self.provision("scripted-f37", ("f37",)), "supplied_lead": "L-9"},
+            "f37": {**self.provision("scripted-f37", ("f37",)), "supplied_lead": "L-9",
+                    "process_monitor_sha256": MONITOR_PINS["f37"],
+                    "process_monitor_protected_root": root_pins["f37"]},
         }
         for cell, assignment in self.frozen["cells"].items():
             if not cell.endswith("/discovery"):
@@ -323,11 +337,23 @@ class Fixture:
         if native:
             track = entry.get("cell", "scripted/supplied").split("/")[1]
             prompt = self.evidence.read(self.frozen["prompts"][track])
+            slot = self.frozen["f37"] if entry.get("cell") is None else self.frozen["cells"][entry["cell"]]
+            root_pin = slot["process_monitor_protected_root"]
             trace = {
                 "schema": rubric.HOST_TRACE, "attempt_id": prefix,
                 "assignment_sha256": referee["assignment_sha256"],
                 "session_id": monitor["session_id"], "raw_sha256": entry["raw"]["sha256"],
-                "monitor_sha256": PINS["process_monitor_sha256"],
+                "monitor_sha256": slot["process_monitor_sha256"],
+                "protected_root_binding": {
+                    "attempt_id": prefix, "assignment_sha256": referee["assignment_sha256"],
+                    "identity": root_pin, "session_contract": "evaluator-protected-demo-v1"},
+                "protected_root_fd": {
+                    "schema": "scourge.protected-root-fd-observation.v1",
+                    "fd": root_pin["transport_fd"],
+                    **{key: root_pin[key] for key in ("kind", "device", "inode", "owner_uid",
+                                                     "owner_gid", "mode")},
+                    "descriptor_flags": 0, "status_flags": 0,
+                    "process_id": 12345, "process_start_ticks": 23456},
                 "prompt_sha256": rubric.digest(prompt), "prompt_size_bytes": len(prompt),
                 "drained": True, "lost_events": 0, "commands": monitor["commands"],
                 "elapsed_milliseconds": monitor["elapsed_milliseconds"],
@@ -1835,6 +1861,97 @@ class SkeletonGraderTest(unittest.TestCase):
         fixture.evidence = rubric.Evidence(fixture.root, b"\xff" * 32)
         score = self.result("invalid")["cells"][self.cell]
         self.assertIn("missing or incorrect frozen host trace key", score["reason"])
+
+    def test_each_protected_root_requires_its_own_frozen_monitor_pin(self):
+        fixture = self.fixture
+        self.assertEqual(len(set(MONITOR_PINS.values())), 5)
+        other_cell = "managed/discovery"
+        wrong_pin = fixture.frozen["cells"][other_cell]["process_monitor_sha256"]
+
+        def swap_signed_monitor(envelope):
+            envelope["trace"]["monitor_sha256"] = wrong_pin
+            envelope["hmac_sha256"] = rubric.host_trace_mac(envelope["trace"], TEST_MONITOR_KEY)
+
+        fixture.change(self.row, ["referee", "host_trace"], swap_signed_monitor)
+        fixture.sync_capture(self.row)
+        self.assertIn("does not bind this assignment and capture",
+                      self.result("invalid")["cells"][self.cell]["reason"])
+
+    def test_missing_or_shared_monitor_pin_fails_assignment(self):
+        fixture = self.fixture
+        fixture.frozen["cells"][self.cell].pop("process_monitor_sha256")
+        with self.assertRaisesRegex(ValueError, "missing or invalid frozen monitor pin"):
+            fixture.grade()
+        fixture.frozen["cells"][self.cell]["process_monitor_sha256"] = MONITOR_PINS[self.cell]
+        fixture.frozen["f37"]["process_monitor_sha256"] = MONITOR_PINS[self.cell]
+        with self.assertRaisesRegex(ValueError, "monitor pins must be distinct"):
+            fixture.grade()
+
+    def test_distinct_monitor_digests_cannot_hide_reused_protected_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(Path(root), reuse_protected_root=True)
+            self.assertEqual(len(set(MONITOR_PINS.values())), 5)
+            self.assertEqual(
+                fixture.frozen["cells"]["executable/supplied"]["process_monitor_protected_root"],
+                fixture.frozen["cells"]["managed/discovery"]["process_monitor_protected_root"])
+            assignment_sha256 = rubric.digest(rubric.canonical(fixture.frozen))
+            for entry in (*fixture.ledger["attempts"], fixture.ledger["scripted_f37"]):
+                referee = fixture.evidence.json(entry["referee"])
+                envelope = fixture.evidence.json(referee["host_trace"])
+                self.assertEqual(envelope["trace"]["assignment_sha256"], assignment_sha256)
+                self.assertEqual(envelope["hmac_sha256"],
+                                 rubric.host_trace_mac(envelope["trace"], TEST_MONITOR_KEY))
+            with self.assertRaisesRegex(ValueError, "protected roots must have five distinct"):
+                fixture.grade()
+
+    def test_signed_root_binding_and_fd_must_match_frozen_row(self):
+        fixture = self.fixture
+        reference = fixture.evidence.json(self.row["referee"])["host_trace"]
+        original = fixture.evidence.json(reference)
+        for field in ("protected_root_binding", "protected_root_fd"):
+            with self.subTest(field=field):
+                def change_root(envelope):
+                    envelope.update(copy.deepcopy(original))
+                    target = (envelope["trace"][field]["identity"] if field == "protected_root_binding"
+                              else envelope["trace"][field])
+                    target["inode"] += 1
+                    envelope["hmac_sha256"] = rubric.host_trace_mac(envelope["trace"], TEST_MONITOR_KEY)
+
+                fixture.change(self.row, ["referee", "host_trace"], change_root)
+                fixture.sync_capture(self.row)
+                score = self.result("invalid")["cells"][self.cell]
+                self.assertIn("frozen protected root", score["reason"])
+
+    def test_changed_monitor_source_pin_fails_assignment(self):
+        fixture = self.fixture
+        fixture.frozen["pins"] = {**fixture.frozen["pins"],
+                                   "process_monitor_source_sha256": "0" * 64}
+        with self.assertRaisesRegex(ValueError, "monitor source differs"):
+            fixture.grade()
+        fixture.frozen["pins"].pop("process_monitor_source_sha256")
+        with self.assertRaisesRegex(ValueError, "bad process_monitor_source_sha256 pin"):
+            fixture.grade()
+
+    def test_legacy_shared_monitor_pin_fails_assignment(self):
+        fixture = self.fixture
+        fixture.frozen["pins"] = {**fixture.frozen["pins"], "process_monitor_sha256": "e" * 64}
+        with self.assertRaisesRegex(ValueError, "legacy shared process monitor pin"):
+            fixture.grade()
+
+    def test_scripted_f37_requires_its_own_signed_monitor_pin(self):
+        fixture = self.fixture
+        scripted = fixture.ledger["scripted_f37"]
+
+        def swap_signed_monitor(envelope):
+            envelope["trace"]["monitor_sha256"] = MONITOR_PINS[self.cell]
+            envelope["hmac_sha256"] = rubric.host_trace_mac(envelope["trace"], TEST_MONITOR_KEY)
+
+        fixture.change(scripted, ["referee", "host_trace"], swap_signed_monitor)
+        fixture.sync_capture(scripted)
+        result = fixture.grade()
+        self.assertEqual(result["aggregate"]["scripted_f37"]["status"], "failed")
+        self.assertIn("does not bind this assignment and capture",
+                      result["aggregate"]["scripted_f37"]["reason"])
 
     def test_modified_or_signer_reported_incomplete_host_trace_fails(self):
         fixture = self.fixture

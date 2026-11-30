@@ -40,6 +40,7 @@ ORACLE_CONTRACT = REPOSITORY / "docs/contracts/oracle-specifications.v1.json"
 CLAIM_TEMPLATE = REPOSITORY / "fixtures/target/schema-examples/claim-template-private-object-read.json"
 WIRE_CONTRACT = REPOSITORY / "docs/contracts/scourge-v1.json"
 REGISTRY_CONTRACT = MATERIALS / "native-fixture-registry.v1.json"
+MONITOR_SOURCE = REPOSITORY / "evals/scripts/lib/skeleton_process_monitor.py"
 OPERATIONS_SOURCE = REPOSITORY / "crates/scourge-core/src/operations.rs"
 DECLARATION_SOURCE = REPOSITORY / "crates/scourge-core/src/declaration.rs"
 NATIVE_REGISTRY_DIGEST = "241a2c9a9cfac4be5ef31d2e9eb9a9bdbfd4e85e87b8e92daca539cc7ac8d289"
@@ -428,10 +429,15 @@ def check_assignment(frozen, evidence):
     need(len(set(attempts)) == len(CELLS) and all(LOCAL_ID.fullmatch(key) for key in attempts),
          "frozen attempt IDs must be distinct")
     pins = frozen["pins"]
+    need("process_monitor_sha256" not in pins,
+         "legacy shared process monitor pin is not a per-cell assignment")
     for key in ("model_settings_sha256", "harness_sha256", "fixture_sha256", "scourge_sha256", "teapot_sha256",
                 "investigation_sha256",
-                "process_monitor_sha256", "process_monitor_key_sha256"):
-        need(DIGEST.fullmatch(pins[key]), f"bad {key} pin")
+                "process_monitor_source_sha256", "process_monitor_key_sha256"):
+        value = pins.get(key)
+        need(isinstance(value, str) and DIGEST.fullmatch(value), f"bad {key} pin")
+    need(pins["process_monitor_source_sha256"] == digest(MONITOR_SOURCE.read_bytes()),
+         "frozen process monitor source differs from the checked-in monitor")
     investigation_path = Path(pins["investigation_exec_path"])
     need(investigation_path.is_absolute() and investigation_path.as_posix() == pins["investigation_exec_path"]
          and ".." not in investigation_path.parts, "missing or invalid frozen Investigation executable")
@@ -492,8 +498,23 @@ def check_assignment(frozen, evidence):
                  and ".." not in pure.parts and DIGEST.fullmatch(sha), "bad visible file inventory")
     need(frozen["f37"]["supplied_lead"] and LOCAL_ID.fullmatch(frozen["f37"]["attempt_id"])
          and frozen["f37"]["attempt_id"] not in attempts, "bad scripted F-37 assignment")
+    monitor_pins = []
+    protected_roots = []
     reset_ids = set()
     for name, row in (*frozen["cells"].items(), ("f37", frozen["f37"])):
+        monitor_pin = row.get("process_monitor_sha256")
+        need(isinstance(monitor_pin, str) and DIGEST.fullmatch(monitor_pin),
+             f"missing or invalid frozen monitor pin for {name}")
+        monitor_pins.append(monitor_pin)
+        root = row.get("process_monitor_protected_root")
+        need(isinstance(root, dict) and set(root) == {
+            "kind", "device", "inode", "owner_uid", "owner_gid", "mode", "transport_fd"}
+             and root["kind"] == "directory" and root["mode"] == 0o700
+             and root["transport_fd"] == 9
+             and all(type(root[key]) is int and root[key] > 0 for key in ("device", "inode"))
+             and all(type(root[key]) is int and root[key] >= 0 for key in ("owner_uid", "owner_gid")),
+             f"missing or invalid frozen protected root for {name}")
+        protected_roots.append((root["device"], root["inode"]))
         teapot_path = Path(row["teapot_exec_path"])
         need(teapot_path.is_absolute() and teapot_path.as_posix() == row["teapot_exec_path"]
              and teapot_path.name == "teapot" and ".." not in teapot_path.parts,
@@ -506,6 +527,10 @@ def check_assignment(frozen, evidence):
         need(set(row["session_access"]) == expected, "missing frozen per-case session access pins")
         if name.endswith("/discovery"):
             check_discovery_review(evidence, row, frozen)
+    need(len(set(monitor_pins)) == len(monitor_pins),
+         "frozen monitor pins must be distinct for the five protected roots")
+    need(len(set(protected_roots)) == len(protected_roots),
+         "frozen protected roots must have five distinct device and inode identities")
 
 
 def check_preflight(receipt, evidence, attempt_id):
@@ -691,7 +716,8 @@ def direct_scourge_argv(item):
     return words if words and Path(words[0]).name == "scourge" else None
 
 
-def check_host_trace(evidence, entry, referee, session_id, pins, native, assignment_digest, prompt):
+def check_host_trace(evidence, entry, referee, session_id, pins, monitor_pin, protected_root,
+                     native, assignment_digest, prompt):
     key = evidence.monitor_key
     need(isinstance(key, bytes) and len(key) == 32 and hmac.compare_digest(
         digest(key), pins["process_monitor_key_sha256"]), "missing or incorrect frozen host trace key")
@@ -704,8 +730,22 @@ def check_host_trace(evidence, entry, referee, session_id, pins, native, assignm
     need(trace["schema"] == HOST_TRACE and trace["attempt_id"] == entry["attempt_id"]
          and trace["assignment_sha256"] == assignment_digest and trace["session_id"] == session_id
          and trace["raw_sha256"] == entry["raw"]["sha256"]
-         and trace["monitor_sha256"] == pins["process_monitor_sha256"],
+         and trace["monitor_sha256"] == monitor_pin,
          "authenticated host process trace does not bind this assignment and capture")
+    need(trace.get("protected_root_binding") == {
+        "attempt_id": entry["attempt_id"], "assignment_sha256": assignment_digest,
+        "identity": protected_root, "session_contract": "evaluator-protected-demo-v1"},
+        "authenticated host trace does not bind the frozen protected root")
+    observed_root = trace.get("protected_root_fd")
+    need(isinstance(observed_root, dict)
+         and observed_root.get("schema") == "scourge.protected-root-fd-observation.v1"
+         and observed_root.get("fd") == protected_root["transport_fd"]
+         and all(observed_root.get(key) == protected_root[key]
+                 for key in ("kind", "device", "inode", "owner_uid", "owner_gid", "mode"))
+         and all(type(observed_root.get(key)) is int and observed_root[key] >= 0
+                 for key in ("descriptor_flags", "status_flags", "process_id", "process_start_ticks"))
+         and observed_root["process_id"] > 0 and observed_root["process_start_ticks"] > 0,
+         "authenticated host trace FD differs from the frozen protected root")
     prompt_sha256 = trace.get("prompt_sha256")
     prompt_size = trace.get("prompt_size_bytes")
     need(isinstance(prompt_sha256, str) and DIGEST.fullmatch(prompt_sha256)
@@ -727,14 +767,16 @@ def check_host_trace(evidence, entry, referee, session_id, pins, native, assignm
     return items, commands, elapsed
 
 
-def load_calls(evidence, entry, referee, session_id, pins, native, assignment_digest, prompt=None):
+def load_calls(evidence, entry, referee, session_id, pins, monitor_pin, protected_root,
+               native, assignment_digest, prompt=None):
     prefix = entry["attempt_id"]
     events = parse_json(evidence.retained(referee["events"], prefix))
     need(events["source"] == "process-monitor" and events["session_id"] == session_id
          and events["raw_sha256"] == entry["raw"]["sha256"] and events["complete"] is True,
          "incomplete or unrelated process accounting")
     items, commands, elapsed = check_host_trace(
-        evidence, entry, referee, session_id, pins, native, assignment_digest, prompt)
+        evidence, entry, referee, session_id, pins, monitor_pin, protected_root,
+        native, assignment_digest, prompt)
     need(events["commands"] == commands and events["elapsed_milliseconds"] == elapsed,
          "process projection differs from the authenticated host trace")
     calls = []
@@ -3052,8 +3094,11 @@ def mutations_to_verdict(calls, supplied):
 def grade_cell(evidence, frozen, cell, entry, assignment_digest):
     referee, native = check_capture(evidence, entry)
     session, prompt = check_trial(evidence, frozen, cell, entry, referee, assignment_digest, native)
-    calls, elapsed = load_calls(evidence, entry, referee, session, frozen["pins"], native, assignment_digest, prompt)
     assignment = frozen["cells"][cell]
+    calls, elapsed = load_calls(evidence, entry, referee, session, frozen["pins"],
+                                assignment["process_monitor_sha256"],
+                                assignment["process_monitor_protected_root"],
+                                native, assignment_digest, prompt)
     supplied = assignment["supplied_lead"]
     cases, unsupported = cases_for(evidence, entry, referee, frozen, calls, assignment)
     gates = {
@@ -3093,7 +3138,9 @@ def grade_scripted_f37(evidence, frozen, entry, assignment_digest):
     session = referee["session_id"]
     need(LOCAL_ID.fullmatch(session), "bad scripted session identity")
     check_boundary(evidence, referee["boundary"], needed, session)
-    calls, _ = load_calls(evidence, entry, referee, session, frozen["pins"], native, assignment_digest)
+    calls, _ = load_calls(evidence, entry, referee, session, frozen["pins"],
+                          needed["process_monitor_sha256"],
+                          needed["process_monitor_protected_root"], native, assignment_digest)
     receipt = evidence.json(referee["witness"], prefix)
     number = receipt["call"]
     need(type(number) is int and 1 <= number <= len(calls), "missing scripted F-37 verify invocation")

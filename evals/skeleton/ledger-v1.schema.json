@@ -23,6 +23,20 @@
     "cellName": {
       "enum": ["executable/supplied", "executable/discovery", "managed/supplied", "managed/discovery"]
     },
+    "protectedRoot": {
+      "type": "object",
+      "required": ["kind", "device", "inode", "owner_uid", "owner_gid", "mode", "transport_fd"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "directory"},
+        "device": {"type": "integer", "minimum": 1},
+        "inode": {"type": "integer", "minimum": 1},
+        "owner_uid": {"type": "integer", "minimum": 0},
+        "owner_gid": {"type": "integer", "minimum": 0},
+        "mode": {"const": 448},
+        "transport_fd": {"const": 9}
+      }
+    },
     "execution": {
       "type": "object",
       "required": ["process_id", "argv", "exec_path", "binary_sha256", "exit_code"],
@@ -210,12 +224,14 @@
     "slot": {
       "type": "object",
       "allOf": [{"$ref": "#/$defs/preparation"}],
-      "required": ["attempt_id", "supplied_lead", "visible", "workspace_config"],
+      "required": ["attempt_id", "supplied_lead", "visible", "workspace_config", "process_monitor_sha256", "process_monitor_protected_root"],
       "properties": {
         "attempt_id": {"$ref": "#/$defs/id"},
         "supplied_lead": {"type": ["string", "null"], "pattern": "^L-[A-Za-z0-9_-]+$"},
         "visible": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
         "workspace_config": {"$ref": "#/$defs/artifact"},
+        "process_monitor_sha256": {"$ref": "#/$defs/digest"},
+        "process_monitor_protected_root": {"$ref": "#/$defs/protectedRoot"},
         "discovery_review": {"$ref": "#/$defs/artifact"}
       }
     },
@@ -226,9 +242,10 @@
         "schema": {"const": "scourge.skeleton-assignment.v1"},
         "pins": {
           "type": "object",
+          "additionalProperties": false,
           "required": ["model", "model_settings_sha256", "harness_sha256", "fixture_sha256", "scourge_sha256",
                        "teapot_sha256", "investigation_sha256", "investigation_exec_path",
-                       "process_monitor_sha256", "process_monitor_key_sha256", "oracle", "operation_registry"],
+                       "process_monitor_source_sha256", "process_monitor_key_sha256", "oracle", "operation_registry"],
           "properties": {
             "model": {"type": "string", "minLength": 1},
             "model_settings_sha256": {"$ref": "#/$defs/digest"},
@@ -238,7 +255,7 @@
             "teapot_sha256": {"$ref": "#/$defs/digest"},
             "investigation_sha256": {"$ref": "#/$defs/digest"},
             "investigation_exec_path": {"type": "string", "pattern": "^/"},
-            "process_monitor_sha256": {"$ref": "#/$defs/digest"},
+            "process_monitor_source_sha256": {"$ref": "#/$defs/digest"},
             "process_monitor_key_sha256": {"$ref": "#/$defs/digest"},
             "operation_registry": {
               "type": "object",
@@ -282,10 +299,12 @@
         "f37": {
           "type": "object",
           "allOf": [{"$ref": "#/$defs/preparation"}],
-          "required": ["attempt_id", "supplied_lead"],
+          "required": ["attempt_id", "supplied_lead", "process_monitor_sha256", "process_monitor_protected_root"],
           "properties": {
             "attempt_id": {"$ref": "#/$defs/id"},
-            "supplied_lead": {"type": "string", "minLength": 1}
+            "supplied_lead": {"type": "string", "minLength": 1},
+            "process_monitor_sha256": {"$ref": "#/$defs/digest"},
+            "process_monitor_protected_root": {"$ref": "#/$defs/protectedRoot"}
           }
         }
       }
