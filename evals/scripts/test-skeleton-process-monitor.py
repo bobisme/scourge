@@ -4056,18 +4056,15 @@ requests = 2000
             evidence / f"bn-6zcm-native-qualification-{attempt}.json"
             for attempt in ("v43", "v45")
         ]
+        # v45's accepted event is sequence 18. Pin this completed prefix so
+        # later starts in the shared append-only journal are never recovered.
+        frozen_prefix = [
+            real_history / f"{sequence:020d}.json"
+            for sequence in range(1, 19)
+        ]
         if (not real_history.is_dir() or not legacy_history.is_file()
-                or not all(path.is_file() for path in receipts)):
+                or not all(path.is_file() for path in receipts + frozen_prefix)):
             self.skipTest("retained combined v43/v45 qualification evidence absent")
-
-        # Terminal recovery must be a read-only replay of both exact accepted
-        # publications; the live journal itself must not gain a row.
-        before = [path.read_bytes() for path in sorted(real_history.glob("*.json"))]
-        driver.recover_history_v2(real_history)
-        self.assertEqual(
-            before,
-            [path.read_bytes() for path in sorted(real_history.glob("*.json"))],
-        )
 
         with tempfile.TemporaryDirectory(
             prefix="scourge-combined-legacy-recovery-", dir=Path.cwd()
@@ -4076,11 +4073,33 @@ requests = 2000
             root.mkdir(mode=0o700)
             (root / ".lock").write_bytes(b"")
             (root / ".lock").chmod(0o600)
-            for source in sorted(real_history.glob("*.json")):
+            for source in frozen_prefix:
                 destination = root / source.name
                 destination.write_bytes(source.read_bytes())
                 destination.chmod(0o600)
+            before = [path.read_bytes() for path in sorted(root.glob("*.json"))]
             driver.recover_history_v2(root)
+            self.assertEqual(
+                before,
+                [path.read_bytes() for path in sorted(root.glob("*.json"))],
+            )
+            rows = driver.read_history_v2(root)
+            for attempt, receipt in zip(("v43", "v45"), receipts):
+                with self.subTest(frozen_attempt=attempt):
+                    matching = [
+                        row for row in rows
+                        if row["event"]["attempt"] == attempt
+                    ]
+                    self.assertEqual(
+                        driver._exact_frozen_legacy_chain_attempt(matching),
+                        attempt,
+                    )
+                    self.assertTrue(driver.verify_published_acceptance(
+                        root, receipt, attempt,
+                        driver.EXACT_FROZEN_LEGACY_ACCEPTANCES[attempt][
+                            "receipt_sha256"
+                        ],
+                    ))
             attempt = "v900"
             nonce = "9" * 64
             revision = "a" * 40
@@ -4103,6 +4122,51 @@ requests = 2000
                 producer_manifest_sha256=manifest,
                 receipt_contract=driver.PROTECTED_RECEIPT_CONTRACT,
             ))
+
+    def test_history_recovery_keeps_active_source_start_unchanged(self):
+        script = Path(__file__).resolve().parent / "qualify-skeleton-process-monitor-native.py"
+        spec = importlib.util.spec_from_file_location("bn20pb_active_source", script)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        with tempfile.TemporaryDirectory(
+            prefix="scourge-active-source-recovery-", dir=Path.cwd()
+        ) as directory:
+            parent = Path(directory)
+            source = parent / "source.v2"
+            copy = parent / "copy.v2"
+            driver.append_history_v2(source, {
+                "attempt": "v901",
+                "event": "attempt_started",
+                "receipt_contract": driver.PROTECTED_RECEIPT_CONTRACT,
+                "attempt_nonce": "9" * 64,
+                "producer_revision": "a" * 40,
+                "producer_manifest_sha256": "b" * 64,
+            })
+            source_before = {
+                path.name: path.read_bytes() for path in source.iterdir()
+            }
+            copy.mkdir(mode=0o700)
+            for name, data in source_before.items():
+                destination = copy / name
+                destination.write_bytes(data)
+                destination.chmod(0o600)
+
+            driver.recover_history_v2(copy)
+
+            self.assertEqual(
+                source_before,
+                {path.name: path.read_bytes() for path in source.iterdir()},
+            )
+            self.assertEqual(
+                [row["event"]["event"] for row in driver.read_history_v2(copy)],
+                ["attempt_started", "attempt_finished"],
+            )
+            self.assertEqual(
+                driver.read_history_v2(copy)[-1]["event"]["disposition"],
+                "rejected",
+            )
 
     def test_protected_contract_is_bound_through_prepare_recovery_and_readback(self):
         script = Path(__file__).resolve().parent / "qualify-skeleton-process-monitor-native.py"
