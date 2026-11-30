@@ -5499,6 +5499,68 @@ print("source checks passed")
                 " (DELAYED)\n", " (DELAYED) extra\n", 1
             ).encode())
 
+    def test_exact_v75_build_trace_pid_padding_is_exhaustive(self):
+        script = Path(__file__).resolve().parent / "qualify-skeleton-process-monitor-native.py"
+        spec = importlib.util.spec_from_file_location("build_trace_v75", script)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        trace = Path(
+            "/home/bob/src/scourge/.maw/evidence/"
+            "bn-1r9u-native-qualification-v75.json.artifacts/build-attempts/"
+            "attempt-1/trace/scourge-build.execve"
+        )
+        data = trace.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(data).hexdigest(),
+            "1e6a7801eda021bac7703b6c64c41022546fec17f3b1758ea3c57f54b1217503",
+        )
+        lines = data.splitlines()
+        self.assertEqual(len(lines), 271)
+        self.assertEqual(
+            [(number, row.split(b" ", 1)[0]) for number, row in
+             enumerate(lines, 1) if re.match(rb"[0-9]+  ", row)],
+            [(219, b"3952"), (220, b"9812")],
+        )
+        for number, pid in ((219, 3952), (220, 9812)):
+            with self.subTest(line=number):
+                parsed = driver.parse_build_exec_trace(lines[number - 1] + b"\n")
+                self.assertEqual(len(parsed), 1)
+                self.assertEqual(parsed[0]["pid"], pid)
+                self.assertEqual(parsed[0]["syscall"], "execve")
+                self.assertTrue(parsed[0]["delayed"])
+        classification, records = driver.classify_build_exec_trace(data)
+        self.assertEqual(classification["outcome"], "accepted-exhaustive")
+        self.assertTrue(classification["exhaustive"])
+        self.assertIsNotNone(records)
+        self.assertEqual(len(records), 269)
+        self.assertEqual(len({row["path"] for row in records}), 25)
+        self.assertEqual(sum(bool(row["delayed"]) for row in records), 268)
+
+        exact = lines[218] + b"\n"
+        for name, replacement in (
+            ("excess-padding", b"3952   "),
+            ("tab", b"3952\t"),
+            ("mixed-whitespace", b"3952 \t"),
+            ("five-digit-padding", b"13952  "),
+        ):
+            with self.subTest(malformed=name), self.assertRaisesRegex(
+                RuntimeError, "malformed build exec trace line 1"
+            ):
+                driver.parse_build_exec_trace(exact.replace(b"3952  ", replacement, 1))
+        with self.assertRaisesRegex(RuntimeError, "unexpected build exec trace record"):
+            driver.parse_build_exec_trace(exact.replace(b"execve(", b"clone(", 1))
+
+        padded_detached = exact + b"3952  1.000000 ???( <detached ...>\n"
+        lost, lost_records = driver.classify_build_exec_trace(padded_detached)
+        self.assertEqual(lost["outcome"], "retryable-detached-loss")
+        self.assertIsNone(lost_records)
+        with self.assertRaisesRegex(RuntimeError, "malformed build exec trace line 2"):
+            driver.classify_build_exec_trace(padded_detached.replace(
+                b"3952  1.000000", b"3952   1.000000"
+            ))
+
     def test_build_exec_trace_command_suppresses_signal_records(self):
         script = Path(__file__).resolve().parent / "qualify-skeleton-process-monitor-native.py"
         source = script.read_text(encoding="utf-8")

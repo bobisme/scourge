@@ -1545,7 +1545,8 @@ CONTROL_SOURCES = (
 
 
 _BUILD_TRACE_LINE = re.compile(
-    r"^(?P<pid>[1-9][0-9]*) (?P<timestamp>[0-9]+\.[0-9]{6}) (?P<body>.+)$"
+    r"^(?P<pid>[1-9][0-9]*)(?P<pid_separator> {1,5})"
+    r"(?P<timestamp>[0-9]+\.[0-9]{6}) (?P<body>.+)$"
 )
 _BUILD_EXECVE_START = re.compile(
     r'^execve\((?P<path>"(?:\\.|[^"\\])*")\s*,'
@@ -1560,9 +1561,23 @@ _BUILD_RESUMED = re.compile(
 _BUILD_RETURN = re.compile(
     r'\)\s+=\s+(?P<result>-?[0-9]+)(?P<suffix>.*)$'
 )
-_BUILD_DETACHED_RECORD = re.compile(
-    r"^[1-9][0-9]* [0-9]+\.[0-9]{6} \?\?\?\( <detached \.\.\.>$"
-)
+
+def _build_trace_line_match(line: str) -> re.Match[str] | None:
+    """Accept ordinary PID separation or strace's five-column PID padding."""
+
+    parsed = _BUILD_TRACE_LINE.fullmatch(line)
+    if parsed is None:
+        return None
+    pid_width = len(parsed.group("pid"))
+    separator_width = len(parsed.group("pid_separator"))
+    if separator_width not in (1, max(1, 6 - pid_width)):
+        return None
+    return parsed
+
+
+def _build_detached_record(line: str) -> bool:
+    parsed = _build_trace_line_match(line)
+    return parsed is not None and parsed.group("body") == "???( <detached ...>"
 
 
 def _build_exec_result(result_text: str, suffix: str) -> tuple[bool, bool]:
@@ -1596,7 +1611,7 @@ def parse_build_exec_trace(data: bytes) -> list[dict[str, object]]:
     pending: dict[int, tuple[str, str, str]] = {}
     successful: list[dict[str, object]] = []
     for line_number, line in enumerate(lines, 1):
-        parsed = _BUILD_TRACE_LINE.fullmatch(line)
+        parsed = _build_trace_line_match(line)
         if parsed is None:
             raise RuntimeError(f"malformed build exec trace line {line_number}")
         pid = int(parsed.group("pid"))
@@ -1680,11 +1695,11 @@ def classify_build_exec_trace(
         except UnicodeDecodeError as decode_error:
             raise RuntimeError("non-UTF-8 build exec trace") from decode_error
         lines = text.splitlines()
-        detached = [line for line in lines if _BUILD_DETACHED_RECORD.fullmatch(line)]
+        detached = [line for line in lines if _build_detached_record(line)]
         if not detached:
             raise
         filtered = [
-            line for line in lines if _BUILD_DETACHED_RECORD.fullmatch(line) is None
+            line for line in lines if not _build_detached_record(line)
         ]
         diagnostic = ("\n".join(filtered) + ("\n" if text.endswith("\n") else ""))
         try:
@@ -4608,7 +4623,7 @@ def retain_v53_method_rejection(
     detached = [
         (index, line) for index, line in enumerate(
             trace_data.decode("utf-8", errors="strict").splitlines(), 1
-        ) if _BUILD_DETACHED_RECORD.fullmatch(line)
+        ) if _build_detached_record(line)
     ]
     classification, records = classify_build_exec_trace(trace_data)
     if (detached != [(24, V53_BUILD_TRACE_DETACHED_RECORD)]
