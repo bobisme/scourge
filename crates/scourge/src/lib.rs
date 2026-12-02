@@ -386,11 +386,19 @@ fn parse_and_dispatch(
 ) -> ResponseV1 {
     let mut parser = Args::command().color(ColorChoice::Never);
     let args = match parser
-        .try_get_matches_from_mut(argv)
+        .try_get_matches_from_mut(argv.clone())
         .and_then(|mut matches| Args::from_arg_matches_mut(&mut matches))
     {
         Ok(args) => args,
         Err(error) => {
+            // `--help` is a global flag, so a missing required argument is
+            // reported before the flag is seen. Help needs no arguments.
+            // Other errors (an unknown command or option) stay usage errors.
+            if error.kind() == ErrorKind::MissingRequiredArgument
+                && let Some(path) = requested_help_path(&parser, &argv)
+            {
+                return help_response(parser, path);
+            }
             return match error.kind() {
                 ErrorKind::DisplayVersion => version_response(),
                 ErrorKind::UnknownArgument => usage_error("Unknown option."),
@@ -435,6 +443,44 @@ fn parse_and_dispatch(
             format,
         }),
     }
+}
+
+/// When argv asks for help before any `--`, the subcommand path it names.
+/// Options that take a value skip that value, so `--engagement demo` never
+/// selects the `demo` command.
+fn requested_help_path(parser: &clap::Command, argv: &[OsString]) -> Option<Vec<String>> {
+    let words: Vec<&str> = argv
+        .iter()
+        .skip(1)
+        .map_while(|word| word.to_str())
+        .take_while(|word| *word != "--")
+        .collect();
+    if !words.iter().any(|word| matches!(*word, "--help" | "-h")) {
+        return None;
+    }
+    let mut current = parser;
+    let mut path = Vec::new();
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        if let Some(option) = word.strip_prefix("--") {
+            if option.contains('=') {
+                continue;
+            }
+            let takes_value = current
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(option))
+                .is_some_and(|arg| arg.get_action().takes_values());
+            if takes_value {
+                words.next();
+            }
+        } else if word.starts_with('-') {
+            continue;
+        } else if let Some(command) = current.find_subcommand(word) {
+            path.push(command.get_name().to_owned());
+            current = command;
+        }
+    }
+    Some(path)
 }
 
 fn help_response(

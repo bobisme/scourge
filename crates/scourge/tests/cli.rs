@@ -255,6 +255,98 @@ fn subcommand_help_preserves_the_resolved_command_and_accepts_global_selectors()
     }
 }
 
+#[test]
+fn help_flag_wins_over_missing_required_arguments() {
+    for (args, expected, usage) in [
+        (
+            &["verify", "--help"][..],
+            "verify",
+            "Usage: scourge verify [OPTIONS] <LEAD>",
+        ),
+        (
+            &["verify", "-h"],
+            "verify",
+            "Usage: scourge verify [OPTIONS] <LEAD>",
+        ),
+        (
+            &["--format", "json", "verify", "--help"],
+            "verify",
+            "Usage: scourge verify",
+        ),
+        (
+            &[
+                "--engagement",
+                "demo",
+                "--workspace",
+                "/nowhere",
+                "verify",
+                "--help",
+            ],
+            "verify",
+            "Usage: scourge verify",
+        ),
+        (
+            &["lead", "set", "--help"],
+            "lead set",
+            "Usage: scourge lead set",
+        ),
+        (
+            &["lead", "withdraw", "-h"],
+            "lead withdraw",
+            "Usage: scourge lead withdraw",
+        ),
+        (
+            &["run", "show", "--help"],
+            "run show",
+            "Usage: scourge run show",
+        ),
+    ] {
+        let output = command()
+            .args(["--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let parsed = response(&output, 0);
+        assert_eq!(parsed.command.unwrap().as_str(), expected, "{args:?}");
+        assert_eq!(parsed.result.unwrap().as_str(), "help", "{args:?}");
+        assert!(
+            parsed.extensions["help"].as_str().unwrap().contains(usage),
+            "{args:?}"
+        );
+    }
+    // A missing argument without a help request is still a usage error.
+    let output = command()
+        .args(["--format", "json", "verify"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    // A help flag does not hide a typo or an unknown option.
+    for args in [
+        &["verfy", "--help"][..],
+        &["lead", "sett", "--help"],
+        &["verify", "L-1", "--bogus", "--help"],
+    ] {
+        let output = command()
+            .args(["--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    // Text after `--` is an operand, not a help request.
+    let output = command()
+        .args(["--format", "json", "lead", "add", "--", "--help"])
+        .output()
+        .unwrap();
+    assert_ne!(
+        wire::from_slice::<ResponseV1>(&output.stdout)
+            .unwrap()
+            .result
+            .map(|r| r.as_str().to_owned()),
+        Some("help".to_owned())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn help_and_usage_advice_use_the_canonical_binary_name() {
