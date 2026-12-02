@@ -1207,8 +1207,30 @@ struct BindingRefusal {
 #[derive(Debug, Eq, PartialEq)]
 enum Unknown {
     Property(String),
-    Principal { slot: String, value: String },
+    Principal {
+        slot: String,
+        value: String,
+        /// The value spells "no credentials" for a class whose oracle
+        /// always runs anonymous treatments, so no principal is needed.
+        anonymous_tested: bool,
+    },
 }
+
+/// Spellings a cold agent uses for an unauthenticated caller.
+const ANONYMOUS_SPELLINGS: [&str; 7] = [
+    "anon",
+    "anonymous",
+    "unauthenticated",
+    "none",
+    "guest",
+    "public",
+    "nobody",
+];
+
+/// Classes whose oracle always runs anonymous treatments (the private-object
+/// read oracle reads the object with no credentials before and after the
+/// owner's read), so unauthenticated exposure needs no anonymous principal.
+const ANONYMOUS_TESTED_CLASSES: [&str; 1] = ["web-authz/private-object-read"];
 
 impl From<ErrorCode> for BindingRefusal {
     fn from(code: ErrorCode) -> Self {
@@ -1269,6 +1291,9 @@ fn validate_binding(
                     unknown: Some(Unknown::Principal {
                         slot: name.as_str().to_owned(),
                         value: value.to_owned(),
+                        anonymous_tested: ANONYMOUS_TESTED_CLASSES
+                            .contains(&template.claim_class().as_str())
+                            && ANONYMOUS_SPELLINGS.contains(&value.to_ascii_lowercase().as_str()),
                     }),
                 });
             };
@@ -1309,7 +1334,7 @@ fn binding_failure(
                 json!({"kind": "property", "value": value, "declared": declared}),
             )
         }
-        Unknown::Principal { slot, value } => {
+        Unknown::Principal { slot, value, .. } => {
             let declared = engagement
                 .principals()
                 .keys()
@@ -1334,6 +1359,27 @@ fn binding_failure(
             .expect("valid advice text"),
     });
     response.extensions.insert("not_found".into(), detail);
+    if let Unknown::Principal {
+        slot,
+        anonymous_tested: true,
+        ..
+    } = &unknown
+    {
+        response.advice.push(Advice {
+            level: AdviceLevel::Info,
+            r#type: "anonymous-always-tested"
+                .parse()
+                .expect("valid advice type"),
+            message: format!(
+                "No principal is needed for unauthenticated access: this class always reads \
+                 the object with no credentials as part of verify and reports that exposure as \
+                 unauthenticated. Set --slot {slot} to a declared principal other than the \
+                 object's owner."
+            )
+            .parse()
+            .expect("valid advice text"),
+        });
+    }
     response.next.push(context.action(
         ActionEffect::None,
         ["status", "--details", "setup"].map(|word| wire(word).expect("setup argv")),
