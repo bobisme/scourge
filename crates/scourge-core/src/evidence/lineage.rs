@@ -17,8 +17,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Evidence, EvidenceError, RecordRef, Result, Transform, Withdrawal, digest, field, full_id,
-    parse_digest, reported_withdrawal, snapshot, transport,
+    EvidenceError, RecordRef, Result, Transform, Withdrawal, digest, field, full_id, parse_digest,
+    reported_withdrawal, snapshot,
 };
 use crate::{canonical::Sha256Digest, ids::ArtifactId};
 
@@ -40,32 +40,9 @@ enum Visit {
     Leave(String),
 }
 
-impl Evidence {
-    /// Visit every current Artifact and Source reachable from `id`. Each
-    /// visited record contributes its own reported withdrawal state even when
-    /// its other ancestors lie outside the native 64-record scan. Any record
-    /// that cannot be fetched, verified against the same snapshot, or walked
-    /// within the bounds refuses the read instead of reporting a use that may
-    /// hide a withdrawal.
-    pub(super) fn check_lineage(
-        &self,
-        id: &ArtifactId,
-        root: &Value,
-        head: &Value,
-        deadline: Instant,
-    ) -> Result<()> {
-        walk_lineage(
-            id,
-            root,
-            head,
-            deadline,
-            transport::COMMAND_TIMEOUT,
-            |id, until| self.show_until(id, until),
-        )
-    }
-}
-
-fn walk_lineage(
+/// Walk every reachable Artifact and Source, even beyond Investigation's
+/// bounded withdrawal report, using only records from the same snapshot.
+pub(super) fn walk_lineage(
     id: &ArtifactId,
     root: &Value,
     head: &Value,

@@ -16,7 +16,7 @@ use crate::{
     domain::{CleanupObjectOutcome, CleanupObjectRole, LeadEvent, RunCleanup},
     engagement::ManifestRevision,
     evidence::{
-        Evidence, EvidenceError, RecordKind as EvidenceRecordKind, RecordRequest,
+        Evidence, EvidenceError, ReadScope, RecordKind as EvidenceRecordKind, RecordRequest,
         VERIFICATION_TRANSFORMATION as RECORD_TRANSFORMATION,
         VERIFICATION_TRANSFORMATION_VERSION as RECORD_TRANSFORMATION_VERSION,
     },
@@ -308,7 +308,7 @@ pub fn evaluate_and_store(
     context: VerificationContext,
 ) -> Result<StoredVerification, RecordError> {
     context.check_execution(execution)?;
-    let source = LiveEvidence(evidence);
+    let source = LiveEvidence::new(evidence);
     evaluate_and_store_with(&source, Acquisition::from(execution), context)
 }
 
@@ -326,7 +326,7 @@ pub fn evaluate_and_publish(
         return Err(PublicationError::EffectsUnknown);
     }
     evaluate_and_publish_with(
-        &LiveEvidence(evidence),
+        &LiveEvidence::new(evidence),
         store,
         Acquisition::from(execution),
         context,
@@ -342,7 +342,7 @@ pub fn reconcile_publication(
     store: &mut Store,
     run: &RunId,
 ) -> Result<PublishedVerification, PublicationError> {
-    reconcile_publication_with(&LiveEvidence(evidence), store, run)
+    reconcile_publication_with(&LiveEvidence::new(evidence), store, run)
 }
 
 /// Frozen result/error/exit mapping. Oracle reason codes stay inside rounds;
@@ -412,6 +412,13 @@ trait RecordEvidence {
     fn read(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError>;
     fn recover(&self, key: &str) -> Result<Option<Artifact>, RecordError>;
 
+    fn read_scope<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, RecordError>,
+    ) -> Result<T, RecordError> {
+        read(self)
+    }
+
     fn store_publication(
         &self,
         key: &str,
@@ -458,7 +465,7 @@ impl EvidenceSnapshot {
         chain: &LinkedChain,
         lead: &LeadId,
     ) -> Result<LinkedEvidenceSnapshot, RecordError> {
-        capture_linked_with(&LiveEvidence(evidence), chain, lead)
+        LiveEvidence::new(evidence).read_scope(|source| capture_linked_with(source, chain, lead))
     }
 }
 
@@ -676,7 +683,19 @@ fn snapshot_record(
     Ok(retained.record)
 }
 
-struct LiveEvidence<'a>(&'a Evidence);
+struct LiveEvidence<'a> {
+    evidence: &'a Evidence,
+    scope: Option<ReadScope<'a>>,
+}
+
+impl<'a> LiveEvidence<'a> {
+    fn new(evidence: &'a Evidence) -> Self {
+        Self {
+            evidence,
+            scope: None,
+        }
+    }
+}
 
 fn verification_request<'a>(
     key: &'a str,
@@ -695,11 +714,11 @@ fn verification_request<'a>(
 
 impl RecordEvidence for LiveEvidence<'_> {
     fn case_id(&self) -> Option<&str> {
-        Some(self.0.case_id())
+        Some(self.evidence.case_id())
     }
 
     fn store(&self, key: &str, bytes: &[u8], inputs: &[Artifact]) -> Result<Artifact, RecordError> {
-        self.0
+        self.evidence
             .record(verification_request(key, bytes, inputs))
             .map(|artifact| artifact.reference)
             .map_err(Into::into)
@@ -711,14 +730,14 @@ impl RecordEvidence for LiveEvidence<'_> {
         bytes: &[u8],
         inputs: &[Artifact],
     ) -> Result<Artifact, RecordError> {
-        self.0
+        self.evidence
             .record_verification_publication(verification_request(key, bytes, inputs))
             .map(|artifact| artifact.reference)
             .map_err(Into::into)
     }
 
     fn recover_publication(&self, key: &str) -> Result<Option<Artifact>, RecordError> {
-        self.0
+        self.evidence
             .recover_verification_publication(key)
             .map(|artifact| artifact.map(|artifact| artifact.reference))
             .map_err(Into::into)
@@ -729,7 +748,10 @@ impl RecordEvidence for LiveEvidence<'_> {
         // strict typed parser and, for records and experiments, canonical-byte
         // equality. Investigation's generic JSON selector has a smaller input
         // ceiling than a qualified 1 MiB Teapot body encoded in its envelope.
-        let read = self.0.read(&artifact.artifact_id)?;
+        let read = match &self.scope {
+            Some(scope) => scope.read(&artifact.artifact_id),
+            None => self.evidence.read(&artifact.artifact_id),
+        }?;
         if read.artifact.reference != *artifact {
             return Err(RecordError::DigestMismatch);
         }
@@ -749,10 +771,26 @@ impl RecordEvidence for LiveEvidence<'_> {
     }
 
     fn recover(&self, key: &str) -> Result<Option<Artifact>, RecordError> {
-        self.0
+        self.evidence
             .recover_record(key)
             .map(|artifact| artifact.map(|artifact| artifact.reference))
             .map_err(Into::into)
+    }
+
+    fn read_scope<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, RecordError>,
+    ) -> Result<T, RecordError> {
+        if self.scope.is_some() {
+            return read(self);
+        }
+        let scoped = LiveEvidence {
+            evidence: self.evidence,
+            scope: Some(ReadScope::new(self.evidence)),
+        };
+        let result = read(&scoped)?;
+        scoped.scope.expect("read scope was installed").finish()?;
+        Ok(result)
     }
 }
 
@@ -898,8 +936,10 @@ fn evaluate_and_prepare_with(
     // Preparation verifies that the referenced originals remain readable, but
     // does not store the candidate record. Publication can therefore persist
     // its intent before the first record write.
-    check_readable_inputs(evidence, &inputs)?;
-    let reevaluated = reevaluate_record(evidence, &record, &inputs)?;
+    let reevaluated = evidence.read_scope(|reader| {
+        check_readable_inputs(reader, &inputs)?;
+        reevaluate_record(reader, &record, &inputs)
+    })?;
     if !reevaluation_matches(&record, &reevaluated) {
         return Err(RecordError::ReevaluationMismatch);
     }
@@ -926,8 +966,11 @@ fn store_prepared(
     if artifact.digest != Sha256Digest::of(&prepared.bytes) {
         return Err(RecordError::DigestMismatch);
     }
-    let read_record = read_record(evidence, &artifact)?;
-    let reevaluated = reevaluate_record(evidence, &read_record.record, &read_record.inputs)?;
+    let (read_record, reevaluated) = evidence.read_scope(|reader| {
+        let retained = read_record(reader, &artifact)?;
+        let reevaluated = reevaluate_record(reader, &retained.record, &retained.inputs)?;
+        Ok((retained, reevaluated))
+    })?;
     if evidence.recover(key)?.as_ref() != Some(&artifact)
         || read_record.bytes != prepared.bytes
         || read_record.inputs != prepared.inputs
@@ -1051,22 +1094,25 @@ fn finish_staged_publication(
         };
         retained.ok_or(PublicationError::ArtifactPending)?
     };
-    let retained = read_record(evidence, &artifact)?;
-    if retained.record.record_id != intent.record_id
-        || retained.record.run_id != intent.run_id
-        || retained.record.engagement != intent.engagement
-        || artifact.digest != intent.record_digest
-        || staged.as_ref().is_some_and(|staged| {
-            retained.bytes != staged.record_bytes || retained.inputs != staged.inputs
-        })
-    {
-        return Err(RecordError::DigestMismatch.into());
-    }
-    check_readable_inputs(evidence, &retained.inputs)?;
-    let reevaluated = reevaluate_record(evidence, &retained.record, &retained.inputs)?;
-    if !reevaluation_matches(&retained.record, &reevaluated) {
-        return Err(RecordError::ReevaluationMismatch.into());
-    }
+    let retained = evidence.read_scope(|reader| {
+        let retained = read_record(reader, &artifact)?;
+        if retained.record.record_id != intent.record_id
+            || retained.record.run_id != intent.run_id
+            || retained.record.engagement != intent.engagement
+            || artifact.digest != intent.record_digest
+            || staged.as_ref().is_some_and(|staged| {
+                retained.bytes != staged.record_bytes || retained.inputs != staged.inputs
+            })
+        {
+            return Err(RecordError::DigestMismatch);
+        }
+        check_readable_inputs(reader, &retained.inputs)?;
+        let reevaluated = reevaluate_record(reader, &retained.record, &retained.inputs)?;
+        if !reevaluation_matches(&retained.record, &reevaluated) {
+            return Err(RecordError::ReevaluationMismatch);
+        }
+        Ok(retained)
+    })?;
     let checked = VerifiedPublication {
         intent: intent.intent_id.clone(),
         artifact,

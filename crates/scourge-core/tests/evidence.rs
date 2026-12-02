@@ -343,7 +343,7 @@ fn wide_derived_record_describe_read_and_receipt_recovery() {
     let fixture = Fixture::new();
     let evidence = &fixture.evidence;
     let bytes = b"{}";
-    let digest = format!("sha256:{}", Sha256Digest::of(bytes).as_str());
+    let digest = Sha256Digest::of(bytes);
     let paths: Vec<String> = (0..44)
         .map(|index| format!("parent-{index:02}.json"))
         .collect();
@@ -364,59 +364,21 @@ fn wide_derived_record_describe_read_and_receipt_recovery() {
         );
         let items = parents["items"].as_array().unwrap();
         assert_eq!(items.len(), chunk.len());
-        inputs.extend(items.iter().map(|item| {
-            json!({
-                "artifact_ref": {"id": item["artifact_id"], "revision": 1}, "digest": digest,
-            })
+        inputs.extend(items.iter().map(|item| Artifact {
+            artifact_id: item["artifact_id"].as_str().unwrap().parse().unwrap(),
+            digest: digest.clone(),
         }));
     }
     assert_eq!(inputs.len(), 44);
     let key = "wide-derived-record";
-    let command_id = format!(
-        "scourge/record/{}",
-        Sha256Digest::of(key.as_bytes()).as_str()
-    );
-    let manifest = json!({
-        "schema_version": "inv.ingest.v1", "actor": "agent:scourge",
-        "case_id": evidence.case_id(), "command_id": command_id,
-        "source": {"title": "Wide derived record", "format": "application/json"},
-        "content": {"kind": "stdin", "name": "wide-derived"},
-        "validate_as": "strict_json",
-        "derived_from": {"transformation": "wide-test", "version": "1", "inputs": inputs},
-    });
-    let manifest_path = fixture.root.path().join("derived-manifest.json");
-    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let mut process = Command::new(&fixture.binary)
-        .env_clear()
-        .arg("--workspace")
-        .arg(fixture.root.path().join("evidence"))
-        .args([
-            "--case",
-            evidence.case_id(),
-            "--format",
-            "json",
-            "--actor",
-            "agent:scourge",
-            "ingest",
-            "--input",
-        ])
-        .arg(&manifest_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    let recorded = evidence
+        .record(derive(key, RecordKind::VerificationRecord, bytes, &inputs))
         .unwrap();
-    process.stdin.take().unwrap().write_all(bytes).unwrap();
-    let output = process.wait_with_output().unwrap();
-    let derived: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{derived}");
-    let id = derived["items"][0]["artifact_id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let described = evidence.describe(&id).unwrap();
+    let id = &recorded.reference.artifact_id;
+    let described = evidence.describe(id).unwrap();
+    assert_eq!(described, recorded);
     assert_eq!(described.lineage.len(), 44);
-    assert_eq!(evidence.read(&id).unwrap().bytes, bytes);
+    assert_eq!(evidence.read(id).unwrap().bytes, bytes);
     assert_eq!(evidence.recover_record(key).unwrap().unwrap(), described);
 }
 

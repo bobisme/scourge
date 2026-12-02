@@ -2,6 +2,7 @@
 
 mod capture;
 mod lineage;
+mod read_scope;
 mod transport;
 
 use std::{
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 pub use capture::{
     Attachment, Capture, CaptureHandle, CaptureState, Completion, Finalized, Original,
 };
+pub(crate) use read_scope::ReadScope;
 use transport::Investigation;
 
 use crate::workspace::InvestigationAuthority;
@@ -507,6 +509,14 @@ impl Evidence {
     }
 
     pub fn read(&self, id: &ArtifactId) -> Result<Read> {
+        self.read_with(id, |id| self.artifact_snapshot(id))
+    }
+
+    fn read_with(
+        &self,
+        id: &ArtifactId,
+        artifact_snapshot: impl FnOnce(&ArtifactId) -> Result<(Artifact, Value)>,
+    ) -> Result<Read> {
         #[cfg(test)]
         if let Some((artifact, bytes)) = self
             .retained_reads
@@ -518,7 +528,8 @@ impl Evidence {
                 bytes: bytes.clone(),
             });
         }
-        self.read_checked(id, |_| Ok(()))
+        let (artifact, head) = artifact_snapshot(id)?;
+        self.read_bytes(artifact, &head, None, false)
     }
 
     pub fn read_range(&self, id: &ArtifactId, part: Range<usize>) -> Result<Read> {
@@ -553,12 +564,28 @@ impl Evidence {
         id: &ArtifactId,
         deadline: Instant,
     ) -> Result<(Artifact, Value)> {
+        self.artifact_snapshot_with(id, deadline, |id, until| self.show_until(id, until))
+    }
+
+    fn artifact_snapshot_with(
+        &self,
+        id: &ArtifactId,
+        deadline: Instant,
+        mut show: impl FnMut(&str, Instant) -> Result<Value>,
+    ) -> Result<(Artifact, Value)> {
         if !full_id(id.as_str(), "art_") {
             return Err(EvidenceError::InvalidInput);
         }
-        let response = self.show_until(id.as_str(), self.backend.deadline().min(deadline))?;
+        let response = show(id.as_str(), self.backend.deadline().min(deadline))?;
         let head = snapshot(&response)?;
-        self.check_lineage(id, &response, &head, deadline)?;
+        lineage::walk_lineage(
+            id,
+            &response,
+            &head,
+            deadline,
+            transport::COMMAND_TIMEOUT,
+            show,
+        )?;
         let header = &response["record"]["header"];
         let record: RecordRef = serde_json::from_value(header.clone()).map_err(bad_reply)?;
         if record.id != id.as_str() || record.revision == 0 {
@@ -708,12 +735,20 @@ impl Evidence {
         if request.bytes.len() > MAX_ARTIFACT_BYTES {
             return Err(EvidenceError::TooLarge);
         }
+        let scope = (request.inputs.len() > 1).then(|| ReadScope::new(self));
+        let input_deadline = Instant::now() + RECORD_INPUT_TIMEOUT;
         let (inputs, lineage) = record_inputs(
             &request,
             transport::COMMAND_TIMEOUT,
-            RECORD_INPUT_TIMEOUT,
-            |id, deadline| self.artifact_snapshot_until(id, deadline),
+            input_deadline,
+            |id, deadline| match &scope {
+                Some(scope) => scope.artifact_snapshot_until(id, deadline),
+                None => self.artifact_snapshot_until(id, deadline),
+            },
         )?;
+        if let Some(scope) = scope {
+            scope.finish_until(input_deadline)?;
+        }
         let expected = Sha256Digest::of(request.bytes);
         let format = if request.kind == RecordKind::Redaction {
             "text/plain"
@@ -834,10 +869,9 @@ impl Evidence {
 fn record_inputs(
     request: &RecordRequest<'_>,
     per_input: Duration,
-    total: Duration,
+    overall_deadline: Instant,
     mut artifact_snapshot: impl FnMut(&ArtifactId, Instant) -> Result<(Artifact, Value)>,
 ) -> Result<(Vec<Value>, Vec<Lineage>)> {
-    let overall_deadline = Instant::now() + total;
     let mut inputs = Vec::with_capacity(request.inputs.len());
     let mut lineage = Vec::with_capacity(request.inputs.len());
     let mut input_head = None;
@@ -1044,13 +1078,28 @@ mod wide_lineage_tests {
         });
         let root_digest = Sha256Digest::of(b"{}");
         let show_count = Arc::new(AtomicUsize::new(0));
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let head_revision = Arc::new(AtomicUsize::new(1));
         let calls = Arc::clone(&show_count);
+        let reads = Arc::clone(&read_count);
+        let revision = Arc::clone(&head_revision);
         let case_id = "case_wide_lineage";
         let root_for_fake = root.clone();
         let backend = Investigation::fake_fixture(move |args, payload, _deadline| {
+            let sequence = revision.load(Ordering::Relaxed);
+            let mut head = head.clone();
+            head["sequence"] = json!(sequence);
             if let Some(index) = args.iter().position(|arg| *arg == "show") {
                 calls.fetch_add(1, Ordering::Relaxed);
                 let target = args[index + 1];
+                if target == source && sequence == 4 {
+                    return Err(EvidenceError::Missing);
+                }
+                let use_state = if target == source && sequence == 3 {
+                    json!({"state": "withdrawn", "withdrawals": [{"extent": "entire"}]})
+                } else {
+                    json!({"state": "in_use", "withdrawals": []})
+                };
                 let transforms: Vec<Value> = if target == root_for_fake {
                     parents
                         .iter()
@@ -1080,12 +1129,13 @@ mod wide_lineage_tests {
                     "result": "record_shown", "id": target,
                     "snapshot": head, "historical": false,
                     "record": {"header": {"id": target, "revision": 1, "case_id": case_id}, "body": body},
-                    "evidentiary_use": {"state": "in_use", "withdrawals": []},
+                    "evidentiary_use": use_state,
                 }));
             }
             if let Some(index) = args.iter().position(|arg| *arg == "evidence")
                 && args.get(index + 1) == Some(&"read")
             {
+                reads.fetch_add(1, Ordering::Relaxed);
                 let selector = payload.unwrap();
                 return Ok(json!({
                     "result": "evidence_read", "artifact": {"id": root_for_fake, "revision": 1},
@@ -1122,6 +1172,39 @@ mod wide_lineage_tests {
             described
         );
         assert_eq!(show_count.load(Ordering::Relaxed), 46 * 3);
+
+        let scope = ReadScope::new(&evidence);
+        assert_eq!(scope.read(&root_id).unwrap().bytes, b"{}");
+        assert_eq!(scope.read(&root_id).unwrap().bytes, b"{}");
+        scope.finish().unwrap();
+        // One complete walk and one uncached checkpoint, with both byte reads.
+        assert_eq!(show_count.load(Ordering::Relaxed), 46 * 3 + 47);
+        assert_eq!(read_count.load(Ordering::Relaxed), 3);
+
+        let scope = ReadScope::new(&evidence);
+        scope.read(&root_id).unwrap();
+        head_revision.store(2, Ordering::Relaxed);
+        // The selector must reject a new head even when metadata is cached.
+        assert!(matches!(
+            scope.read(&root_id),
+            Err(EvidenceError::ChangedSnapshot)
+        ));
+        // The final check catches the change even when no selector follows it.
+        assert!(matches!(
+            scope.finish(),
+            Err(EvidenceError::ChangedSnapshot)
+        ));
+
+        head_revision.store(3, Ordering::Relaxed);
+        assert!(matches!(
+            ReadScope::new(&evidence).read(&root_id),
+            Err(EvidenceError::Withdrawn { .. })
+        ));
+        head_revision.store(4, Ordering::Relaxed);
+        assert!(matches!(
+            ReadScope::new(&evidence).read(&root_id),
+            Err(EvidenceError::LineageUnverified)
+        ));
     }
 }
 
@@ -1173,7 +1256,7 @@ mod record_input_tests {
         let (inputs, lineage) = record_inputs(
             &request,
             Duration::from_millis(100),
-            Duration::from_secs(2),
+            started + Duration::from_secs(2),
             |id, deadline| {
                 std::thread::sleep(Duration::from_millis(10));
                 if Instant::now() >= deadline {
@@ -1203,7 +1286,7 @@ mod record_input_tests {
         let result = record_inputs(
             &request,
             Duration::from_millis(250),
-            Duration::from_millis(140),
+            Instant::now() + Duration::from_millis(140),
             |id, deadline| {
                 calls += 1;
                 std::thread::sleep(Duration::from_millis(60));
