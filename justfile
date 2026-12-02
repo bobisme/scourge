@@ -250,9 +250,10 @@ check:
     python3 -B scripts/test-m1-gates.py
     just tamper-check
     just tamper-matrix-check
-    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'evals/scripts', 'evals/baseline', 'evals/realapp') for p in pathlib.Path(root).rglob('*.py')]"
+    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial') for p in pathlib.Path(root).rglob('*.py')]"
     python3 -B evals/baseline/test_evidence_paths.py
     python3 -B evals/baseline/test_ledger_amendments.py
+    python3 -B evals/m1-trial/test_run.py
     python3 -B evals/scripts/test-native-codex-boundary.py
     python3 -B evals/baseline/check_failure_taxonomy.py
     bash -n evals/baseline/worker/entry.sh
@@ -271,3 +272,10 @@ check:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just test
+
+# M1.9 cold-agent smoke trial (docs/adr/m1-9-trial-rescope.md). Runs a local
+# model agent against fresh `scourge demo` workspaces; OUT must be a new
+# directory outside the checkout.
+m1-trial teapot investigation model out:
+    cargo build --offline --locked -p scourge
+    python3 -B evals/m1-trial/run.py --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --model "{{ model }}" --out "{{ out }}"
