@@ -169,6 +169,21 @@ fn publish(
     );
 }
 
+fn assert_lead_answer(view: ResponseV1) {
+    assert!(view.ok && view.blockers.is_empty(), "{view:?}");
+    assert!(view.finding.is_none());
+    assert_eq!(
+        view.result.as_ref().map(|result| result.as_str()),
+        Some("shown")
+    );
+    assert_eq!(
+        view.extensions["lead_status"],
+        serde_json::json!({
+            "status": "lead", "state": "open", "last_outcome": "invalid", "verified": false,
+        })
+    );
+}
+
 fn stock(root: &Path, args: &[&str], code: Option<ErrorCode>) -> ResponseV1 {
     let output = stock_command(&root.join("workspace"), &root.join("state"))
         .args(["--engagement", SCOPE, "--json"])
@@ -291,11 +306,9 @@ fn qualified_backend(binary: PathBuf) {
     assert_eq!(scratch.read_dir().unwrap().count(), 0);
 
     let args = ["show", "finding:L-linked", "--depth", "full"];
-    // The retained outcome is invalid, so a coherent read cannot award a badge.
-    assert_eq!(
-        stock(&root, &args, None).blockers,
-        [ErrorCode::CapabilityUnavailable]
-    );
+    // The retained outcome is invalid, so a coherent read cannot award a
+    // badge. That is an answer: the lead stays a lead with its last outcome.
+    assert_lead_answer(stock(&root, &args, None));
 
     // Change only the indexed pass. The manifest artifact and revision remain
     // unchanged, so a read must independently compare the pass digest.
@@ -328,10 +341,7 @@ fn qualified_backend(binary: PathBuf) {
             manifest.pass_digest(),
         )
         .unwrap();
-    assert_eq!(
-        stock(&root, &args, None).blockers,
-        [ErrorCode::CapabilityUnavailable]
-    );
+    assert_lead_answer(stock(&root, &args, None));
 
     // The original retained bytes still validate, but the newer indexed
     // manifest revision does not match the operator's accepted pin.

@@ -18,7 +18,7 @@ use scourge_core::{
     },
     verification::{
         coherent_read::{self, CoherentRead, Freshness, ReadError},
-        status::{Audience, LastOutcome, Status},
+        status::{Audience, LastOutcome, LeadState, Status},
     },
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
@@ -266,6 +266,17 @@ fn inspect(
         } => (*depth, *rederive),
         _ => (Depth::Summary, false),
     };
+    let shown = match &invocation.command {
+        Command::Show {
+            id: Some(ObjectId::Lead(id)),
+            ..
+        } => Some(id.as_str().to_owned()),
+        Command::Show {
+            id: Some(ObjectId::Finding(id)),
+            ..
+        } => Some(format!("finding:{}", id.as_str())),
+        _ => None,
+    };
     let read = || {
         store.snapshot(|snapshot| {
             let engagement = if let Some(engagement) = invocation.engagement {
@@ -324,7 +335,21 @@ fn inspect(
         Ok(result) => result,
         Err(error) => return store_failure(&context, error),
     };
-    if let Some(lead) = finding_lead {
+    if depth != Depth::Full
+        && let (Some(_), Some(shown)) = (&finding_lead, shown.as_deref())
+    {
+        // Status comes only from the qualified full-depth read. A summary is
+        // complete without it; point at the read that computes it.
+        response.advice.push(Advice {
+            level: AdviceLevel::Info,
+            r#type: "finding-status-at-full-depth".parse().expect("valid advice type"),
+            message: text("Verification records are linked. Show this ID with --depth full for its computed status."),
+        });
+        response.next.push(context.action(
+            ActionEffect::None,
+            [text("show"), text(shown), text("--depth"), text("full")],
+        ));
+    } else if let Some(lead) = finding_lead {
         // Coherent reads release their coordination snapshot before consulting
         // Evidence and check that the two named states overlapped.
         let finding = match (depth, selected, context.engagement.as_ref()) {
@@ -466,6 +491,8 @@ fn show(
             response.extensions.insert("lead".into(), lead_json(&lead));
             if lead.has_records {
                 finding_lead = Some(id);
+            } else {
+                response.next.push(plan_action(context, &id));
             }
         }
         ObjectId::Finding(id) => {
@@ -544,7 +571,30 @@ fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
         return true;
     }
     let (Some(finding), Some(revision)) = (coherent.finding, coherent.lead_revision) else {
-        return false;
+        // A completed verification without a qualifying finding is an
+        // answer: the observation stays a lead with its last outcome.
+        let Status::Lead { state, last } = coherent.computed.status else {
+            return false;
+        };
+        if let (Some(lead), Some(revision)) =
+            (response.extensions.get_mut("lead"), coherent.lead_revision)
+        {
+            lead["revision"] = json!(revision);
+        }
+        response.extensions.insert(
+            "lead_status".into(),
+            json!({
+                "status": "lead",
+                "state": lead_state(state),
+                "last_outcome": match last {
+                    LastOutcome::None => "none",
+                    LastOutcome::False => "false",
+                    LastOutcome::Invalid => "invalid",
+                },
+                "verified": false,
+            }),
+        );
+        return true;
     };
     if let Some(lead) = response.extensions.get_mut("lead") {
         // Replace the revision from the existence lookup with the one that
@@ -557,6 +607,27 @@ fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
     response.finding = Some(finding);
     true
 }
+
+fn lead_state(state: LeadState) -> &'static str {
+    match state {
+        LeadState::Open => "open",
+        LeadState::Withdrawn => "withdrawn",
+        LeadState::Duplicate => "duplicate",
+        LeadState::Deferred => "deferred",
+        LeadState::Blocked => "blocked",
+    }
+}
+
+/// The read-only plan for a lead, scoped like the response that suggests it.
+fn plan_action(context: &Context, lead: &LeadId) -> scourge_core::wire::Action {
+    context.action(
+        ActionEffect::None,
+        [text("verify"), text(lead.as_str()), text("--plan")],
+    )
+}
+
+/// Leads on one page that the next step can plan without a status read.
+const PLAN_SUGGESTIONS: usize = 3;
 
 fn lead_json(lead: &LeadView) -> Value {
     // Lead text, policy and slots can contain arbitrary evidence and secrets.
@@ -574,11 +645,29 @@ fn list(context: &Context, scope: &Scope<'_>, args: ListArgs) -> StoreResult<Res
     let limit = args.limit + 1;
     let noun = args.noun.as_str();
     let mut items = match args.noun {
-        Noun::Leads if args.status.is_none() => scope
-            .leads(limit, args.offset)?
-            .iter()
-            .map(lead_json)
-            .collect::<Vec<_>>(),
+        Noun::Leads if args.status.is_none() => {
+            let leads = scope.leads(limit, args.offset)?;
+            // Suggest the read-only plan for leads with no linked records.
+            // Leads with records are inspected with show instead.
+            response.next.extend(
+                leads
+                    .iter()
+                    .take(args.limit as usize)
+                    .filter(|lead| !lead.has_records)
+                    .take(PLAN_SUGGESTIONS)
+                    .map(|lead| plan_action(context, &lead.id)),
+            );
+            if leads.is_empty() && args.offset == 0 {
+                response
+                    .extensions
+                    .insert("lead_template".into(), crate::entry::lead_template(context));
+                response.next.push(Context::default().action(
+                    ActionEffect::None,
+                    [text("lead"), text("add"), text("--help")],
+                ));
+            }
+            leads.iter().map(lead_json).collect::<Vec<_>>()
+        }
         Noun::Runs => {
             let state = args
                 .status
@@ -715,6 +804,9 @@ pub(crate) fn write_objects(
                     }
                 }
             }
+            if noun == "lead" {
+                write_lead_status(item["id"].as_str(), response, format, stream)?;
+            }
             if full
                 && noun == "lead"
                 && let Some(finding) = &response.finding
@@ -750,6 +842,7 @@ pub(crate) fn write_objects(
         .and_then(Value::as_str)
     {
         write_fields(&[id, "finding"], format, stream)?;
+        write_lead_status(Some(id), response, format, stream)?;
         return Ok(true);
     }
     if let Some(run) = &response.run {
@@ -778,6 +871,26 @@ pub(crate) fn write_objects(
         if let Some(items) = response.extensions.get(plural).and_then(Value::as_array) {
             if items.is_empty() {
                 write_fields(&[plural, "0"], format, stream)?;
+                if let Some(argv) = response
+                    .extensions
+                    .get("lead_template")
+                    .and_then(|template| template["argv"].as_array())
+                {
+                    // Drop the scope selectors; the placeholders stay literal.
+                    let words = argv
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .skip_while(|word| *word != "lead")
+                        .map(crate::shell_quote)
+                        .collect::<Vec<_>>();
+                    let line = format!("scourge {}", words.join(" "));
+                    write_fields(&["template", &line], format, stream)?;
+                    write_fields(
+                        &["catalog", "scourge status --details setup"],
+                        format,
+                        stream,
+                    )?;
+                }
             }
             for item in items {
                 let effects = response
@@ -791,6 +904,31 @@ pub(crate) fn write_objects(
     }
 
     Ok(false)
+}
+
+fn write_lead_status(
+    id: Option<&str>,
+    response: &ResponseV1,
+    format: Format,
+    stream: &mut impl Write,
+) -> io::Result<()> {
+    let (Some(id), Some(status)) = (id, response.extensions.get("lead_status")) else {
+        return Ok(());
+    };
+    let last = format!(
+        "last outcome {}",
+        status["last_outcome"].as_str().unwrap_or("-")
+    );
+    write_fields(
+        &[
+            id,
+            "not verified",
+            status["state"].as_str().unwrap_or("-"),
+            &last,
+        ],
+        format,
+        stream,
+    )
 }
 
 fn write_finding(
@@ -1050,6 +1188,42 @@ mod tests {
         let wire = json!(withheld);
         assert_eq!(wire["advice"][0]["type"], "finding-objection-unassessed");
         assert!(!wire.to_string().contains("private-"));
+
+        // A completed verification with no finding is a normal lead state.
+        let answered = |freshness| {
+            let mut answered = view(freshness);
+            answered.computed.status = Status::Lead {
+                state: status::LeadState::Open,
+                last: LastOutcome::False,
+            };
+            answered.finding = None;
+            answered.after_owner_read = None;
+            answered
+        };
+        let mut lead = Context::for_command("show").success("shown");
+        lead.extensions.insert("depth".into(), json!("full"));
+        lead.extensions.insert(
+            "lead".into(),
+            json!({"id": "L-1", "revision": 4, "has_records": true, "text_withheld": true}),
+        );
+        assert!(attach_finding(&mut lead, answered(Freshness::Current)));
+        assert!(lead.blockers.is_empty() && lead.advice.is_empty());
+        assert_eq!(lead.result.as_ref().unwrap().as_str(), "shown");
+        assert!(lead.finding.is_none());
+        assert_eq!(lead.extensions["lead"]["revision"], 5);
+        assert_eq!(
+            lead.extensions["lead_status"],
+            json!({"status": "lead", "state": "open", "last_outcome": "false", "verified": false})
+        );
+        let mut rendered = Vec::new();
+        assert!(write_objects(&lead, Format::Text, &mut rendered).unwrap());
+        assert_eq!(
+            String::from_utf8(rendered).unwrap(),
+            "L-1  lead  rev 5  text withheld  records linked\nL-1  not verified  open  last outcome false\n"
+        );
+        let mut stale = Context::for_command("show").success("shown");
+        assert!(!attach_finding(&mut stale, answered(Freshness::Historical)));
+        assert!(!stale.extensions.contains_key("lead_status"));
     }
 
     #[test]

@@ -911,3 +911,170 @@ fn bound_transport_observations_are_typed_and_status_touches_no_capability() {
         .unwrap();
     assert_eq!(remaining, b"untouched secret");
 }
+
+fn words(action: &Action) -> Vec<&str> {
+    action.argv.iter().map(|word| word.as_str()).collect()
+}
+
+#[test]
+fn cold_agent_reaches_verify_plan_from_discovery_and_supplied_lead() {
+    const CLOSING: &str =
+        "A lead is free to record. Only scourge verify can make a finding verified.";
+    let fixture = TestWorkspace::new();
+
+    // The bare screen opens with the purpose and workflow, lists only shipped
+    // commands, keeps its state lines and ends with the closing line.
+    let screen = text(fixture.call(&[]));
+    let lines = screen.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines[..6],
+        [
+            "scourge: verify security findings. You explore; scourge proves.",
+            "Explore  use teapot directly (teapot guide)",
+            "Record   scourge lead add \"what you saw\" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL --slot owner=PRINCIPAL",
+            "Check    scourge verify LEAD --plan    shows the experiment; sends nothing",
+            "Verify   scourge verify LEAD           runs it with independent controls",
+            "Inspect  scourge show ID | scourge list",
+        ]
+    );
+    assert_eq!(lines.last(), Some(&CLOSING));
+    for kept in [
+        "State  0 recorded leads",
+        "Principals  alice, bob",
+        "Classes  ",
+        "Caveat  ",
+        "Next  ",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(kept)),
+            "{kept}: {screen}"
+        );
+    }
+    // Property names may contain these words; only the workflow is checked.
+    let workflow = lines[..6].join("\n");
+    for future in ["retest", "report", "handoff", "scourge next", "import"] {
+        assert!(!workflow.contains(future), "{workflow}");
+    }
+    // AUTHORITY_REQUIRED carries its meaning and what still works.
+    assert!(screen.contains(
+        "Blocker  AUTHORITY_REQUIRED  No operator-bound verifier runtime or transport. Lead add and verify --plan work; live verify needs the operator to bind one.\n"
+    ));
+
+    let status = machine(fixture.call(&["--json"]));
+    assert_eq!(status.blockers, [ErrorCode::AuthorityRequired]);
+    assert_eq!(status.advice.len(), 1);
+    assert_eq!(status.advice[0].r#type.as_str(), "authority-required");
+    assert_eq!(
+        status.extensions["orientation"].as_str().unwrap(),
+        lines[..6].join("\n")
+    );
+    assert_eq!(status.extensions["closing"], CLOSING);
+    assert_eq!(status.next.len(), 1);
+
+    // Discovery: status -> setup details -> lead add help, with a template.
+    let setup = fixture.follow(&status.next[0]);
+    assert_eq!(setup.command.as_ref().unwrap().as_str(), "status");
+    assert_eq!(
+        words(&setup.next[0]),
+        ["scourge", "--format", "json", "lead", "add", "--help"]
+    );
+    let template = setup.extensions["lead_template"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let scope = ActionScope::from_argv(
+        &template
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>(),
+    );
+    assert!(scope.preserved_by(&setup));
+    let lead = template.iter().position(|word| *word == "lead").unwrap();
+    assert_eq!(
+        template[lead..],
+        [
+            "lead",
+            "add",
+            "TEXT",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "PROPERTY",
+            "--slot",
+            "other=PRINCIPAL",
+            "--slot",
+            "owner=PRINCIPAL",
+        ]
+    );
+    // The template names catalog keys, never a catalog value.
+    let catalog = ["principals", "properties"]
+        .iter()
+        .flat_map(|key| setup.extensions["setup"][key].as_array().unwrap())
+        .map(|name| name.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(catalog.contains(&"orders") && catalog.contains(&"bob"));
+    assert!(
+        template[lead..]
+            .iter()
+            .all(|word| catalog.iter().all(|name| !word.contains(name))),
+        "{template:?}"
+    );
+    assert_eq!(setup.extensions["lead_template"]["explore"], "teapot guide");
+    let help = fixture.follow(&setup.next[0]);
+    assert_eq!(help.result.unwrap().as_str(), "help");
+    let help = help.extensions["help"].as_str().unwrap();
+    assert!(help.contains(
+        "scourge status --details setup lists the declared classes, properties and principals."
+    ));
+    assert!(help.contains("teapot guide"));
+
+    let empty = machine(fixture.call(&["--json", "list", "leads"]));
+    assert_eq!(
+        words(&empty.next[0]),
+        ["scourge", "--format", "json", "lead", "add", "--help"]
+    );
+    assert_eq!(
+        empty.extensions["lead_template"],
+        setup.extensions["lead_template"]
+    );
+    let empty_text = String::from_utf8(fixture.call(&["list", "leads"]).stdout).unwrap();
+    assert!(empty_text.contains(
+        "template  scourge lead add TEXT --class web-authz/private-object-read --property PROPERTY"
+    ));
+
+    // Record a lead from the template with test catalog names.
+    let mut added = template.clone();
+    added[lead + 2] = "catalog lead";
+    added[lead + 6] = "orders";
+    added[lead + 8] = "other=bob";
+    added[lead + 10] = "owner=alice";
+    let added = machine(fixture.call(&added[1..]));
+    let id = added.extensions["lead"]["id"].as_str().unwrap().to_owned();
+
+    // Supplied lead: status -> list leads -> verify --plan, and show agrees.
+    let status = machine(fixture.call(&["--json"]));
+    let listed = fixture.follow(&status.next[0]);
+    assert_eq!(listed.command.as_ref().unwrap().as_str(), "list");
+    let plan = &listed.next[0];
+    let expected = {
+        let mut argv = vec!["scourge", "--format", "json", "--workspace"];
+        argv.push(fixture.root.to_str().unwrap());
+        argv.extend(["--engagement", "orders", "verify", &id, "--plan"]);
+        argv
+    };
+    assert_eq!(words(plan), expected);
+    let shown = machine(fixture.call(&["--json", "show", &id]));
+    assert_eq!(shown.next, std::slice::from_ref(plan));
+    let show_text = String::from_utf8(fixture.call(&["show", &id]).stdout).unwrap();
+    assert!(
+        show_text.ends_with(&format!(" verify {id} --plan\n")),
+        "{show_text}"
+    );
+    let planned = fixture.follow(plan);
+    assert_eq!(planned.command.unwrap().as_str(), "verify");
+    assert_eq!(planned.result.unwrap().as_str(), "planned");
+    assert_eq!(planned.extensions["experiment"]["lead_id"], id.as_str());
+    assert_eq!(planned.extensions["experiment"]["target_traffic"], false);
+}

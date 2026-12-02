@@ -12,15 +12,40 @@ use scourge_core::{
         checks::Stage,
         entry::{AttentionReason, EntrySnapshot, TeapotObservation, teapot_route_digest},
     },
-    template::Templates,
-    wire::{Action, ActionEffect, Diagnostic, ErrorCode, ResponseV1, Transport, TransportKind},
+    template::{SlotKind, SuppliedBy, Templates},
+    wire::{
+        Action, ActionEffect, Advice, AdviceLevel, Diagnostic, ErrorCode, ResponseV1, Transport,
+        TransportKind,
+    },
     workspace::{BoundWorkspace, WorkspaceError},
 };
 use serde_json::{Value, json};
 
 use crate::{Format, shell_quote, workspace_failure};
 
-pub(crate) const ORIENTATION: &str = "scourge: record security leads and verify findings with independent controls.\nNew workspace: scourge init PATH --engagement FILE    Tutorial: scourge demo PATH";
+/// The static entry screen (plan §8.1). It lists only commands this build
+/// ships; a test checks it against [`workflow`] with the generic lead line.
+pub(crate) const ORIENTATION: &str =
+    "scourge: verify security findings. You explore; scourge proves.
+Explore  use teapot directly (teapot guide)
+Record   scourge lead add \"what you saw\" --class CLASS --property PROPERTY --slot NAME=VALUE
+Check    scourge verify LEAD --plan    shows the experiment; sends nothing
+Verify   scourge verify LEAD           runs it with independent controls
+Inspect  scourge show ID | scourge list
+New workspace: scourge init PATH --engagement FILE    Tutorial: scourge demo PATH";
+const PURPOSE: &str = "scourge: verify security findings. You explore; scourge proves.";
+const WORKFLOW: [&str; 4] = [
+    "Explore  use teapot directly (teapot guide)",
+    "Check    scourge verify LEAD --plan    shows the experiment; sends nothing",
+    "Verify   scourge verify LEAD           runs it with independent controls",
+    "Inspect  scourge show ID | scourge list",
+];
+#[cfg(test)]
+const START: &str =
+    "New workspace: scourge init PATH --engagement FILE    Tutorial: scourge demo PATH";
+pub(crate) const CLOSING: &str =
+    "A lead is free to record. Only scourge verify can make a finding verified.";
+const AUTHORITY_ADVICE: &str = "No operator-bound verifier runtime or transport. Lead add and verify --plan work; live verify needs the operator to bind one.";
 const LEAD_CAVEAT: &str =
     "A lead is an observation. Verification requires independent controls and retained evidence.";
 const STATE_CAVEAT: &str = "Pass validity and current findings require separate evidence. Shared custody allows the same account to alter its local state.";
@@ -65,10 +90,95 @@ pub(crate) fn unbound(context: &Context) -> ResponseV1 {
     response
         .extensions
         .insert("caveats".into(), json!([LEAD_CAVEAT]));
+    response.extensions.insert("closing".into(), CLOSING.into());
     response
         .next
         .push(action(&Context::default(), &["init", "--help"]));
     response
+}
+
+/// The words after `scourge lead add TEXT`, with the class and lead-supplied
+/// slot names taken from the compiled template registry. Values stay
+/// placeholders: the declared properties and principals are listed by
+/// `status --details setup`, and nothing here selects one.
+pub(crate) fn lead_template_words() -> Vec<String> {
+    let registry = Templates::registry();
+    let [template] = registry else {
+        return [
+            "--class",
+            "CLASS",
+            "--property",
+            "PROPERTY",
+            "--slot",
+            "NAME=VALUE",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+    };
+    let mut words = vec![
+        "--class".to_owned(),
+        template.claim_class().as_str().to_owned(),
+    ];
+    let slots = &template.template.slots;
+    if slots
+        .values()
+        .any(|declaration| declaration.kind == SlotKind::Property)
+    {
+        words.extend(["--property".to_owned(), "PROPERTY".to_owned()]);
+    }
+    for (name, declaration) in slots {
+        if declaration.kind != SlotKind::Property
+            && declaration.supplied_by.contains(&SuppliedBy::Lead)
+        {
+            let placeholder = if declaration.kind == SlotKind::Principal {
+                "PRINCIPAL"
+            } else {
+                "VALUE"
+            };
+            words.extend([
+                "--slot".to_owned(),
+                format!("{}={placeholder}", name.as_str()),
+            ]);
+        }
+    }
+    words
+}
+
+/// The entry screen's purpose and workflow lines with a catalog-derived lead
+/// line.
+pub(crate) fn workflow(lead: &[String]) -> String {
+    let mut lines = vec![PURPOSE.to_owned(), WORKFLOW[0].to_owned()];
+    lines.push(format!(
+        "Record   scourge lead add \"what you saw\" {}",
+        lead.join(" ")
+    ));
+    lines.extend(WORKFLOW[1..].iter().map(|line| (*line).to_owned()));
+    lines.join("\n")
+}
+
+/// A structured `lead add` template. It is not an action: its placeholders
+/// must be replaced with the observation and declared catalog names.
+pub(crate) fn lead_template(context: &Context) -> Value {
+    let mut words = vec!["lead".to_owned(), "add".to_owned(), "TEXT".to_owned()];
+    words.extend(lead_template_words());
+    let argv = context
+        .action(
+            ActionEffect::None,
+            words
+                .iter()
+                .map(|word| word.parse().expect("valid template word")),
+        )
+        .argv;
+    json!({
+        "argv": argv,
+        "placeholders": {
+            "TEXT": "a short description of what you observed",
+            "PROPERTY": "a name from setup.properties (scourge status --details setup)",
+            "PRINCIPAL": "a name from setup.principals (scourge status --details setup)",
+        },
+        "explore": "teapot guide",
+        "then": "scourge verify LEAD --plan",
+    })
 }
 
 pub(crate) fn bound(
@@ -116,7 +226,15 @@ pub(crate) fn bound(
     };
     let route = Route::from_workspace(workspace, draft.settings().instrument.project.as_str());
     let snapshot = load(workspace, &context, route.as_ref(), args);
-    project(&context, args, &draft, route.as_ref(), snapshot)
+    let verifier_bound = workspace.authority.verifier_runtime.contains_key(name);
+    project(
+        &context,
+        args,
+        &draft,
+        route.as_ref(),
+        verifier_bound,
+        snapshot,
+    )
 }
 
 fn choose_engagement(context: Context, workspace: &BoundWorkspace, args: &EntryArgs) -> ResponseV1 {
@@ -240,19 +358,35 @@ fn project(
     args: &EntryArgs,
     draft: &EngagementDraft,
     route: Option<&Route<'_>>,
+    verifier_bound: bool,
     cached: Result<CachedStatus, ErrorCode>,
 ) -> ResponseV1 {
     let mut response = context.success("bound");
     let mut caveats = vec![LEAD_CAVEAT, STATE_CAVEAT];
     let mut next = action(context, &["status", "--details", "setup"]);
+    let mut setup_complete = false;
+    if args.details.is_none() {
+        response.extensions.insert(
+            "orientation".into(),
+            workflow(&lead_template_words()).into(),
+        );
+        response.extensions.insert("closing".into(), CLOSING.into());
+    }
     if let Some(route) = route {
         response.transport = Some(Transport {
             kind: route.kind,
             endpoint: route.endpoint.parse().expect("validated transport path"),
             action: action(context, &["doctor"]),
         });
-    } else {
+    } else if !verifier_bound {
+        // Neither a transport route nor a verifier runtime is bound, so live
+        // verification cannot run here. Local lead and plan commands can.
         response.blockers.push(ErrorCode::AuthorityRequired);
+        response.advice.push(Advice {
+            level: AdviceLevel::Info,
+            r#type: "authority-required".parse().expect("valid advice type"),
+            message: AUTHORITY_ADVICE.parse().expect("valid advice text"),
+        });
     }
 
     if matches!(args.details, None | Some(Details::Setup)) {
@@ -297,7 +431,10 @@ fn project(
             .flatten()
             .min()
             .map_or_else(
-                || action(context, &["list", "leads"]),
+                || {
+                    setup_complete = true;
+                    action(context, &["list", "leads"])
+                },
                 |offset| {
                     action(
                         context,
@@ -339,6 +476,13 @@ fn project(
             if snapshot.broken_chain {
                 caveats.push(BROKEN_CHAIN);
                 response.blockers.push(ErrorCode::IntegrityFailure);
+            }
+            if setup_complete && snapshot.leads == 0 && response.diagnostics.is_empty() {
+                // With no lead to list, the next step is recording one.
+                response
+                    .extensions
+                    .insert("lead_template".into(), lead_template(context));
+                next = action(&Context::default(), &["lead", "add", "--help"]);
             }
             if args.details.is_none() {
                 response.extensions.insert(
@@ -615,7 +759,20 @@ pub(crate) fn write_human(
         } else {
             "Blocker"
         };
-        required.push(format!("{label}  {}", blocker.as_str()));
+        // A blocker's explanation travels as advice of the same name.
+        let kind = blocker.as_str().to_ascii_lowercase().replace('_', "-");
+        match response
+            .advice
+            .iter()
+            .find(|advice| advice.r#type.as_str() == kind)
+        {
+            Some(advice) => required.push(format!(
+                "{label}  {}  {}",
+                blocker.as_str(),
+                advice.message.as_str()
+            )),
+            None => required.push(format!("{label}  {}", blocker.as_str())),
+        }
     }
     for diagnostic in &response.diagnostics {
         let code = json!(diagnostic.code);
@@ -641,6 +798,9 @@ pub(crate) fn write_human(
             );
         }
         required.push(format!("Next  {command}"));
+    }
+    if let Some(closing) = fields.get("closing").and_then(Value::as_str) {
+        required.push(closing.to_owned());
     }
     let mut remaining = SIZE.saturating_sub(required.iter().map(|line| line.len() + 1).sum());
     let omissions =
@@ -704,5 +864,67 @@ fn render_page(label: &str, names: &Value, omitted: &Value, route: &str) -> Stri
         format!("{label}  none")
     } else {
         format!("{label}  {names}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_screen_matches_the_bound_workflow_with_generic_lead_words() {
+        let generic = [
+            "--class",
+            "CLASS",
+            "--property",
+            "PROPERTY",
+            "--slot",
+            "NAME=VALUE",
+        ]
+        .map(str::to_owned);
+        assert_eq!(ORIENTATION, format!("{}\n{START}", workflow(&generic)));
+    }
+
+    #[test]
+    fn authority_required_is_explained_and_absent_with_a_bound_verifier() {
+        let draft = EngagementDraft::parse_toml(include_bytes!(
+            "../../../fixtures/target/schema-examples/engagement.toml"
+        ))
+        .unwrap();
+        let mut context = Context::for_command("status");
+        context.engagement = Some("orders".parse().unwrap());
+        let args = EntryArgs::default();
+        let unbound = project(&context, &args, &draft, None, false, Ok(Default::default()));
+        assert_eq!(unbound.blockers, [ErrorCode::AuthorityRequired]);
+        assert_eq!(unbound.advice[0].r#type.as_str(), "authority-required");
+        assert_eq!(unbound.advice[0].message.as_str(), AUTHORITY_ADVICE);
+        let bound = project(&context, &args, &draft, None, true, Ok(Default::default()));
+        assert!(bound.blockers.is_empty() && bound.advice.is_empty());
+        assert_eq!(bound.next, unbound.next);
+    }
+
+    #[test]
+    fn lead_template_names_registry_slots_and_no_values() {
+        assert_eq!(
+            lead_template_words(),
+            [
+                "--class",
+                "web-authz/private-object-read",
+                "--property",
+                "PROPERTY",
+                "--slot",
+                "other=PRINCIPAL",
+                "--slot",
+                "owner=PRINCIPAL",
+            ]
+        );
+        for line in ORIENTATION
+            .lines()
+            .chain(workflow(&lead_template_words()).lines())
+        {
+            for future in ["retest", "report", "handoff", "scourge next", "import"] {
+                assert!(!line.contains(future), "{line}");
+            }
+        }
     }
 }

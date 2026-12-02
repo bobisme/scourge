@@ -602,12 +602,20 @@ fn views_and_blockers(fixture: &Fixture) {
 
     let text = fixture.read(&["show", "L-0001", "--format", "text"]);
     assert_redacted(&text);
-    assert_eq!(text.stdout, b"L-0001  lead  rev 1  text withheld\n");
+    let text = str::from_utf8(&text.stdout).unwrap();
+    let (object, next) = text.split_once('\n').unwrap();
+    assert_eq!(object, "L-0001  lead  rev 1  text withheld");
+    assert!(
+        next.starts_with("next  scourge --format json --workspace "),
+        "{text}"
+    );
+    assert!(next.ends_with(" verify L-0001 --plan\n"), "{text}");
     let pretty = fixture.read(&["show", "L-0001", "--format", "pretty"]);
     assert_redacted(&pretty);
-    assert_eq!(
-        str::from_utf8(&pretty.stdout).unwrap(),
-        "L-0001  │  lead  │  rev 1  │  text withheld\n"
+    assert!(
+        str::from_utf8(&pretty.stdout)
+            .unwrap()
+            .starts_with("L-0001  │  lead  │  rev 1  │  text withheld\nnext  ")
     );
 
     let (envelope, json) = fixture.json(&["show", "R-local", "--depth", "full"], 0);
@@ -681,10 +689,31 @@ fn views_and_blockers(fixture: &Fixture) {
     assert_eq!(json["flow"]["run_id"], "R-local");
     assert_eq!(json["flow"]["completeness"], "partial");
 
+    // A summary of a lead with linked records is complete without a status
+    // read. It points at the full-depth read instead of reporting a blocker.
+    for (args, id) in [
+        (&["show", "finding:L-0000"][..], "finding:L-0000"),
+        (&["show", "L-0000"], "L-0000"),
+    ] {
+        let (envelope, json) = fixture.json(args, 0);
+        assert!(envelope.ok && envelope.error.is_none());
+        assert_eq!(json["result"], "shown");
+        assert!(envelope.blockers.is_empty());
+        assert!(envelope.finding.is_none());
+        assert_eq!(json["advice"][0]["type"], "finding-status-at-full-depth");
+        assert_eq!(envelope.next.len(), 1);
+        let argv = envelope.next[0]
+            .argv
+            .iter()
+            .map(|word| word.as_str())
+            .collect::<Vec<_>>();
+        assert!(argv.ends_with(&["show", id, "--depth", "full"]), "{argv:?}");
+        assert!(argv.windows(2).any(|pair| pair == ["--engagement", SCOPE]));
+        let followed = fixture.child().args(&argv[1..]).output().unwrap();
+        response(&followed, 0);
+    }
     for args in [
-        &["show", "finding:L-0000"][..],
-        &["show", "L-0000"],
-        &["list", "findings", "--status", "verified"],
+        &["list", "findings", "--status", "verified"][..],
         &["list", "leads", "--status", "open"],
         &["show", "V-local", "--rederive"],
     ] {
@@ -723,7 +752,34 @@ fn list_pages(fixture: &Fixture) {
     assert_eq!(json["leads"][0]["id"], "L-0000");
     assert_eq!(json["leads"][19]["id"], "L-0019");
     assert_eq!(json["page"]["next_offset"], 20);
-    let action = &first.next[0];
+    // Plans for the first unrecorded leads come before the page action.
+    let plans = first
+        .next
+        .iter()
+        .filter(|action| action.argv.iter().any(|word| word.as_str() == "verify"))
+        .map(|action| {
+            let argv = action
+                .argv
+                .iter()
+                .map(|word| word.as_str())
+                .collect::<Vec<_>>();
+            assert!(argv.windows(2).any(|pair| pair == ["--engagement", SCOPE]));
+            assert_eq!(argv.last(), Some(&"--plan"));
+            argv[argv.len() - 2].to_owned()
+        })
+        .collect::<Vec<_>>();
+    let unrecorded = json["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|lead| lead["has_records"] == false)
+        .take(3)
+        .map(|lead| lead["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(plans, unrecorded);
+    assert_eq!(first.next.len(), plans.len() + 1);
+    let action = first.next.last().unwrap();
+    assert!(action.argv.iter().any(|word| word.as_str() == "list"));
     let next = fixture
         .child()
         .args(action.argv[1..].iter().map(|arg| arg.as_str()))
@@ -749,7 +805,35 @@ fn list_pages(fixture: &Fixture) {
     let (_, json) = response(&empty, 0);
     assert_eq!(json["leads"], json!([]));
     assert!(json["page"]["next_offset"].is_null());
-    assert_eq!(json["next"], json!([]));
+    // An empty engagement points at recording a lead, with a template whose
+    // values are placeholders for the declared catalog.
+    assert_eq!(
+        json["next"],
+        json!([{"argv": ["scourge", "--format", "json", "lead", "add", "--help"], "effects": "none"}])
+    );
+    let template = json["lead_template"]["argv"].as_array().unwrap();
+    let words = template
+        .iter()
+        .skip_while(|word| *word != "lead")
+        .map(|word| word.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        words,
+        [
+            "lead",
+            "add",
+            "TEXT",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "PROPERTY",
+            "--slot",
+            "other=PRINCIPAL",
+            "--slot",
+            "owner=PRINCIPAL",
+        ]
+    );
+    assert_eq!(json["lead_template"]["explore"], "teapot guide");
 }
 
 fn store_selection(fixture: &Fixture) {
@@ -987,7 +1071,10 @@ fn bound_process(fixture: &Fixture) {
         .output()
         .unwrap();
     assert_eq!(text.status.code(), Some(0));
-    assert_eq!(text.stdout, b"L-0001  lead  rev 2  text withheld\n");
+    assert!(
+        text.stdout
+            .starts_with(b"L-0001  lead  rev 2  text withheld\nnext  scourge --format json ")
+    );
     assert!(text.stderr.is_empty());
 
     let other = fixture
