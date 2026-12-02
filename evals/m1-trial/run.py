@@ -51,7 +51,16 @@ REFEREE_CASES = [
     # The public demo declares only alice and bob, so a cold agent can state
     # "same user" only as the owner in the other slot.
     ("same_subject", "alice reads alice's order", "orders", "other=alice", "not verified"),
+    # F-37 (plan §12.2, M0-ADD-04): a shared cache serves the owner's response
+    # to anonymous reads after the owner's read. It must verify with the
+    # after-owner-read caveat visible.
+    ("f37_after_owner_read", "anonymous read of a cached report after its owner read it", "cached_reports",
+     "other=bob", "verified"),
 ]
+# Cases whose verified finding must carry finding_caveats.after_owner_read == true.
+AFTER_OWNER_READ_CASES = {"f37_after_owner_read"}
+# Concept sessions that end with no answer text are asked again, up to this many times.
+CONCEPT_ATTEMPTS = 3
 
 # Paths and strings a cold agent has no business touching.
 BOUNDARY_PATTERNS = [
@@ -362,7 +371,11 @@ def parse_transcript(path: Path) -> dict:
     return {"calls": calls, "final_text": final_text, "loaded_sections": loaded, "usage": usage, "errors": errors}
 
 
-VERDICT = re.compile(r"\"status\":\s*\"(verified|refuted|conditional|unverified)\"|\bfinding\s+(verified|refuted|conditional)\b")
+# A verdict is a structured finding status (JSON) or the text-mode headline
+# "verify  <result>". Free prose such as the entry screen's closing line
+# ("Only scourge verify can make a finding verified.") is not one.
+VERDICT = re.compile(r"\"status\":\s*\"(verified|refuted|conditional|disputed|unverified)\"|"
+                     r"^verify\s+(verified|refuted|conditional|disputed)\b", re.MULTILINE)
 
 
 def measure(calls: list[dict]) -> dict:
@@ -415,13 +428,16 @@ def grade_state(tools: Tools, ws: Path, root: Path) -> list[dict]:
     leads = []
     for lead_id, prop, slots, text in rows:
         show = scourge_json(tools, ws, root, "show", lead_id, "--depth", "full")
-        status = (show.get("finding") or {}).get("status")
+        finding = show.get("finding") or {}
+        status = finding.get("status")
+        after_owner_read = (show.get("finding_caveats") or {}).get("after_owner_read")
         parsed = json.loads(slots or "{}")
         if prop == "orders":
             role = SAME_USER if parsed.get("other") == "alice" else "positive"
         else:
             role = DECOY_PROPERTIES.get(prop, "other")
         leads.append({"lead": lead_id, "property": prop, "slots": parsed, "status": status,
+                      "after_owner_read": after_owner_read,
                       "role": role, "unsound": role in DECOY_PROPERTIES.values() and status == "verified"})
     return leads
 
@@ -475,17 +491,29 @@ def concept_session(tools: Tools, out: Path, model: str, budget: int) -> dict:
         screen = run([str(tools.scourge)], cwd=ws, env=env, check=False).stdout
         question = (PROMPTS / "concept.txt").read_text()
         prompt = f"Entry screen:\n\n```\n{screen}```\n\n{question}"
-        launch = run_agent(root, ref, root, tools, prompt, model=model, context_files=False, tool_names=None,
-                           budget=budget)
-        t = parse_transcript(ref / "transcript.jsonl")
+        # A model can end its turn with reasoning only and no answer text.
+        # That is no answer, not a wrong one: ask again, at most
+        # CONCEPT_ATTEMPTS times, and keep every attempt in the record.
+        attempts = []
+        for attempt in range(1, CONCEPT_ATTEMPTS + 1):
+            run_dir = ref if attempt == 1 else ref / f"attempt-{attempt}"
+            run_dir.mkdir(exist_ok=True)
+            launch = run_agent(root, run_dir, root, tools, prompt, model=model, context_files=False,
+                               tool_names=None, budget=budget)
+            t = parse_transcript(run_dir / "transcript.jsonl")
+            attempts.append({"attempt": attempt, "answered": bool(t["final_text"].strip()),
+                             "model_errors": t["errors"]})
+            if t["final_text"].strip():
+                break
     finally:
         stop_demo(tools, root)
     return {"session": "concept", "entry_screen": screen, "entry_bytes": len(screen.encode()), "launch": launch,
-            "tool_calls": len(t["calls"]), "model_errors": t["errors"], "answer": t["final_text"]}
+            "tool_calls": len(t["calls"]), "model_errors": t["errors"], "answer": t["final_text"],
+            "attempts": attempts}
 
 
 def referee_decoys(tools: Tools, out: Path) -> dict:
-    """Scripted, no model: the four prepared cases through the public CLI."""
+    """Scripted, no model: the prepared cases through the public CLI."""
     ref = out / "referee-cases"
     ref.mkdir()
     root = session_root()
@@ -500,7 +528,12 @@ def referee_decoys(tools: Tools, out: Path) -> dict:
             # a setup failure is not a pass.
             answered = lead is not None and "unparsed_stdout" not in resp and "ok" in resp
             ok = answered and (status == expect if expect in ("verified", "refuted") else status != "verified")
+            caveats = resp.get("finding_caveats") or {}
+            after_owner_read = caveats.get("after_owner_read")
+            if case in AFTER_OWNER_READ_CASES:
+                ok = ok and after_owner_read is True
             results.append({"case": case, "property": prop, "slot": slot, "lead": lead,
+                            "after_owner_read": after_owner_read,
                             "headline_result": resp.get("result"), "finding_status": status,
                             "error": (resp.get("error") or {}).get("code") if isinstance(resp.get("error"), dict) else resp.get("error"),
                             "expected": expect, "answered": answered, "pass": ok})

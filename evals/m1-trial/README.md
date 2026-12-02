@@ -14,7 +14,7 @@ stderr and the referee's demo record.
 
 | Session | The agent gets |
 | --- | --- |
-| `referee-cases` | No agent. A scripted pass runs the positive, public, login-page and same-user cases through the public CLI. |
+| `referee-cases` | No agent. A scripted pass runs the positive, public, login-page and same-user cases through the public CLI, plus the scripted F-37 shared-cache lead, which must verify with `finding_caveats.after_owner_read` true. |
 | `executable-supplied` | `supplied.txt` and a demo workspace with the lead already recorded. No `AGENTS.md`, and context files are disabled. |
 | `executable-discovery` | `discovery.txt` and the same workspace with no lead. |
 | `managed-supplied`, `managed-discovery` | The same as above, but with the managed `AGENTS.md` that `scourge demo` writes, loaded as context. |

@@ -115,6 +115,17 @@ def test_demo_runtime_dirs_come_from_recorded_authority():
         assert run.demo_runtime_dirs(root) == [runtime]
 
 
+def test_entry_screen_prose_is_not_a_verdict():
+    screen = "scourge: verify security findings.\nA lead is free to record. Only scourge verify can make a finding verified.\n"
+    assert not run.VERDICT.search(screen)
+    assert run.VERDICT.search("verify  verified\n")
+    assert run.VERDICT.search('{"finding":{"status":"refuted"}}')
+    calls = [{"tool": "bash", "args": {"command": "scourge"}, "output": screen},
+             {"tool": "bash", "args": {"command": "scourge verify L-1"}, "output": "verify  verified\n"}]
+    metrics = run.measure(calls)
+    assert metrics["first_verdict_call"] == 2 and metrics["mutating_calls_to_verdict"] == 1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

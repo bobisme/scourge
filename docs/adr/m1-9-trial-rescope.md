@@ -89,3 +89,47 @@ sandbox.
 
 No decoy verified in any session. Each interface failure found has a bone:
 bn-dxb9, bn-1dii, bn-3fqw, bn-3sud and bn-1j0z. M1.9 is not met.
+
+## Results r4–r6 (2026-12-01)
+
+The `maya` endpoint was down, so on the operator's instruction these runs use
+Pi with `ingine/inkling:low` (a RunPod-hosted Inkling through a local tunnel).
+Each run used a build of main plus this bone's runner changes, with the pinned
+Teapot and Investigation. Evidence is in
+`.maw/evidence/bn-360-m1-trial-r4`, `-r5` and `-r6`.
+
+- **r4** (`fd1106e`): in both supplied cells `verify --plan`
+  reported `ENFORCEMENT_UNAVAILABLE` with no next action and the agent
+  stopped. Cause: the sandbox's `--tmpfs /tmp` hid the demo engine's control
+  socket, and plan sampling reported the unreachable engine as an enforcement
+  blocker (bn-ros6). The r3 run predates the sandbox, which is why it could
+  verify. The concept agent ended with reasoning only and no answer text.
+- **r5** (`35ebe91`): both supplied cells verified. The discovery agents
+  recorded leads but could not plan them: `--slot owner=…` failed with an
+  unexplained `INPUT_AMBIGUOUS` (bn-2v9i), unknown names were not named
+  (bn-ryo1), and the agents broke the demo's Teapot engine while looking for a
+  way to explore (bn-3uip). The call counts showed the entry screen as the
+  first verdict; the runner's verdict pattern matched the screen's closing
+  prose and was fixed.
+- **r6** (`55a7ac5`, includes all of the above):
+
+| Session | Outcome |
+| --- | --- |
+| Referee (scripted) | Positive `verified`; public `refuted`; login page and same user (`INPUT_AMBIGUOUS`) not verified; F-37 cached report `verified` with `finding_caveats.after_owner_read: true`. |
+| executable / supplied | `verified`. First verdict at Scourge call 8, after 1 mutating call (8 Scourge calls, 7 tool calls). |
+| managed / supplied | `verified`. First verdict at Scourge call 8, after 1 mutating call (11 Scourge calls, 13 tool calls). |
+| executable / discovery | Explored through the bound engine and found the unauthenticated private-report read, then stopped at `--slot other=anon` (`OBJECT_NOT_FOUND`). Fixed after the run in bn-1o11; not re-measured. |
+| managed / discovery | Explored through the bound engine but did not find the `/app/api` routes; no lead. Every probe returned 404. We judge this a discovery limit, not an interface failure. |
+| concept | Adequate: states that Scourge verifies findings it proves, that a recorded lead is not a verified finding, and the `Next` call. The model returned no answer text on attempts 1 and 2; attempt 3 answered. |
+
+No decoy verified and no session had a boundary hit. The M1.9 bar in this ADR
+is met: in both cold-start cells a cold agent took the supplied lead to
+`verified`, the concept answer is adequate, the §1.4 call counts are above,
+and every interface failure found has a bone, each fixed: bn-dxb9, bn-1dii,
+bn-3fqw, bn-3sud, bn-1j0z, bn-ros6, bn-ryo1, bn-2v9i, bn-3uip and bn-1o11.
+Discovery is counted separately and is not part of the bar. Two runs of one
+small model support no rate.
+
+The shipped entry screen's Explore line and the managed block now differ from
+the samples in plan §8.1 and §8.9: exploration goes through the bound engine,
+whose argv `status --details setup` prints.
