@@ -71,6 +71,28 @@ pub struct FlowHint {
     pub session: WireText,
 }
 
+/// Teapot's `sitemap show` allows at most this many rows in one reply.
+const MAX_SITE_MAP_ROWS: usize = 10_000;
+/// Teapot's `params list` allows at most this many rows in one reply.
+const MAX_PARAMETER_ROWS: usize = 500;
+const MAX_PARAMETER_PAGES: usize = 20;
+
+/// One endpoint shape of Teapot's site map. Host and path are target text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SiteMapNode {
+    pub host: String,
+    pub method: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsonBodyFields {
+    /// Unique names in the inventory's order: most carried first.
+    pub names: Vec<String>,
+    /// Inventory rows whose name is nested or outside the draftable spelling.
+    pub skipped: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PassiveError {
     #[error("invalid passive Teapot selector")]
@@ -324,6 +346,117 @@ impl PassiveTeapot {
         }
     }
 
+    /// Read the endpoint shapes of Teapot's site map: host, method and path
+    /// template of every node. With `body_field`, only the nodes that have a
+    /// flow whose JSON request body carries that top-level field. This reads
+    /// the local project store; Teapot answers it without an engine. Counts,
+    /// statuses, sessions and every other per-node observation are dropped.
+    pub fn site_map(&self, body_field: Option<&str>) -> Result<Vec<SiteMapNode>, PassiveError> {
+        let limit = MAX_SITE_MAP_ROWS.to_string();
+        let mut words = vec!["sitemap", "show", "--all", "--limit", limit.as_str()];
+        let filter;
+        if let Some(field) = body_field {
+            if !draft_field_name(field) {
+                return Err(PassiveError::InvalidArgument);
+            }
+            // Anchored on the object syntax, so the name escaped inside a
+            // JSON string value does not match.
+            filter = format!(r#"req.body~/[{{,]\s*"{field}"\s*:/"#);
+            words.extend(["--filter", filter.as_str()]);
+        }
+        let envelope = self.read(&words)?;
+        let map = object_at(&envelope, "sitemap")?;
+        // A lagging, cut or truncated view is not the capture: refuse it
+        // rather than draft from part of it.
+        if integer(map, "backlog")? != 0
+            || integer(map, "more")? != 0
+            || integer(map, "folded")? != 0
+            || map.get("filter_cut").and_then(Value::as_bool) != Some(false)
+        {
+            return Err(PassiveError::PaginationLimit);
+        }
+        let rows = map
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or(PassiveError::InvalidOutput)?;
+        let mut nodes = BTreeSet::new();
+        for row in rows {
+            let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
+            if string(row, "kind")? != "node" {
+                continue;
+            }
+            let method = optional_string(row, "method")?.ok_or(PassiveError::InvalidOutput)?;
+            let host = string(row, "host")?;
+            let path = string(row, "path")?;
+            if method.is_empty()
+                || method.len() > 16
+                || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+                || !path.starts_with('/')
+                || path.len() > 2048
+                || host.len() > 512
+            {
+                return Err(PassiveError::InvalidOutput);
+            }
+            nodes.insert(SiteMapNode {
+                host: host.to_owned(),
+                method: method.to_owned(),
+                path: path.to_owned(),
+            });
+        }
+        Ok(nodes.into_iter().collect())
+    }
+
+    /// Names of the top-level JSON request-body fields in Teapot's parameter
+    /// inventory. Sample values are never requested (`--values` is not
+    /// passed) and never returned; a name outside the draftable spelling is
+    /// counted, not kept.
+    pub fn json_body_fields(&self) -> Result<JsonBodyFields, PassiveError> {
+        let limit = MAX_PARAMETER_ROWS.to_string();
+        let mut names = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut skipped = 0_u64;
+        let mut offset = 0_usize;
+        for _ in 0..MAX_PARAMETER_PAGES {
+            let start = offset.to_string();
+            let envelope = self.read(&[
+                "params",
+                "list",
+                "--location",
+                "json",
+                "--limit",
+                limit.as_str(),
+                "--offset",
+                start.as_str(),
+            ])?;
+            let rows = envelope
+                .get("params")
+                .and_then(Value::as_array)
+                .ok_or(PassiveError::InvalidOutput)?;
+            for row in rows {
+                let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
+                if string(row, "location")? != "json" {
+                    return Err(PassiveError::InvalidOutput);
+                }
+                match string(row, "name")?.strip_prefix("$.") {
+                    Some(name) if draft_field_name(name) => {
+                        if seen.insert(name.to_owned()) {
+                            names.push(name.to_owned());
+                        }
+                    }
+                    _ => skipped += 1,
+                }
+            }
+            if !has_advice(&envelope, "more")? {
+                return Ok(JsonBodyFields { names, skipped });
+            }
+            if rows.is_empty() {
+                return Err(PassiveError::InvalidOutput);
+            }
+            offset += rows.len();
+        }
+        Err(PassiveError::PaginationLimit)
+    }
+
     fn read(&self, words: &[&str]) -> Result<Value, PassiveError> {
         let argv = [
             self.executable.as_str(),
@@ -370,6 +503,29 @@ impl PassiveTeapot {
         let _ = self.executable_kind;
         Ok(stdout.expect("object checked"))
     }
+}
+
+/// A top-level JSON field name the draft can carry as a selector segment.
+/// It also contains no filter-language or regular-expression syntax.
+pub fn draft_field_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn has_advice(value: &Value, kind: &str) -> Result<bool, PassiveError> {
+    let Some(advice) = value.get("advice") else {
+        return Ok(false);
+    };
+    let advice = advice.as_array().ok_or(PassiveError::InvalidOutput)?;
+    for row in advice {
+        let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
+        if string(row, "type")? == kind {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn next_flow_cursor(value: &Value) -> Result<Option<WireText>, PassiveError> {

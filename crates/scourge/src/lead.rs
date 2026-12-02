@@ -1429,7 +1429,7 @@ fn is_safe_read(endpoint: &str) -> bool {
     matches!(endpoint.split_whitespace().next(), Some("GET" | "HEAD"))
 }
 
-fn passive_reader(
+pub(crate) fn passive_reader(
     workspace: &BoundWorkspace,
     engagement: &EngagementDraft,
 ) -> Result<PassiveTeapot, ErrorCode> {

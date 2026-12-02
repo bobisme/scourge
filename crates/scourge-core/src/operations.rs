@@ -422,6 +422,16 @@ fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), Reg
     Ok(())
 }
 
+/// Whether the compiled registry resolves this property's operation,
+/// resource and selector references.
+#[cfg(test)]
+pub(crate) fn registered_property(property: &Property) -> bool {
+    RESOURCES
+        .iter()
+        .find(|spec| spec.resource == property.resource.as_str())
+        .is_some_and(|spec| validate_property(property, spec).is_ok())
+}
+
 fn resource_suffix(resource: &str) -> &str {
     resource
         .strip_prefix("resource.")

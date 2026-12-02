@@ -226,3 +226,30 @@ The same dispatcher sees zero invocations on the tested refusals.
 The version checks around native invocations detect observed identity
 changes. Separate snapshots leave room for changes between reads or
 before external dispatch.
+
+## Engagement draft reads
+
+`scourge engagement draft --from-teapot` uses the passive adapter on the
+Teapot project bound to the selected engagement's instrument. These reads
+are not part of the frozen `scourge.teapot-argv.v1` set; like the lead
+intake reads above, they are local project-store reads that Teapot
+documents as read-only and answers without an engine:
+
+- `--project P --json sitemap show --all --limit 10000` for the method and
+  path template of every node.
+- `--project P --json params list --location json --limit 500 --offset N`
+  for the names of top-level JSON request-body fields. `--values` is never
+  passed, and sample values are discarded.
+- `--project P --json sitemap show --all --limit 10000 --filter
+  'req.body~/[{,]\s*"NAME"\s*:/'` once per field name, for the nodes whose
+  requests carried that field. Only names of letters, digits, `_` and `-`
+  are queried.
+
+A reply with a `backlog`, `more`, `folded` or `filter_cut` value is refused
+rather than drafted from part of the capture. Counts, statuses, sessions
+and shape keys are dropped. The draft never invokes `findings`, `leads`,
+`authz` or any traffic-capable command. The ignored
+`qualified_draft_from_the_fixture_capture_is_partial_traffic_free_and_blind_to_findings`
+test checks against the pinned binary that the pass counter and newest
+flow are unchanged by a draft, and that the draft is byte-identical after an
+`authz compare` and an `authz.idor` scan that records a finding.

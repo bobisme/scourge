@@ -5,6 +5,7 @@ mod declaration;
 pub mod domain;
 pub mod engagement;
 pub mod engagement_check;
+pub mod engagement_draft;
 pub mod evidence;
 pub mod ids;
 mod json_input;

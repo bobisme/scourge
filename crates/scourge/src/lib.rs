@@ -25,6 +25,7 @@ use entry::ORIENTATION;
 mod demo;
 mod doctor;
 mod engagement_check;
+mod engagement_draft;
 mod lead;
 mod managed_guide;
 mod read;
@@ -133,6 +134,9 @@ pub enum EngagementCommand {
         after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established."
     )]
     Check(engagement_check::CheckArgs),
+    /// Draft an engagement from the instrument's capture. Sends no traffic.
+    #[command(after_help = engagement_draft::AFTER_HELP)]
+    Draft(engagement_draft::DraftArgs),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -171,6 +175,9 @@ impl Command {
             Self::Engagement {
                 action: Some(EngagementCommand::Check(_)),
             } => "engagement check",
+            Self::Engagement {
+                action: Some(EngagementCommand::Draft(_)),
+            } => "engagement draft",
             Self::Engagement { action: None } => "engagement",
             Self::Lead {
                 action: Some(LeadCommand::Add(_)),
@@ -750,6 +757,17 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
     ) {
         return read::dispatch_workspace(invocation, context, &selected);
     }
+    if let Command::Engagement {
+        action: Some(EngagementCommand::Draft(args)),
+    } = &invocation.command
+    {
+        return engagement_draft::dispatch(
+            context,
+            &selected,
+            invocation.engagement.as_ref(),
+            args,
+        );
+    }
     if let Command::Run {
         action: Some(action),
     } = &invocation.command
@@ -959,6 +977,13 @@ fn write_human(
         }
         write_recovery(response, format, stderr)?;
         write_next(response, stderr)?;
+    } else if let Some(draft) = response
+        .extensions
+        .get("draft")
+        .and_then(|draft| draft["toml"].as_str())
+    {
+        // The text form of a draft is the TOML itself, ready to redirect.
+        stdout.write_all(draft.as_bytes())?;
     } else if entry::write_human(response, format, stdout)? {
     } else if let (Some(command), Some(result)) = (&response.command, &response.result) {
         if let Some(orientation) = response
