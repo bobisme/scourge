@@ -622,6 +622,56 @@ mod tests {
     }
 
     #[test]
+    fn tied_field_counts_in_either_order_draft_fields_check_accepts() {
+        use crate::operations::{PropertyGap, classify_property};
+        let base = EngagementDraft::parse_toml(BASE).unwrap();
+        let orders = |ranked: &[&str]| {
+            let mut inventory = Inventory::default();
+            inventory.rank(ranked.iter().copied());
+            inventory.add("POST", "/app/api/orders", ["note", "detail"]);
+            inventory.add("GET", "/app/api/orders/{uuid}", []);
+            inventory.add("DELETE", "/app/api/orders/{uuid}", []);
+            let draft = draft(&base, &inventory);
+            let parsed = EngagementDraft::parse_toml(draft.toml.as_bytes()).unwrap();
+            parsed.properties()[&"orders".parse().unwrap()].clone()
+        };
+        let mut orders_fields = Vec::new();
+        for ranked in [&["note", "detail"][..], &["detail", "note"], &[]] {
+            let property = orders(ranked);
+            assert!(
+                classify_property(&property).is_ok(),
+                "{ranked:?}: {:?}",
+                classify_property(&property)
+            );
+            assert!(crate::operations::registered_property(&property));
+            orders_fields.push(
+                property
+                    .plant
+                    .fields
+                    .iter()
+                    .map(|field| field.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // The orders really differ, so the test exercises the comparison.
+        assert_ne!(orders_fields[0], orders_fields[1]);
+
+        // Set comparison does not loosen membership.
+        let mut property = orders(&["note", "detail"]);
+        property.plant.fields[1] = "selector.orders.title".parse().unwrap();
+        assert_eq!(
+            classify_property(&property).unwrap_err(),
+            [PropertyGap::UnregisteredField]
+        );
+        assert!(!crate::operations::registered_property(&property));
+        property.plant.fields = vec!["selector.orders.note".parse().unwrap()];
+        assert_eq!(
+            classify_property(&property).unwrap_err(),
+            [PropertyGap::UnregisteredField]
+        );
+    }
+
+    #[test]
     fn setting_the_version_and_rules_makes_the_draft_valid() {
         let base = EngagementDraft::parse_toml(BASE).unwrap();
         let draft = draft(&base, &fixture_inventory());

@@ -345,14 +345,7 @@ pub(crate) fn classify_property(property: &Property) -> Result<CheckResource, Ve
         .count();
     if canary_fields == 0 {
         gaps.push(PropertyGap::NoCanaryField);
-    } else if property.plant.fields.len() != expected.len()
-        || property
-            .plant
-            .fields
-            .iter()
-            .zip(&expected)
-            .any(|(actual, expected)| actual.as_str() != expected)
-    {
+    } else if !plant_fields_registered(property, &expected) {
         gaps.push(PropertyGap::UnregisteredField);
     }
     if property.remove.as_str() != spec.remove {
@@ -393,6 +386,22 @@ fn expected_fields(spec: &ResourceSpec) -> Vec<String> {
         .collect()
 }
 
+/// Whether a property's plant fields are exactly the registered canary
+/// fields. The contract gives the list no meaning by position: the schema
+/// requires its entries to be unique and the registry, not the list, fixes
+/// the canary order, so the comparison is as sets. Entries are unique, so equal
+/// length plus every registered field present means the same set.
+fn plant_fields_registered(property: &Property, expected: &[String]) -> bool {
+    property.plant.fields.len() == expected.len()
+        && expected.iter().all(|expected| {
+            property
+                .plant
+                .fields
+                .iter()
+                .any(|actual| actual.as_str() == expected)
+        })
+}
+
 fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), RegistryError> {
     let expected_fields = spec
         .fields
@@ -409,13 +418,7 @@ fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), Reg
         || property.plant.operation.as_str() != spec.plant
         || property.remove.as_str() != spec.remove
         || property.plant.id_from.as_str() != spec.id_from
-        || property.plant.fields.len() != expected_fields.len()
-        || property
-            .plant
-            .fields
-            .iter()
-            .zip(expected_fields)
-            .any(|(actual, expected)| actual.as_str() != expected)
+        || !plant_fields_registered(property, &expected_fields)
     {
         return Err(RegistryError::Unsupported);
     }

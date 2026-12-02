@@ -11,10 +11,10 @@ use std::{io::Read as _, path::PathBuf};
 use clap::Args;
 use scourge_core::{
     engagement_draft::{self, Inventory, OpenApiError},
-    ids::EngagementId,
+    ids::{EngagementId, WireText},
     response::Context,
     teapot::passive::{PassiveError, PassiveTeapot},
-    wire::{CommitStatus, Effect, ErrorCode, ResponseV1},
+    wire::{ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1},
     workspace::BoundWorkspace,
 };
 use serde_json::json;
@@ -73,7 +73,7 @@ pub fn dispatch(
     };
     let mut inventory = match teapot_inventory(&reader) {
         Ok(inventory) => inventory,
-        Err(error) => return passive_failure(&context, workspace, error),
+        Err(error) => return passive_failure(&context, workspace, args, error),
     };
     if let Some(openapi) = openapi {
         inventory.merge(openapi);
@@ -145,6 +145,7 @@ fn read_openapi(path: &std::path::Path) -> Result<Inventory, (ErrorCode, &'stati
 fn passive_failure(
     context: &Context,
     workspace: &BoundWorkspace,
+    args: &DraftArgs,
     error: PassiveError,
 ) -> ResponseV1 {
     let message = match &error {
@@ -152,7 +153,7 @@ fn passive_failure(
             "The bound Teapot engine could not be used: it stopped, or another engine or process now holds its project lock."
         }
         PassiveError::PaginationLimit => {
-            "Teapot's site map lags its capture or exceeds one bounded read. Retry once capture has settled."
+            "Teapot's site map lags its capture or exceeds one bounded read. Retry the draft once capture has settled."
         }
         PassiveError::InvalidOutput => {
             "Teapot returned an invalid site map or parameter inventory."
@@ -168,7 +169,26 @@ fn passive_failure(
             .advice
             .push(crate::lead::engine_advice(workspace, reason.as_str()));
     }
+    if matches!(error, PassiveError::PaginationLimit) {
+        response
+            .next
+            .push(context.action(ActionEffect::None, retry_argv(args)));
+    }
     response
+}
+
+/// The same draft command, so the operator can run it again once capture has
+/// settled.
+fn retry_argv(args: &DraftArgs) -> Vec<WireText> {
+    let mut words = vec![
+        "engagement".to_owned(),
+        "draft".to_owned(),
+        "--from-teapot".to_owned(),
+    ];
+    if let Some(path) = args.openapi.as_deref().and_then(std::path::Path::to_str) {
+        words.extend(["--openapi".to_owned(), path.to_owned()]);
+    }
+    words.iter().filter_map(|word| word.parse().ok()).collect()
 }
 
 fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {

@@ -319,6 +319,22 @@ fn draft_merges_an_openapi_schema_and_refuses_partial_inputs() {
     let (output, value) = world.json(&["engagement", "draft", "--from-teapot"]);
     assert!(!output.status.success());
     assert_eq!(value["error"]["code"], "DEPENDENCY_UNAVAILABLE");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Retry the draft"),
+        "{value:#}"
+    );
+    let retry = value["next"][0]["argv"].as_array().unwrap();
+    let retry = retry
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retry[retry.len() - 3..],
+        ["engagement", "draft", "--from-teapot"]
+    );
     assert!(value["draft"].is_null());
     world.assert_sink_untouched();
 }
