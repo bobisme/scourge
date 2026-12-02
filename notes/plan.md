@@ -1,7 +1,7 @@
 # Scourge — implementation plan
 
-**Status:** M0 closeout specification. The M0 fixture, evaluation and contract artifacts exist; the product walking skeleton starts in M1.
-**Revision:** 6 — 2026-11-23. Revision 6 records the inconclusive M0 decision, applies M0-ADD-01 through M0-ADD-04, and reconciles the M1 plan with the frozen M0.7 contracts. Revision 5 is this file at commit `5f197ae8`; it rewrote §5.1 and §6.8 as one function and moved the review dispositions to [`plan.disposition.md`](plan.disposition.md), which keeps the section numbers §16.1 to §16.13. Earlier revisions are this file at a commit: revision 4 at `efec28c` (it applied review 6), revision 3 at `9115059` (it applied reviews 4 and 5, and review 6 cites it by line), revision 2 at `9d7ef0b` (reviews 4 and 5 cite it). `git show COMMIT:notes/plan.md` prints any of them. Revision 1 is kept as [`plan.rev1.md`](plan.rev1.md) because reviews 1 to 3 cite it line by line.
+**Status:** M1 is complete (walking skeleton, cold-agent trial passed 2026-12-01). M2 is split into child bones and under way.
+**Revision:** 7 — 2026-12-02. Revision 7 applies the M1.9 cold-agent trial ([ADR](../docs/adr/m1-9-trial-rescope.md)): the §8.1 Explore line and the §8.9 managed block now point at the bound engine, §12.2 records the M2.0 split and what it changed, and the parked native-cell harness is closed. Revision 6 is this file at commit `f422fcc`. Revision 6 records the inconclusive M0 decision, applies M0-ADD-01 through M0-ADD-04, and reconciles the M1 plan with the frozen M0.7 contracts. Revision 5 is this file at commit `5f197ae8`; it rewrote §5.1 and §6.8 as one function and moved the review dispositions to [`plan.disposition.md`](plan.disposition.md), which keeps the section numbers §16.1 to §16.13. Earlier revisions are this file at a commit: revision 4 at `efec28c` (it applied review 6), revision 3 at `9115059` (it applied reviews 4 and 5, and review 6 cites it by line), revision 2 at `9d7ef0b` (reviews 4 and 5 cite it). `git show COMMIT:notes/plan.md` prints any of them. Revision 1 is kept as [`plan.rev1.md`](plan.rev1.md) because reviews 1 to 3 cite it line by line.
 **Codename:** `scourge`, temporary. Keep the display name, binary names and schema namespace in one place so a rename is routine.  
 **Companion files:** [`plan.evaluation.md`](plan.evaluation.md) (evaluation protocol and release gates), [`plan.later.md`](plan.later.md) (milestones M3–M5 and deferred work), [`plan.research.md`](plan.research.md) (research ledger and stack inspection record), [`plan.disposition.md`](plan.disposition.md) (what was done with each review).
 
@@ -853,7 +853,7 @@ Bare `scourge` is read-only, works anywhere, and fits in 2 KiB. Inside a bound w
 ```text
 scourge: verify security findings. You explore; scourge proves.
 
-Explore   use teapot directly (teapot guide). It enforces scope and budget.
+Explore   teapot via the bound engine only: scourge status --details setup prints the command
 Record    scourge lead add "what you saw" [--flow ID]
 Check     scourge verify LEAD --plan     what it would send; sends nothing
 Verify    scourge verify LEAD            re-runs the test with its own controls
@@ -1015,6 +1015,11 @@ The block is short on purpose. It holds what an agent cannot work out from the f
 
 This workspace uses `scourge` to verify security findings and `teapot` to
 explore. Run `scourge` first: it shows the state and the next step.
+
+Explore only through the Teapot engine this workspace is bound to: `scourge
+status --details setup` prints its command and session names. Never start,
+stop or re-attach a pass to that engine or delete its `.teapot/lock`; Scourge
+verifies through it.
 
 Teapot's own findings and leads are leads here. `teapot findings repro
 --verify` and a `fixed` state verify and close nothing here. `scourge
@@ -1262,6 +1267,13 @@ A package is complete when its acceptance evidence exists, not when its files do
 | M2.10 | Tier 1 evaluation | M2.1–M2.9, M1.10, M1.11 | E§5–E§11 | Cold-agent trials, the A/B/C comparison with the referee's hint-parity check, the promotion red-team in both arms and both directions, the mutation gate, operator setup and the real-application smoke runs, reported with numerators and denominators. |
 
 M1.10 and M1.11 run beside M1 and M2. Neither is on M1's exit. Both must be done before M2.10 starts.
+
+**M2.0 (revision 7).** M1.9 met its bar in run r6 of the [trial ADR](../docs/adr/m1-9-trial-rescope.md). The M2 packages keep their acceptance above. Their child bones, and the bone that closes each retained invariant and fixture check, are in [m2-checks.md](../docs/m2-checks.md). The trial changed four things:
+
+- Exploration goes through the engine the engagement binds, whose argv `status --details setup` prints (§8.1, §8.9). That argv names the instrument control socket, so in isolated custody the worker is shown only the relay and proxy route (M2.4).
+- M2.10 extends the M1.9 runner (`evals/m1-trial/run.py`) to packaged fixtures, the A/B/C conditions and isolated custody, as E§3 asks. The native Codex cell harness built for M1.9 was parked by the trial ADR and is now closed; M2.4 qualifies isolated custody from the custody ADR's topology instead. Runners keep retained evidence small: the parked harness kept about 3.5 GB per attempt.
+- The trial's planned model endpoint was unavailable and r4–r6 ran one small model through a tunnel. M2.10 names its two model and host combinations, with a fallback for each, when it freezes its decision rule.
+- Discovery found real flaws but verified none. It stays outside the supplied-lead gates and is measured in M2.10 against condition A.
 
 ### 12.3 Lanes and ADRs
 

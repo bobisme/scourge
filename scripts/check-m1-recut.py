@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
@@ -337,7 +338,10 @@ def main() -> None:
     assert oracle_registry["oracles"]["web.forbidden-state-change.v1"]["ships"] == "M2"
 
     plan = (ROOT / "notes/plan.md").read_text()
-    assert "**Revision:** 6 — 2026-11-23" in plan
+    # Later revisions may supersede 6, but must keep its record of the M0 decision.
+    revision = re.search(r"\*\*Revision:\*\* (\d+) — ", plan)
+    assert revision and int(revision.group(1)) >= 6
+    assert "Revision 6 records the inconclusive M0 decision" in plan
     assert "The taxonomy\nwas adjudicable for the six valid submissions" in plan
     assert "inconclusive** solely because the\npreregistered ten-valid-session prerequisite failed" in plan
     assert "prerequisite failed; no branch applies" in plan
@@ -370,8 +374,10 @@ def main() -> None:
     assert "M1.10 and M1.11 run beside M1 and M2. Neither is on M1's exit." in plan
 
     readme = (ROOT / "README.md").read_text()
-    assert "M1 walking skeleton, not a release" in readme
-    assert "Cold-agent qualification" in readme
+    # M1 closed on the M1.9 trial (bn-360); the README may say so, but must not
+    # claim a release and must point at the trial evidence.
+    assert "M1 walking skeleton complete; M2 in progress. Not a release." in readme
+    assert "docs/adr/m1-9-trial-rescope.md" in readme
 
     print(
         "M1 re-cut: 55 live KEEP, 0 CUT, 0 SPLIT; "

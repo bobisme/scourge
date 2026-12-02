@@ -4,7 +4,7 @@
 
 Scourge is a security verification tool for AI agents and human testers. An agent explores a target with ordinary tools and records what it sees as **leads**. Scourge then decides, with ordinary code, which leads are **verified findings**. The verifier re-runs the test itself, with fresh canaries and controls.
 
-> **Status: M1 walking skeleton, not a release.** The CLI can create and inspect workspaces, record leads, preview verification without target traffic, and run the M1 `web-authz/private-object-read` verifier through qualified Teapot and Investigation executables. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Retest, report, and release qualification remain future work in M2 and later milestones. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [M1 check inventory](docs/m1-checks.md) lists native qualification commands and milestone gates.
+> **Status: M1 walking skeleton complete; M2 in progress. Not a release.** The CLI can create and inspect workspaces, record leads, preview verification without target traffic, and run the M1 `web-authz/private-object-read` verifier through qualified Teapot and Investigation executables. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Retest, report, and release qualification remain future work in M2 and later milestones. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [M1 check inventory](docs/m1-checks.md) lists native qualification commands and milestone gates.
 
 ## The problem
 
@@ -82,7 +82,7 @@ Scourge coordinates existing tools rather than replacing them:
 
 ## Documents
 
-- [`notes/plan.md`](notes/plan.md): the implementation plan, revision 5. Binding decisions, architecture, domain model, the verifier and its two oracle specifications, milestones M0–M2, numbered invariants and the fixture catalog.
+- [`notes/plan.md`](notes/plan.md): the implementation plan, revision 7. Binding decisions, architecture, domain model, the verifier and its two oracle specifications, milestones M0–M2, numbered invariants and the fixture catalog.
 - [`notes/plan.evaluation.md`](notes/plan.evaluation.md): evaluation protocol and release gates.
 - [`notes/plan.later.md`](notes/plan.later.md): milestones M3–M5 and deferred work.
 - [`notes/plan.research.md`](notes/plan.research.md): research ledger with inspection depth, and the record of what was read in the stack.
@@ -97,9 +97,11 @@ Scourge coordinates existing tools rather than replacing them:
 M0 retained the verifier-led scope and froze the engagement, claim-template,
 cross-lane and oracle contracts. The M1 implementation now has the thin local
 path from lead through deterministic private-object-read verification, plus
-recovery and the optional managed guide. Cold-agent qualification and the
-remaining milestone gates are still required before an M1 completion or
-release claim.
+recovery and the optional managed guide. M1 closed on 2026-12-01: in the
+cold-agent trial, cold agents took a supplied lead to `verified` in both
+cold-start cells and no decoy verified
+([trial ADR](docs/adr/m1-9-trial-rescope.md)). M2 is split into child bones
+([M2 checks](docs/m2-checks.md)).
 
 Investigation, the evidence store, is built first. Then:
 

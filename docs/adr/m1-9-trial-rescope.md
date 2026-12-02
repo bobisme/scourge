@@ -67,7 +67,12 @@ interface failure found has a bone.
 - The bn-bim9 subtree (bn-1r9u, bn-2cwy, bn-y8oq, bn-21l5, bn-rra6, bn-e412,
   bn-1g6i, bn-2ccn) is detached from bn-360 and labelled `post-m1`,
   `m2-custody`. Its code, workspaces and `.maw/evidence` are retained for M2.4.
-  Nothing was deleted.
+  Nothing was deleted. Update 2026-12-02: M2.0 (bn-2vj) closed the subtree as
+  superseded; M2.4.5 and M2.10.1–2 take over its jobs (see
+  [m2-checks.md](../m2-checks.md)). On the operator's instruction the
+  qualification build trees under `.maw/evidence/*.json.artifacts` (about
+  111 GB) were deleted, except bn-1r9u's v77 run. The reports and logs remain,
+  and the workspaces are left unmerged.
 - bn-1j0z, the coherent-badge read path, stays on M1. It is a product defect
   that a cold agent hits on the login-page decoy.
 - The results claim nothing about tamper resistance.

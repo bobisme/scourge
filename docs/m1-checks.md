@@ -131,7 +131,10 @@ and the [functional gates](../notes/plan.evaluation.md#13-automated-functional-g
 | F-48 | Teapot intake regression in `lead_process` | M2.5 report treatment |
 | F-51 | Engagement and property schema and policy tests | M1.11 operator check/draft workflow |
 
-M1.9 owns the cold-agent trials and M0-ADD-01, M0-ADD-02 and M0-ADD-04. Its generated
+M1.9 (bn-360) closed on 2026-12-01 with run r6 of the
+[trial ADR](adr/m1-9-trial-rescope.md); the M1.9 gates in the tables above are
+met there, and the remaining gates are mapped to bones in
+[m2-checks.md](m2-checks.md). M1.9 owned the cold-agent trials and M0-ADD-01, M0-ADD-02 and M0-ADD-04. Its generated
 transport and typed failure have fast process witnesses (M0-ADD-01). Its
 interrupted nested capture and invalid-trial adjudication remain M1.9 and
 M2.10 gates (M0-ADD-02). The shipped object-read class boundary has fast scope and

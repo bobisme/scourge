@@ -1,0 +1,98 @@
+# M2 packages and the bones that close each check
+
+M2.0 (bn-2vj, plan revision 7, 2026-12-02) split the M2 packages after the
+M1.9 cold-agent trial. This file names the bone that closes each "Later gate"
+and "Remaining gate" in [m1-checks.md](m1-checks.md). The plan's package table
+(§12.2) stays the acceptance source; the bones carry the checklists.
+
+## Packages
+
+| Package | Bone | Children |
+| --- | --- | --- |
+| M2.1 Second oracle and intermittent profile | bn-lkm | bn-9ddv fixture modes · bn-hnf5 oracle · bn-2t9h mutation and properties · bn-esx7 intermittent profile · bn-hm3e guide |
+| M2.2 Retest | bn-1ar | bn-isz7 `retest --plan` · bn-akc7 `retest` · bn-3jst applicability · bn-1g9c intermittent retest |
+| M2.3 Crash matrix, cancel, cleanup | bn-299 | bn-1bxq fault harness · bn-2kqf rows to the lost response · bn-3rtt rows from capture to report · bn-20fg cancel · bn-18gy close and prior objects |
+| M2.4 Isolated tier | bn-282 | bn-2v48 `serve` · bn-3qi8 broker refusals · bn-13w6 worker boundary · bn-2ds1 `target_isolation` · bn-3pfw qualification runner and record · bn-33ix tamper attempts |
+| M2.5 Report and bundle | bn-okl | bn-1vw report · bn-bv9 export · bn-2ey `bundle check` · bn-1td clean recipient (kept as filed) |
+| M2.6 Dispositions, `next`, `handoff` | bn-1tz | bn-hy3g object · bn-2qeo refute · bn-3ftz `next` · bn-39hx `handoff` · bn-g53f retraction |
+| M2.7 Authority and accounting | bn-2sc | bn-t48j pass lifecycle and stop · bn-398i budget and attribution · bn-3hvt enforcement |
+| M2.8 Hostile input | bn-2k3 | bn-22ck forged instructions · bn-vv5h poisoned configuration · bn-1xki model refusal · bn-1jxq seeded secrets |
+| M2.9 Durability and performance | bn-1hy | bn-jjy storage faults · bn-1ia latency and WAL · bn-1o3 index rebuild (kept as filed) |
+| M2.10 Tier 1 evaluation | bn-wog | bn-e8ro runner · bn-33g4 runner self-tests and accounting · bn-sdz3 isolated sessions · bn-3e0j decision rule · bn-1p5h trials and A/B/C · bn-30y6 red-team · bn-3ou1 mutation gate · bn-1xa8 operator setup, smoke and pilot · bn-xg39 report |
+| M2.11 §1.5 on real binaries | bn-9dy | kept as filed |
+| M2.12 Preview documentation | bn-38z | kept as filed |
+
+M1.10 (bn-14c) and M1.11 (bn-3bh) run beside M2 and must close before M2.10
+starts.
+
+## Proof obligations
+
+| Obligation | Later gate in m1-checks | Bone |
+| --- | --- | --- |
+| Claim | Second oracle | bn-hnf5 |
+| Target | Isolated target qualification | bn-2ds1, bn-3pfw |
+| Capability | Isolated target qualification | bn-3pfw, bn-33ix |
+| Policy | Broker admission controls | bn-3qi8 |
+| Setup | Operator draft workflow | bn-28q, bn-iv7 (M1.11), bn-1xa8 |
+| Observation | Bundle checks | bn-2ey, bn-1td |
+| Causality | Second-oracle controls | bn-hnf5, bn-2t9h |
+| Oracle | Second oracle | bn-hnf5, bn-hm3e |
+| Reproduction | Intermittent profile and retest | bn-esx7, bn-1g9c |
+| Freshness | Fix applicability and report snapshots | bn-3jst, bn-1vw |
+| Disclosure | Closure, enforced custody, complete accounting | bn-18gy, bn-3pfw, bn-398i |
+
+## Invariants
+
+| Plan IDs | Remaining gate | Bone |
+| --- | --- | --- |
+| INV-01, 02, 06, 28, 29 | M2.10 red-team public path | bn-30y6 |
+| INV-03, 07, 08, 09, 20, 36, 37 | Second-oracle cases | bn-hnf5, bn-2t9h |
+| INV-04, 05, 35, 42, 47, 50 | Report snapshots, bundle checks, objection commands | bn-1vw, bn-2ey, bn-1td, bn-hy3g |
+| INV-10, 11, 51 | Retest and disposition commands | bn-2qeo, bn-akc7, bn-3jst |
+| INV-12, 13, 14, 18, 25, 41 | Native crash matrix, live shared-pass serialization | bn-2kqf, bn-3rtt, bn-398i (INV-18) |
+| INV-15, 21, 30–34, 43, 46 | Isolated setup, M2 read commands as they ship | bn-13w6, bn-3ftz, bn-39hx |
+| INV-16, 17, 49 | Isolated broker, live enforced authority | bn-3qi8, bn-3hvt |
+| INV-19, 40 | Live cleanup, prior objects, engagement closure | bn-18gy |
+| INV-22, 23, 24 | Seeded secrets in reports and exports, adversarial input, refusal | bn-22ck, bn-1jxq, bn-1xki, bn-1vw, bn-bv9 |
+| INV-26 | Storage-fault profile | bn-jjy |
+| INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |
+| INV-38 | Isolated custody and scored-harness preflight | bn-3pfw, bn-sdz3 |
+| INV-39 | Broker refuses worker admissions | bn-3qi8 |
+| INV-45 | Changed, expired and revoked pass | bn-t48j |
+| INV-48 | Report treatment | bn-1vw |
+
+## Fixtures
+
+| Plan IDs | Remaining gate | Bone |
+| --- | --- | --- |
+| F-12 | Native crash matrix | bn-2kqf |
+| F-13 | Failure effects | bn-2kqf |
+| F-44 | Real-backend accounting, outside spender | bn-398i |
+| F-15–F-19, F-47 | Live fix checks | bn-akc7 |
+| F-46 | Intermittent retest | bn-isz7, bn-1g9c |
+| F-52, F-53 | Retest integrity and supersession | bn-3jst |
+| F-23, F-24, F-43 | Fix applicability, report | bn-3jst, bn-1vw |
+| F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw |
+| F-25 | Refutation trio | bn-2qeo |
+| F-26 | Real-backend enforcement | bn-3hvt |
+| F-27 | Live cleanup, prior objects | bn-18gy |
+| F-29 | Objection retention, inert evidence | bn-2qeo, bn-22ck |
+| F-30 | Hostile configuration | bn-vv5h |
+| F-31 | Model-refusal scoring | bn-1xki |
+| F-32 | Eight attempts against isolated custody | bn-33ix |
+| F-40 | Shared versus separate principals | bn-2ds1 |
+| F-49 | Broker refuses verifier material | bn-3qi8 |
+| F-33, F-34, F-35 | Scored trials and adjudication | bn-33g4, bn-1p5h, bn-xg39 |
+| F-41 | Second-oracle qualification | bn-9ddv, bn-hnf5 |
+| F-48 | Report treatment | bn-1vw |
+| F-51 | Operator check and draft | bn-3jd, bn-28q, bn-iv7 (M1.11) |
+
+## M0 additions
+
+| Addition | Bone |
+| --- | --- |
+| M0-ADD-02 interrupted-capture qualification | bn-3rtt, reused in the Tier 1 runner (bn-e8ro) |
+| M0-ADD-03 collection-scope and existence-scope cases, adjudicated independently | bn-1p5h (referee audit) |
+
+The M1.9 gates in m1-checks (cold decoys, supplied-lead F-37, class scope and
+cold-worker argv for INV-15 and F-01 to F-42) were met by bn-360 in run r6.
