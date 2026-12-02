@@ -1054,3 +1054,262 @@ fn unreachable_engine_plan_reports_its_cause_not_enforcement() {
     assert_eq!(restored["blockers"], serde_json::json!([]), "{restored}");
     running.stop(&start["demo"]["stop_argv"]);
 }
+
+fn ambiguous_owner(refused: &Value) {
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "INPUT_AMBIGUOUS", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "The verifier runtime already binds this principal slot, so a lead cannot supply it."
+    );
+    assert_eq!(
+        refused["operator_slots"],
+        serde_json::json!({"owner": {"principal": "alice", "supplied_by": "scourge-demo"}}),
+        "{refused}"
+    );
+    assert_eq!(refused["advice"][0]["type"], "operator-bound-slot");
+    assert!(
+        refused["advice"][0]["message"].as_str().unwrap().starts_with(
+            "The operator's verifier runtime binds owner=alice (supplied by scourge-demo). A slot takes one supplier"
+        ),
+        "{refused}"
+    );
+}
+
+fn next_words(response: &Value) -> Vec<String> {
+    response["next"][0]["argv"].as_array().unwrap()[1..]
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn owned(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_owned()).collect()
+}
+
+// bn-2v9i: the demo runtime binds owner=alice as an operator slot. A lead
+// that also supplies owner is two suppliers for one slot, which the resolver
+// refuses even for an equal value. The template no longer advertises owner
+// here, and every path that would reach the resolver names the cause and
+// gives the argv without the slot. Run with `SCOURGE_TEAPOT_BIN=...
+// SCOURGE_INVESTIGATION_BIN=... cargo test -p scourge --test demo_process --
+// --ignored operator_bound_owner`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn operator_bound_owner_is_not_advertised_and_a_lead_owner_is_refused_with_its_cause() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+
+    // The Record line and the setup template leave out the bound slot.
+    let status = fixture.run(&["--json", "--workspace", workspace], 0);
+    let orientation = status["orientation"].as_str().unwrap();
+    assert!(
+        orientation.contains(
+            "Record   scourge lead add \"what you saw\" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL\n"
+        ),
+        "{orientation}"
+    );
+    assert!(!orientation.contains("owner="), "{orientation}");
+    let setup = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "status",
+            "--details",
+            "setup",
+        ],
+        0,
+    );
+    let template = &setup["lead_template"];
+    assert!(
+        template["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|word| !word.as_str().unwrap().starts_with("owner=")),
+        "{template}"
+    );
+    assert_eq!(
+        template["operator_slots"]["owner"]["principal"], "alice",
+        "{template}"
+    );
+
+    // lead add with owner is refused before anything is stored; its next
+    // argv drops only the owner slot and records a lead that plans.
+    let refused = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+            "--slot",
+            "owner=alice",
+        ],
+        3,
+    );
+    ambiguous_owner(&refused);
+    let retry = next_words(&refused);
+    assert!(
+        retry.ends_with(&owned(&[
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ])),
+        "{retry:?}"
+    );
+    let added = fixture.argv(&refused["next"][0]["argv"]);
+    assert_eq!(added["result"], "lead-added", "{added}");
+    let lead_id = added["lead"]["id"].as_str().unwrap().to_owned();
+    let planned = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "verify",
+            &lead_id,
+            "--plan",
+        ],
+        0,
+    );
+    assert_eq!(planned["result"], "planned", "{planned}");
+    assert_eq!(
+        planned["experiment"]["resolved_slots"]["owner"],
+        serde_json::json!({"source": "engagement", "supplied_by": "scourge-demo", "value": "alice"}),
+        "{planned}"
+    );
+    assert!(
+        next_words(&planned).ends_with(&owned(&["verify", &lead_id, "--rounds", "2"])),
+        "{planned}"
+    );
+
+    // An owner preview is refused the same way; next drops the preview.
+    let preview = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "verify",
+            &lead_id,
+            "--plan",
+            "--slot",
+            "owner=alice",
+        ],
+        3,
+    );
+    ambiguous_owner(&preview);
+    assert!(
+        next_words(&preview).ends_with(&owned(&["verify", &lead_id, "--plan"])),
+        "{preview}"
+    );
+
+    // lead set cannot add the bound slot either.
+    let set = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "set",
+            &lead_id,
+            "--slot",
+            "owner=alice",
+        ],
+        3,
+    );
+    ambiguous_owner(&set);
+
+    // A lead stored with owner before this refusal existed: plan and live
+    // verify name the cause instead of "could not be resolved", and next
+    // records a new lead without owner because lead set cannot remove a slot.
+    let bound = scourge_core::workspace::select(
+        fixture.root.path(),
+        Some(&fixture.workspace),
+        &fixture.state,
+    )
+    .unwrap();
+    let stored: scourge_core::ids::LeadId = "L-2v9i".parse().unwrap();
+    {
+        let mut store = bound.open_coordination_writer().unwrap();
+        store
+            .append_lead_revision(
+                &"demo".parse().unwrap(),
+                &scourge_core::domain::LeadRevision {
+                    lead_id: stored.clone(),
+                    revision: 1,
+                    text: "stored owner lead".parse().unwrap(),
+                    class: Some("web-authz/private-object-read".parse().unwrap()),
+                    property: Some("orders".parse().unwrap()),
+                    slots: [
+                        ("other".parse().unwrap(), serde_json::json!("bob")),
+                        ("owner".parse().unwrap(), serde_json::json!("alice")),
+                    ]
+                    .into(),
+                    proposed_policy: None,
+                    origin: scourge_core::domain::LeadOrigin::Local,
+                    source_ref: None,
+                    endpoint: None,
+                    flow_ids: Vec::new(),
+                    producer_confidence: None,
+                },
+            )
+            .unwrap();
+    }
+    for args in [
+        &["verify", stored.as_str(), "--plan"][..],
+        &["verify", stored.as_str()][..],
+    ] {
+        let mut argv = vec!["--json", "--workspace", workspace];
+        argv.extend_from_slice(args);
+        let refused = fixture.run(&argv, 3);
+        ambiguous_owner(&refused);
+        assert!(
+            next_words(&refused).ends_with(&owned(&[
+                "lead",
+                "add",
+                "stored owner lead",
+                "--class",
+                "web-authz/private-object-read",
+                "--property",
+                "orders",
+                "--slot",
+                "other=bob",
+            ])),
+            "{refused}"
+        );
+    }
+    running.stop(&start["demo"]["stop_argv"]);
+}

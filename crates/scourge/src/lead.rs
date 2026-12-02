@@ -141,10 +141,20 @@ pub fn add(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "A lead slot is invalid."),
     };
+    if let Some(response) = operator_bound_refusal(
+        &context,
+        workspace,
+        &engagement,
+        slots.keys().map(WireText::as_str),
+        |kept| add_retry_argv(args, kept),
+    ) {
+        return response;
+    }
     let mut class = args.class.clone();
-    if let Err(code) = validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
+    if let Err(refusal) =
+        validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
     {
-        return fail(&context, code, binding_message(code));
+        return binding_failure(&context, &draft, refusal);
     }
     // Flow intake can select the sole shipped class before it stores anything,
     // then validate explicit role slots against that class. Every other path
@@ -204,10 +214,10 @@ pub fn add(
                 .as_ref()
                 .map(|value| value.as_str().to_owned());
         }
-        if let Err(code) =
+        if let Err(refusal) =
             validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
         {
-            return fail(&context, code, binding_message(code));
+            return binding_failure(&context, &draft, refusal);
         }
         origin = LeadOrigin::Teapot;
         source_ref = wire(&source.selector()).ok();
@@ -271,8 +281,10 @@ pub fn add(
                 "The flow does not select one declared principal.",
             );
         }
-        if let Err(code) = validate_binding(&draft, class.as_deref(), property.as_deref(), &slots) {
-            return fail(&context, code, binding_message(code));
+        if let Err(refusal) =
+            validate_binding(&draft, class.as_deref(), property.as_deref(), &slots)
+        {
+            return binding_failure(&context, &draft, refusal);
         }
         let template = registered_template(class.as_deref().expect("flow selected a class"))
             .expect("flow selected a registered class");
@@ -297,8 +309,8 @@ pub fn add(
         flow_ids.push(flow_id);
     }
 
-    if let Err(code) = validate_binding(&draft, class.as_deref(), property.as_deref(), &slots) {
-        return fail(&context, code, binding_message(code));
+    if let Err(refusal) = validate_binding(&draft, class.as_deref(), property.as_deref(), &slots) {
+        return binding_failure(&context, &draft, refusal);
     }
     let Some(text) = text else {
         return fail(
@@ -425,6 +437,15 @@ pub fn set(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "A lead slot is invalid."),
     };
+    if let Some(response) = operator_bound_refusal(
+        &context,
+        workspace,
+        &engagement,
+        replacements.keys().map(WireText::as_str),
+        |_| None,
+    ) {
+        return response;
+    }
     let class = args
         .class
         .as_deref()
@@ -433,8 +454,8 @@ pub fn set(
         .property
         .as_deref()
         .or_else(|| current.lead.property.as_ref().map(WireText::as_str));
-    if let Err(code) = validate_binding(&draft, class, property, &replacements) {
-        return fail(&context, code, binding_message(code));
+    if let Err(refusal) = validate_binding(&draft, class, property, &replacements) {
+        return binding_failure(&context, &draft, refusal);
     }
     let mut next = current.lead.clone();
     next.revision += 1;
@@ -454,13 +475,13 @@ pub fn set(
     if let Some(policy) = &args.policy {
         next.proposed_policy = Some(json!(policy));
     }
-    if let Err(code) = validate_binding(
+    if let Err(refusal) = validate_binding(
         &draft,
         next.class.as_ref().map(WireText::as_str),
         next.property.as_ref().map(WireText::as_str),
         &next.slots,
     ) {
-        return fail(&context, code, binding_message(code));
+        return binding_failure(&context, &draft, refusal);
     }
     let class_changed = next.class != current.lead.class;
     let slots_changed = next.property != current.lead.property || next.slots != current.lead.slots;
@@ -617,6 +638,32 @@ pub fn plan(
         Ok(value) => value,
         Err(error) => return store_failure(&context, error),
     };
+    if let Some(response) = operator_bound_lead(&context, workspace, &engagement, &current.lead) {
+        return response;
+    }
+    if let Some(response) = operator_bound_refusal(
+        &context,
+        workspace,
+        &engagement,
+        preview_slots.iter().map(|slot| slot.name.as_str()),
+        |kept| {
+            let mut argv = vec![
+                "verify".to_owned(),
+                id.as_str().to_owned(),
+                "--plan".to_owned(),
+            ];
+            for slot in preview_slots
+                .iter()
+                .filter(|slot| kept.contains(&slot.name.as_str()))
+            {
+                argv.push("--slot".to_owned());
+                argv.push(format!("{}={}", slot.name.as_str(), slot.value.as_str()));
+            }
+            Some(argv)
+        },
+    ) {
+        return response;
+    }
     let mut experiment = json!({
         "lead_id": current.lead.lead_id,
         "lead_revision": current.lead.revision,
@@ -679,16 +726,16 @@ pub fn plan(
             }
         }
     }
-    if let Err(code) = validate_binding(
+    if let Err(refusal) = validate_binding(
         &draft,
         current.lead.class.as_ref().map(WireText::as_str),
         current.lead.property.as_ref().map(WireText::as_str),
         &current.lead.slots,
     ) {
-        if code == ErrorCode::CapabilityUnavailable {
+        if refusal.code == ErrorCode::CapabilityUnavailable {
             return unavailable_oracle(&context);
         }
-        return fail(&context, code, binding_message(code));
+        return binding_failure(&context, &draft, refusal);
     }
     let mut missing = Vec::new();
     let template = current
@@ -730,6 +777,141 @@ pub fn plan(
     );
     response.extensions.insert("experiment".into(), experiment);
     response
+}
+
+/// Refuse a stored lead that supplies a slot the operator's runtime binds,
+/// before planning or live verification resolves it. `lead set` cannot remove
+/// a slot, so `next` records a new lead without the operator-bound ones.
+pub(crate) fn operator_bound_lead(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    lead: &LeadRevision,
+) -> Option<ResponseV1> {
+    operator_bound_refusal(
+        context,
+        workspace,
+        engagement,
+        lead.slots.keys().map(WireText::as_str),
+        |kept| {
+            let mut argv = vec![
+                "lead".to_owned(),
+                "add".to_owned(),
+                lead.text.as_str().to_owned(),
+            ];
+            if let Some(class) = &lead.class {
+                argv.extend(["--class".to_owned(), class.as_str().to_owned()]);
+            }
+            if let Some(property) = &lead.property {
+                argv.extend(["--property".to_owned(), property.as_str().to_owned()]);
+            }
+            for (name, value) in &lead.slots {
+                if kept.contains(&name.as_str()) {
+                    argv.push("--slot".to_owned());
+                    argv.push(format!("{}={}", name.as_str(), value.as_str()?));
+                }
+            }
+            Some(argv)
+        },
+    )
+}
+
+/// The `lead add` argv with the operator-bound slots left out.
+fn add_retry_argv(args: &LeadAddArgs, kept: &[&str]) -> Option<Vec<String>> {
+    let mut argv = vec!["lead".to_owned(), "add".to_owned()];
+    argv.extend(args.text.clone());
+    if let Some(flow) = args.flow {
+        argv.extend(["--flow".to_owned(), flow.to_string()]);
+    }
+    if let Some(source) = &args.source {
+        argv.extend(["--from".to_owned(), source.selector()]);
+    }
+    for (flag, value) in [
+        ("--class", &args.class),
+        ("--property", &args.property),
+        ("--policy", &args.policy),
+        ("--actor", &args.actor),
+    ] {
+        if let Some(value) = value {
+            argv.extend([flag.to_owned(), value.clone()]);
+        }
+    }
+    for slot in &args.slots {
+        let name = slot.split_once('=').map_or(slot.as_str(), |(name, _)| name);
+        if kept.contains(&name) {
+            argv.extend(["--slot".to_owned(), slot.clone()]);
+        }
+    }
+    Some(argv)
+}
+
+/// A slot has one supplier. When the operator's verifier runtime binds a
+/// principal slot (the demo binds `owner` to alice), a lead or preview that
+/// supplies the same slot is refused by the resolver as
+/// `ResolveError::AmbiguousSlot`, even for an equal value, because the record
+/// must say who supplied each slot (plan §6.2). This names the slot, the
+/// operator's binding and the argv without it, keeping `INPUT_AMBIGUOUS`.
+fn operator_bound_refusal<'a>(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    supplied: impl Iterator<Item = &'a str>,
+    retry: impl FnOnce(&[&str]) -> Option<Vec<String>>,
+) -> Option<ResponseV1> {
+    let operator = crate::entry::operator_slots(Some(workspace), engagement.as_str());
+    let supplied = supplied.collect::<Vec<_>>();
+    let (bound, kept): (Vec<&str>, Vec<&str>) = supplied
+        .iter()
+        .partition(|name| operator.keys().any(|slot| slot.as_str() == **name));
+    if bound.is_empty() {
+        return None;
+    }
+    let mut response = fail(
+        context,
+        ErrorCode::InputAmbiguous,
+        "The verifier runtime already binds this principal slot, so a lead cannot supply it.",
+    );
+    let bindings = operator
+        .iter()
+        .filter(|(name, _)| bound.contains(&name.as_str()))
+        .map(|(name, slot)| {
+            format!(
+                "{}={} (supplied by {})",
+                name.as_str(),
+                slot.principal.as_str(),
+                slot.provenance.as_str()
+            )
+        })
+        .collect::<Vec<_>>();
+    let flags = bound
+        .iter()
+        .map(|name| format!("--slot {name}"))
+        .collect::<Vec<_>>();
+    response.advice.push(Advice {
+        level: AdviceLevel::Warn,
+        r#type: "operator-bound-slot".parse().expect("valid advice type"),
+        message: format!(
+            "The operator's verifier runtime binds {}. A slot takes one supplier, even for an equal value, so leave {} out; verify --plan then shows the operator binding.",
+            bindings.join(", "),
+            flags.join(" and ")
+        )
+        .parse()
+        .expect("valid advice text"),
+    });
+    response.extensions.insert(
+        "operator_slots".into(),
+        crate::entry::operator_slots_json(&operator),
+    );
+    if let Some(argv) = retry(&kept) {
+        let argv = argv
+            .iter()
+            .map(|word| wire(word))
+            .collect::<Result<Vec<_>, _>>();
+        if let Ok(argv) = argv {
+            response.next.push(context.action(ActionEffect::None, argv));
+        }
+    }
+    Some(response)
 }
 
 fn project_oracle_guide(experiment: &mut Value) {
@@ -984,19 +1166,45 @@ fn parse_slots(values: &[String]) -> Result<BTreeMap<WireText, Value>, ErrorCode
     Ok(slots)
 }
 
+/// Why a lead binding was refused. An undeclared name keeps the value and
+/// the slot that carried it so the response can say which one was missing.
+#[derive(Debug, Eq, PartialEq)]
+struct BindingRefusal {
+    code: ErrorCode,
+    unknown: Option<Unknown>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Unknown {
+    Property(String),
+    Principal { slot: String, value: String },
+}
+
+impl From<ErrorCode> for BindingRefusal {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            unknown: None,
+        }
+    }
+}
+
 fn validate_binding(
     engagement: &EngagementDraft,
     class: Option<&str>,
     property: Option<&str>,
     slots: &BTreeMap<WireText, Value>,
-) -> Result<(), ErrorCode> {
+) -> Result<(), BindingRefusal> {
     if let Some(property) = property
         && !engagement
             .properties()
             .keys()
             .any(|label| label.as_str() == property)
     {
-        return Err(ErrorCode::ObjectNotFound);
+        return Err(BindingRefusal {
+            code: ErrorCode::ObjectNotFound,
+            unknown: Some(Unknown::Property(property.to_owned())),
+        });
     }
     let Some(class) = class else {
         return Ok(());
@@ -1010,32 +1218,97 @@ fn validate_binding(
             .iter()
             .find(|(slot, _)| slot.as_str() == name.as_str())
         else {
-            return Err(ErrorCode::SlotConflict);
+            return Err(ErrorCode::SlotConflict.into());
         };
         if declaration.kind == SlotKind::Property
             || !declaration.supplied_by.contains(&SuppliedBy::Lead)
         {
-            return Err(ErrorCode::SlotConflict);
+            return Err(ErrorCode::SlotConflict.into());
         }
         if declaration.kind == SlotKind::Principal {
             let Some(value) = value.as_str() else {
-                return Err(ErrorCode::SlotConflict);
+                return Err(ErrorCode::SlotConflict.into());
             };
             let Some((label, principal)) = engagement
                 .principals()
                 .iter()
                 .find(|(label, _)| label.as_str() == value)
             else {
-                return Err(ErrorCode::ObjectNotFound);
+                return Err(BindingRefusal {
+                    code: ErrorCode::ObjectNotFound,
+                    unknown: Some(Unknown::Principal {
+                        slot: name.as_str().to_owned(),
+                        value: value.to_owned(),
+                    }),
+                });
             };
             if !principal_labels.insert(label.as_str())
                 || !principal_sessions.insert(principal.session.as_str())
             {
-                return Err(ErrorCode::InputAmbiguous);
+                return Err(ErrorCode::InputAmbiguous.into());
             }
         }
     }
     Ok(())
+}
+
+/// Project a binding refusal. An undeclared property or principal names the
+/// value it did not find, lists the declared names, and points at the setup
+/// catalog; the error code stays `OBJECT_NOT_FOUND`.
+fn binding_failure(
+    context: &Context,
+    engagement: &EngagementDraft,
+    refusal: BindingRefusal,
+) -> ResponseV1 {
+    let Some(unknown) = refusal.unknown else {
+        return fail(context, refusal.code, binding_message(refusal.code));
+    };
+    let (message, advice, detail) = match &unknown {
+        Unknown::Property(value) => {
+            let declared = engagement
+                .properties()
+                .keys()
+                .map(|label| label.as_str().to_owned())
+                .collect::<Vec<_>>();
+            (
+                "The property is not declared by the engagement.",
+                format!(
+                    "--property {value} is not a declared property. Declared properties: {}.",
+                    declared.join(", ")
+                ),
+                json!({"kind": "property", "value": value, "declared": declared}),
+            )
+        }
+        Unknown::Principal { slot, value } => {
+            let declared = engagement
+                .principals()
+                .keys()
+                .map(|label| label.as_str().to_owned())
+                .collect::<Vec<_>>();
+            (
+                "A principal slot names a principal the engagement does not declare.",
+                format!(
+                    "--slot {slot}={value}: {value} is not a declared principal. Declared principals: {}.",
+                    declared.join(", ")
+                ),
+                json!({"kind": "principal", "slot": slot, "value": value, "declared": declared}),
+            )
+        }
+    };
+    let mut response = fail(context, refusal.code, message);
+    response.advice.push(Advice {
+        level: AdviceLevel::Warn,
+        r#type: "object-not-found".parse().expect("valid advice type"),
+        message: format!("{advice} scourge status --details setup lists them.")
+            .parse()
+            .expect("valid advice text"),
+    });
+    response.extensions.insert("not_found".into(), detail);
+    response.next.push(context.action(
+        ActionEffect::None,
+        ["status", "--details", "setup"].map(|word| wire(word).expect("setup argv")),
+    ));
+    response
 }
 
 fn registered_template(
@@ -1146,7 +1419,6 @@ fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
 fn binding_message(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::SlotConflict => "A slot is fixed, undeclared, or not lead-supplied.",
-        ErrorCode::ObjectNotFound => "A declared property or principal was not found.",
         ErrorCode::InputAmbiguous => {
             "Principal slots must select distinct principals and sessions."
         }

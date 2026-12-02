@@ -307,7 +307,9 @@ fn inspect(
             match invocation.command {
                 Command::Show { id: Some(id), .. } => show(&context, &scope, id, depth),
                 Command::List(args) => {
-                    list(&context, &scope, args).map(|response| (response, None))
+                    let operator =
+                        crate::entry::operator_slots(selected, scope.engagement().as_str());
+                    list(&context, &scope, args, &operator).map(|response| (response, None))
                 }
                 Command::Doctor => {
                     doctor::read(&context, &scope, now).map(|response| (response, None))
@@ -643,7 +645,15 @@ fn lead_json(lead: &LeadView) -> Value {
     })
 }
 
-fn list(context: &Context, scope: &Scope<'_>, args: ListArgs) -> StoreResult<ResponseV1> {
+fn list(
+    context: &Context,
+    scope: &Scope<'_>,
+    args: ListArgs,
+    operator: &std::collections::BTreeMap<
+        scourge_core::template::SlotName,
+        scourge_core::workspace::TrustedPrincipalSlot,
+    >,
+) -> StoreResult<ResponseV1> {
     let mut response = context.success("listed");
     let limit = args.limit + 1;
     let noun = args.noun.as_str();
@@ -661,9 +671,10 @@ fn list(context: &Context, scope: &Scope<'_>, args: ListArgs) -> StoreResult<Res
                     .map(|lead| plan_action(context, &lead.id)),
             );
             if leads.is_empty() && args.offset == 0 {
-                response
-                    .extensions
-                    .insert("lead_template".into(), crate::entry::lead_template(context));
+                response.extensions.insert(
+                    "lead_template".into(),
+                    crate::entry::lead_template(context, operator),
+                );
                 response.next.push(Context::default().action(
                     ActionEffect::None,
                     [text("lead"), text("add"), text("--help")],

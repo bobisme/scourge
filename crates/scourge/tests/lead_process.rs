@@ -217,6 +217,131 @@ fn text_only_is_one_call_and_its_complete_scoped_next_argv_executes() {
     assert!(text.contains("next  scourge --format json"), "{text}");
 }
 
+// bn-ryo1: an undeclared property or principal names the value it did not
+// find and the declared names, and points at the setup catalog.
+#[test]
+fn undeclared_property_and_principal_name_the_value_and_the_catalog() {
+    let world = World::local();
+    let (output, response, value) = world.json(&[
+        "lead",
+        "add",
+        "x",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "privates",
+        "--slot",
+        "other=bob",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{value:#}");
+    let error = response.error.as_ref().unwrap();
+    assert_eq!(error.code.as_str(), "OBJECT_NOT_FOUND");
+    assert_eq!(
+        error.message.as_str(),
+        "The property is not declared by the engagement."
+    );
+    assert_eq!(value["not_found"]["kind"], "property");
+    assert_eq!(value["not_found"]["value"], "privates");
+    let declared = value["not_found"]["declared"].as_array().unwrap();
+    assert!(declared.iter().any(|name| name == "orders"), "{value:#}");
+    assert_eq!(response.advice.len(), 1, "{value:#}");
+    let advice = response.advice[0].message.as_str();
+    assert!(
+        advice.starts_with("--property privates is not a declared property. Declared properties: "),
+        "{advice}"
+    );
+    assert!(advice.contains("orders"), "{advice}");
+    assert!(advice.ends_with("scourge status --details setup lists them."));
+    let setup = response.next[0]
+        .argv
+        .iter()
+        .map(|word| word.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(&setup[setup.len() - 3..], ["status", "--details", "setup"]);
+    assert!(
+        setup
+            .windows(2)
+            .any(|pair| pair == ["--engagement", "demo"])
+    );
+
+    for slots in [
+        &["--slot", "other=anon"][..],
+        &["--slot", "owner=anon", "--slot", "other=bob"],
+    ] {
+        let mut args = vec![
+            "lead",
+            "add",
+            "x",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+        ];
+        args.extend_from_slice(slots);
+        let (output, response, value) = world.json(&args);
+        assert_eq!(output.status.code(), Some(3), "{value:#}");
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code.as_str(), "OBJECT_NOT_FOUND");
+        assert_eq!(
+            error.message.as_str(),
+            "A principal slot names a principal the engagement does not declare."
+        );
+        let slot = if slots[1].starts_with("owner") {
+            "owner"
+        } else {
+            "other"
+        };
+        assert_eq!(
+            value["not_found"],
+            serde_json::json!({
+                "kind": "principal",
+                "slot": slot,
+                "value": "anon",
+                "declared": ["alice", "bob"],
+            })
+        );
+        assert_eq!(
+            response.advice[0].message.as_str(),
+            format!(
+                "--slot {slot}=anon: anon is not a declared principal. Declared principals: alice, bob. scourge status --details setup lists them."
+            )
+        );
+        let setup = response.next[0]
+            .argv
+            .iter()
+            .map(|word| word.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(&setup[setup.len() - 3..], ["status", "--details", "setup"]);
+    }
+
+    // `lead set` reports the same way.
+    let (_, added, _) = world.json(&["lead", "add", "y"]);
+    let id = added.extensions["lead"]["id"].as_str().unwrap().to_owned();
+    let (output, response, value) = world.json(&["lead", "set", &id, "--property", "privates"]);
+    assert_eq!(output.status.code(), Some(3), "{value:#}");
+    assert_eq!(response.error.unwrap().code.as_str(), "OBJECT_NOT_FOUND");
+    assert_eq!(value["not_found"]["value"], "privates");
+
+    // The following setup argv executes and lists the declared names.
+    let output = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .current_dir(world.temporary.path())
+        .env("XDG_STATE_HOME", &world.state)
+        .env_remove("FORMAT")
+        .args(&setup[1..])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        listed["setup"]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "orders"),
+        "{listed:#}"
+    );
+}
+
 #[test]
 fn verify_refuses_unsupported_class_and_fixed_preview_before_any_adapter_or_receipt() {
     let world = World::teapot();

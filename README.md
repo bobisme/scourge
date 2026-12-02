@@ -54,7 +54,9 @@ scourge demo --stop "$workspace"
 
 The demo starts a loopback development fixture and its dedicated Teapot
 engine, installs the managed guide, and returns the lead command in `next`.
-The demo binds Alice as the owner through the workspace's runtime authority.
+The demo binds Alice as the owner through the workspace's runtime authority,
+so a lead supplies only `other`. A slot has one supplier: a lead that also
+supplies `owner` is refused with `INPUT_AMBIGUOUS`.
 `verify --plan` is read-only. The explicit live `verify` call runs the verifier
 against the local fixture. The fixture and engine stop after eight hours or
 when you run the stop command. The workspace and evidence remain available

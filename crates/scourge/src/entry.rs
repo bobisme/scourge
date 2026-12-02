@@ -1,6 +1,9 @@
 //! Bounded read-only orientation over a resolved operator binding.
 
-use std::io::{self, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
 
 use clap::{Args, ValueEnum};
 use scourge_core::{
@@ -12,12 +15,12 @@ use scourge_core::{
         checks::Stage,
         entry::{AttentionReason, EntrySnapshot, TeapotObservation, teapot_route_digest},
     },
-    template::{SlotKind, SuppliedBy, Templates},
+    template::{SlotKind, SlotName, SuppliedBy, Templates},
     wire::{
         Action, ActionEffect, Advice, AdviceLevel, Diagnostic, ErrorCode, ResponseV1, Transport,
         TransportKind,
     },
-    workspace::{BoundWorkspace, WorkspaceError},
+    workspace::{BoundWorkspace, TrustedPrincipalSlot, WorkspaceError},
 };
 use serde_json::{Value, json};
 
@@ -97,11 +100,29 @@ pub(crate) fn unbound(context: &Context) -> ResponseV1 {
     response
 }
 
+/// The principal slots the operator's verifier runtime binds for one
+/// engagement. The resolver gives a slot one supplier: a lead that supplies
+/// a slot the runtime binds is `INPUT_AMBIGUOUS`, even with an equal value
+/// (plan §6.2, the record says who supplied each slot). The demo binds
+/// `owner` this way.
+pub(crate) fn operator_slots(
+    workspace: Option<&BoundWorkspace>,
+    engagement: &str,
+) -> BTreeMap<SlotName, TrustedPrincipalSlot> {
+    workspace
+        .and_then(|workspace| workspace.authority.verifier_runtime.get(engagement))
+        .map(|runtime| runtime.principal_slots.clone())
+        .unwrap_or_default()
+}
+
 /// The words after `scourge lead add TEXT`, with the class and lead-supplied
 /// slot names taken from the compiled template registry. Values stay
 /// placeholders: the declared properties and principals are listed by
-/// `status --details setup`, and nothing here selects one.
-pub(crate) fn lead_template_words() -> Vec<String> {
+/// `status --details setup`, and nothing here selects one. A slot the
+/// operator's runtime binds is left out, because a lead cannot supply it too.
+pub(crate) fn lead_template_words(
+    operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
+) -> Vec<String> {
     let registry = Templates::registry();
     let [template] = registry else {
         return [
@@ -129,6 +150,7 @@ pub(crate) fn lead_template_words() -> Vec<String> {
     for (name, declaration) in slots {
         if declaration.kind != SlotKind::Property
             && declaration.supplied_by.contains(&SuppliedBy::Lead)
+            && !operator.contains_key(name)
         {
             let placeholder = if declaration.kind == SlotKind::Principal {
                 "PRINCIPAL"
@@ -158,9 +180,12 @@ pub(crate) fn workflow(lead: &[String]) -> String {
 
 /// A structured `lead add` template. It is not an action: its placeholders
 /// must be replaced with the observation and declared catalog names.
-pub(crate) fn lead_template(context: &Context) -> Value {
+pub(crate) fn lead_template(
+    context: &Context,
+    operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
+) -> Value {
     let mut words = vec!["lead".to_owned(), "add".to_owned(), "TEXT".to_owned()];
-    words.extend(lead_template_words());
+    words.extend(lead_template_words(operator));
     let argv = context
         .action(
             ActionEffect::None,
@@ -169,7 +194,7 @@ pub(crate) fn lead_template(context: &Context) -> Value {
                 .map(|word| word.parse().expect("valid template word")),
         )
         .argv;
-    json!({
+    let mut template = json!({
         "argv": argv,
         "placeholders": {
             "TEXT": "a short description of what you observed",
@@ -178,7 +203,26 @@ pub(crate) fn lead_template(context: &Context) -> Value {
         },
         "explore": "teapot guide",
         "then": "scourge verify LEAD --plan",
-    })
+    });
+    if !operator.is_empty() {
+        // Say why a template slot is absent: the runtime already binds it.
+        template["operator_slots"] = operator_slots_json(operator);
+    }
+    template
+}
+
+/// `{"owner": {"principal": "alice", "supplied_by": "scourge-demo"}}`.
+pub(crate) fn operator_slots_json(operator: &BTreeMap<SlotName, TrustedPrincipalSlot>) -> Value {
+    operator
+        .iter()
+        .map(|(name, slot)| {
+            (
+                name.as_str().to_owned(),
+                json!({"principal": slot.principal.as_str(), "supplied_by": slot.provenance}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 pub(crate) fn bound(
@@ -227,12 +271,14 @@ pub(crate) fn bound(
     let route = Route::from_workspace(workspace, draft.settings().instrument.project.as_str());
     let snapshot = load(workspace, &context, route.as_ref(), args);
     let verifier_bound = workspace.authority.verifier_runtime.contains_key(name);
+    let operator = operator_slots(Some(workspace), name);
     project(
         &context,
         args,
         &draft,
         route.as_ref(),
         verifier_bound,
+        &operator,
         snapshot,
     )
 }
@@ -359,6 +405,7 @@ fn project(
     draft: &EngagementDraft,
     route: Option<&Route<'_>>,
     verifier_bound: bool,
+    operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
     cached: Result<CachedStatus, ErrorCode>,
 ) -> ResponseV1 {
     let mut response = context.success("bound");
@@ -368,7 +415,7 @@ fn project(
     if args.details.is_none() {
         response.extensions.insert(
             "orientation".into(),
-            workflow(&lead_template_words()).into(),
+            workflow(&lead_template_words(operator)).into(),
         );
         response.extensions.insert("closing".into(), CLOSING.into());
     }
@@ -481,7 +528,7 @@ fn project(
                 // With no lead to list, the next step is recording one.
                 response
                     .extensions
-                    .insert("lead_template".into(), lead_template(context));
+                    .insert("lead_template".into(), lead_template(context, operator));
                 next = action(&Context::default(), &["lead", "add", "--help"]);
             }
             if args.details.is_none() {
@@ -894,19 +941,36 @@ mod tests {
         let mut context = Context::for_command("status");
         context.engagement = Some("orders".parse().unwrap());
         let args = EntryArgs::default();
-        let unbound = project(&context, &args, &draft, None, false, Ok(Default::default()));
+        let unbound = project(
+            &context,
+            &args,
+            &draft,
+            None,
+            false,
+            &BTreeMap::new(),
+            Ok(Default::default()),
+        );
         assert_eq!(unbound.blockers, [ErrorCode::AuthorityRequired]);
         assert_eq!(unbound.advice[0].r#type.as_str(), "authority-required");
         assert_eq!(unbound.advice[0].message.as_str(), AUTHORITY_ADVICE);
-        let bound = project(&context, &args, &draft, None, true, Ok(Default::default()));
+        let bound = project(
+            &context,
+            &args,
+            &draft,
+            None,
+            true,
+            &BTreeMap::new(),
+            Ok(Default::default()),
+        );
         assert!(bound.blockers.is_empty() && bound.advice.is_empty());
         assert_eq!(bound.next, unbound.next);
     }
 
     #[test]
     fn lead_template_names_registry_slots_and_no_values() {
+        let unbound = BTreeMap::new();
         assert_eq!(
-            lead_template_words(),
+            lead_template_words(&unbound),
             [
                 "--class",
                 "web-authz/private-object-read",
@@ -920,11 +984,57 @@ mod tests {
         );
         for line in ORIENTATION
             .lines()
-            .chain(workflow(&lead_template_words()).lines())
+            .chain(workflow(&lead_template_words(&unbound)).lines())
         {
             for future in ["retest", "report", "handoff", "scourge next", "import"] {
                 assert!(!line.contains(future), "{line}");
             }
         }
+    }
+
+    // bn-2v9i: a slot the operator's runtime binds (the demo binds owner) is
+    // never advertised, because a lead that supplies it too cannot plan.
+    #[test]
+    fn lead_template_omits_operator_bound_slots() {
+        let operator = BTreeMap::from([(
+            "owner".parse().unwrap(),
+            TrustedPrincipalSlot {
+                principal: "alice".parse().unwrap(),
+                provenance: "scourge-demo".parse().unwrap(),
+            },
+        )]);
+        assert_eq!(
+            lead_template_words(&operator),
+            [
+                "--class",
+                "web-authz/private-object-read",
+                "--property",
+                "PROPERTY",
+                "--slot",
+                "other=PRINCIPAL",
+            ]
+        );
+        assert!(
+            workflow(&lead_template_words(&operator)).contains(
+                "Record   scourge lead add \"what you saw\" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL\n"
+            )
+        );
+        let template = lead_template(&Context::for_command("status"), &operator);
+        assert!(
+            template["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|word| !word.as_str().unwrap().starts_with("owner="))
+        );
+        assert_eq!(
+            template["operator_slots"],
+            json!({"owner": {"principal": "alice", "supplied_by": "scourge-demo"}})
+        );
+        assert!(
+            lead_template(&Context::for_command("status"), &BTreeMap::new())
+                .get("operator_slots")
+                .is_none()
+        );
     }
 }

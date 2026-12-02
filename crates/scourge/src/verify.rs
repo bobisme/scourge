@@ -100,6 +100,11 @@ pub fn execute(
             );
         }
     };
+    if let Some(response) =
+        lead::operator_bound_lead(&context, workspace, &engagement, &current.lead)
+    {
+        return response;
+    }
     let (manifest, claim) = match verification_claim(workspace, &engagement, &current.lead, &[]) {
         Ok(value) => value,
         Err(code) => {

@@ -132,7 +132,7 @@ pub enum EngagementCommand {
 pub enum LeadCommand {
     /// Create one unverified lead in one call.
     #[command(
-        after_help = "Example:\n  scourge lead add \"what you saw\" --class web-authz/private-object-read \\\n      --property PROPERTY --slot owner=PRINCIPAL --slot other=PRINCIPAL\n\nscourge status --details setup lists the declared classes, properties and principals. Explore the target with teapot first (teapot guide). Then follow next: scourge verify LEAD --plan."
+        after_help = "Example:\n  scourge lead add \"what you saw\" --class web-authz/private-object-read \\\n      --property PROPERTY --slot other=PRINCIPAL [--slot owner=PRINCIPAL]\n\nscourge status --details setup lists the declared classes, properties and principals. Leave out a slot the verifier runtime binds (the demo binds owner); scourge status shows the lead line for this workspace. Explore the target with teapot first (teapot guide). Then follow next: scourge verify LEAD --plan."
     )]
     Add(lead::LeadAddArgs),
     /// Append a lead revision.
