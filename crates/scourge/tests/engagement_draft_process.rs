@@ -500,11 +500,81 @@ fn qualified_draft_from_the_fixture_capture_is_partial_traffic_free_and_blind_to
     let file = demo.root.path().join("drafted.toml");
     fs::write(&file, &edited).unwrap();
     println!("--- drafted from the fixture capture ---\n{toml}--- end ---");
+
+    // Added to the running demo, the edited draft shares the demo's
+    // verifier runtime: it names the same project, pass, target version and
+    // sessions. Live check passes and a lead on it plans (bn-23pb).
+    let added = demo.scourge(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "engagement",
+        "add",
+        file.to_str().unwrap(),
+        "--name",
+        "drafted",
+    ]);
+    assert_eq!(
+        added["verifier_runtime"],
+        serde_json::json!({"status": "bound", "shared_with": "demo"}),
+        "{added:#}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &demo.state)
+        .current_dir(demo.root.path())
+        .args([
+            "--json",
+            "--workspace",
+            &workspace,
+            "--engagement",
+            "drafted",
+        ])
+        .args(["engagement", "check"])
+        .output()
+        .unwrap();
+    let checked: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{checked:#}");
+    assert_eq!(checked["result"], "passed", "{checked:#}");
+    assert_eq!(checked["check"]["unusable"], serde_json::json!([]));
+    assert_eq!(checked["check"]["cleanup"], "complete");
+    let lead = demo.scourge(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "--engagement",
+        "drafted",
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob",
+    ]);
+    let lead_id = lead["lead"]["id"].as_str().unwrap();
+    let plan = demo.scourge(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "--engagement",
+        "drafted",
+        "verify",
+        lead_id,
+        "--plan",
+    ]);
+    assert_eq!(plan["engagement"], "drafted", "{plan:#}");
+    assert_eq!(plan["experiment"]["target_traffic"], false, "{plan:#}");
+    assert_eq!(plan["experiment"]["highest_status"], "verified", "{plan:#}");
+    println!(
+        "drafted: check={} plan={} highest={}",
+        checked["result"], plan["result"], plan["experiment"]["highest_status"]
+    );
     running.stop(&start["demo"]["stop_argv"]);
 
-    // A new workspace accepts the edited draft as its engagement. (Adding
-    // it to the running demo's workspace would rewrite the demo's binding,
-    // which stops the demo's fixture.)
+    // A new workspace also accepts the edited draft as its engagement.
     let fresh = demo.root.path().join("drafted workspace");
     let initialized = demo.scourge(&[
         "--json",

@@ -210,7 +210,7 @@ pub fn execute(
     let runtime = match workspace.resolve_verifier_runtime(engagement.as_str()) {
         Ok(value) => value,
         Err(error) => {
-            return fail(
+            let mut response = fail(
                 &context,
                 match error {
                     RuntimeAuthorityError::Missing => ErrorCode::CapabilityUnavailable,
@@ -220,6 +220,13 @@ pub fn execute(
                 Effect::None,
                 "Verifier runtime authority is unavailable or conflicts.",
             );
+            if let Some(mismatch) = workspace.verifier_runtime_mismatch(engagement.as_str()) {
+                response.extensions.insert(
+                    "verifier_runtime".into(),
+                    crate::entry::mismatch_json(&mismatch),
+                );
+            }
+            return response;
         }
     };
     let pass_file = match runtime

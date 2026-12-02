@@ -1694,3 +1694,172 @@ fn engagement_check_passes_on_the_development_fixture_and_leaves_no_object() {
     assert_eq!(shown["run"]["state"], "finalized", "{shown}");
     running.stop(&start["demo"]["stop_argv"]);
 }
+
+/// Run live `engagement check` for `engagement` and return its response. It
+/// prints its effects to stderr first, so it does not go through `run`.
+fn live_check(fixture: &Fixture, workspace: &str, engagement: &str) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &fixture.state)
+        .current_dir(fixture.root.path())
+        .args([
+            "--json",
+            "--workspace",
+            workspace,
+            "--engagement",
+            engagement,
+        ])
+        .args(["engagement", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    scourge_core::wire::from_slice(&out.stdout).unwrap()
+}
+
+// bn-23pb and bn-3d16: an engagement the operator adds to a running demo
+// shares the demo's verifier runtime when it matches it, so live `engagement
+// check` and `verify` run through it, and the demo still stops afterwards.
+// Run with `SCOURGE_TEAPOT_BIN=... SCOURGE_INVESTIGATION_BIN=... cargo test -p
+// scourge --test demo_process -- --ignored added_engagement`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn added_engagement_shares_the_demo_runtime_and_the_demo_still_stops() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    let origin = start["demo"]["target"].as_str().unwrap();
+    let address: SocketAddr = origin.strip_prefix("http://").unwrap().parse().unwrap();
+
+    // A copy of the demo's engagement under another name.
+    let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/target/schema-examples/engagement.toml");
+    let copy = fixture.root.path().join("copy.toml");
+    fs::copy(&example, &copy).unwrap();
+    let added = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "engagement",
+            "add",
+            copy.to_str().unwrap(),
+            "--name",
+            "copy",
+        ],
+        0,
+    );
+    assert_eq!(
+        added["verifier_runtime"],
+        serde_json::json!({"status": "bound", "shared_with": "demo"}),
+        "{added:#}"
+    );
+    assert_eq!(added["advice"], serde_json::json!([]));
+
+    // A differing engagement is added unbound and named.
+    let other = fixture.root.path().join("other.toml");
+    fs::write(
+        &other,
+        fs::read_to_string(&example)
+            .unwrap()
+            .replace("version.fixture.v1", "version.fixture.v2"),
+    )
+    .unwrap();
+    let unbound = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "engagement",
+            "add",
+            other.to_str().unwrap(),
+            "--name",
+            "other",
+        ],
+        0,
+    );
+    assert_eq!(unbound["verifier_runtime"]["status"], "unbound");
+    assert_eq!(
+        unbound["verifier_runtime"]["item"],
+        "engagement.target_version"
+    );
+
+    // The fixture survived both rewrites of the binding.
+    assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok());
+
+    let checked = live_check(&fixture, workspace, "copy");
+    assert_eq!(checked["result"], "passed", "{checked:#}");
+    assert_eq!(checked["engagement"], "copy");
+    assert_eq!(checked["check"]["unusable"], serde_json::json!([]));
+    assert_eq!(checked["check"]["cleanup"], "complete");
+    println!(
+        "copy check: result={} run={} properties={}",
+        checked["result"],
+        checked["run"]["state"],
+        checked["check"]["properties"].as_array().unwrap().len()
+    );
+
+    let lead = fixture.run(
+        &[
+            "--format",
+            "json",
+            "--workspace",
+            workspace,
+            "--engagement",
+            "copy",
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ],
+        0,
+    );
+    assert_eq!(lead["engagement"], "copy", "{lead:#}");
+    let plan = fixture.next(&lead);
+    assert_eq!(plan["engagement"], "copy", "{plan:#}");
+    assert_eq!(plan["experiment"]["target_traffic"], false);
+    assert_eq!(plan["experiment"]["highest_status"], "verified");
+    assert_eq!(plan["next"][0]["effects"], "plant");
+    let verification = fixture.next(&plan);
+    assert_eq!(verification["engagement"], "copy");
+    assert_eq!(
+        verification["finding"]["status"], "verified",
+        "{verification:#}"
+    );
+    assert_eq!(verification["run"]["cleanup"], "complete");
+    println!(
+        "copy verify: finding={} run={}",
+        verification["finding"]["status"], verification["run"]["state"]
+    );
+
+    running.stop(&start["demo"]["stop_argv"]);
+    assert_closed(address);
+}

@@ -401,7 +401,12 @@ impl DemoAnchor {
                 return Ok(false);
             }
             let (binding, _) = read_binding(&self.path, &self.root, &self.state)?;
-            Ok(intent.binding.as_ref() == Some(&binding))
+            // `engagement add` may extend the published binding with other
+            // engagements; the demo's own binding must remain unchanged.
+            Ok(intent
+                .binding
+                .as_ref()
+                .is_some_and(|pending| binding.extends(pending)))
         };
         check().unwrap_or(false)
     }
@@ -470,7 +475,7 @@ impl DemoWorkspace {
         }
         let (active, _) = read_binding(&self.path, &self.root, &self.state)?;
         let pending = intent.binding.as_ref().ok_or(WorkspaceError::Unbound)?;
-        if active.workspace_id != pending.workspace_id || active.authority != pending.authority {
+        if !active.extends(pending) {
             return Err(WorkspaceError::Unbound);
         }
         Ok(true)
@@ -1466,6 +1471,41 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    // bn-3d16: `engagement add` on a running demo used to change the binding
+    // the supervisor compares, so the fixture stopped itself and a later
+    // `demo --stop` could not confirm it.
+    #[test]
+    fn an_added_engagement_keeps_the_anchor_healthy_but_a_changed_demo_binding_does_not() {
+        let (_temp, root, state, _home, control, mut demo) = prepared();
+        demo.publish(ENGAGEMENT).unwrap();
+        let mut anchor = demo_pending(&root, &state, &control).unwrap();
+        assert!(anchor.activate());
+        assert!(anchor.healthy());
+        let added =
+            super::super::add_engagement(&root, None, &state, "second", DECLARATION).unwrap();
+        assert!(added.workspace.select_engagement(Some("second")).is_ok());
+        assert!(anchor.healthy());
+        assert!(demo.active().unwrap());
+        assert_eq!(
+            demo_pending(&root, &state, &control).map(|anchor| anchor.attempt),
+            Some(anchor.attempt)
+        );
+
+        let config = fs::read(root.join(CONFIG)).unwrap();
+        let path = state.join("scourge").join(key(&root, &config));
+        let mut binding: Binding = crate::wire::from_slice(&fs::read(&path).unwrap()).unwrap();
+        binding
+            .authority
+            .verifier_runtime
+            .get_mut(ENGAGEMENT)
+            .unwrap()
+            .pass
+            .path = "/elsewhere/pass".into();
+        fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();
+        assert!(!anchor.healthy());
+        assert!(demo.active().is_err());
     }
 
     #[test]

@@ -634,6 +634,39 @@ impl Store {
         Ok(())
     }
 
+    /// The manifest revisions recorded for one engagement, oldest first, as
+    /// (revision, manifest artifact, pass digest).
+    pub(crate) fn engagement_manifest_rows(
+        &self,
+        id: &EngagementId,
+    ) -> Result<Vec<(u64, Artifact, Sha256Digest)>> {
+        let mut statement = self.db.prepare(
+            "SELECT revision, manifest_artifact_id, manifest_digest, pass_digest
+             FROM engagement_revisions WHERE engagement_id=? ORDER BY revision",
+        )?;
+        let rows = statement.query_map([id.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (revision, artifact, digest, pass) = row?;
+            out.push((
+                unsigned(revision)?,
+                Artifact {
+                    artifact_id: artifact.parse().map_err(|_| StoreError::Schema)?,
+                    digest: digest.parse().map_err(|_| StoreError::Schema)?,
+                },
+                pass.parse().map_err(|_| StoreError::Schema)?,
+            ));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn checkpoint_new_file(&self) -> Result<()> {
         let counts: (i64, i64, i64) =
             self.db

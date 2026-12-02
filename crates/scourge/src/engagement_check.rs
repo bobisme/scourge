@@ -91,6 +91,12 @@ pub fn execute(
                 CommitStatus::NotCommitted,
                 Effect::None,
             );
+            if let Some(mismatch) = workspace.verifier_runtime_mismatch(engagement.as_str()) {
+                response.extensions.insert(
+                    "verifier_runtime".into(),
+                    crate::entry::mismatch_json(&mismatch),
+                );
+            }
             response.next.push(context.action(
                 ActionEffect::None,
                 ["engagement", "check", "--plan"].map(|word| word.parse().expect("check argv")),

@@ -359,7 +359,7 @@ pub(crate) fn bound(
     let verifier_bound = workspace.authority.verifier_runtime.contains_key(name);
     let operator = operator_slots(Some(workspace), name);
     let explore = Explore::from_workspace(workspace, name, &draft);
-    project(
+    let mut response = project(
         &context,
         args,
         &draft,
@@ -368,7 +368,41 @@ pub(crate) fn bound(
         &operator,
         explore.as_ref(),
         snapshot,
-    )
+    );
+    if matches!(args.details, None | Some(Details::Setup))
+        && let Some(mismatch) = workspace.verifier_runtime_mismatch(name)
+        // Without any runtime in the workspace, AUTHORITY_REQUIRED says it.
+        && mismatch.runtime_of.is_some()
+    {
+        response.advice.push(mismatch_advice(&mismatch));
+        response
+            .extensions
+            .insert("verifier_runtime".into(), mismatch_json(&mismatch));
+    }
+    response
+}
+
+/// The same mismatch as one advice line, for text output.
+pub(crate) fn mismatch_advice(mismatch: &scourge_core::workspace::RuntimeMismatch) -> Advice {
+    Advice {
+        level: AdviceLevel::Warn,
+        r#type: "verifier-runtime-unbound"
+            .parse()
+            .expect("valid advice type"),
+        message: format!(
+            "No verifier runtime for this engagement ({}). {}",
+            mismatch.item, mismatch.repair
+        )
+        .parse()
+        .expect("valid advice text"),
+    }
+}
+
+/// Why the selected engagement has no verifier runtime, with the repair.
+pub(crate) fn mismatch_json(mismatch: &scourge_core::workspace::RuntimeMismatch) -> Value {
+    let mut value = serde_json::to_value(mismatch).expect("mismatch serializes");
+    value["status"] = "unbound".into();
+    value
 }
 
 fn choose_engagement(context: Context, workspace: &BoundWorkspace, args: &EntryArgs) -> ResponseV1 {
@@ -922,6 +956,13 @@ pub(crate) fn write_human(
             )),
             None => required.push(format!("{label}  {}", blocker.as_str())),
         }
+    }
+    if let Some(advice) = response
+        .advice
+        .iter()
+        .find(|advice| advice.r#type.as_str() == "verifier-runtime-unbound")
+    {
+        required.push(format!("Runtime  {}", advice.message.as_str()));
     }
     for diagnostic in &response.diagnostics {
         let code = json!(diagnostic.code);

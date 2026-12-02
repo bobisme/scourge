@@ -123,6 +123,9 @@ pub enum EngagementCommand {
     /// Select one engagement and show its binding status.
     Show,
     /// Add an explicitly named engagement to a bound workspace.
+    #[command(
+        after_help = "When the workspace already holds an operator-bound verifier runtime (for example the demo's), the engagement shares it if it names the same instrument project, pass and target version and only verifier sessions that runtime holds, with the operator's owner principal unchanged. Otherwise it is added without one, and verifier_runtime names the item that differs and the repair. The engagement file never supplies sockets, executables or credentials."
+    )]
     Add {
         file: Option<PathBuf>,
         #[arg(long)]
@@ -666,6 +669,7 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             );
         }
     };
+    let mut added_runtime = None;
     let selected = match &invocation.command {
         Command::Init {
             path,
@@ -732,6 +736,10 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
                 }
             };
             workspace::add_engagement(&cwd, invocation.workspace.as_deref(), &state, name, &bytes)
+                .map(|added| {
+                    added_runtime = Some(added.runtime);
+                    added.workspace
+                })
         }
         _ => workspace::select(&cwd, invocation.workspace.as_deref(), &state),
     };
@@ -862,8 +870,27 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         };
         return verify::execute(context, &selected, engagement, declaration, args);
     }
+    if let Some(runtime) = added_runtime {
+        verifier_runtime_outcome(&mut response, &runtime);
+    }
     response.engagement = context.engagement;
     response
+}
+
+/// Report what `engagement add` did about the verifier runtime: shared, kept,
+/// or left unbound with the differing item and the operator's repair.
+fn verifier_runtime_outcome(response: &mut ResponseV1, runtime: &workspace::RuntimeBinding) {
+    let value = match runtime {
+        workspace::RuntimeBinding::Bound { source } => {
+            serde_json::json!({ "status": "bound", "shared_with": source })
+        }
+        workspace::RuntimeBinding::AlreadyBound => serde_json::json!({ "status": "bound" }),
+        workspace::RuntimeBinding::Unbound(mismatch) => {
+            response.advice.push(entry::mismatch_advice(mismatch));
+            entry::mismatch_json(mismatch)
+        }
+    };
+    response.extensions.insert("verifier_runtime".into(), value);
 }
 
 pub fn unbound_status(invocation: Invocation) -> ResponseV1 {

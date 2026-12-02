@@ -1,0 +1,240 @@
+//! `scourge engagement add` and the workspace's verifier runtime, as a
+//! process: an added engagement that differs from the runtime is added
+//! unbound, and `engagement add`, `status`, `engagement check` and `verify`
+//! all name the differing item and the operator's repair. No path in the
+//! bound runtime exists, so nothing here opens an adapter or a socket.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use scourge_core::{
+    engagement::{EngagementDraft, PassPin},
+    rounds::TargetOrigin,
+    teapot::BoundEngine,
+    wire::{Custody, EnvironmentKind, TargetIsolation},
+    workspace::{
+        self, Authority, InvestigationAuthority, ManifestArtifactKind, ManifestArtifactPin,
+        ManifestAuthority, PassAuthority, TeapotProjectAuthority, TrustedPrincipalSlot,
+        VerifierRuntimeAuthority,
+    },
+};
+use serde_json::Value;
+
+const DECLARATION: &[u8] =
+    include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
+
+fn runtime() -> VerifierRuntimeAuthority {
+    let draft = EngagementDraft::parse_toml(DECLARATION).unwrap();
+    let reference = draft.settings().pass_ref.clone();
+    let digest = scourge_core::canonical::Sha256Digest::of(b"pass");
+    let manifest = draft
+        .accept(PassPin {
+            reference: &reference,
+            digest: &digest,
+        })
+        .unwrap();
+    VerifierRuntimeAuthority {
+        manifest: ManifestAuthority {
+            revision: manifest.revision(),
+            digest: manifest.digest().clone(),
+            canonical_bytes: manifest.canonical_bytes().to_vec(),
+            artifact: ManifestArtifactPin {
+                kind: ManifestArtifactKind::EngagementManifest,
+                reference: scourge_core::wire::Artifact {
+                    artifact_id: "art_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+                    digest: manifest.digest().clone(),
+                },
+                revision: 1,
+                size_bytes: manifest.canonical_bytes().len(),
+                source_id: "src_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+            },
+        },
+        pass: PassAuthority {
+            path: "/never-open/pass".into(),
+            digest,
+        },
+        teapot: TeapotProjectAuthority {
+            executable: "/never-open/teapot".into(),
+            project: "/never-open/project".into(),
+            home: "/never-open/home".into(),
+            config_home: None,
+            data_home: None,
+            state_home: None,
+            cache_home: None,
+            runtime_dir: None,
+            wrapper: false,
+        },
+        engine: BoundEngine {
+            instance: "engine".parse().unwrap(),
+            project_id: "project".parse().unwrap(),
+            enforced: true,
+            policy_locked: true,
+        },
+        investigation: InvestigationAuthority {
+            executable: "/never-open/investigation".into(),
+            case_root: "/never-open/evidence".into(),
+            workspace_root: "/never-open/evidence/workspace".into(),
+            import_root: "/never-open/import".into(),
+            scratch_root: "/never-open/scratch".into(),
+        },
+        target: manifest.target_version().clone(),
+        origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+        environment_kind: EnvironmentKind::Simulated,
+        custody: Custody::Shared,
+        target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+        principal_slots: [(
+            "owner".parse().unwrap(),
+            TrustedPrincipalSlot {
+                principal: "alice".parse().unwrap(),
+                provenance: "operator".parse().unwrap(),
+            },
+        )]
+        .into(),
+    }
+}
+
+struct World {
+    temporary: tempfile::TempDir,
+    workspace: PathBuf,
+    state: PathBuf,
+}
+
+impl World {
+    fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        let state = temporary.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let authority = Authority {
+            verifier_runtime: [("demo".to_owned(), runtime())].into(),
+            ..Authority::default()
+        };
+        workspace::init(&workspace, &state, "demo", DECLARATION, authority).unwrap();
+        Self {
+            temporary,
+            workspace,
+            state,
+        }
+    }
+
+    fn json(&self, args: &[&str]) -> (bool, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_scourge"))
+            .current_dir(self.temporary.path())
+            .env_clear()
+            .env("XDG_STATE_HOME", &self.state)
+            .args(["--format", "json", "--workspace"])
+            .arg(&self.workspace)
+            .args(args)
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?} {output:?}"));
+        (output.status.success(), value)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.temporary.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+fn edited(from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(DECLARATION).unwrap();
+    assert!(text.contains(from));
+    text.replacen(from, to, 1).into_bytes()
+}
+
+fn path(value: &Path) -> &str {
+    value.to_str().unwrap()
+}
+
+#[test]
+fn a_differing_engagement_is_added_unbound_and_every_live_command_names_the_item() {
+    let world = World::new();
+    let other = world.file(
+        "other.toml",
+        &edited(
+            "pass = \"pass.development-fixture\"",
+            "pass = \"pass.other-fixture\"",
+        ),
+    );
+    let (ok, added) = world.json(&["engagement", "add", path(&other), "--name", "other"]);
+    assert!(ok, "{added:#}");
+    assert_eq!(
+        added["engagements"],
+        serde_json::json!(["demo", "other"]),
+        "{added:#}"
+    );
+    let runtime = &added["verifier_runtime"];
+    assert_eq!(runtime["status"], "unbound", "{added:#}");
+    assert_eq!(runtime["item"], "engagement.pass");
+    assert_eq!(runtime["runtime_of"], "demo");
+    assert_eq!(runtime["expected"], "pass.development-fixture");
+    assert_eq!(runtime["found"], "pass.other-fixture");
+    assert!(runtime["repair"].as_str().unwrap().contains("new name"));
+    assert_eq!(added["advice"][0]["type"], "verifier-runtime-unbound");
+
+    let (ok, status) = world.json(&["--engagement", "other", "status"]);
+    assert!(ok, "{status:#}");
+    assert_eq!(status["verifier_runtime"], *runtime, "{status:#}");
+    // The demo's own engagement is bound and reports no mismatch.
+    let (_, demo) = world.json(&["--engagement", "demo", "status"]);
+    assert!(demo["verifier_runtime"].is_null(), "{demo:#}");
+
+    let (ok, check) = world.json(&["--engagement", "other", "engagement", "check"]);
+    assert!(!ok);
+    assert_eq!(
+        check["error"]["code"], "CAPABILITY_UNAVAILABLE",
+        "{check:#}"
+    );
+    assert_eq!(check["verifier_runtime"], *runtime, "{check:#}");
+}
+
+#[test]
+fn a_matching_engagement_attempts_the_bind_and_reports_an_unreachable_evidence_case() {
+    // Everything matches, so `engagement add` reaches the runtime's evidence
+    // case, which does not exist here. The engagement is still added, and
+    // the repair is to add it again once the case is reachable.
+    let world = World::new();
+    let copy = world.file("copy.toml", DECLARATION);
+    let (ok, added) = world.json(&["engagement", "add", path(&copy), "--name", "copy"]);
+    assert!(ok, "{added:#}");
+    assert_eq!(added["verifier_runtime"]["status"], "unbound", "{added:#}");
+    assert_eq!(added["verifier_runtime"]["item"], "evidence");
+    let (_, status) = world.json(&["--engagement", "copy", "status"]);
+    assert_eq!(status["verifier_runtime"]["item"], "verifier_runtime");
+    assert!(
+        status["verifier_runtime"]["repair"]
+            .as_str()
+            .unwrap()
+            .contains("--name copy"),
+        "{status:#}"
+    );
+}
+
+#[test]
+fn a_workspace_without_a_runtime_says_so_on_add() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("workspace");
+    let state = temporary.path().join("state");
+    fs::create_dir(&state).unwrap();
+    workspace::init(&root, &state, "first", DECLARATION, Authority::default()).unwrap();
+    let file = temporary.path().join("second.toml");
+    fs::write(&file, DECLARATION).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .current_dir(temporary.path())
+        .env_clear()
+        .env("XDG_STATE_HOME", &state)
+        .args(["--format", "json", "--workspace", path(&root)])
+        .args(["engagement", "add", path(&file), "--name", "second"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let added: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(added["verifier_runtime"]["item"], "verifier_runtime");
+    assert!(added["verifier_runtime"]["runtime_of"].is_null());
+}
