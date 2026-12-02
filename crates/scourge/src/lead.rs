@@ -13,7 +13,7 @@ use scourge_core::{
     response::Context,
     store::{StoreError, read::LeadDetail},
     teapot::{
-        Environment, ExecutableKind,
+        Environment, ExecutableKind, native_session,
         passive::{PassiveError, PassiveTeapot},
     },
     template::{ClaimClass, SlotKind, SlotValue, SuppliedBy, Templates},
@@ -150,6 +150,12 @@ pub fn add(
     ) {
         return response;
     }
+    // Principal slots the bound verifier runtime supplies itself (the demo
+    // binds owner): flow intake does not demand them from the lead.
+    let fixed = crate::entry::operator_slots(Some(workspace), engagement.as_str())
+        .into_keys()
+        .map(|name| name.as_str().to_owned())
+        .collect::<BTreeSet<_>>();
     let mut class = args.class.clone();
     if let Err(refusal) =
         validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
@@ -203,7 +209,7 @@ pub fn add(
         };
         let imported = match imported {
             Ok(value) => value,
-            Err(error) => return passive_failure(&context, error),
+            Err(error) => return passive_failure(&context, workspace, error),
         };
         if text.is_none() {
             text = Some(imported.title.clone());
@@ -232,13 +238,16 @@ pub fn add(
             Ok(reader) => reader,
             Err(code) => return fail(&context, code, "Passive Teapot metadata is unavailable."),
         };
+        // Exploration flows carry Teapot's native session name, which the
+        // declared `session.*` reference names (`session.bob` is `bob`).
         let sessions = draft
             .principals()
             .values()
-            .filter_map(|principal| wire(principal.session.as_str()).ok());
+            .filter_map(|principal| native_session(principal.session.as_str()))
+            .filter_map(|session| wire(session.as_str()).ok());
         let hint = match reader.flow(flow_id, sessions) {
             Ok(value) => value,
-            Err(error) => return passive_failure(&context, error),
+            Err(error) => return passive_failure(&context, workspace, error),
         };
         if class.is_none() {
             let classes = Templates::registry();
@@ -264,7 +273,10 @@ pub fn add(
         let session_principals = draft
             .principals()
             .iter()
-            .filter(|(_, principal)| principal.session.as_str() == hint.session.as_str())
+            .filter(|(_, principal)| {
+                native_session(principal.session.as_str())
+                    .is_some_and(|session| session.as_str() == hint.session.as_str())
+            })
             .map(|(label, _)| label.as_str())
             .collect::<Vec<_>>();
         if session_principals.is_empty() {
@@ -294,6 +306,7 @@ pub fn add(
             .iter()
             .filter(|(name, declaration)| {
                 declaration.kind == SlotKind::Principal
+                    && !fixed.contains(name.as_str())
                     && !slots.contains_key(&wire(name.as_str()).expect("registered slot"))
             })
             .map(|(name, _)| name.as_str())
@@ -689,7 +702,24 @@ pub fn plan(
         match result {
             Ok(plan) => {
                 let ready = plan.execution.is_some() && plan.blockers.is_empty();
+                let disturbed = plan.sampling.as_ref().and_then(|sampling| {
+                    (sampling.stage == SamplingStage::Pass
+                        && sampling.failure.code == ErrorCode::DependencyUnavailable)
+                        .then_some(sampling.failure.diagnostic.as_ref())
+                        .flatten()
+                        .and_then(|diagnostic| {
+                            json!(diagnostic.code)
+                                .as_str()
+                                .filter(|code| {
+                                    ["WRONG_LISTENER", "TRANSPORT_UNAVAILABLE"].contains(code)
+                                })
+                                .map(str::to_owned)
+                        })
+                });
                 let mut response = project_bound_plan(&context, &mut experiment, plan);
+                if let Some(code) = disturbed {
+                    response.advice.push(engine_advice(workspace, &code));
+                }
                 if ready && preview_slots.is_empty() {
                     response.next.push(
                         context.action(
@@ -1393,7 +1423,22 @@ fn build_reader(binding: &TeapotProjectAuthority) -> Result<PassiveTeapot, Error
     ))
 }
 
-fn passive_failure(context: &Context, error: PassiveError) -> ResponseV1 {
+fn passive_failure(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    error: PassiveError,
+) -> ResponseV1 {
+    if let PassiveError::EngineUnavailable(reason) = &error {
+        let mut response = fail(
+            context,
+            error.code(),
+            "The bound Teapot engine could not be used: it stopped, or another engine or process now holds its project lock.",
+        );
+        response
+            .advice
+            .push(engine_advice(workspace, reason.as_str()));
+        return response;
+    }
     let message = match error {
         PassiveError::InvalidArgument => "The Teapot selector is invalid.",
         PassiveError::NotFound => "The Teapot object was not found.",
@@ -1401,8 +1446,25 @@ fn passive_failure(context: &Context, error: PassiveError) -> ResponseV1 {
         PassiveError::InvalidOutput => "Teapot returned invalid passive metadata.",
         PassiveError::AmbiguousSession => "The flow did not select one declared session.",
         PassiveError::PaginationLimit => "The passive Teapot flow lookup exceeded its page bound.",
+        PassiveError::EngineUnavailable(_) => unreachable!("handled above"),
     };
     fail(context, error.code(), message)
+}
+
+/// Advice for a bound engine that was stopped or replaced: what Teapot said,
+/// what not to do, and who can restart it.
+pub(crate) fn engine_advice(workspace: &BoundWorkspace, observed: &str) -> Advice {
+    Advice {
+        level: AdviceLevel::Warn,
+        r#type: "engine-disturbed".parse().expect("valid advice type"),
+        message: format!(
+            "Scourge observed {observed} for the bound Teapot engine: it stopped, was replaced, or is not reachable from this process. {} {}",
+            crate::entry::ENGINE_RULE,
+            crate::entry::engine_recovery(workspace),
+        )
+        .parse()
+        .expect("valid advice text"),
+    }
 }
 
 fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {

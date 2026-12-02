@@ -56,7 +56,7 @@ fn json(out: Output, code: i32) -> ResponseV1 {
 
 #[test]
 fn optional_guide_preserves_owned_and_user_bytes_across_retries() {
-    const DIGEST: &str = "406ff54eb55289c6560384611ae3518f0e9c6ff95586cb755b6569c67133cd29";
+    const DIGEST: &str = "f2cdcf26a8c92aa720e2a20f62ad1cc716432573fb0f883ccbcde86c3dda6edd";
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
     let declaration = t.path().join("orders-api.toml");

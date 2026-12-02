@@ -354,7 +354,14 @@ pub fn execute(
     }) {
         Ok(value) => value,
         Err(error) => {
-            return committed_failure(
+            // The gate could not establish the bound engine: it stopped or
+            // another engine now answers for the project.
+            let engine = matches!(
+                &error,
+                scourge_core::preflight::PreflightError::Gate(refusal)
+                    if refusal.reason == scourge_core::teapot::GateRefusalReason::EngineUnestablished
+            );
+            let mut response = committed_failure(
                 &context,
                 &store,
                 &acceptance,
@@ -363,6 +370,13 @@ pub fn execute(
                 "Verification preflight was refused.",
                 None,
             );
+            if engine {
+                response.advice.push(lead::engine_advice(
+                    workspace,
+                    "engine_unestablished at verifier preflight",
+                ));
+            }
+            return response;
         }
     };
     let execution = match execute_live(

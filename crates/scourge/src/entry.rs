@@ -15,6 +15,7 @@ use scourge_core::{
         checks::Stage,
         entry::{AttentionReason, EntrySnapshot, TeapotObservation, teapot_route_digest},
     },
+    teapot::native_session,
     template::{SlotKind, SlotName, SuppliedBy, Templates},
     wire::{
         Action, ActionEffect, Advice, AdviceLevel, Diagnostic, ErrorCode, ResponseV1, Transport,
@@ -43,6 +44,13 @@ const WORKFLOW: [&str; 4] = [
     "Verify   scourge verify LEAD           runs it with independent controls",
     "Inspect  scourge show ID | scourge list",
 ];
+/// The Explore line when the engagement's Teapot project is bound. The
+/// prefix holds three absolute paths, so it is printed by the setup page,
+/// which has room for it, not by this 2 KiB screen.
+const EXPLORE_BOUND: &str =
+    "Explore  teapot via the bound engine only: scourge status --details setup prints the command";
+/// What an explorer must not do to the engine Scourge verifies through.
+pub(crate) const ENGINE_RULE: &str = "Scourge verifies through this running engine. Do not run proxy start, proxy stop, pass attach or projects init on its project, and never delete its .teapot/lock.";
 #[cfg(test)]
 const START: &str =
     "New workspace: scourge init PATH --engagement FILE    Tutorial: scourge demo PATH";
@@ -169,7 +177,11 @@ pub(crate) fn lead_template_words(
 /// The entry screen's purpose and workflow lines with a catalog-derived lead
 /// line.
 pub(crate) fn workflow(lead: &[String]) -> String {
-    let mut lines = vec![PURPOSE.to_owned(), WORKFLOW[0].to_owned()];
+    workflow_with(lead, WORKFLOW[0])
+}
+
+fn workflow_with(lead: &[String], explore: &str) -> String {
+    let mut lines = vec![PURPOSE.to_owned(), explore.to_owned()];
     lines.push(format!(
         "Record   scourge lead add \"what you saw\" {}",
         lead.join(" ")
@@ -225,6 +237,80 @@ pub(crate) fn operator_slots_json(operator: &BTreeMap<SlotName, TrustedPrincipal
         .into()
 }
 
+/// How to reach the engagement's bound Teapot project and engine, taken
+/// only from operator authority and the declared principals.
+pub(crate) struct Explore {
+    /// `env NAME=VALUE ... TEAPOT --project PROJECT`; a Teapot command follows.
+    argv: Vec<String>,
+    /// Declared principal and its native exploration session name.
+    sessions: Vec<(String, String)>,
+    /// The bound target origin, when a verifier runtime declares one.
+    target: Option<String>,
+    recovery: String,
+}
+
+impl Explore {
+    pub(crate) fn from_workspace(
+        workspace: &BoundWorkspace,
+        engagement: &str,
+        draft: &EngagementDraft,
+    ) -> Option<Self> {
+        let binding = workspace
+            .authority
+            .teapot_projects
+            .get(draft.settings().instrument.project.as_str())?;
+        let argv = binding.exploration_argv()?;
+        let sessions = draft
+            .principals()
+            .iter()
+            .filter_map(|(label, principal)| {
+                let session = native_session(principal.session.as_str())?;
+                Some((label.as_str().to_owned(), session.as_str().to_owned()))
+            })
+            .collect();
+        let target = workspace
+            .authority
+            .verifier_runtime
+            .get(engagement)
+            .map(|runtime| runtime.origin.as_str().to_owned());
+        Some(Self {
+            argv,
+            sessions,
+            target,
+            recovery: engine_recovery(workspace),
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "argv": self.argv,
+            "then": "a teapot command, e.g. flows list or requests send GET URL --session SESSION",
+            "sessions": self.sessions.iter().map(|(principal, session)| json!({
+                "principal": principal, "session": session,
+            })).collect::<Vec<_>>(),
+            "target": self.target,
+            "rule": ENGINE_RULE,
+            "recovery": self.recovery,
+        })
+    }
+}
+
+/// The recovery step when the bound engine has been stopped or replaced.
+/// Scourge cannot restart an operator's engine; it can name who can.
+pub(crate) fn engine_recovery(workspace: &BoundWorkspace) -> String {
+    match &workspace.authority.demo {
+        Some(demo) if demo.ordinary_control().is_some() => format!(
+            "Restart the demo: scourge demo --stop -- {} (it cannot confirm a stop once the engine has exited), then scourge demo NEW_PATH.",
+            shell_quote(&workspace.root.to_string_lossy())
+        ),
+        Some(_) => {
+            "The evaluator owns this demo engine; only it can restart it. Report the disturbance."
+                .to_owned()
+        }
+        None => "Ask the operator to restart and rebind the engine; scourge doctor shows the recorded checks.".to_owned(),
+    }
+}
+
 pub(crate) fn bound(
     mut context: Context,
     workspace: &BoundWorkspace,
@@ -272,6 +358,7 @@ pub(crate) fn bound(
     let snapshot = load(workspace, &context, route.as_ref(), args);
     let verifier_bound = workspace.authority.verifier_runtime.contains_key(name);
     let operator = operator_slots(Some(workspace), name);
+    let explore = Explore::from_workspace(workspace, name, &draft);
     project(
         &context,
         args,
@@ -279,6 +366,7 @@ pub(crate) fn bound(
         route.as_ref(),
         verifier_bound,
         &operator,
+        explore.as_ref(),
         snapshot,
     )
 }
@@ -399,6 +487,7 @@ fn load(
         .map_err(|error| error.error_code())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project(
     context: &Context,
     args: &EntryArgs,
@@ -406,6 +495,7 @@ fn project(
     route: Option<&Route<'_>>,
     verifier_bound: bool,
     operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
+    explore: Option<&Explore>,
     cached: Result<CachedStatus, ErrorCode>,
 ) -> ResponseV1 {
     let mut response = context.success("bound");
@@ -413,11 +503,20 @@ fn project(
     let mut next = action(context, &["status", "--details", "setup"]);
     let mut setup_complete = false;
     if args.details.is_none() {
-        response.extensions.insert(
-            "orientation".into(),
-            workflow(&lead_template_words(operator)).into(),
-        );
+        let words = lead_template_words(operator);
+        let orientation = match explore {
+            Some(_) => workflow_with(&words, EXPLORE_BOUND),
+            None => workflow(&words),
+        };
+        response
+            .extensions
+            .insert("orientation".into(), orientation.into());
         response.extensions.insert("closing".into(), CLOSING.into());
+    }
+    if let Some(explore) = explore
+        && args.details == Some(Details::Setup)
+    {
+        response.extensions.insert("explore".into(), explore.json());
     }
     if let Some(route) = route {
         response.transport = Some(Transport {
@@ -711,6 +810,9 @@ pub(crate) fn write_human(
     if let Some(orientation) = fields.get("orientation").and_then(Value::as_str) {
         detail.push(orientation.into());
     }
+    if let Some(explore) = fields.get("explore") {
+        detail.extend(render_explore(explore));
+    }
     if let Some(engagement) = &response.engagement {
         let name = visible(engagement.as_str());
         let name = if name.len() <= 160 {
@@ -875,6 +977,50 @@ pub(crate) fn write_human(
     Ok(true)
 }
 
+/// The setup page's exploration lines: the prefix, each principal's session,
+/// the target, the engine rule and the recovery step.
+fn render_explore(explore: &Value) -> Vec<String> {
+    let words: Vec<_> = explore["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let Some((label, args)) = words.split_first() else {
+        return Vec::new();
+    };
+    let first = explore["sessions"][0]["session"]
+        .as_str()
+        .map_or_else(|| "SESSION".to_owned(), visible);
+    let mut lines = vec![format!(
+        "Teapot  {} COMMAND (e.g. flows list, requests send GET URL --session {first})",
+        render_command(label, args),
+    )];
+    let mapping = explore["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(format!(
+                "{} --session {}",
+                visible(row["principal"].as_str()?),
+                visible(row["session"].as_str()?)
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(format!("Sessions  {mapping}"));
+    if let Some(target) = explore["target"].as_str() {
+        lines.push(format!("Target  {}", visible(target)));
+    }
+    lines.push(format!(
+        "Engine  {} If scourge reports it unreachable or replaced: {}",
+        explore["rule"].as_str().unwrap_or_default(),
+        explore["recovery"].as_str().unwrap_or_default(),
+    ));
+    lines
+}
+
 fn render_command(label: &str, args: &[&str]) -> String {
     std::iter::once(label)
         .chain(args.iter().copied())
@@ -948,6 +1094,7 @@ mod tests {
             None,
             false,
             &BTreeMap::new(),
+            None,
             Ok(Default::default()),
         );
         assert_eq!(unbound.blockers, [ErrorCode::AuthorityRequired]);
@@ -960,6 +1107,7 @@ mod tests {
             None,
             true,
             &BTreeMap::new(),
+            None,
             Ok(Default::default()),
         );
         assert!(bound.blockers.is_empty() && bound.advice.is_empty());

@@ -27,6 +27,17 @@ use crate::{
 /// an absent flow.
 const MAX_FLOW_PAGES: usize = 1024;
 
+/// Native refusal reasons that name the project's engine rather than the
+/// request: Teapot selects the engine from the project lock at each call.
+const ENGINE_REASONS: [&str; 6] = [
+    "engine-not-running",
+    "engine-unreachable",
+    "engine-busy",
+    "engine-stopping",
+    "wrong-project",
+    "wrong-engine",
+];
+
 #[derive(Clone, Debug)]
 pub struct PassiveTeapot {
     executable: AbsolutePath,
@@ -74,6 +85,11 @@ pub enum PassiveError {
     AmbiguousSession,
     #[error("the passive flow lookup exceeded its page bound")]
     PaginationLimit,
+    /// Teapot found an engine recorded for the bound project but could not
+    /// use it: the engine stopped, or another engine or process now holds
+    /// the project's lock. The native reason is kept for the operator.
+    #[error("the bound Teapot engine could not be used ({})", .0.as_str())]
+    EngineUnavailable(WireText),
 }
 
 impl PassiveError {
@@ -85,6 +101,7 @@ impl PassiveError {
             Self::InvalidOutput => ErrorCode::IntegrityFailure,
             Self::AmbiguousSession => ErrorCode::InputAmbiguous,
             Self::PaginationLimit => ErrorCode::DependencyUnavailable,
+            Self::EngineUnavailable(_) => ErrorCode::DependencyUnavailable,
         }
     }
 }
@@ -338,15 +355,14 @@ impl PassiveTeapot {
                 .filter_map(|value| value.get("reason"))
                 .filter_map(Value::as_str)
                 .next();
-            return Err(
-                if reason.is_some_and(|reason| reason.starts_with("no-such-")) {
-                    PassiveError::NotFound
-                } else if reason.is_some_and(|reason| reason.starts_with("bad-")) {
-                    PassiveError::InvalidArgument
-                } else {
-                    PassiveError::Unavailable
-                },
-            );
+            return Err(match reason {
+                Some(reason) if reason.starts_with("no-such-") => PassiveError::NotFound,
+                Some(reason) if reason.starts_with("bad-") => PassiveError::InvalidArgument,
+                Some(reason) if ENGINE_REASONS.contains(&reason) => {
+                    PassiveError::EngineUnavailable(wire(reason)?)
+                }
+                _ => PassiveError::Unavailable,
+            });
         }
         if !output.stderr.is_empty() || stdout.as_ref().and_then(Value::as_object).is_none() {
             return Err(PassiveError::InvalidOutput);

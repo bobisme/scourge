@@ -1313,3 +1313,220 @@ fn operator_bound_owner_is_not_advertised_and_a_lead_owner_is_refused_with_its_c
     }
     running.stop(&start["demo"]["stop_argv"]);
 }
+
+// Cold agents told only "use teapot directly" started a second engine on the
+// demo's project and broke the verifier's (bn-3uip). The setup page now
+// prints the exact prefix that reaches the running engine. Follow it as a
+// cold agent would, from an unrelated HOME, and check the bound engine stays
+// usable for lead intake and the plan. Run with `SCOURGE_TEAPOT_BIN=...
+// SCOURGE_INVESTIGATION_BIN=... cargo test -p scourge --test demo_process --
+// --ignored advertised_exploration`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn advertised_exploration_argv_reaches_the_bound_engine_and_keeps_it_usable() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    let scourge_text = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+            .env_clear()
+            .env("XDG_STATE_HOME", &fixture.state)
+            .args(["--format", "text", "--workspace", workspace])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.len() <= 2048, "{} bytes", out.stdout.len());
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // The default screen points at the setup page; the setup page prints the
+    // prefix, each principal's session, the engine rule and the recovery.
+    let screen = scourge_text(&[]);
+    assert!(
+        screen
+            .contains("Explore  teapot via the bound engine only: scourge status --details setup"),
+        "{screen}"
+    );
+    let setup_text = scourge_text(&["status", "--details", "setup"]);
+    assert!(
+        setup_text
+            .lines()
+            .any(|line| line.starts_with("Teapot  env ")),
+        "{setup_text}"
+    );
+    assert!(
+        setup_text.contains("Sessions  alice --session alice, bob --session bob"),
+        "{setup_text}"
+    );
+    assert!(setup_text.contains("never delete its .teapot/lock"));
+    assert!(setup_text.contains("Restart the demo: scourge demo --stop --"));
+
+    let setup = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "status",
+            "--details",
+            "setup",
+        ],
+        0,
+    );
+    let explore = &setup["explore"];
+    let prefix: Vec<String> = explore["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(prefix[0], "env");
+    assert_eq!(prefix[prefix.len() - 2], "--project");
+    assert_eq!(
+        explore["sessions"],
+        serde_json::json!([
+            {"principal": "alice", "session": "alice"},
+            {"principal": "bob", "session": "bob"},
+        ])
+    );
+    let target = explore["target"].as_str().unwrap();
+    assert_eq!(target, start["demo"]["target"].as_str().unwrap());
+
+    // A cold agent's own environment: another HOME and no XDG variables.
+    let agent_home = fixture.root.path().join("agent home");
+    fs::create_dir(&agent_home).unwrap();
+    let teapot_call = |words: &[&str]| -> Value {
+        let out = Command::new(&prefix[0])
+            .env_clear()
+            .env("HOME", &agent_home)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&agent_home)
+            .args(&prefix[1..])
+            .arg("--json")
+            .args(words)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{words:?} {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let bound = scourge_core::workspace::select(
+        fixture.root.path(),
+        Some(&fixture.workspace),
+        &fixture.state,
+    )
+    .unwrap();
+    let instance = bound.authority.verifier_runtime["demo"]
+        .engine
+        .instance
+        .as_str()
+        .to_owned();
+    let status = teapot_call(&["proxy", "status"]);
+    assert_eq!(status["proxy"]["engine"]["instance"], instance.as_str());
+
+    let created = teapot_call(&[
+        "requests",
+        "send",
+        "POST",
+        &format!("{target}/app/api/orders"),
+        "--session",
+        "alice",
+        "--header",
+        "Content-Type: application/json",
+        "--body",
+        r#"{"note":"alice private note","detail":"cold agent"}"#,
+    ]);
+    assert_eq!(created["sent"]["status"], 201, "{created}");
+    let created_flow = created["sent"]["flow"].as_u64().unwrap().to_string();
+    let shown = teapot_call(&["flows", "show", &created_flow, "--part", "response"]);
+    let body: Value =
+        serde_json::from_str(shown["flow"]["response_body"].as_str().unwrap()).unwrap();
+    let order = body["id"].as_str().unwrap();
+    let read = teapot_call(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{target}/app/api/orders/{order}"),
+        "--session",
+        "bob",
+    ]);
+    assert_eq!(read["sent"]["status"], 200, "{read}");
+    let read_flow = read["sent"]["flow"].as_u64().unwrap().to_string();
+    let read_shown = teapot_call(&["flows", "show", &read_flow, "--part", "response"]);
+    assert!(
+        read_shown["flow"]["response_body"]
+            .as_str()
+            .unwrap()
+            .contains("alice private note"),
+        "{read_shown}"
+    );
+
+    // The engine is still the one Scourge bound, and it serves lead intake
+    // from the explored flow and the read-only plan. The demo fixes owner,
+    // so a lead that also supplies it is refused at intake.
+    let status = teapot_call(&["proxy", "status"]);
+    assert_eq!(status["proxy"]["engine"]["instance"], instance.as_str());
+    let fixed = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--flow",
+            &read_flow,
+            "--slot",
+            "owner=alice",
+            "--slot",
+            "other=bob",
+        ],
+        3,
+    );
+    ambiguous_owner(&fixed);
+    let lead = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--flow",
+            &read_flow,
+            "--slot",
+            "other=bob",
+        ],
+        0,
+    );
+    assert_eq!(lead["result"], "lead-added", "{lead}");
+    let plan = fixture.next(&lead);
+    assert_eq!(plan["result"], "planned", "{plan}");
+    assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
+    assert_eq!(plan["experiment"]["property"], "orders");
+    assert_eq!(
+        plan["experiment"]["flow_ids"],
+        serde_json::json!([read_flow.parse::<u64>().unwrap()])
+    );
+    assert_eq!(plan["experiment"]["highest_status"], "verified");
+    assert!(plan["experiment"]["sampling_failure"].is_null(), "{plan}");
+    assert_eq!(plan["next"][0]["effects"], "plant");
+    running.stop(&start["demo"]["stop_argv"]);
+}

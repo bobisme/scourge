@@ -78,6 +78,13 @@ pub const MAX_CLIENT_FRAME_BYTES: usize = 1 << 20;
 pub const MAX_SERVER_FRAME_BYTES: usize = 16 << 20;
 pub const MAX_JOBS_LIMIT: u16 = 1000;
 
+/// The native Teapot session name that a declared `session.*` reference
+/// names, as the verifier resolves it (`session.alice.verify` is
+/// `alice_verify`). `None` for a reference outside that registry.
+pub fn native_session(reference: &str) -> Option<SessionName> {
+    crate::operations::instrument_session(reference).ok()
+}
+
 /// Limits for each local invocation, independent of Teapot's socket limits.
 /// Teapot renders its result on one compact JSON line, including a newline.
 pub const MAX_SUBPROCESS_STREAM_BYTES: usize = MAX_SERVER_FRAME_BYTES + 1;

@@ -55,6 +55,10 @@ impl World {
 set -eu
 if [[ -n "${{SC_SECRET+x}}" ]]; then exit 88; fi
 printf '%s\n' "$*" >> '{}'
+if [[ -e '{}' ]]; then
+  printf '%s\n' '{{"error":{{"code":2,"reason":"engine-unreachable","message":"an engine holds this project, but its control socket does not exist","fix":"teapot proxy status"}},"advice":[]}}' >&2
+  exit 2
+fi
 if [[ "${{1:-}}" == "positive-control" ]]; then
   printf x | nc -q 0 -U '{}'
   exit $?
@@ -68,7 +72,7 @@ if [[ "${{4:-}}" == "leads" && "${{5:-}}" == "show" ]]; then
   exit 0
 fi
 if [[ "${{4:-}}" == "flows" && "${{5:-}}" == "list" ]]; then
-  if [[ "${{6:-}}" == "session:session.alice" ]]; then
+  if [[ "${{6:-}}" == "session:alice" ]]; then
     if [[ "$*" == *"--after 1000"* ]]; then
       printf '%s\n' '{{"flows":[{{"id":1012,"method":"GET","host":"api.example.test","path":"/orders/17","scheme":"https","port":443}}]}}'
     else
@@ -77,7 +81,7 @@ if [[ "${{4:-}}" == "flows" && "${{5:-}}" == "list" ]]; then
         if ((id > 1)); then printf ','; fi
         printf '{{"id":%s,"method":"GET","host":"api.example.test","path":"/older","scheme":"https","port":443}}' "$id"
       done
-      printf '%s\n' '],"advice":[{{"level":"info","type":"next-page","message":"after 1000","command":"teapot flows list session:session.alice --after 1000"}}]}}'
+      printf '%s\n' '],"advice":[{{"level":"info","type":"next-page","message":"after 1000","command":"teapot flows list session:alice --after 1000"}}]}}'
     fi
   else
     printf '%s\n' '{{"flows":[]}}'
@@ -85,7 +89,7 @@ if [[ "${{4:-}}" == "flows" && "${{5:-}}" == "list" ]]; then
   exit 0
 fi
 exit 77
-"#, log.display(), target.display());
+"#, log.display(), temporary.path().join("engine-gone").display(), target.display());
             fs::write(&path, source).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             path
@@ -171,6 +175,46 @@ exit 77
 }
 
 use std::str::FromStr;
+
+// A cold agent that deletes the project lock and starts a second engine
+// leaves Teapot naming an engine it cannot reach (bn-3uip). Lead intake
+// says so and gives the recovery step instead of a bare dependency failure.
+#[test]
+fn flow_intake_names_a_disturbed_engine_and_its_recovery() {
+    let world = World::teapot();
+    fs::write(world.temporary.path().join("engine-gone"), b"").unwrap();
+    let (_, response, value) = world.json(&[
+        "lead",
+        "add",
+        "Captured private order",
+        "--flow",
+        "1012",
+        "--slot",
+        "owner=alice",
+        "--slot",
+        "other=bob",
+    ]);
+    assert_eq!(value["error"]["code"], "DEPENDENCY_UNAVAILABLE", "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("another engine or process now holds its project lock"),
+        "{value}"
+    );
+    let advice = response
+        .advice
+        .iter()
+        .find(|advice| advice.r#type.as_str() == "engine-disturbed")
+        .expect("engine advice");
+    for expected in [
+        "engine-unreachable",
+        "never delete its .teapot/lock",
+        "Ask the operator to restart and rebind the engine",
+    ] {
+        assert!(advice.message.as_str().contains(expected), "{value}");
+    }
+}
 
 #[test]
 fn text_only_is_one_call_and_its_complete_scoped_next_argv_executes() {
@@ -549,8 +593,7 @@ fn fixed_slots_are_refused_before_teapot_and_history_is_attributed() {
     let log = fs::read_to_string(&world.log).unwrap();
     assert!(
         log.lines()
-            .any(|line| line.contains("flows list session:session.alice")
-                && line.contains("--after 1000")),
+            .any(|line| line.contains("flows list session:alice") && line.contains("--after 1000")),
         "flow lookup did not page beyond the first 1000 rows: {log}"
     );
     assert!(

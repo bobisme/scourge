@@ -108,6 +108,34 @@ pub struct TeapotProjectAuthority {
     pub wrapper: bool,
 }
 
+impl TeapotProjectAuthority {
+    /// The argv prefix that reaches this project and its running engine the
+    /// way Scourge's own invocations do: the same executable, project and
+    /// directory variables. Teapot finds the engine's control socket from
+    /// those variables, so a plain `teapot` with the caller's environment
+    /// reports the engine unreachable. `None` when a path is not UTF-8.
+    pub fn exploration_argv(&self) -> Option<Vec<String>> {
+        let mut argv = vec!["env".to_owned(), format!("HOME={}", self.home.to_str()?)];
+        for (name, path) in [
+            ("XDG_CONFIG_HOME", &self.config_home),
+            ("XDG_DATA_HOME", &self.data_home),
+            ("XDG_STATE_HOME", &self.state_home),
+            ("XDG_CACHE_HOME", &self.cache_home),
+            ("XDG_RUNTIME_DIR", &self.runtime_dir),
+        ] {
+            if let Some(path) = path {
+                argv.push(format!("{name}={}", path.to_str()?));
+            }
+        }
+        argv.extend([
+            self.executable.to_str()?.to_owned(),
+            "--project".to_owned(),
+            self.project.to_str()?.to_owned(),
+        ]);
+        Some(argv)
+    }
+}
+
 /// Complete inert verifier configuration. Validation never opens these paths.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
