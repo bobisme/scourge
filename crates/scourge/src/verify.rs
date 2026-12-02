@@ -496,6 +496,7 @@ pub fn execute(
         response
     };
     response.run = summary;
+    response.advice.extend(no_admitted_rule(badge.as_ref()));
     response.finding = badge;
     response.finding_caveats = after_owner_read
         .map(|after_owner_read| scourge_core::wire::FindingCaveats { after_owner_read });
@@ -526,6 +527,27 @@ fn result_label(finding: Option<&scourge_core::wire::FindingSummary>) -> &'stati
         None => "not-verified",
     }
 }
+
+/// A true result on a property whose rule is unset is `conditional` because
+/// no admitted rule covers it (INV-06, F-51). Say so: the finding alone shows
+/// only an absent policy source. A conditional finding that has a policy
+/// source is conditional for another reason (an owner from the lead) and
+/// gets no such advice.
+fn no_admitted_rule(
+    finding: Option<&scourge_core::wire::FindingSummary>,
+) -> Option<scourge_core::wire::Advice> {
+    use scourge_core::wire::{Advice, AdviceLevel, FindingStatus};
+    let finding = finding?;
+    (finding.status == FindingStatus::Conditional && finding.policy_source.is_none()).then(|| {
+        Advice {
+            level: AdviceLevel::Info,
+            r#type: "no-admitted-rule".parse().expect("valid advice type"),
+            message: NO_ADMITTED_RULE.parse().expect("valid advice text"),
+        }
+    })
+}
+
+const NO_ADMITTED_RULE: &str = "Conditional because no admitted rule covers this property: its readers (or writers) are unset, and an unset rule admits nothing. The observation stands; once the operator admits a rule in an engagement revision, the finding is judged under it with no new run.";
 
 fn fail(
     context: &Context,
@@ -661,6 +683,23 @@ mod result_label_tests {
         assert_eq!(result_label(None), "not-verified");
         assert_eq!(finding("needs_review").status, FindingStatus::NeedsReview);
         assert_eq!(result_label(Some(&finding("needs_review"))), "needs-review");
+    }
+
+    #[test]
+    fn a_conditional_finding_without_an_admitted_rule_says_so() {
+        let mut unset: FindingSummary = finding("conditional");
+        unset.policy_source = None;
+        let advice = super::no_admitted_rule(Some(&unset)).unwrap();
+        assert_eq!(advice.r#type.as_str(), "no-admitted-rule");
+        assert!(advice.message.as_str().contains("no admitted rule"));
+        // Conditional with a rule (an owner from the lead), verified, or
+        // refuted with no rule: no such advice.
+        assert!(super::no_admitted_rule(Some(&finding("conditional"))).is_none());
+        assert!(super::no_admitted_rule(Some(&finding("verified"))).is_none());
+        let mut refuted = finding("refuted");
+        refuted.policy_source = None;
+        assert!(super::no_admitted_rule(Some(&refuted)).is_none());
+        assert!(super::no_admitted_rule(None).is_none());
     }
 }
 

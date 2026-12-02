@@ -17,6 +17,10 @@ The dry agent makes one unauthenticated GET to the ephemeral loopback fixture's 
 
 Run `just baseline-check` to verify the frozen hashes, complete resource declaration, withheld verifier accounts, Teapot contract pin, exact A/B file sets, executable inventory projector, required pre-launch instrument inventory, and checked-in real fresh-project twin qualification. The later baseline runner must create a fresh isolated Teapot project and store for every session, retain the raw inventory, run the locked `project_inventory.py`, compare its semantic digest, and attest the dynamic inputs and actual visible workspace recorded by each run. The projector rejects unknown response fields at every nested boundary and makes every frozen configured-state mutation ineligible; its tests and `m0-baseline/qualification/evidence/` prove two independently created run-volatile inventories compare equal while security-state changes do not. Reproduce that witness with `python3 -B evals/m0-baseline/qualification/capture_fresh_pair.py --teapot PATH_TO_PINNED_TEAPOT --output-dir NEW_DIRECTORY`. It starts no assessment agent and sends no target traffic. This qualification does not substitute for the later per-session runtime evidence, and no baseline run is part of this package.
 
+## Operator setup
+
+[`operator-setup/`](operator-setup/README.md) records what writing an engagement costs. Each record holds the calls, wall time, errors and edits an operator needs to get from the instrument's capture of a fixture to an engagement that passes `scourge engagement check`. The records are `scourge.operator-setup.v1` lines in `operator-setup/ledger.jsonl`. To add a scripted record, run `just operator-setup TEAPOT INVESTIGATION`.
+
 ## Grade scripted findings
 
 With the rootless worker and local image configured as described below, run:

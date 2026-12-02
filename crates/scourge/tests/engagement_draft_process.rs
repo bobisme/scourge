@@ -591,6 +591,148 @@ fn qualified_draft_from_the_fixture_capture_is_partial_traffic_free_and_blind_to
     );
 }
 
+// Native F-51, fourth case: a draft added with only its target version set
+// leaves every rule unset. A live true result on it is `conditional`, and
+// the response says no admitted rule covers the property. Run as above.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn qualified_true_result_on_a_drafted_property_with_unset_rules_is_conditional() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let demo = Demo::new();
+    let workspace = demo.workspace.to_str().unwrap().to_owned();
+    let start = demo.scourge(&[
+        "--format",
+        "json",
+        "demo",
+        &workspace,
+        "--teapot",
+        teapot.to_str().unwrap(),
+        "--investigation",
+        investigation.to_str().unwrap(),
+    ]);
+    assert_eq!(start["result"], "demo-ready", "{start:#}");
+    let mut running = Running {
+        demo: &demo,
+        active: true,
+    };
+    let setup = demo.scourge(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "status",
+        "--details",
+        "setup",
+    ]);
+    let tool = Explore {
+        argv: setup["explore"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap().to_owned())
+            .collect(),
+    };
+    capture_fixture(&tool, setup["explore"]["target"].as_str().unwrap());
+
+    // The site map settles shortly after capture; the refusal says retry.
+    let drafted = settled_draft(&demo, &workspace);
+    assert_eq!(drafted["result"], "engagement-drafted", "{drafted:#}");
+    let toml = drafted["draft"]["toml"].as_str().unwrap();
+    // Only the version: every rule stays unset.
+    let edited = toml.replace(
+        "audience = \"internal\"",
+        "audience = \"internal\"\ntarget_version = \"version.fixture.v1\"",
+    );
+    let complete = EngagementDraft::parse_toml(edited.as_bytes()).unwrap();
+    complete.validate().unwrap();
+    let orders = &complete.properties()[&"orders".parse().unwrap()];
+    assert!(orders.readers.is_none() && orders.writers.is_none());
+    let file = demo.root.path().join("unset-rules.toml");
+    fs::write(&file, &edited).unwrap();
+    let added = demo.scourge(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "engagement",
+        "add",
+        file.to_str().unwrap(),
+        "--name",
+        "unset",
+    ]);
+    assert_eq!(
+        added["verifier_runtime"],
+        serde_json::json!({"status": "bound", "shared_with": "demo"}),
+        "{added:#}"
+    );
+
+    let scoped = |args: &[&str]| {
+        demo.scourge(
+            &[
+                &[
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "--engagement",
+                    "unset",
+                ][..],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    let lead = scoped(&[
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob",
+    ]);
+    let lead_id = lead["lead"]["id"].as_str().unwrap().to_owned();
+    let plan = scoped(&["verify", &lead_id, "--plan"]);
+    assert_eq!(plan["result"], "planned", "{plan:#}");
+    assert_eq!(plan["blockers"], serde_json::json!([]), "{plan:#}");
+    assert_eq!(
+        plan["experiment"]["highest_status"], "conditional",
+        "{plan:#}"
+    );
+    assert!(plan["experiment"]["declared_readers"].is_null(), "{plan:#}");
+
+    let verified = scoped(&["verify", &lead_id]);
+    println!("--- verify on unset rules ---\n{verified:#}\n--- end ---");
+    assert_eq!(verified["ok"], true, "{verified:#}");
+    assert_eq!(verified["verification"]["result"], "true", "{verified:#}");
+    assert_eq!(verified["result"], "conditional", "{verified:#}");
+    assert_eq!(verified["finding"]["status"], "conditional", "{verified:#}");
+    assert_eq!(
+        verified["finding"]["exposure"], "cross_principal",
+        "{verified:#}"
+    );
+    assert!(
+        verified["finding"]["policy_source"].is_null(),
+        "{verified:#}"
+    );
+    let advice = verified["advice"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|advice| advice["type"] == "no-admitted-rule")
+        .unwrap_or_else(|| panic!("{verified:#}"));
+    assert!(
+        advice["message"]
+            .as_str()
+            .unwrap()
+            .contains("no admitted rule covers this property"),
+        "{advice}"
+    );
+    let shown = scoped(&["show", &lead_id, "--depth", "full"]);
+    assert_eq!(shown["finding"]["status"], "conditional", "{shown:#}");
+    running.stop(&start["demo"]["stop_argv"]);
+}
+
 /// Browse the fixture through the bound engine as an operator would: every
 /// resource is created, read and removed, and orders and stale reports, the
 /// two the fixture lets an owner change, are changed. The
@@ -646,6 +788,25 @@ fn capture_fixture(tool: &Explore, target: &str) -> u64 {
     )["flow"]
         .as_u64()
         .unwrap()
+}
+
+fn settled_draft(demo: &Demo, workspace: &str) -> Value {
+    for _ in 0..30 {
+        let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+            .env_clear()
+            .env("XDG_STATE_HOME", &demo.state)
+            .current_dir(demo.root.path())
+            .args(["--format", "json", "--workspace", workspace])
+            .args(["engagement", "draft", "--from-teapot"])
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if value["error"]["code"] != "DEPENDENCY_UNAVAILABLE" {
+            return value;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    panic!("the site map never settled");
 }
 
 struct Explore {
