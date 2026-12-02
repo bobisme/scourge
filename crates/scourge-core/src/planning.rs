@@ -12,7 +12,8 @@ use crate::{
     policy::{Access, Policy, PolicyContext, PolicyDecision},
     preflight::{RegisteredExecutionPlan, registered_execution_plan},
     teapot::{
-        EnforcementStatus, Environment, ExecutableKind, MacroDryRun, PreviewPass, Teapot,
+        EnforcementStatus, Environment, ExecutableKind, MacroDryRun, PreviewPass, SampleFailure,
+        Teapot,
         accounting::{AccountingRefusal, registered_capacity},
     },
     template::{
@@ -36,6 +37,32 @@ pub struct BoundVerificationPlan {
     pub required_enforcement: RequiredEnforcement,
     pub execution: Option<ExecutionPreview>,
     pub blockers: Vec<ErrorCode>,
+    /// A passive instrument sample that could not be taken.
+    pub sampling: Option<SamplingFailure>,
+}
+
+/// Which plan-time instrument sample failed, and its typed cause.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SamplingFailure {
+    pub stage: SamplingStage,
+    pub failure: SampleFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingStage {
+    /// Engine identity, proxy status and the pinned pass. Live verify reads
+    /// the same state in its preflight, so it cannot run either.
+    Pass,
+    /// Only the macro dry run. Live verify does not use it, so only the
+    /// native budget is unknown.
+    Budget,
+}
+
+impl SamplingStage {
+    pub fn blocks_verify(self) -> bool {
+        self == Self::Pass
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +157,7 @@ pub fn bound_verification_plan(
         required_enforcement: settings.required_enforcement,
         execution: None,
         blockers: Vec::new(),
+        sampling: None,
     };
     match Templates::resolve(&claim, &manifest).map_err(|error| error.code())? {
         Resolution::Incomplete(form) => {
@@ -169,7 +197,8 @@ pub fn bound_verification_plan(
             if settings.required_custody != custody {
                 plan.blockers.push(ErrorCode::CapabilityUnavailable);
             }
-            observe_instrument(binding, &manifest, &mut execution, &mut plan.blockers);
+            plan.sampling =
+                observe_instrument(binding, &manifest, &mut execution, &mut plan.blockers);
             plan.slots = describe_slots(experiment.slots, preview_slots, binding);
             plan.execution = Some(execution);
         }
@@ -355,25 +384,41 @@ fn observe_instrument(
     manifest: &ManifestRevision,
     execution: &mut ExecutionPreview,
     blockers: &mut Vec<ErrorCode>,
-) {
+) -> Option<SamplingFailure> {
+    let egress = manifest.settings().required_enforcement == RequiredEnforcement::Egress;
     match sample_instrument(binding, manifest, &execution.registered) {
         Ok((pass, native)) => {
-            if manifest.settings().required_enforcement == RequiredEnforcement::Egress
-                && pass.enforcement != EnforcementStatus::EgressEnforced
-            {
+            if egress && pass.enforcement != EnforcementStatus::EgressEnforced {
                 blockers.push(ErrorCode::EnforcementUnavailable);
             }
-            match native {
+            let sampling = match native {
                 Ok(native) => {
                     let (budget, blocker) = native_budget(&execution.registered, native, &pass);
                     execution.native_budget = Some(budget);
                     blockers.extend(blocker);
+                    None
                 }
-                Err(code) => blockers.push(code),
-            }
+                // The budget stays unknown. Live admission does not use the
+                // dry run, so this alone does not block verification.
+                Err(failure) => Some(SamplingFailure {
+                    stage: SamplingStage::Budget,
+                    failure,
+                }),
+            };
             execution.native_pass = Some(pass);
+            sampling
         }
-        Err(code) => blockers.push(code),
+        Err(failure) => {
+            blockers.push(failure.code);
+            // Unsampled enforcement blocks only a plan that requires it.
+            if egress {
+                blockers.push(ErrorCode::EnforcementUnavailable);
+            }
+            Some(SamplingFailure {
+                stage: SamplingStage::Pass,
+                failure,
+            })
+        }
     }
 }
 
@@ -381,13 +426,16 @@ fn sample_instrument(
     binding: &VerifierRuntimeAuthority,
     manifest: &ManifestRevision,
     registered: &RegisteredExecutionPlan,
-) -> Result<(PreviewPass, Result<MacroDryRun, ErrorCode>), ErrorCode> {
+) -> Result<(PreviewPass, Result<MacroDryRun, SampleFailure>), SampleFailure> {
     use std::path::Path;
-    let path = |value: &Path| -> Result<AbsolutePath, ErrorCode> {
+    let path = |value: &Path| -> Result<AbsolutePath, SampleFailure> {
         value
             .to_str()
             .and_then(|value| value.parse().ok())
-            .ok_or(ErrorCode::IntegrityFailure)
+            .ok_or(SampleFailure {
+                code: ErrorCode::IntegrityFailure,
+                diagnostic: None,
+            })
     };
     let project = &binding.teapot;
     let teapot = Teapot::new(
@@ -414,13 +462,13 @@ fn sample_instrument(
     let budget = teapot
         .dry_run_macro_with_units(&registered.macro_name, &registered.macro_session)
         .map(|observation| observation.value)
-        .map_err(|error| error.code());
+        .map_err(SampleFailure::from);
     if budget.is_ok() {
         // Use the latest ledger sample if the same pinned pass and engine
         // surround the dry run. Another consumer can spend units meanwhile.
         let after = sample()?;
         if after.id != pass.id || after.enforcement != pass.enforcement {
-            return Err(ErrorCode::AccountingUnestablished);
+            return Err(SampleFailure::accounting());
         }
         return Ok((after, budget));
     }

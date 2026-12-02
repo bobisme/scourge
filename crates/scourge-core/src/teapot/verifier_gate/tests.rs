@@ -929,3 +929,46 @@ fn native_and_wrapper_failures_keep_evidence_without_retrying() {
         })
     ));
 }
+
+#[test]
+fn plan_sample_failures_keep_their_typed_cause() {
+    let unreachable = || InvocationError::DependencyUnavailable {
+        diagnostic: crate::response::diagnostic(
+            DiagnosticCode::TransportUnavailable,
+            "describe".parse().unwrap(),
+            Some(2),
+            None,
+        ),
+        native_reason: Some("engine-unreachable".parse().unwrap()),
+        transport_failure: None,
+    };
+    // No refusal reason, including the engine and enforcement ones, turns a
+    // failed read into an enforcement blocker.
+    for reason in [
+        GateRefusalReason::EngineUnestablished,
+        GateRefusalReason::EnforcementUnestablished,
+        GateRefusalReason::PassNotEnforceable,
+    ] {
+        let failure = sample_failure((reason, Some(Box::new(unreachable()))));
+        assert_eq!(failure.code, ErrorCode::DependencyUnavailable);
+        assert_eq!(
+            failure.diagnostic.map(|diagnostic| diagnostic.code),
+            Some(DiagnosticCode::TransportUnavailable)
+        );
+        assert_eq!(
+            sample_failure((reason, None)),
+            SampleFailure {
+                code: ErrorCode::DependencyUnavailable,
+                diagnostic: None,
+            }
+        );
+    }
+    assert_eq!(
+        SampleFailure::from(InvocationError::InvalidArgument).code,
+        ErrorCode::UsageError
+    );
+    assert_eq!(
+        SampleFailure::accounting().code,
+        ErrorCode::AccountingUnestablished
+    );
+}

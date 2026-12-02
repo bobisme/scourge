@@ -13,3 +13,6 @@
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
+
+# Python bytecode from the eval scripts
+__pycache__/

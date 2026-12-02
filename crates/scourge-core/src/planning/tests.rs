@@ -134,7 +134,8 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
         PositiveStatus::Conditional
     );
     assert_eq!(execution.native_pass, None);
-    assert_eq!(projected.blockers, [ErrorCode::EnforcementUnavailable]);
+    // No instrument is installed. An unsampled pass is a dependency failure.
+    assert_eq!(projected.blockers, [ErrorCode::DependencyUnavailable]);
 
     let declaration = std::str::from_utf8(DECLARATION).unwrap();
     input.slots.remove(&"owner".parse().unwrap());
@@ -352,7 +353,7 @@ fn bound_plan_reports_native_and_compiled_budgets_from_passive_argv() {
         (
             "id",
             "pass.development-fixture",
-            ErrorCode::EnforcementUnavailable,
+            ErrorCode::DependencyUnavailable,
         ),
     ] {
         let mut changed = pass.clone();
@@ -367,12 +368,88 @@ fn bound_plan_reports_native_and_compiled_budgets_from_passive_argv() {
             "{key}: {:?}",
             blocked.blockers
         );
+        // Egress is required, so an unsampled pass also leaves it unmet.
+        assert!(
+            blocked
+                .blockers
+                .contains(&ErrorCode::EnforcementUnavailable)
+        );
+        let sampling = blocked.sampling.unwrap();
+        assert_eq!(sampling.stage, SamplingStage::Pass);
+        assert_eq!(sampling.failure.code, code);
         assert!(
             !fs::read_to_string(root.path().join("argv"))
                 .unwrap()
                 .contains("macros")
         );
     }
+}
+
+/// A sandboxed caller that cannot reach the engine control socket gets the
+/// native `engine-unreachable` refusal on every read. With no egress
+/// requirement, that is a dependency failure, never an enforcement blocker.
+#[cfg(target_os = "linux")]
+#[test]
+fn unreachable_engine_is_a_dependency_failure_not_an_enforcement_blocker() {
+    let root = tempfile::tempdir().unwrap();
+    let mut binding = runtime_for(DECLARATION);
+    operator_owner(&mut binding);
+    install_passive_fixture(root.path(), &mut binding);
+    // Leave room for the compiled rounds, so only sampling can block.
+    for (file, pointer, value) in [
+        (
+            "pass",
+            "/pass/ceilings",
+            json!([request_counter(Some(1), Some(200))]),
+        ),
+        ("macro", "/run/units_left", json!(200)),
+    ] {
+        let path = root.path().join(file);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        *stored.pointer_mut(pointer).unwrap() = value;
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    let workspace = workspace_for(binding, DECLARATION);
+    let ready = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+    assert_eq!(ready.required_enforcement, RequiredEnforcement::None);
+    assert!(ready.blockers.is_empty(), "{:?}", ready.blockers);
+    assert!(ready.sampling.is_none());
+
+    let refusal = json!({"error": {
+        "code": 2, "reason": "engine-unreachable", "fix": "teapot proxy status",
+        "message": "an engine holds this project, but its control socket does not exist",
+    }, "advice": []});
+    for file in ["version", "proxy", "pass"] {
+        let fail = root.path().join(format!("{file}.fail"));
+        fs::write(&fail, serde_json::to_vec(&refusal).unwrap()).unwrap();
+        let plan = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+        assert_eq!(plan.blockers, [ErrorCode::DependencyUnavailable], "{file}");
+        let execution = plan.execution.unwrap();
+        assert!(execution.native_pass.is_none() && execution.native_budget.is_none());
+        let sampling = plan.sampling.unwrap();
+        assert_eq!(sampling.stage, SamplingStage::Pass);
+        assert!(sampling.stage.blocks_verify());
+        assert_eq!(sampling.failure.code, ErrorCode::DependencyUnavailable);
+        assert!(sampling.failure.diagnostic.is_some(), "{file}");
+        fs::remove_file(fail).unwrap();
+    }
+
+    // Only the macro dry run fails: the budget is unknown, but live admission
+    // does not use it, so nothing blocks verification.
+    fs::write(
+        root.path().join("macro.fail"),
+        serde_json::to_vec(&refusal).unwrap(),
+    )
+    .unwrap();
+    let plan = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    let execution = plan.execution.unwrap();
+    assert!(execution.native_pass.is_some());
+    assert!(execution.native_budget.is_none());
+    let sampling = plan.sampling.unwrap();
+    assert_eq!(sampling.stage, SamplingStage::Budget);
+    assert!(!sampling.stage.blocks_verify());
+    assert_eq!(sampling.failure.code, ErrorCode::DependencyUnavailable);
 }
 
 #[cfg(target_os = "linux")]
@@ -396,6 +473,10 @@ case "$*" in
     "macros run create-order --session alice_verify --dry-run") file=macro ;;
     *) exit 99 ;;
 esac
+if [ -e "$HOME/$file.fail" ]; then
+    /bin/cat "$HOME/$file.fail" >&2
+    exit 2
+fi
 exec /bin/cat "$HOME/$file"
 "#,
     )

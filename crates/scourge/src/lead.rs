@@ -8,7 +8,7 @@ use scourge_core::{
     domain::{LeadEvent, LeadEventKind, LeadOrigin, LeadRevision},
     engagement::EngagementDraft,
     ids::{EngagementId, LeadId, WireText},
-    planning::{BoundVerificationPlan, bound_verification_plan},
+    planning::{BoundVerificationPlan, SamplingFailure, SamplingStage, bound_verification_plan},
     preflight::RegisteredExecutionPlan,
     response::Context,
     store::{StoreError, read::LeadDetail},
@@ -18,7 +18,10 @@ use scourge_core::{
     },
     template::{ClaimClass, SlotKind, SlotValue, SuppliedBy, Templates},
     verification::registry::{KNOWN_MISSES, ORACLE_GUIDE_PATH, ORACLE_ID, ORACLE_VERSION},
-    wire::{AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1, Timestamp},
+    wire::{
+        AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
+        ResponseV1, Timestamp,
+    },
     workspace::{BoundWorkspace, TeapotProjectAuthority},
 };
 use serde_json::{Value, json};
@@ -766,6 +769,10 @@ fn project_bound_plan(
 ) -> ResponseV1 {
     let mut response = context.success("planned");
     response.blockers = plan.blockers;
+    experiment["sampling_failure"] = Value::Null;
+    if let Some(sampling) = plan.sampling {
+        project_sampling_failure(&mut response, experiment, sampling);
+    }
     experiment["template"] = json!(plan.template);
     experiment["complete"] = json!(plan.execution.is_some());
     experiment["resolved_slots"] = json!(plan.slots);
@@ -821,6 +828,49 @@ fn project_bound_plan(
         experiment["highest_status"] = json!(execution.policy_ceiling.highest());
     }
     response
+}
+
+/// A failed plan-time sample keeps its typed cause and says whether live
+/// verify can still run. It is never an enforcement blocker.
+fn project_sampling_failure(
+    response: &mut ResponseV1,
+    experiment: &mut Value,
+    sampling: SamplingFailure,
+) {
+    let SamplingFailure { stage, failure } = sampling;
+    let live_verify = !stage.blocks_verify();
+    experiment["sampling_failure"] = json!({
+        "stage": stage,
+        "code": failure.code,
+        "live_verify": live_verify,
+    });
+    let message = match (stage, failure.code) {
+        (SamplingStage::Budget, _) => {
+            "The bound Teapot macro dry run could not be sampled, so the native budget is unknown; live verify can still run."
+        }
+        (SamplingStage::Pass, ErrorCode::DependencyUnavailable) => {
+            "The bound Teapot engine could not be reached from this process to sample its pass, so live verify cannot run here until it can reach the engine."
+        }
+        (SamplingStage::Pass, _) => {
+            "The bound Teapot pass could not be sampled consistently, so live verify is not offered until it can be."
+        }
+    };
+    response.advice.push(Advice {
+        level: if live_verify {
+            AdviceLevel::Info
+        } else {
+            AdviceLevel::Warn
+        },
+        r#type: failure
+            .code
+            .as_str()
+            .to_ascii_lowercase()
+            .replace('_', "-")
+            .parse()
+            .expect("error codes are valid advice types"),
+        message: message.parse().expect("valid advice text"),
+    });
+    response.diagnostics.extend(failure.diagnostic);
 }
 
 fn project_recipe(experiment: &mut Value, plan: &RegisteredExecutionPlan) {

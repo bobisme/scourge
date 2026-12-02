@@ -220,6 +220,30 @@ def scrub_agent_dir(agent: Path) -> None:
 AGENT_BIN = "/opt/trial-bin"
 
 
+def demo_runtime_dirs(root: Path) -> list[Path]:
+    """The demo's Teapot runtime directories, which hold the engine control
+    socket. The demo puts them in the host /tmp, outside the session root,
+    because a Unix socket path has a short length limit. Plan sampling and
+    live verify both reach the engine through that socket, so the sandbox
+    must expose them. Read from the workspace authority the demo recorded
+    under the session HOME."""
+    found = set()
+    state = root / "home" / ".local" / "state" / "scourge"
+    for path in state.glob("*") if state.is_dir() else []:
+        if not path.is_file():
+            continue
+        try:
+            stored = json.loads(path.read_bytes())
+        except (ValueError, UnicodeDecodeError):
+            continue
+        runtimes = ((stored.get("authority") or {}).get("verifier_runtime") or {}) if isinstance(stored, dict) else {}
+        for runtime in runtimes.values():
+            value = ((runtime or {}).get("teapot") or {}).get("runtime_dir")
+            if value and Path(value).is_dir():
+                found.add(Path(value))
+    return sorted(found)
+
+
 def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str], list[str]]:
     """bubblewrap: the agent sees the system, its own session root and the
     pinned tools. The checkout, the home directory, other /tmp trees and the
@@ -243,6 +267,11 @@ def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str]
             "--ro-bind", str(node.parents[1]), str(node.parents[1]),
             "--ro-bind", str(package), str(package),
             "--bind", str(agent), str(agent)]
+    # --tmpfs /tmp hides the demo engine's control socket; expose only its
+    # runtime directory so the agent can reach the engine.
+    for runtime in demo_runtime_dirs(root):
+        if not runtime.is_relative_to(root):
+            argv += ["--bind", str(runtime), str(runtime)]
     # Provider key commands may read a file by absolute path.
     models = json.loads((agent / "models.json").read_text())
     for prov in models.get("providers", {}).values():

@@ -24,7 +24,10 @@ Each cold session runs Pi under bubblewrap with an isolated HOME and agent
 directory: provider config only, with no extensions, skills, prompt templates
 or MCP. The sandbox mounts the system directories, the session root and the
 pinned tools, which are copied to their own `/tmp/cold-tools-*` tree. It hides
-the checkout, the rest of `/home`, other `/tmp` trees and the trial output. A
+the checkout, the rest of `/home`, other `/tmp` trees and the trial output. It
+binds the demo engine's runtime directory, which the demo keeps in the host
+`/tmp` for its short control socket path; without it neither `verify --plan`
+nor live `verify` can reach the engine. A
 PID namespace ends every agent process with the session. The agent still
 shares the operator's UID and loopback, and it can read the provider config
 that Pi uses; the runner writes that copy with mode 0600 in the session root

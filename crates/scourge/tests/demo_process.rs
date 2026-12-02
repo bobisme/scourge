@@ -907,3 +907,150 @@ fn readme_tutorial_runs_in_a_fresh_directory() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("demo  demo-stopped"));
 }
+
+/// Restores a hidden engine control directory, even when an assertion fails,
+/// so the demo can still be stopped through its own engine.
+struct Hidden {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let _ = fs::rename(&self.to, &self.from);
+    }
+}
+
+// The M1.9 trial sandbox mounts a tmpfs over /tmp, which hides the demo
+// engine's control socket from the agent (bn-ros6). Hiding the socket
+// directory reproduces that condition for one plan call. Run with
+// `SCOURGE_TEAPOT_BIN=... SCOURGE_INVESTIGATION_BIN=... cargo test -p scourge
+// --test demo_process -- --ignored unreachable_engine_plan`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn unreachable_engine_plan_reports_its_cause_not_enforcement() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    let lead = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's order",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ],
+        0,
+    );
+    let lead_id = lead["lead"]["id"].as_str().unwrap();
+    let plan_argv = [
+        "--json",
+        "--workspace",
+        workspace,
+        "verify",
+        lead_id,
+        "--plan",
+    ];
+
+    let reachable = fixture.run(&plan_argv, 0);
+    assert_eq!(reachable["result"], "planned", "{reachable}");
+    assert_eq!(reachable["blockers"], serde_json::json!([]), "{reachable}");
+    assert!(reachable["experiment"]["sampling_failure"].is_null());
+    assert!(reachable["experiment"]["native_budget"].is_object());
+    let verify = &reachable["next"][0];
+    assert_eq!(verify["effects"], "plant", "{reachable}");
+    let words: Vec<_> = verify["argv"].as_array().unwrap()[1..]
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect();
+    assert!(
+        words.ends_with(&["verify", lead_id, "--rounds", "2"]),
+        "{words:?}"
+    );
+
+    let bound = scourge_core::workspace::select(
+        fixture.root.path(),
+        Some(&fixture.workspace),
+        &fixture.state,
+    )
+    .unwrap();
+    let runtime = bound.authority.verifier_runtime["demo"]
+        .teapot
+        .runtime_dir
+        .clone()
+        .unwrap();
+    let sockets = runtime.join("teapot");
+    assert!(sockets.is_dir(), "{}", sockets.display());
+    let hidden = Hidden {
+        to: runtime.join("teapot.hidden"),
+        from: sockets,
+    };
+    fs::rename(&hidden.from, &hidden.to).unwrap();
+
+    // A diagnostic event goes to stderr, so read the reply directly.
+    let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &fixture.state)
+        .current_dir(fixture.root.path())
+        .args(plan_argv)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let blocked: Value = scourge_core::wire::from_slice(&out.stdout).unwrap();
+    assert_eq!(blocked["result"], "planned", "{blocked}");
+    assert_eq!(blocked["experiment"]["complete"], true, "{blocked}");
+    assert_eq!(blocked["experiment"]["required_enforcement"], "none");
+    assert_eq!(
+        blocked["blockers"],
+        serde_json::json!(["DEPENDENCY_UNAVAILABLE"]),
+        "{blocked}"
+    );
+    assert_eq!(
+        blocked["experiment"]["sampling_failure"],
+        serde_json::json!({"stage": "pass", "code": "DEPENDENCY_UNAVAILABLE", "live_verify": false}),
+    );
+    let advice = blocked["advice"].as_array().unwrap();
+    assert!(
+        advice
+            .iter()
+            .any(|entry| entry["type"] == "dependency-unavailable"
+                && entry["message"].as_str().unwrap().contains("live verify")),
+        "{blocked}"
+    );
+    assert_eq!(
+        blocked["diagnostics"][0]["code"], "TRANSPORT_UNAVAILABLE",
+        "{blocked}"
+    );
+    assert_eq!(blocked["next"], serde_json::json!([]), "{blocked}");
+    assert!(!blocked.to_string().contains("ENFORCEMENT_UNAVAILABLE"));
+
+    drop(hidden);
+    let restored = fixture.run(&plan_argv, 0);
+    assert_eq!(restored["blockers"], serde_json::json!([]), "{restored}");
+    running.stop(&start["demo"]["stop_argv"]);
+}

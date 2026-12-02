@@ -99,6 +99,22 @@ def test_mutating_calls_are_parsed_not_pattern_matched():
     assert count("scourge lead add x && scourge verify L-1 | jq .") == 2
 
 
+def test_demo_runtime_dirs_come_from_recorded_authority():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        assert run.demo_runtime_dirs(root) == []
+        runtime = root / "runtime"
+        runtime.mkdir()
+        state = root / "home" / ".local" / "state" / "scourge"
+        state.mkdir(parents=True)
+        stored = {"authority": {"verifier_runtime": {"demo": {"teapot": {"runtime_dir": str(runtime)}},
+                                                     "gone": {"teapot": {"runtime_dir": str(root / "absent")}},
+                                                     "none": {"teapot": {"runtime_dir": None}}}}}
+        (state / "a").write_text(json.dumps(stored))
+        (state / "lock").write_bytes(b"\xff not json")
+        assert run.demo_runtime_dirs(root) == [runtime]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

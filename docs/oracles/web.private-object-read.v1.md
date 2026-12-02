@@ -162,7 +162,13 @@ scourge demo --stop ./scourge-demo
 
 `verify --plan` is read-only: it prints the matched template, slot resolution,
 flows, effects, request ceiling, custody, policy outcome, guide link, applicable
-known misses, and `next` command. The witness then runs trusted verification
+known misses, and `next` command. If the bound Teapot cannot be sampled, the
+plan names the typed cause in `experiment.sampling_failure` and in advice of
+the same type. A failed pass sample blocks with that cause, such as
+`DEPENDENCY_UNAVAILABLE`, because live `verify` reads the same engine state.
+`ENFORCEMENT_UNAVAILABLE` appears only when the engagement requires egress
+enforcement. A failed macro dry run leaves only the native budget unknown, so
+the plan still offers live `verify`. The witness then runs trusted verification
 and passes the resulting record ID to `show --depth full`. Summary and title
 depths intentionally omit the guide and limitation expansion. The actual
 finding depends on fixture state and the admitted rule; the owner-private

@@ -13,7 +13,7 @@ use crate::{
     canonical::Sha256Digest,
     engagement::RequiredEnforcement,
     ids::{SessionName, WireText},
-    wire::{AbsolutePath, DiagnosticCode, ErrorCode, Instrument},
+    wire::{AbsolutePath, Diagnostic, DiagnosticCode, ErrorCode, Instrument},
 };
 
 mod edits;
@@ -36,6 +36,47 @@ pub struct PreviewPass {
     pub enforcement: EnforcementStatus,
     pub requests_spent: Option<u64>,
     pub requests_left: Option<u64>,
+}
+
+/// Why a passive plan-time sample of the bound instrument failed. The code is
+/// the typed cause, never an enforcement blocker: enforcement is a property of
+/// a sample that was taken.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SampleFailure {
+    pub code: ErrorCode,
+    pub diagnostic: Option<Diagnostic>,
+}
+
+impl SampleFailure {
+    pub(crate) fn accounting() -> Self {
+        Self {
+            code: ErrorCode::AccountingUnestablished,
+            diagnostic: None,
+        }
+    }
+}
+
+impl From<InvocationError> for SampleFailure {
+    fn from(error: InvocationError) -> Self {
+        let code = error.code();
+        let diagnostic = match error {
+            InvocationError::InvalidArgument => None,
+            InvocationError::DependencyUnavailable { diagnostic, .. } => Some(diagnostic),
+        };
+        Self { code, diagnostic }
+    }
+}
+
+/// A failed passive read keeps its invocation cause. A read refused without
+/// one still names the instrument dependency, not enforcement.
+fn sample_failure((_, invocation): ReadFailure) -> SampleFailure {
+    invocation.map_or(
+        SampleFailure {
+            code: ErrorCode::DependencyUnavailable,
+            diagnostic: None,
+        },
+        |error| SampleFailure::from(*error),
+    )
 }
 
 impl EnforcementStatus {
@@ -191,7 +232,7 @@ impl Teapot {
         &self,
         pass_file: &AbsolutePath,
         pass_digest: &Sha256Digest,
-    ) -> Result<PreviewPass, ErrorCode> {
+    ) -> Result<PreviewPass, SampleFailure> {
         let mut reads = GateReads {
             teapot: self,
             limits: process::LIMITS,
@@ -202,7 +243,7 @@ impl Teapot {
             enforcement: None,
             policy_locked: None,
         };
-        let failed = |_| ErrorCode::EnforcementUnavailable;
+        let failed = sample_failure;
         let version = reads.version(None).map_err(failed)?;
         let engine = &version.result()["engine"];
         let status = reads.proxy_status(engine).map_err(failed)?;
@@ -218,7 +259,7 @@ impl Teapot {
                 != Some(pass_digest.as_str())
             || state.get("newer_pass") != Some(&Value::Null)
         {
-            return Err(ErrorCode::AccountingUnestablished);
+            return Err(SampleFailure::accounting());
         }
         let enforcement = classify_enforcement(&pass, engine, status.result())
             .map_err(failed)?
@@ -226,9 +267,9 @@ impl Teapot {
         let id = state["id"]
             .as_str()
             .and_then(|id| id.parse().ok())
-            .ok_or(ErrorCode::AccountingUnestablished)?;
+            .ok_or_else(SampleFailure::accounting)?;
         let counters = super::accounting::read_request_counters(&pass)
-            .map_err(|_| ErrorCode::AccountingUnestablished)?;
+            .map_err(|_| SampleFailure::accounting())?;
         Ok(PreviewPass {
             id,
             enforcement,
