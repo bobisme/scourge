@@ -1382,8 +1382,10 @@ fn f20_two_concurrent_reconciliations_leave_one_record_head_and_receipt() {
         let evidence = fixture.evidence.clone();
         let run = fixture.run.clone();
         let barrier = barrier.clone();
+        // Open before spawning: a failed open must fail the test, not strand
+        // the other worker at the barrier.
+        let mut store = Store::open(path).unwrap();
         handles.push(std::thread::spawn(move || {
-            let mut store = Store::open(path).unwrap();
             barrier.wait();
             reconcile_publication_with(&evidence, &mut store, &run)
                 .unwrap()

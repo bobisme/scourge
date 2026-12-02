@@ -297,14 +297,17 @@ fn verification_allowance_fences_concurrent_keys_and_replays_exactly() {
     let claim = verification_claim(&lead, &manifest);
     let barrier = Barrier::new(2);
     let path = dir.path().join("state.sqlite3");
+    // Open every connection before spawning any worker: a failed open must
+    // fail the test, not strand a spawned worker at the barrier.
+    let connections =
+        ["binding-one", "binding-two"].map(|binding| (binding, Store::open(&path).unwrap()));
     let outcomes = thread::scope(|threads| {
-        let workers = ["binding-one", "binding-two"].map(|binding| {
+        let workers = connections.map(|(binding, mut connection)| {
             let run = verification_run(&engagement, &claim, &manifest);
             let scope = scope(engagement.as_str(), binding);
-            let (barrier, path, input, claim, manifest, artifact) =
-                (&barrier, &path, &input, &claim, &manifest, &artifact);
+            let (barrier, input, claim, manifest, artifact) =
+                (&barrier, &input, &claim, &manifest, &artifact);
             threads.spawn(move || {
-                let mut connection = Store::open(path).unwrap();
                 barrier.wait();
                 let outcome = admit_verification(
                     &mut connection,
@@ -400,8 +403,9 @@ fn identical_verification_writers_share_one_receipt_at_the_last_slot() {
     let path = dir.path().join("state.sqlite3");
     let before = audit_state(&store);
     let [first, second] = thread::scope(|threads| {
-        let accept = || {
-            let mut connection = Store::open(&path).unwrap();
+        // Open before spawning: a failed open must fail the test, not
+        // strand the other worker at the barrier.
+        let accept = |mut connection: Store| {
             barrier.wait();
             admit_verification(
                 &mut connection,
@@ -414,8 +418,9 @@ fn identical_verification_writers_share_one_receipt_at_the_last_slot() {
             )
             .unwrap()
         };
-        let first = threads.spawn(accept);
-        let second = threads.spawn(accept);
+        let (one, two) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
+        let first = threads.spawn(move || accept(one));
+        let second = threads.spawn(move || accept(two));
         [first.join().unwrap(), second.join().unwrap()]
     });
     assert_eq!(first, second);
@@ -1637,8 +1642,8 @@ fn concurrent_identical_acceptance_is_one_original_receipt() {
                 let input = input.clone();
                 let run = run.clone();
                 let barrier = Arc::clone(&barrier);
+                let mut store = Store::open(&path).unwrap();
                 thread::spawn(move || {
-                    let mut store = Store::open(&path).unwrap();
                     let owner = scope("local", "workspace:local");
                     barrier.wait();
                     store.declare_metadata_fixture(&owner, &input, &run)
@@ -1682,8 +1687,8 @@ fn concurrent_mismatched_acceptance_is_reuse_not_absence() {
                 let path = path.clone();
                 let run = same_run.clone();
                 let barrier = Arc::clone(&barrier);
+                let mut store = Store::open(&path).unwrap();
                 thread::spawn(move || {
-                    let mut store = Store::open(&path).unwrap();
                     let owner = scope("local", "workspace:local");
                     barrier.wait();
                     (index, store.declare_metadata_fixture(&owner, &input, &run))
@@ -2930,8 +2935,8 @@ fn authenticated_partial_cleanup_flow_reconciles_unknown_atomically_and_replays(
         let scope = scope.clone();
         let run = run.id.clone();
         let barrier = Arc::clone(&barrier);
+        let mut store = Store::open(path).unwrap();
         workers.push(thread::spawn(move || {
-            let mut store = Store::open(path).unwrap();
             barrier.wait();
             store.reconcile_run(&scope, &run).unwrap()
         }));
@@ -3265,8 +3270,8 @@ fn concurrent_reconcile_commits_once_and_returns_one_original_run() {
         let barrier = barrier.clone();
         let scope = scope.clone();
         let run = run.id.clone();
+        let mut store = Store::open(path).unwrap();
         workers.push(thread::spawn(move || {
-            let mut store = Store::open(path).unwrap();
             barrier.wait();
             store.reconcile_run(&scope, &run).unwrap()
         }));

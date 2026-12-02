@@ -132,8 +132,11 @@ pub(super) fn concurrent_doctor(fixture: &Fixture, guarded: impl Fn() -> Command
                 wrapper_exit: None,
                 run_id: None,
             };
-            writer.record_check(&engagement, &check).unwrap();
+            // Reach the barrier before unwrapping, so a failed write fails
+            // the test instead of stranding the reader at the barrier.
+            let first = writer.record_check(&engagement, &check);
             ready_writer.wait();
+            first.unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut updates = 1;
             while !stop_writer.load(Ordering::Relaxed) && Instant::now() < deadline {
