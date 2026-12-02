@@ -606,6 +606,9 @@ fn workspace_failure(context: &Context, error: WorkspaceError) -> ResponseV1 {
         context,
         code,
         match code {
+            _ if matches!(error, WorkspaceError::Busy) => {
+                "Another Scourge process is setting up this workspace. Retry after it finishes."
+            }
             ErrorCode::EngagementRequired => "Select an engagement with --engagement.",
             ErrorCode::ObjectNotFound => "The engagement was not found.",
             ErrorCode::SchemaInvalid => "The engagement declaration is invalid.",
@@ -1127,5 +1130,23 @@ fn shell_quote(value: &str) -> String {
         value.to_owned()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod workspace_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_setup_claim_is_a_retryable_uncommitted_conflict() {
+        let response = workspace_failure(&Context::for_command("init"), WorkspaceError::Busy);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::ConflictingRun);
+        assert_eq!(error.commit_status, CommitStatus::NotCommitted);
+        assert!(
+            error.message.as_str().contains("Retry"),
+            "{:?}",
+            error.message
+        );
     }
 }

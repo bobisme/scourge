@@ -15,17 +15,25 @@ use serde::{Serialize, de::DeserializeOwned};
 
 const LIMIT: usize = 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
+/// A sibling thread's spawn can inherit the write descriptor of an executable
+/// this process just staged, and Linux refuses to exec it (`ETXTBSY`) until
+/// that child execs. On a loaded host the child can stay descheduled for well
+/// over a few polls, so the retry is bounded by time. A writer that outlives
+/// this wait is still reported.
+const EXEC_BUSY_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct OwnedChild(Option<Child>);
 
 impl OwnedChild {
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let mut retries = 0;
+        let until = Instant::now() + EXEC_BUSY_WAIT;
         loop {
             match command.process_group(0).spawn() {
                 Ok(child) => return Ok(Self(Some(child))),
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && retries < 10 => {
-                    retries += 1;
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < until =>
+                {
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(error) => return Err(error),

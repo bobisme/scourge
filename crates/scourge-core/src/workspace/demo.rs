@@ -5,6 +5,7 @@ use std::{
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use rustix::fs::{self as rfs, AtFlags, FlockOperation, Mode, OFlags};
@@ -12,6 +13,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::*;
+use crate::flock::Flock;
+
+/// Ordinary initialization and demo setup serialize through one root-derived
+/// claim. Another Scourge process may hold it for a short publication, so a
+/// claimant waits this long before it reports a typed conflict. A demo
+/// reservation that stays open is still refused, never adopted.
+const CLAIM_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -146,7 +154,7 @@ pub struct DemoWorkspace {
     root: File,
     state_path: PathBuf,
     state: File,
-    _lock: File,
+    _lock: Flock,
     intent: Option<DemoIntent>,
 }
 
@@ -168,8 +176,8 @@ fn claim_name(root: &Path) -> String {
     format!("claim-{}", key(root, b"workspace-claim-v1"))
 }
 
-pub(super) fn reserve_ordinary(root: &Path, state: &File) -> Result<File, WorkspaceError> {
-    let lock = private_lock(state, &claim_name(root), true)?;
+pub(super) fn reserve_ordinary(root: &Path, state: &File) -> Result<Flock, WorkspaceError> {
+    let lock = claim(state, root)?;
     if present(state, &demo_key(root))? {
         return Err(WorkspaceError::Unbound);
     }
@@ -184,7 +192,25 @@ fn present(dir: &File, name: &str) -> io::Result<bool> {
     }
 }
 
-fn private_lock(dir: &File, name: &str, create: bool) -> io::Result<File> {
+/// Take the root-derived setup claim, waiting at most [`CLAIM_WAIT`] for a
+/// live holder. Contention that outlasts the wait is [`WorkspaceError::Busy`].
+fn claim(state: &File, root: &Path) -> Result<Flock, WorkspaceError> {
+    let until = Instant::now() + CLAIM_WAIT;
+    loop {
+        match private_lock(state, &claim_name(root), true) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= until {
+                    return Err(WorkspaceError::Busy);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn private_lock(dir: &File, name: &str, create: bool) -> io::Result<Flock> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let lock = File::from(rfs::openat(
         dir,
@@ -204,8 +230,10 @@ fn private_lock(dir: &File, name: &str, create: bool) -> io::Result<File> {
     {
         return Err(io::Error::other("unsafe demo lock"));
     }
-    rfs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-    Ok(lock)
+    Ok(Flock::acquire(
+        lock,
+        FlockOperation::NonBlockingLockExclusive,
+    )?)
 }
 
 fn load_intent(
@@ -305,7 +333,7 @@ pub fn check_demo_root(root: &Path, state: &Path) -> Result<DemoWorkspace, Works
     {
         return Err(WorkspaceError::Unbound);
     }
-    let lock = private_lock(&sd, &claim_name(&root), true)?;
+    let lock = claim(&sd, &root)?;
     let intent = load_intent(&root, &dir, &sd)?;
     if present(&sd, &pending_key(&root))?
         || (intent.is_none() && (present(&dir, CONFIG)? || present(&dir, ".scourge")?))
@@ -444,7 +472,7 @@ impl DemoAnchor {
     }
 }
 
-pub fn demo_supervisor_lease(home: &Path) -> io::Result<File> {
+pub fn demo_supervisor_lease(home: &Path) -> io::Result<Flock> {
     private_lock(&open_dir(home)?, "supervisor.lease", false)
 }
 
@@ -856,7 +884,7 @@ fn open_private_dir(parent: &File, name: &str) -> io::Result<File> {
     Ok(dir)
 }
 
-fn same_lease(dir: &File, expected: DirectoryIdentity) -> io::Result<File> {
+fn same_lease(dir: &File, expected: DirectoryIdentity) -> io::Result<Flock> {
     let lease = private_lock(dir, "supervisor.lease", false)?;
     if DirectoryIdentity::read(&lease)? != expected {
         return Err(io::Error::other("demo supervisor lease changed"));
@@ -1538,10 +1566,12 @@ mod tests {
         let (_temp, root, state) = empty();
         let demo = check_demo_root(&root, &state)
             .unwrap_or_else(|error| panic!("initial demo claim failed: {error:?}"));
-        assert!(
-            super::super::init(&root, &state, ENGAGEMENT, DECLARATION, Authority::default(),)
-                .is_err()
-        );
+        // A held demo reservation outlasts the bounded claim wait and is
+        // reported as typed contention, never adopted.
+        assert!(matches!(
+            super::super::init(&root, &state, ENGAGEMENT, DECLARATION, Authority::default()),
+            Err(WorkspaceError::Busy)
+        ));
         drop(demo);
 
         let (claimed_tx, claimed_rx) = mpsc::sync_channel(1);
@@ -1567,7 +1597,10 @@ mod tests {
         claimed_rx
             .recv()
             .unwrap_or_else(|error| panic!("ordinary init exited before claim hook: {error}"));
-        assert!(check_demo_root(&root, &state).is_err());
+        assert!(matches!(
+            check_demo_root(&root, &state),
+            Err(WorkspaceError::Busy)
+        ));
         release_tx
             .send(())
             .unwrap_or_else(|error| panic!("ordinary init dropped claim receiver: {error}"));

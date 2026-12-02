@@ -22,6 +22,21 @@ fn fake_child(script: &str) -> Command {
     command
 }
 
+/// Copy an executable from a child process. A write descriptor this test
+/// binary opened would be inherited by any parallel test's spawn until that
+/// child execs, and Linux refuses to exec an inode with a live writer
+/// (`ETXTBSY`), wherever the inode is renamed. `cp` keeps the writer out of
+/// this process and has closed it by the time it exits.
+fn install_executable(source: &str, target: &Path) {
+    let status = Command::new("/bin/cp")
+        .env_clear()
+        .arg(source)
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cp {source} failed: {status}");
+}
+
 fn captured_version() -> String {
     let capture = include_str!("../../../../fixtures/contracts/describe.json");
     serde_json::from_str::<Value>(capture).unwrap()["output"].to_string()
@@ -293,7 +308,7 @@ fn pinned_executable_survives_replace_use_restore_and_pre_pin_passive() {
     let directory = tempfile::tempdir().unwrap();
     let operator = directory.path().join("teapot");
     let admitted = directory.path().join("teapot.admitted");
-    fs::copy("/bin/true", &operator).unwrap();
+    install_executable("/bin/true", &operator);
     let teapot = Teapot::new(
         operator.to_str().unwrap().parse().unwrap(),
         ExecutableKind::Native,
@@ -327,7 +342,7 @@ fn pinned_executable_survives_replace_use_restore_and_pre_pin_passive() {
         .unwrap();
 
     fs::rename(&operator, &admitted).unwrap();
-    fs::copy("/bin/false", &operator).unwrap();
+    install_executable("/bin/false", &operator);
     assert!(!Command::new(&operator).status().unwrap().success());
     assert!(teapot.run(&["version"]).unwrap().status.success());
     assert!(passive.command().status().unwrap().success());

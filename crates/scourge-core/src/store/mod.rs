@@ -86,7 +86,7 @@ pub const ENGAGEMENT_CHECK_COMMAND: &str = "engagement check";
 fn initialization_lock(
     path: &Path,
     operation: rustix::fs::FlockOperation,
-) -> Result<std::fs::File> {
+) -> Result<crate::flock::Flock> {
     use rustix::fs::{self, Mode, OFlags};
     use rustix::io::Errno;
 
@@ -105,7 +105,7 @@ fn initialization_lock(
     let until = Instant::now() + BUSY_TIMEOUT;
     loop {
         match fs::flock(&dir, operation) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => return Ok(crate::flock::Flock::adopt(dir)),
             Err(Errno::WOULDBLOCK) if Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(5));
             }

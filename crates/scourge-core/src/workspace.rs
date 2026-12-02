@@ -45,6 +45,10 @@ pub enum WorkspaceError {
     CoordinationInvalid,
     #[error("the bound coordination database could not be opened")]
     Coordination(#[from] crate::store::StoreError),
+    /// Another live holder kept the root-derived setup claim past the bounded
+    /// wait. Nothing was published; the operator can retry after it finishes.
+    #[error("another Scourge process holds this workspace's setup claim")]
+    Busy,
     #[error("workspace setup failed")]
     Io(#[from] std::io::Error),
 }
@@ -66,6 +70,7 @@ impl WorkspaceError {
             Self::CoordinationUnavailable => ErrorCode::CapabilityUnavailable,
             Self::CoordinationInvalid => ErrorCode::IntegrityFailure,
             Self::Coordination(error) => error.error_code(),
+            Self::Busy => ErrorCode::ConflictingRun,
             Self::Io(_) => ErrorCode::DependencyUnavailable,
         }
     }
@@ -1418,7 +1423,8 @@ where
     {
         return Err(WorkspaceError::Unbound);
     }
-    rfs::flock(&lock, rfs::FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+    let _lock = crate::flock::Flock::acquire(lock, rfs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
     independent_state(&dir, &sd)?;
     let (mut binding, binding_key) = read_binding(&root, &dir, &sd)?;
     let existing = binding.engagements.get(name);
