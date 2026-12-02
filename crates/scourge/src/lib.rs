@@ -565,6 +565,21 @@ fn failure(context: &Context, code: ErrorCode, message: &'static str) -> Respons
         .push(context.action(ActionEffect::None, ["status".parse().unwrap()]));
     response
 }
+/// Replace a generic coordination message with the store file and what is
+/// wrong with it when the store's files are the reason for the failure.
+pub(crate) fn name_store_file(
+    mut response: ResponseV1,
+    error: Option<&scourge_core::store::StoreError>,
+) -> ResponseV1 {
+    if let Some(problem) = error.and_then(scourge_core::store::StoreError::file_problem)
+        && let Ok(message) = problem.parse()
+        && let Some(slot) = response.error.as_mut()
+    {
+        slot.message = message;
+    }
+    response
+}
+
 fn workspace_failure(context: &Context, error: WorkspaceError) -> ResponseV1 {
     let code = error.code();
     let mut response = failure(
@@ -592,7 +607,7 @@ fn workspace_failure(context: &Context, error: WorkspaceError) -> ResponseV1 {
             .extensions
             .insert("orientation".into(), ORIENTATION.into());
     }
-    response
+    name_store_file(response, error.store())
 }
 
 /// Dispatch using only an operator binding for workspace authority.

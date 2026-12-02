@@ -152,7 +152,7 @@ fn writer_open_failure(
         json!({"opened": false, "target_requests": 0, "new_runs": 0}),
     );
     response.next.push(show_action(context, &run.id));
-    response
+    crate::name_store_file(response, error.store())
 }
 
 pub(crate) fn show_response(context: &Context, recovery: &RunRecovery) -> ResponseV1 {
@@ -242,7 +242,7 @@ fn store_failure(context: &Context, error: StoreError, prior: Option<&RunRecover
             .next
             .push(show_action(context, &prior.acceptance.run.id));
     }
-    response
+    crate::name_store_file(response, Some(&error))
 }
 
 fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: Effect) {

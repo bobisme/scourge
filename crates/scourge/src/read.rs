@@ -471,7 +471,10 @@ fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
         ErrorCode::ConflictingRun => "The local coordination store is busy. Retry this read.",
         _ => "Could not read local coordination metadata.",
     };
-    context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
+    crate::name_store_file(
+        context.failure(code, message, CommitStatus::NotCommitted, Effect::None),
+        Some(&error),
+    )
 }
 
 fn show(

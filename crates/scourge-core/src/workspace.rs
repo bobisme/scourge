@@ -49,6 +49,14 @@ pub enum WorkspaceError {
     Io(#[from] std::io::Error),
 }
 impl WorkspaceError {
+    /// The coordination store failure behind this error, if there is one.
+    pub fn store(&self) -> Option<&crate::store::StoreError> {
+        match self {
+            Self::Coordination(error) => Some(error),
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Unbound => ErrorCode::WorkspaceUnbound,

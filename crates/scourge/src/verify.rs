@@ -88,12 +88,15 @@ pub fn execute(
     let current = match lead::detail(workspace, &engagement, &args.lead) {
         Ok(value) => value,
         Err(error) => {
-            return fail(
-                &context,
-                error.error_code(),
-                CommitStatus::NotCommitted,
-                Effect::None,
-                "The lead could not be resolved.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.error_code(),
+                    CommitStatus::NotCommitted,
+                    Effect::None,
+                    "The lead could not be resolved.",
+                ),
+                Some(&error),
             );
         }
     };
@@ -246,12 +249,15 @@ pub fn execute(
     let mut store = match workspace.open_coordination_writer() {
         Ok(value) => value,
         Err(error) => {
-            return fail(
-                &context,
-                error.code(),
-                CommitStatus::NotCommitted,
-                Effect::None,
-                "The coordination store is unavailable.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.code(),
+                    CommitStatus::NotCommitted,
+                    Effect::None,
+                    "The coordination store is unavailable.",
+                ),
+                error.store(),
             );
         }
     };

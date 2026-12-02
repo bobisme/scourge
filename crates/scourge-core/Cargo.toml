@@ -27,6 +27,7 @@ toml_parser = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 rustix = { workspace = true, features = ["event"] }
 
 [build-dependencies]

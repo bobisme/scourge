@@ -2982,6 +2982,159 @@ fn read_during_wal_initialization_does_not_create_sidecars() {
     });
 }
 
+/// A bound workspace whose store holds one lead, with no connection open.
+fn sidecar_workspace(dir: &TempDir) -> (crate::workspace::BoundWorkspace, std::path::PathBuf) {
+    let root = dir.path().join("root");
+    let state = dir.path().join("operator");
+    std::fs::create_dir(&state).unwrap();
+    let bound = crate::workspace::init(
+        &root,
+        &state,
+        "one",
+        include_bytes!("../../../../fixtures/target/schema-examples/engagement.toml"),
+        crate::workspace::Authority::default(),
+    )
+    .unwrap();
+    append_local_lead(&bound, "first");
+    (bound, root.join(".scourge/state.sqlite3"))
+}
+
+fn append_local_lead(bound: &crate::workspace::BoundWorkspace, text: &str) {
+    let mut writer = bound.open_coordination_writer().unwrap();
+    let lead = LeadRevision {
+        lead_id: LeadId::generate(),
+        revision: 1,
+        text: text.parse().unwrap(),
+        class: None,
+        property: None,
+        slots: Default::default(),
+        proposed_policy: None,
+        origin: crate::domain::LeadOrigin::Local,
+        source_ref: None,
+        endpoint: None,
+        flow_ids: Vec::new(),
+        producer_confidence: None,
+    };
+    writer
+        .append_lead_revision(&"one".parse().unwrap(), &lead)
+        .unwrap();
+}
+
+fn lead_count(bound: &crate::workspace::BoundWorkspace) -> Result<usize> {
+    bound
+        .open_coordination()
+        .map_err(|error| match error {
+            crate::workspace::WorkspaceError::Coordination(error) => error,
+            other => panic!("workspace error outside the store: {other:?}"),
+        })?
+        .snapshot(|snapshot| Ok(snapshot.scope("one".parse().unwrap())?.leads(10, 0)?.len()))
+}
+
+fn sidecars(path: &std::path::Path) -> [bool; 2] {
+    ["-wal", "-shm"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name).exists()
+    })
+}
+
+#[test]
+fn a_store_the_sqlite3_cli_closed_cleanly_reads_and_writes_again() {
+    let sqlite3 = std::path::Path::new("/usr/bin/sqlite3");
+    if !sqlite3.is_file() {
+        eprintln!(
+            "skipping: /usr/bin/sqlite3 is absent, so no outside SQLite client can close the store"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (bound, path) = sidecar_workspace(&dir);
+    assert_eq!(sidecars(&path), [true, true]);
+
+    // The outside client checkpoints on close and deletes both sidecars,
+    // leaving a WAL-mode header on a main file that holds every commit.
+    let output = std::process::Command::new(sqlite3)
+        .arg(&path)
+        .arg("select count(*) from leads;")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+    assert_eq!(sidecars(&path), [false, false]);
+    let header = std::fs::read(&path).unwrap();
+    assert_eq!(header[18..20], [2, 2]);
+
+    // Reads see the checkpointed state and create nothing.
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(lead_count(&bound).unwrap(), 1);
+    assert_eq!(sidecars(&path), [false, false]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // The authorized writer reopens the WAL and commits.
+    append_local_lead(&bound, "second");
+    assert_eq!(sidecars(&path), [true, true]);
+    assert_eq!(lead_count(&bound).unwrap(), 2);
+}
+
+#[test]
+fn sidecars_removed_under_an_open_connection_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bound, path) = sidecar_workspace(&dir);
+    let mut live = Store::open(&path).unwrap();
+    live.db
+        .execute_batch("PRAGMA wal_autocheckpoint=0")
+        .unwrap();
+    let lead = LeadRevision {
+        lead_id: LeadId::generate(),
+        revision: 1,
+        text: "only in the WAL".parse().unwrap(),
+        class: None,
+        property: None,
+        slots: Default::default(),
+        proposed_policy: None,
+        origin: crate::domain::LeadOrigin::Local,
+        source_ref: None,
+        endpoint: None,
+        flow_ids: Vec::new(),
+        producer_confidence: None,
+    };
+    live.append_lead_revision(&"one".parse().unwrap(), &lead)
+        .unwrap();
+    let workspace: String = live
+        .db
+        .query_row("SELECT workspace_id FROM store_workspace", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::remove_file(name).unwrap();
+    }
+
+    // The main file alone lacks the second lead. Neither a reader nor a
+    // writer may treat it as the whole store while that connection is open.
+    // (These calls open the store by path only: closing a descriptor for the
+    // main file would drop this process's SQLite locks on it.)
+    let refused = read::ReadStore::open(&path)
+        .and_then(|store| store.verify_workspace(&workspace))
+        .unwrap_err();
+    let message = refused.file_problem().unwrap();
+    assert!(message.contains(&path.display().to_string()), "{message}");
+    assert!(message.contains("still holds it open"), "{message}");
+    assert_eq!(refused.error_code(), ErrorCode::IntegrityFailure);
+    let writer = Store::open_workspace(&path, &workspace).map(|_| ());
+    assert!(
+        matches!(writer, Err(StoreError::Files { .. })),
+        "{writer:?}"
+    );
+    assert_eq!(sidecars(&path), [false, false]);
+
+    // Closing the last connection checkpoints its WAL into the main file.
+    drop(live);
+    assert_eq!(lead_count(&bound).unwrap(), 2);
+}
+
 #[test]
 fn foreign_database_is_refused_before_its_journal_mode_changes() {
     let dir = tempfile::tempdir().unwrap();

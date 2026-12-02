@@ -347,10 +347,13 @@ pub fn add(
     let mut store = match workspace.open_coordination_writer() {
         Ok(store) => store,
         Err(error) => {
-            return fail(
-                &context,
-                error.code(),
-                "Could not open local coordination metadata.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.code(),
+                    "Could not open local coordination metadata.",
+                ),
+                error.store(),
             );
         }
     };
@@ -478,10 +481,13 @@ pub fn set(
     let mut store = match workspace.open_coordination_writer() {
         Ok(store) => store,
         Err(error) => {
-            return fail(
-                &context,
-                error.code(),
-                "Could not open local coordination metadata.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.code(),
+                    "Could not open local coordination metadata.",
+                ),
+                error.store(),
             );
         }
     };
@@ -520,10 +526,13 @@ pub fn disposition(
     let mut store = match workspace.open_coordination_writer() {
         Ok(store) => store,
         Err(error) => {
-            return fail(
-                &context,
-                error.code(),
-                "Could not open local coordination metadata.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.code(),
+                    "Could not open local coordination metadata.",
+                ),
+                error.store(),
             );
         }
     };
@@ -566,10 +575,13 @@ pub fn duplicate(
     let mut store = match workspace.open_coordination_writer() {
         Ok(store) => store,
         Err(error) => {
-            return fail(
-                &context,
-                error.code(),
-                "Could not open local coordination metadata.",
+            return crate::name_store_file(
+                fail(
+                    &context,
+                    error.code(),
+                    "Could not open local coordination metadata.",
+                ),
+                error.store(),
             );
         }
     };
@@ -1071,10 +1083,13 @@ fn passive_failure(context: &Context, error: PassiveError) -> ResponseV1 {
 }
 
 fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
-    fail(
-        context,
-        error.error_code(),
-        "Could not update local coordination metadata.",
+    crate::name_store_file(
+        fail(
+            context,
+            error.error_code(),
+            "Could not update local coordination metadata.",
+        ),
+        Some(&error),
     )
 }
 

@@ -145,6 +145,13 @@ pub enum StoreError {
     Integrity,
     #[error("coordination counter exceeds the SQLite integer range")]
     CounterRange,
+    /// The store's file family is in a state no Scourge connection may read or
+    /// write. The message names the file and the condition an operator can act on.
+    #[error("coordination store {} cannot be used safely: {problem}", path.display())]
+    Files {
+        path: std::path::PathBuf,
+        problem: &'static str,
+    },
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -166,6 +173,18 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 impl StoreError {
+    /// The operator-facing account of a store file that cannot be used: the
+    /// file and what is wrong with it. Other failures have no file to name.
+    pub fn file_problem(&self) -> Option<String> {
+        match self {
+            Self::Files { path, problem } => Some(format!(
+                "The coordination store {} cannot be used safely: {problem}.",
+                path.display()
+            )),
+            _ => None,
+        }
+    }
+
     /// The frozen error code a surface reports. Local conflicts are typed here
     /// rather than as generic database failures, and an absent key and a key in
     /// another scope share one answer, as do an absent and a foreign selector.
@@ -182,6 +201,7 @@ impl StoreError {
             | Self::ConnectionSettings
             | Self::Schema
             | Self::Integrity
+            | Self::Files { .. }
             | Self::CounterRange => ErrorCode::IntegrityFailure,
         }
     }

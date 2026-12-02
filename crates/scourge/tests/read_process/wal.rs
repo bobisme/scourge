@@ -58,6 +58,15 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
         let (view, _) = response(&read(), 6);
         assert_eq!(view.error.unwrap().code, ErrorCode::IntegrityFailure);
     };
+    // A refusal of the store's own files names the file and the condition.
+    let assert_named = || {
+        let (view, _) = response(&read(), 6);
+        let error = view.error.unwrap();
+        assert_eq!(error.code, ErrorCode::IntegrityFailure);
+        let message = error.message.as_str();
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(message.contains("cannot be used safely"), "{message}");
+    };
     for (remove_wal, remove_shm) in [(true, false), (false, true), (true, true)] {
         if remove_wal {
             fs::rename(&wal, &wal_copy).unwrap();
@@ -65,7 +74,14 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
         if remove_shm {
             fs::rename(&shm, &shm_copy).unwrap();
         }
-        assert_integrity();
+        if remove_wal && remove_shm {
+            // The writer checkpointed as it closed, so the main file alone
+            // is the whole store, and a reader creates no sidecar.
+            assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
+            assert!(!wal.exists() && !shm.exists());
+        } else {
+            assert_named();
+        }
         if remove_wal {
             assert!(!wal.exists());
             fs::rename(&wal_copy, &wal).unwrap();
@@ -90,7 +106,7 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
         fs::write(failed, bad_bytes).unwrap();
         fs::set_permissions(failed, fs::metadata(backup).unwrap().permissions()).unwrap();
         let corrupted = snapshot_family(&path);
-        assert_integrity();
+        assert_named();
         assert_eq!(snapshot_family(&path), corrupted);
         fs::remove_file(failed).unwrap();
         fs::rename(backup, failed).unwrap();
@@ -111,6 +127,37 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
     assert_eq!(snapshot_family(&path), baseline);
     assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
     assert_eq!(snapshot_family(&path), baseline);
+
+    // An outside read-only sqlite3 session checkpoints and deletes both
+    // sidecars as it closes. Reads and authorized writes continue.
+    let sqlite3 = Path::new("/usr/bin/sqlite3");
+    if !sqlite3.is_file() {
+        eprintln!("skipping the sqlite3 close case: /usr/bin/sqlite3 is absent");
+        return;
+    }
+    let outside = Command::new(sqlite3)
+        .arg(&path)
+        .arg("select count(*) from leads;")
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+    assert!(!wal.exists() && !shm.exists());
+    assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
+    assert!(!wal.exists() && !shm.exists());
+    let added = stock_command(&root, state)
+        .args([
+            "--engagement",
+            SCOPE,
+            "lead",
+            "add",
+            "After sqlite3",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(response(&added, 0).0.ok);
+    assert!(wal.exists() && shm.exists());
+    assert_eq!(response(&read(), 0).1["leads"].as_array().unwrap().len(), 2);
 }
 
 #[cfg(target_os = "linux")]

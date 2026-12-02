@@ -2,10 +2,12 @@
 //! exact stored request identity alongside the run, steps and audit history.
 
 use std::{
+    cell::OnceCell,
     fmt::Write as _,
     fs::{self, File},
     os::unix::{ffi::OsStrExt, fs::FileExt},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -32,7 +34,9 @@ const RUN_EXPERIMENT_SCHEMA_VERSION: usize = 9;
 const RUN_RECOVERY_SCHEMA_VERSION: usize = 15;
 
 pub struct ReadStore {
-    db: Connection,
+    /// The WAL connection, opened once the store has its sidecars. A store an
+    /// outside SQLite client closed cleanly is read without one.
+    db: OnceCell<Connection>,
     path: PathBuf,
 }
 
@@ -43,27 +47,10 @@ impl ReadStore {
     pub fn open(path: &Path) -> Result<Self> {
         let _opening =
             initialization_lock(path, rustix::fs::FlockOperation::NonBlockingLockShared)?;
-        validate_files(path)?;
-        let mut uri = String::from("file:");
-        for byte in path.as_os_str().as_bytes().iter().copied() {
-            if byte.is_ascii_alphanumeric() || b"/._-".contains(&byte) {
-                uri.push(char::from(byte));
-            } else {
-                write!(uri, "%{byte:02X}").expect("write to string");
-            }
+        let db = OnceCell::new();
+        if validate_files(path)? == Family::Shared {
+            let _ = db.set(connect(path, "readonly_shm=1")?);
         }
-        uri.push_str("?readonly_shm=1");
-        let db = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        db.busy_timeout(Duration::ZERO)?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        db.execute_batch(
-            "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY",
-        )?;
         Ok(Self {
             db,
             path: path.to_owned(),
@@ -139,15 +126,56 @@ impl ReadStore {
                 &self.path,
                 rustix::fs::FlockOperation::NonBlockingLockShared,
             )?;
-            validate_files(&self.path)?;
-            match self.begin_snapshot() {
+            let family = validate_files(&self.path)?;
+            let checkpointed;
+            let db = match family {
+                Family::Shared => match self.db.get() {
+                    Some(db) => db,
+                    None => {
+                        let _ = self.db.set(connect(&self.path, "readonly_shm=1")?);
+                        self.db.get().expect("connection was just set")
+                    }
+                },
+                Family::Held => {
+                    // A connection that is still open keeps its WAL. Without
+                    // the sidecars on disk, its committed pages are invisible.
+                    drop(opening);
+                    if Instant::now() >= deadline {
+                        return Err(refuse(
+                            &self.path,
+                            "its -wal and -shm files are missing while another SQLite \
+                             connection still holds it open, so committed changes may exist \
+                             only in that connection's write-ahead log; close the other \
+                             program, then retry",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Family::Checkpointed(_) => {
+                    checkpointed = connect(&self.path, "immutable=1")?;
+                    &checkpointed
+                }
+            };
+            // The immutable read takes no SQLite locks. Any writer that
+            // touched the main file during it changes its identity stamp.
+            let moved = || match family {
+                Family::Checkpointed(stamp) => Stamp::of(&self.path).ok() != Some(stamp),
+                Family::Shared | Family::Held => false,
+            };
+            match begin_snapshot(db) {
                 Ok((snapshot, schema_version)) => {
-                    return inspect(Snapshot {
+                    let result = inspect(Snapshot {
                         db: &snapshot,
                         schema_version,
                     });
+                    return if moved() {
+                        Err(StoreError::Busy)
+                    } else {
+                        result
+                    };
                 }
-                Err(error) if retryable_snapshot_error(&error) => {
+                Err(error) if retryable_snapshot_error(&error) || moved() => {
                     drop(opening);
                     if Instant::now() >= deadline {
                         return Err(StoreError::Busy);
@@ -158,15 +186,38 @@ impl ReadStore {
             }
         }
     }
+}
 
-    fn begin_snapshot(&self) -> Result<(rusqlite::Transaction<'_>, usize)> {
-        let transaction = self.db.unchecked_transaction()?;
-        let version = schema_version(&transaction)?;
-        if version == 0 {
-            return Err(StoreError::Schema);
+fn connect(path: &Path, mode: &str) -> Result<Connection> {
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_bytes().iter().copied() {
+        if byte.is_ascii_alphanumeric() || b"/._-".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("write to string");
         }
-        Ok((transaction, version))
     }
+    uri.push('?');
+    uri.push_str(mode);
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY")?;
+    Ok(db)
+}
+
+fn begin_snapshot(db: &Connection) -> Result<(rusqlite::Transaction<'_>, usize)> {
+    let transaction = db.unchecked_transaction()?;
+    let version = schema_version(&transaction)?;
+    if version == 0 {
+        return Err(StoreError::Schema);
+    }
+    Ok((transaction, version))
 }
 
 fn retryable_snapshot_error(error: &StoreError) -> bool {
@@ -209,7 +260,14 @@ fn only_documented_contention_is_retryable() {
     }
 }
 
-fn read_regular(path: &Path) -> Result<File> {
+fn refuse(path: &Path, problem: &'static str) -> StoreError {
+    StoreError::Files {
+        path: path.to_owned(),
+        problem,
+    }
+}
+
+fn read_regular(path: &Path) -> Option<File> {
     use rustix::fs::{Mode, OFlags, open};
 
     let file = File::from(
@@ -218,63 +276,198 @@ fn read_regular(path: &Path) -> Result<File> {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|_| StoreError::ConnectionSettings)?,
+        .ok()?,
     );
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err(StoreError::ConnectionSettings);
-    }
-    Ok(file)
+    file.metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+        .then_some(file)
 }
 
 fn sidecar(path: &Path, suffix: &str) -> Result<(PathBuf, Option<fs::Metadata>)> {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
-    let path = PathBuf::from(name);
-    let metadata = match fs::symlink_metadata(&path) {
+    let sidecar = PathBuf::from(name);
+    let metadata = match fs::symlink_metadata(&sidecar) {
         Ok(meta) if meta.is_file() => Some(meta),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return Err(StoreError::ConnectionSettings),
+        _ => return Err(refuse(path, "its -wal or -shm file is not a regular file")),
     };
-    Ok((path, metadata))
+    Ok((sidecar, metadata))
 }
 
-fn validate_files(path: &Path) -> Result<()> {
+/// How a reader may open the store's file family.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// SQLite's own locks and WAL index govern the read.
+    Shared,
+    /// A WAL-mode main file with neither sidecar. SQLite removes the WAL only
+    /// as the last connection closes, after a complete checkpoint and while it
+    /// holds the exclusive lock, so the main file alone is the whole store. A
+    /// Scourge connection persists its WAL and never leaves this state.
+    Checkpointed(Stamp),
+    /// Neither sidecar exists, yet a SQLite connection holds or awaits a lock
+    /// on the main file. An open connection keeps its WAL, so its committed
+    /// pages may be missing from the main file.
+    Held,
+}
+
+/// The main file's identity and last change, to detect a concurrent writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp([u64; 3], [i64; 4]);
+
+impl Stamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self(
+            [meta.dev(), meta.ino(), meta.size()],
+            [
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ],
+        ))
+    }
+}
+
+fn validate_files(path: &Path) -> Result<Family> {
     if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return Err(StoreError::ConnectionSettings);
+        return Err(refuse(path, "it is missing or is not a regular file"));
     }
     let (wal_path, wal) = sidecar(path, "-wal")?;
     let (_, shm) = sidecar(path, "-shm")?;
     match (wal, shm) {
         (None, None) => {
-            let mut format = [0_u8; 2];
-            read_regular(path)?
-                .read_exact_at(&mut format, 18)
-                .map_err(|_| StoreError::Schema)?;
-            // Never interpret the main DB as an immutable snapshot when
-            // its WAL header says there might be committed data elsewhere.
+            let stamp = Stamp::of(path).map_err(|_| refuse(path, "it could not be inspected"))?;
+            let format = with_main_file(path, |file| {
+                if sqlite_holds(path, file)? {
+                    return Ok(None);
+                }
+                let mut format = [0_u8; 2];
+                file.read_exact_at(&mut format, 18)
+                    .map_err(|_| StoreError::Schema)?;
+                Ok(Some(format))
+            })?;
+            let Some(format) = format else {
+                return Ok(Family::Held);
+            };
+            // A WAL-mode header is never read through SQLite's WAL code
+            // here: a read-only connection would create the missing sidecars.
             if format.contains(&2) {
-                return Err(StoreError::ConnectionSettings);
+                return Ok(Family::Checkpointed(stamp));
             }
         }
         (Some(wal), Some(shm)) => {
             const SHM_PAGE: u64 = 32 * 1024;
             if shm.len() < SHM_PAGE || !shm.len().is_multiple_of(SHM_PAGE) {
-                return Err(StoreError::Integrity);
+                return Err(refuse(path, "its -shm file has an invalid size"));
             }
             if wal.len() != 0 {
-                validate_wal_header(&wal_path)?;
+                validate_wal_header(path, &wal_path)?;
             }
         }
-        _ => return Err(StoreError::ConnectionSettings),
+        // SQLite deletes the -shm file before the WAL when it closes, so a
+        // lone WAL is a close or crash that SQLite can still recover.
+        (Some(_), None) => {
+            return Err(refuse(
+                path,
+                "its -shm file is missing while its -wal file remains; open the store once \
+                 with the sqlite3 command so SQLite recovers its write-ahead log, then retry",
+            ));
+        }
+        // No clean close leaves the index without its log.
+        (None, Some(_)) => {
+            return Err(refuse(
+                path,
+                "its -wal file is missing while its -shm file remains, so committed changes \
+                 may have been lost with it; restore the -wal file from a backup",
+            ));
+        }
     }
-    Ok(())
+    Ok(Family::Shared)
 }
 
-fn validate_wal_header(path: &Path) -> Result<()> {
+/// Descriptors for main store files that this process never closes. Closing
+/// any descriptor for a file releases every POSIX lock this process holds on
+/// it, including the locks of SQLite connections, so the lock probe and the
+/// header read share one descriptor per file for the process lifetime. An
+/// open descriptor also keeps its inode, so a key is never reused.
+static MAIN_FILES: Mutex<Vec<((u64, u64), File)>> = Mutex::new(Vec::new());
+
+/// Run `use_file` on this process's retained descriptor for the main file
+/// that `path` names now, after its (device, inode) identity matches.
+fn with_main_file<T>(path: &Path, use_file: impl FnOnce(&File) -> Result<T>) -> Result<T> {
+    use std::os::unix::fs::MetadataExt;
+
+    let inspect = || refuse(path, "it could not be opened for inspection");
+    let named = fs::symlink_metadata(path).map_err(|_| inspect())?;
+    let key = (named.dev(), named.ino());
+    let mut files = MAIN_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, file)) = files.iter().find(|(held, _)| *held == key) {
+        return use_file(file);
+    }
+    let file = read_regular(path).ok_or_else(inspect)?;
+    let opened = file.metadata().map_err(|_| inspect())?;
+    let identity = (opened.dev(), opened.ino());
+    // Keep a descriptor even when the name moved after the stat above.
+    files.push((identity, file));
+    if identity != key {
+        return Err(StoreError::Busy);
+    }
+    use_file(&files.last().expect("descriptor was just retained").1)
+}
+
+/// Report whether any connection holds or awaits a lock in SQLite's lock
+/// region of the main file: bytes [PENDING_BYTE, PENDING_BYTE + 512) for
+/// pending, reserved and shared locks. A connection in WAL mode keeps its
+/// shared lock until it closes. One F_OFD_GETLK query asks the kernel
+/// atomically. An open-file-description probe conflicts with the POSIX
+/// locks of every process, this one included, in any PID namespace.
+#[cfg(target_os = "linux")]
+fn sqlite_holds(path: &Path, file: &File) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    const PENDING_BYTE: libc::off_t = 0x4000_0000;
+    // SAFETY: flock is a plain C struct of integers, valid when zeroed.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = PENDING_BYTE;
+    lock.l_len = 512;
+    // SAFETY: the retained descriptor stays open for the call, and
+    // F_OFD_GETLK only writes the flock passed by exclusive reference.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &raw mut lock) } != 0 {
+        return Err(refuse(path, "its SQLite locks could not be inspected"));
+    }
+    Ok(i32::from(lock.l_type) != libc::F_UNLCK)
+}
+
+/// Without open-file-description locks, an open connection cannot be ruled
+/// out, so a store without sidecars is refused.
+#[cfg(not(target_os = "linux"))]
+fn sqlite_holds(path: &Path, _: &File) -> Result<bool> {
+    Err(refuse(
+        path,
+        "its -wal and -shm files are missing, and this platform cannot check for \
+         another SQLite connection",
+    ))
+}
+
+fn validate_wal_header(store: &Path, path: &Path) -> Result<()> {
+    let invalid = || {
+        refuse(
+            store,
+            "its -wal file does not start with a valid SQLite WAL header",
+        )
+    };
     let mut header = [0_u8; 32];
-    read_regular(path)?
+    read_regular(path)
+        .ok_or_else(invalid)?
         .read_exact_at(&mut header, 0)
-        .map_err(|_| StoreError::Integrity)?;
+        .map_err(|_| invalid())?;
     let word = |index| u32::from_be_bytes(header[index..index + 4].try_into().expect("WAL word"));
     let magic = word(0);
     let page = word(8);
@@ -283,7 +476,7 @@ fn validate_wal_header(path: &Path) -> Result<()> {
         || !page.is_power_of_two()
         || !(512..=65536).contains(&page)
     {
-        return Err(StoreError::Integrity);
+        return Err(invalid());
     }
     let checksum_word = |bytes: &[u8]| {
         let bytes = bytes.try_into().expect("four checksum bytes");
@@ -300,7 +493,7 @@ fn validate_wal_header(path: &Path) -> Result<()> {
         s1 = s1.wrapping_add(checksum_word(&pair[4..])).wrapping_add(s0);
     }
     if (s0, s1) != (word(24), word(28)) {
-        return Err(StoreError::Integrity);
+        return Err(invalid());
     }
     Ok(())
 }
