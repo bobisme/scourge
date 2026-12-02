@@ -425,7 +425,7 @@ pub fn execute(
     let summary = Some(run_summary(&recovered));
     let disposition = published.stored.disposition;
     let (badge, after_owner_read) =
-        match crate::read::coherent_badge(workspace, &engagement, &args.lead) {
+        match crate::read::coherent_badge(workspace, &engagement, &args.lead, record.result) {
             Ok(value) => value,
             Err(code) => {
                 let mut response = committed_failure(
@@ -459,12 +459,12 @@ pub fn execute(
             None,
         )
     } else {
-        let mut response = context.success("verified");
+        let mut response = context.success(result_label(badge.as_ref()));
         response.effects = record.effects;
         response
     };
     response.run = summary;
-    response.finding = Some(badge);
+    response.finding = badge;
     response.finding_caveats = after_owner_read
         .map(|after_owner_read| scourge_core::wire::FindingCaveats { after_owner_read });
     response.extensions.insert(
@@ -478,6 +478,21 @@ pub fn execute(
         }),
     );
     response
+}
+
+/// The headline names the computed finding status, never just that the
+/// command finished: a refuted public resource must not read as `verified`.
+fn result_label(finding: Option<&scourge_core::wire::FindingSummary>) -> &'static str {
+    use scourge_core::wire::FindingStatus;
+    match finding.map(|finding| finding.status) {
+        Some(FindingStatus::Verified) => "verified",
+        Some(FindingStatus::Conditional) => "conditional",
+        Some(FindingStatus::Disputed) => "disputed",
+        Some(FindingStatus::Refuted) => "refuted",
+        Some(FindingStatus::NeedsReview) => "needs-review",
+        Some(FindingStatus::IntegrityFailure) => "integrity-failure",
+        None => "not-verified",
+    }
 }
 
 fn fail(
@@ -587,6 +602,34 @@ fn preview_slots(values: &[String]) -> Result<Vec<SlotValue>, ErrorCode> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod result_label_tests {
+    use super::result_label;
+    use scourge_core::wire::{FindingStatus, FindingSummary};
+    use serde_json::json;
+
+    fn finding(status: &str) -> FindingSummary {
+        serde_json::from_value(json!({
+            "id": "L-1", "status": status, "applicability": "as_observed",
+            "profile": "runtime-controlled.v1", "oracle": "web.private-object-read.v1",
+            "validation": "deterministic", "exposure": "unauthenticated", "custody": "shared",
+            "target_isolation": "separate_principals", "enforcement": "unenforced",
+            "policy_source": "engagement", "status_record": "V-1", "deciding_record": "V-1",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn headline_follows_the_computed_finding_status() {
+        assert_eq!(result_label(Some(&finding("verified"))), "verified");
+        assert_eq!(result_label(Some(&finding("refuted"))), "refuted");
+        assert_eq!(result_label(Some(&finding("conditional"))), "conditional");
+        assert_eq!(result_label(None), "not-verified");
+        assert_eq!(finding("needs_review").status, FindingStatus::NeedsReview);
+        assert_eq!(result_label(Some(&finding("needs_review"))), "needs-review");
+    }
 }
 
 #[cfg(test)]

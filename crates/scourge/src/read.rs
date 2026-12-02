@@ -18,11 +18,11 @@ use scourge_core::{
     },
     verification::{
         coherent_read::{self, CoherentRead, Freshness, ReadError},
-        status::{Audience, Status},
+        status::{Audience, LastOutcome, Status},
     },
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
-        FindingCaveats, FindingStatus, FindingSummary, ResponseV1, RunState,
+        FindingCaveats, FindingStatus, FindingSummary, OracleResult, ResponseV1, RunState,
     },
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError, WorkspaceError},
 };
@@ -385,15 +385,47 @@ pub(crate) fn coherent_badge(
     selected: &BoundWorkspace,
     engagement: &EngagementId,
     lead: &LeadId,
-) -> Result<(scourge_core::wire::FindingSummary, Option<bool>), ErrorCode> {
+    published: OracleResult,
+) -> Result<(Option<scourge_core::wire::FindingSummary>, Option<bool>), ErrorCode> {
     let store = selected.open_coordination().map_err(|error| error.code())?;
     let coherent =
         read_finding(selected, &store, engagement, lead)?.ok_or(ErrorCode::IntegrityFailure)?;
     if coherent.freshness != Freshness::Current || coherent.has_unassessed_objection() {
         return Err(ErrorCode::IntegrityFailure);
     }
-    let finding = coherent.finding.ok_or(ErrorCode::IntegrityFailure)?;
-    Ok((finding, coherent.after_owner_read))
+    badge_projection(coherent.finding, &coherent.computed.status, published)
+        .map(|finding| (finding, coherent.after_owner_read))
+}
+
+/// A current read with no finding is still a lead when the record just
+/// published said false or invalid: that is an answer, not an integrity
+/// failure. Any other read without a finding (the published record is
+/// missing from the snapshot, or a true record did not qualify) is.
+fn badge_projection(
+    finding: Option<scourge_core::wire::FindingSummary>,
+    status: &Status,
+    published: OracleResult,
+) -> Result<Option<scourge_core::wire::FindingSummary>, ErrorCode> {
+    match (finding, status, published) {
+        (Some(finding), _, _) => Ok(Some(finding)),
+        (
+            None,
+            Status::Lead {
+                last: LastOutcome::False,
+                ..
+            },
+            OracleResult::False,
+        )
+        | (
+            None,
+            Status::Lead {
+                last: LastOutcome::Invalid,
+                ..
+            },
+            OracleResult::Invalid | OracleResult::Error,
+        ) => Ok(None),
+        (None, _, _) => Err(ErrorCode::IntegrityFailure),
+    }
 }
 
 fn finding_failure(context: &Context, code: ErrorCode) -> ResponseV1 {
@@ -1018,5 +1050,45 @@ mod tests {
         let wire = json!(withheld);
         assert_eq!(wire["advice"][0]["type"], "finding-objection-unassessed");
         assert!(!wire.to_string().contains("private-"));
+    }
+
+    #[test]
+    fn false_or_invalid_oracle_is_a_lead_not_an_integrity_failure() {
+        use status::{LastOutcome, LeadState};
+        let lead = |last| Status::Lead {
+            state: LeadState::Open,
+            last,
+        };
+        for (last, published) in [
+            (LastOutcome::False, OracleResult::False),
+            (LastOutcome::Invalid, OracleResult::Invalid),
+            (LastOutcome::Invalid, OracleResult::Error),
+        ] {
+            assert_eq!(badge_projection(None, &lead(last), published), Ok(None));
+        }
+        // The published record is missing from the read, or disagrees with it.
+        for (last, published) in [
+            (LastOutcome::None, OracleResult::False),
+            (LastOutcome::None, OracleResult::Invalid),
+            (LastOutcome::Invalid, OracleResult::False),
+            (LastOutcome::False, OracleResult::Invalid),
+            // A true record that did not qualify as a finding.
+            (LastOutcome::Invalid, OracleResult::True),
+        ] {
+            assert_eq!(
+                badge_projection(None, &lead(last), published),
+                Err(ErrorCode::IntegrityFailure),
+                "{last:?} {published:?}"
+            );
+        }
+        assert_eq!(
+            badge_projection(None, &Status::IntegrityFailure, OracleResult::False),
+            Err(ErrorCode::IntegrityFailure)
+        );
+        // A qualified status with no projected badge is still withheld.
+        assert_eq!(
+            badge_projection(None, &Status::Verified, OracleResult::True),
+            Err(ErrorCode::IntegrityFailure)
+        );
     }
 }
