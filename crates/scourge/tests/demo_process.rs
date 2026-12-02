@@ -1530,3 +1530,167 @@ fn advertised_exploration_argv_reaches_the_bound_engine_and_keeps_it_usable() {
     assert_eq!(plan["next"][0]["effects"], "plant");
     running.stop(&start["demo"]["stop_argv"]);
 }
+
+// M1.11.1 acceptance on the development fixture: `engagement check` prints
+// its effects first, probes both principals and plants and removes each of
+// the twelve properties once through the real pinned Teapot, and leaves no
+// object behind. Run with `SCOURGE_TEAPOT_BIN=... SCOURGE_INVESTIGATION_BIN=...
+// cargo test -p scourge --test demo_process -- --ignored engagement_check`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn engagement_check_passes_on_the_development_fixture_and_leaves_no_object() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    let origin = start["demo"]["target"].as_str().unwrap().to_owned();
+
+    let plan = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "engagement",
+            "check",
+            "--plan",
+        ],
+        0,
+    );
+    assert_eq!(plan["result"], "planned", "{plan}");
+    assert_eq!(plan["effects"], "none");
+    assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
+    assert_eq!(plan["check"]["plan"]["unusable"], serde_json::json!([]));
+    assert_eq!(plan["next"][0]["effects"], "plant", "{plan}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_scourge"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &fixture.state)
+        .current_dir(fixture.root.path())
+        .args(["--json", "--workspace", workspace, "engagement", "check"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stderr} {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // The effects were printed, in the verify --plan form, as the first output.
+    let printed: Value =
+        serde_json::from_str(stderr.lines().next().expect("plan printed first")).unwrap();
+    assert_eq!(printed["event"], "engagement-check-plan");
+    assert_eq!(
+        printed["plan"]["effects"],
+        serde_json::json!(["observe", "plant"])
+    );
+    assert_eq!(printed["plan"]["sends"], 2 + 2 * 12);
+    let checked: Value = scourge_core::wire::from_slice(&out.stdout).unwrap();
+    assert_eq!(checked["result"], "passed", "{checked}");
+    assert_eq!(checked["effects"], "observed");
+    assert!(checked["request_key"].as_str().unwrap().starts_with("rk_"));
+    assert_eq!(checked["run"]["state"], "finalized", "{checked}");
+    assert_eq!(checked["run"]["cleanup"], "complete", "{checked}");
+    let check = &checked["check"];
+    assert_eq!(check["unusable"], serde_json::json!([]), "{check}");
+    assert_eq!(check["cleanup"], "complete");
+    let probes = check["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 2);
+    assert!(
+        probes
+            .iter()
+            .all(|probe| probe["subject_digest"].is_string())
+    );
+    assert_ne!(probes[0]["subject_digest"], probes[1]["subject_digest"]);
+    let properties = check["properties"].as_array().unwrap();
+    assert_eq!(properties.len(), 12);
+
+    // Independently of the check's code: through the bound engine's
+    // exploration prefix and the same verifier session, each removed object
+    // now reads exactly like an ID that never existed.
+    let setup = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "status",
+            "--details",
+            "setup",
+        ],
+        0,
+    );
+    let prefix: Vec<String> = setup["explore"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    let agent_home = fixture.root.path().join("operator home");
+    fs::create_dir(&agent_home).unwrap();
+    let read_status = |path: &str| -> u64 {
+        let out = Command::new(&prefix[0])
+            .env_clear()
+            .env("HOME", &agent_home)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&agent_home)
+            .args(&prefix[1..])
+            .args(["--json", "requests", "send", "GET"])
+            .arg(format!("{origin}{path}"))
+            .args(["--session", "alice_verify"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{path} {out:?}");
+        let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+        sent["sent"]["status"].as_u64().unwrap()
+    };
+    for property in properties {
+        assert_eq!(property["ownership"], "established", "{property}");
+        assert_eq!(property["plant_status"], 201, "{property}");
+        assert_eq!(property["remove"]["status"], 204, "{property}");
+        assert_eq!(property["remove"]["outcome"], "complete", "{property}");
+        let collection = format!(
+            "/app/api/{}",
+            property["stanza"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("property.")
+                .unwrap()
+                .replace('_', "-")
+        );
+        let id = property["object_id"].as_str().unwrap();
+        let removed = read_status(&format!("{collection}/{id}"));
+        let absent = read_status(&format!("{collection}/never-created-0"));
+        assert_eq!(removed, absent, "{collection}/{id}");
+        // Decoys such as echo-reports answer any ID; a plain owner-private
+        // resource does not.
+        if collection == "/app/api/orders" {
+            assert_eq!(removed, 404, "{collection}/{id}");
+        }
+    }
+
+    // The run is durable and readable by its ID.
+    let run_id = checked["run"]["id"].as_str().unwrap();
+    let shown = fixture.run(
+        &["--json", "--workspace", workspace, "run", "show", run_id],
+        0,
+    );
+    assert_eq!(shown["run"]["state"], "finalized", "{shown}");
+    running.stop(&start["demo"]["stop_argv"]);
+}

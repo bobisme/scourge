@@ -1168,7 +1168,7 @@ fn actor(explicit: Option<&str>) -> Result<WireText, ErrorCode> {
     wire(&value).map_err(|_| ErrorCode::UsageError)
 }
 
-fn parse_engagement(bytes: &[u8]) -> Result<EngagementDraft, ErrorCode> {
+pub(crate) fn parse_engagement(bytes: &[u8]) -> Result<EngagementDraft, ErrorCode> {
     let draft = if bytes
         .iter()
         .copied()

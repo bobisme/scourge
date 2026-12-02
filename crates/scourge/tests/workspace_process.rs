@@ -373,6 +373,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 "list leads --limit 10" | "list runs --status finalized --format json" => "listed",
                 "doctor" | "doctor --engagement demo --format json" => "checked",
                 "verify \"$lead_id\" --plan" => "planned",
+                "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
                 other => panic!("Unapproved or malformed help example {other:?}"),
             };
@@ -402,7 +403,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 15);
+    assert_eq!(seen.len(), 16);
     assert_eq!(demo_examples.len(), 2);
 }
 #[test]

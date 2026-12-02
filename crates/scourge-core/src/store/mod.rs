@@ -78,6 +78,8 @@ pub(crate) const FIXTURE_EVIDENCE_CASE: &str = "case_scourge_test";
 const ACQUIRED_PUBLICATION_INTENT: &str = "publication.acquired.intent";
 const REQUEST_ACCEPT: &str = "request.accept";
 const VERIFY_REQUEST_ACCEPT: &str = "request.verify.accept";
+/// The canonical command path an `engagement check` request key binds.
+pub const ENGAGEMENT_CHECK_COMMAND: &str = "engagement check";
 
 /// Coordinate the short journal-mode initialization window among Scourge
 /// connections. SQLite owns transaction locking after WAL setup.
@@ -1032,6 +1034,75 @@ impl Store {
                 .ok_or(StoreError::Conflict);
         }
         self.declare_request_inner(scope, input, run, None)
+    }
+
+    /// Mark a declared `engagement check` run as started before its first
+    /// send. Its effects become unknown until [`Store::settle_engagement_check`]
+    /// records what the check established, so a check interrupted after this
+    /// point can never read as having sent nothing.
+    pub fn start_engagement_check(&mut self, run: &RunId) -> Result<u64> {
+        self.transition_engagement_check(
+            run,
+            RunState::Declared,
+            RunState::Running,
+            Effect::Unknown,
+            Cleanup::NotRequired,
+            "engagement_check.start",
+        )
+    }
+
+    /// Finalize a started `engagement check` run with the effects and cleanup
+    /// its sends established. A check records no verifier steps, oracle
+    /// result or reproduction.
+    pub fn settle_engagement_check(
+        &mut self,
+        run: &RunId,
+        effects: Effect,
+        cleanup: Cleanup,
+    ) -> Result<u64> {
+        self.transition_engagement_check(
+            run,
+            RunState::Running,
+            RunState::Finalized,
+            effects,
+            cleanup,
+            "engagement_check.settle",
+        )
+    }
+
+    fn transition_engagement_check(
+        &mut self,
+        run: &RunId,
+        from: RunState,
+        to: RunState,
+        effects: Effect,
+        cleanup: Cleanup,
+        operation: &str,
+    ) -> Result<u64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
+            params![run.as_str(), ENGAGEMENT_CHECK_COMMAND],
+        )? {
+            return Err(StoreError::Conflict);
+        }
+        let durable = load_run(&tx, run)?;
+        if durable.state != from
+            || !durable.steps.is_empty()
+            || !durable.flags.is_empty()
+            || durable.oracle_result.is_some()
+            || durable.reproduction != Reproduction::NotAttempted
+        {
+            return Err(StoreError::Conflict);
+        }
+        one(tx.execute(
+            "UPDATE runs SET state=?2, effects=?3, cleanup=?4 WHERE id=?1",
+            params![run.as_str(), tag(to)?, tag(effects)?, tag(cleanup)?],
+        )?)?;
+        commit(tx, operation, run.as_str())
     }
 
     #[cfg(test)]

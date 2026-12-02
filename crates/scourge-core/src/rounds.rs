@@ -484,18 +484,18 @@ impl TargetOrigin {
         self.0.as_str()
     }
 
-    fn join(&self, path: &str) -> Result<WireText, RoundError> {
+    pub(crate) fn join(&self, path: &str) -> Result<WireText, RoundError> {
         format!("{}{path}", self.0.as_str())
             .try_into()
             .map_err(|_| RoundError::Wire)
     }
 }
 
-trait Entropy {
+pub(crate) trait Entropy {
     fn fill(&mut self, bytes: &mut [u8; 16]) -> Result<(), RoundError>;
 }
 
-struct OsEntropy;
+pub(crate) struct OsEntropy;
 
 impl Entropy for OsEntropy {
     fn fill(&mut self, bytes: &mut [u8; 16]) -> Result<(), RoundError> {
@@ -505,20 +505,20 @@ impl Entropy for OsEntropy {
     }
 }
 
-struct CanaryMint<E> {
+pub(crate) struct CanaryMint<E> {
     entropy: E,
     seen: HashSet<Canary>,
 }
 
 impl<E: Entropy> CanaryMint<E> {
-    fn new(entropy: E) -> Self {
+    pub(crate) fn new(entropy: E) -> Self {
         Self {
             entropy,
             seen: HashSet::new(),
         }
     }
 
-    fn mint(&mut self) -> Result<Canary, RoundError> {
+    pub(crate) fn mint(&mut self) -> Result<Canary, RoundError> {
         loop {
             let mut bytes = [0_u8; 16];
             self.entropy.fill(&mut bytes)?;
@@ -545,7 +545,7 @@ struct RequestIntent<'a> {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct RequestAction {
+pub(crate) struct RequestAction {
     kind: &'static str,
     method: Method,
     url: String,
@@ -609,7 +609,7 @@ impl RefusalTarget {
 impl canonical::sealed::Sealed for RequestAction {}
 
 impl RequestAction {
-    fn send(method: Method, url: WireText, session: SessionName) -> Self {
+    pub(crate) fn send(method: Method, url: WireText, session: SessionName) -> Self {
         Self {
             kind: "send",
             method,
@@ -627,7 +627,7 @@ impl RequestAction {
         action
     }
 
-    fn plant(
+    pub(crate) fn plant(
         url: WireText,
         session: SessionName,
         canaries: &[PlantedCanary],
@@ -647,24 +647,29 @@ impl RequestAction {
         })
     }
 
-    fn method(&self) -> Method {
+    pub(crate) fn method(&self) -> Method {
         self.method
     }
 
-    fn url(&self) -> Result<WireText, RoundError> {
+    pub(crate) fn url(&self) -> Result<WireText, RoundError> {
         self.url.clone().try_into().map_err(|_| RoundError::Wire)
     }
 
-    fn session(&self) -> Result<SessionName, RoundError> {
+    #[cfg(test)]
+    pub(crate) fn body(&self) -> Option<&str> {
+        self.body.as_deref()
+    }
+
+    pub(crate) fn session(&self) -> Result<SessionName, RoundError> {
         self.session.parse().map_err(|_| RoundError::Wire)
     }
 }
 
 #[derive(Debug)]
-struct DispatchReceipt {
-    dispatch: DispatchEvidence,
-    flows: Vec<StepFlow>,
-    status: Option<u16>,
+pub(crate) struct DispatchReceipt {
+    pub(crate) dispatch: DispatchEvidence,
+    pub(crate) flows: Vec<StepFlow>,
+    pub(crate) status: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -1186,14 +1191,14 @@ struct StepExecution {
 }
 
 #[derive(Debug)]
-struct Readback {
-    id: u64,
+pub(crate) struct Readback {
+    pub(crate) id: u64,
     url: Option<String>,
     method: Option<String>,
-    status: Option<u16>,
-    response_body: Vec<u8>,
+    pub(crate) status: Option<u16>,
+    pub(crate) response_body: Vec<u8>,
     response_head: Option<String>,
-    completeness: Completeness,
+    pub(crate) completeness: Completeness,
     original: Vec<u8>,
 }
 
@@ -1437,7 +1442,7 @@ impl RoundIo for LiveRoundIo<'_> {
     }
 }
 
-fn teapot_dispatch(
+pub(crate) fn teapot_dispatch(
     teapot: &Teapot,
     action: &RequestAction,
     reference: Option<&str>,
@@ -1462,7 +1467,7 @@ fn teapot_dispatch(
     })
 }
 
-fn teapot_read(teapot: &Teapot, id: u64) -> Result<Readback, RoundError> {
+pub(crate) fn teapot_read(teapot: &Teapot, id: u64) -> Result<Readback, RoundError> {
     let window = BodyWindow::new(0, 1024 * 1024)?;
     let observation = teapot.read_flow(id, Some(window))?;
     let retained = observation.value.retained_response();
@@ -2280,28 +2285,44 @@ fn plant_object<I: RoundIo>(
         }
     };
     let action = execution.actions.first().ok_or(RoundError::Wire)?;
-    let id = object_id(&execution.flows);
-    match id {
-        Ok(id)
-            if action.effect == Effect::Observed
-                && action.status.is_some_and(|status| status == 201)
-                && valid_object_id(&id) =>
-        {
+    match plant_ownership(
+        action.effect,
+        action.status,
+        object_id(&execution.flows).ok(),
+    ) {
+        (CleanupOwnership::Established, Some(id)) => {
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
             cleanup.ownership = CleanupOwnership::Established;
             store.record_cleanup(run, &cleanup)?;
             Ok((id, execution.flows))
         }
-        _ => {
-            if action.effect == Effect::None {
-                cleanup.ownership = CleanupOwnership::NotCreated;
+        (ownership, _) => {
+            cleanup.ownership = ownership;
+            if ownership == CleanupOwnership::NotCreated {
                 cleanup.outcome = CleanupObjectOutcome::NotRequired;
-            } else {
-                cleanup.ownership = CleanupOwnership::Unknown;
             }
             store.record_cleanup(run, &cleanup)?;
             Err(RoundError::ObjectNotEstablished)
         }
+    }
+}
+
+/// The M1.5.2.3 creation rule. Only an observed `201` whose complete terminal
+/// body names a valid object ID establishes that this send created the
+/// object, and only that carries removal authority (INV-40). A send with no
+/// effect created nothing. Anything else leaves creation unknown: nothing is
+/// removed and cleanup stays owed.
+pub(crate) fn plant_ownership(
+    effect: Effect,
+    status: Option<u16>,
+    id: Option<String>,
+) -> (CleanupOwnership, Option<String>) {
+    match id {
+        Some(id) if effect == Effect::Observed && status == Some(201) && valid_object_id(&id) => {
+            (CleanupOwnership::Established, Some(id))
+        }
+        _ if effect == Effect::None => (CleanupOwnership::NotCreated, None),
+        _ => (CleanupOwnership::Unknown, None),
     }
 }
 
@@ -2444,13 +2465,23 @@ fn cleanup_outcome(
     status: Option<u16>,
     flows: &[AcquiredFlow],
 ) -> CleanupObjectOutcome {
+    removal_outcome(
+        effect,
+        status,
+        terminal_flow(flows)
+            .is_some_and(|flow| flow.reference.completeness == Completeness::Complete),
+    )
+}
+
+/// One removal's outcome. Only an observed `204` with a complete terminal
+/// flow clears the obligation.
+pub(crate) fn removal_outcome(
+    effect: Effect,
+    status: Option<u16>,
+    terminal_complete: bool,
+) -> CleanupObjectOutcome {
     match (effect, status) {
-        (Effect::Observed, Some(204))
-            if terminal_flow(flows)
-                .is_some_and(|flow| flow.reference.completeness == Completeness::Complete) =>
-        {
-            CleanupObjectOutcome::Complete
-        }
+        (Effect::Observed, Some(204)) if terminal_complete => CleanupObjectOutcome::Complete,
         (Effect::Observed, Some(204)) => CleanupObjectOutcome::Unknown,
         (Effect::Observed, Some(status)) if (200..300).contains(&status) => {
             CleanupObjectOutcome::Unknown
@@ -2853,7 +2884,7 @@ fn attach_eligible_pre_dispatch_refusal<I: RoundIo>(
     Ok(refusal)
 }
 
-fn combine_effect(current: Effect, dispatch: DispatchEvidence) -> Effect {
+pub(crate) fn combine_effect(current: Effect, dispatch: DispatchEvidence) -> Effect {
     match (current, dispatch) {
         (_, DispatchEvidence::NoFlow { .. }) => Effect::Unknown,
         (Effect::Unknown, _) => Effect::Unknown,
@@ -2884,7 +2915,7 @@ fn flow_role(role: FlowRole) -> &'static str {
     }
 }
 
-fn plant_canaries<E: Entropy>(
+pub(crate) fn plant_canaries<E: Entropy>(
     fields: &[FieldSpec],
     mint: &mut CanaryMint<E>,
 ) -> Result<Vec<PlantedCanary>, RoundError> {
@@ -2903,7 +2934,11 @@ fn plant_canaries<E: Entropy>(
         .collect()
 }
 
-fn object_url(origin: &TargetOrigin, collection: &str, id: &str) -> Result<WireText, RoundError> {
+pub(crate) fn object_url(
+    origin: &TargetOrigin,
+    collection: &str,
+    id: &str,
+) -> Result<WireText, RoundError> {
     if !valid_object_id(id) {
         return Err(RoundError::ObjectNotEstablished);
     }
@@ -2961,15 +2996,39 @@ fn object_id(flows: &[AcquiredFlow]) -> Result<String, RoundError> {
         .ok_or(RoundError::ObjectNotEstablished)
 }
 
+/// The object ID a complete plant response body names, read exactly as the
+/// verifier's plant step reads it.
+pub(crate) fn plant_response_id(body: &[u8]) -> Option<String> {
+    let flow = AcquiredFlow {
+        contract: RoundFlow::P,
+        sequence: 1,
+        reference: Flow {
+            step: "P.request".parse().ok()?,
+            flow_id: None,
+            original: None,
+            completeness: Completeness::Complete,
+            decoder: None,
+        },
+        response_body: body.to_vec(),
+        response_head: None,
+    };
+    object_id(std::slice::from_ref(&flow)).ok()
+}
+
+/// The subject an identity probe's complete response body names, read
+/// exactly as the verifier's identity flows read it.
+pub(crate) fn identity_subject(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get(IDENTITY_SUBJECT_FIELD)?
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn record_identity(round: &mut AcquiredRound, contract: RoundFlow, flows: &[AcquiredFlow]) {
     let subject_digest = complete_body(flows)
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
-        .and_then(|value| {
-            value
-                .get(IDENTITY_SUBJECT_FIELD)
-                .and_then(|id| id.as_str())
-                .map(|subject| Sha256Digest::of(subject.as_bytes()))
-        });
+        .and_then(identity_subject)
+        .map(|subject| Sha256Digest::of(subject.as_bytes()));
     round.identities.push(AcquiredIdentity {
         contract,
         subject_digest,

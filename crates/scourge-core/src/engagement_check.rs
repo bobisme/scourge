@@ -1,0 +1,798 @@
+//! `scourge engagement check`: find the stanzas that cannot support an oracle
+//! before any lead exists (plan §4.6, F-51).
+//!
+//! The check is an operator command. It resolves every principal and property
+//! against the compiled operation registry, prints its effects in the
+//! `verify --plan` form, persists a run and request key (INV-12), and only
+//! then sends: each principal's identity probe once, and each usable
+//! property's plant and remove once. A removal is sent only for an object
+//! whose creation the plant's own response established, by the same rule the
+//! verifier's cleanup uses (INV-40). Request shapes, Teapot dispatch, flow
+//! readback, canary minting and the creation and removal rules are the
+//! verifier's own (`rounds`), never a second implementation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    canonical::Sha256Digest,
+    domain::{CleanupObjectOutcome, CleanupOwnership, Run},
+    engagement::{EngagementSettings, Label, ManifestRevision, Principal, Property},
+    ids::{SessionName, WireText},
+    operations::{self, CheckResource, FieldSpec, IDENTITY_OPERATION, IDENTITY_PATH, PropertyGap},
+    request::Invocation,
+    rounds::{
+        CanaryMint, OsEntropy, RequestAction, RoundError, TargetOrigin, combine_effect,
+        identity_subject, object_url, plant_canaries, plant_ownership, plant_response_id,
+        removal_outcome, teapot_dispatch, teapot_read,
+    },
+    store::{ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
+    teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
+    template::Method,
+    wire::{ActionEffect, Cleanup, Completeness, Effect, ErrorCode},
+};
+
+/// Why a stanza cannot support an oracle. The spelling is this command's
+/// projection; every reason carries a frozen `scourge.response.v1` code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unusable {
+    /// No declared plant field is a registered free-text field (F-51 first).
+    NoCanaryField,
+    /// `remove` names no registered removal for the resource (F-51 second).
+    NoRemoveRoute,
+    /// The plant's own response did not establish creation (F-51 third).
+    CreationUnestablished,
+    /// The resource is not in the compiled registry.
+    UnregisteredResource,
+    /// Some plant fields are not the registered free-text fields.
+    UnregisteredField,
+    /// `read`, `plant.operation`, `plant.id_from` or the identity probe is not
+    /// the registered operation.
+    UnregisteredOperation,
+    /// The engagement does not allow the `plant` effect, so nothing is planted.
+    PlantNotAllowed,
+    /// The principal's session cannot be used by the instrument.
+    SessionUnusable,
+    /// The identity probe's response named no subject.
+    IdentityUnestablished,
+    /// Two principals' probes named the same subject.
+    SameSubject,
+}
+
+impl Unusable {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCanaryField => "no-canary-field",
+            Self::NoRemoveRoute => "no-remove-route",
+            Self::CreationUnestablished => "creation-unestablished",
+            Self::UnregisteredResource => "unregistered-resource",
+            Self::UnregisteredField => "unregistered-field",
+            Self::UnregisteredOperation => "unregistered-operation",
+            Self::PlantNotAllowed => "plant-not-allowed",
+            Self::SessionUnusable => "session-unusable",
+            Self::IdentityUnestablished => "identity-unestablished",
+            Self::SameSubject => "same-subject",
+        }
+    }
+
+    fn from_gap(gap: PropertyGap) -> Self {
+        match gap {
+            PropertyGap::UnregisteredResource => Self::UnregisteredResource,
+            PropertyGap::NoCanaryField => Self::NoCanaryField,
+            PropertyGap::UnregisteredField => Self::UnregisteredField,
+            PropertyGap::NoRemoveRoute => Self::NoRemoveRoute,
+            PropertyGap::UnregisteredOperation => Self::UnregisteredOperation,
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::NoCanaryField => {
+                "No declared plant field is a registered free-text field, so a plant cannot carry a canary."
+            }
+            Self::NoRemoveRoute => {
+                "remove names no registered removal for this resource, so a planted object could not be removed."
+            }
+            Self::CreationUnestablished => {
+                "The plant's response did not establish that it created an object, so nothing was removed."
+            }
+            Self::UnregisteredResource => "The resource is not in the compiled operation registry.",
+            Self::UnregisteredField => {
+                "Some plant fields are not the registered free-text fields for this resource."
+            }
+            Self::UnregisteredOperation => {
+                "An operation or selector is not the registered one for this stanza."
+            }
+            Self::PlantNotAllowed => {
+                "allow_effects does not include plant, so nothing was planted."
+            }
+            Self::SessionUnusable => "The principal's session cannot be used by the instrument.",
+            Self::IdentityUnestablished => "The identity probe's response named no subject.",
+            Self::SameSubject => {
+                "This principal's probe named the same subject as another principal."
+            }
+        }
+    }
+}
+
+/// One stanza the check names, with a frozen code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StanzaFinding {
+    /// `principal.LABEL` or `property.LABEL`.
+    pub stanza: String,
+    pub reason: Unusable,
+    pub code: ErrorCode,
+    pub detail: &'static str,
+}
+
+impl StanzaFinding {
+    fn new(stanza: &str, reason: Unusable, code: ErrorCode) -> Self {
+        Self {
+            stanza: stanza.to_owned(),
+            reason,
+            code,
+            detail: reason.detail(),
+        }
+    }
+
+    fn static_gap(stanza: &str, reason: Unusable) -> Self {
+        let code = match reason {
+            Unusable::PlantNotAllowed => ErrorCode::ScopeRefused,
+            _ => ErrorCode::CapabilityUnavailable,
+        };
+        Self::new(stanza, reason, code)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedProbe {
+    pub stanza: String,
+    pub principal: Label,
+    session: SessionName,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedProperty {
+    pub stanza: String,
+    pub property: Label,
+    pub owner: Label,
+    pub plant: String,
+    pub remove: String,
+    session: SessionName,
+    collection: &'static str,
+    fields: Vec<FieldSpec>,
+}
+
+/// Everything the check will send, resolved before anything is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckPlan {
+    pub probes: Vec<PlannedProbe>,
+    pub properties: Vec<PlannedProperty>,
+    /// Stanzas named before any traffic. They are not probed or planted.
+    pub unusable: Vec<StanzaFinding>,
+    required_enforcement: crate::engagement::RequiredEnforcement,
+}
+
+/// An authenticated Teapot send reserves request, login and retry; the
+/// verifier's compiled request bound counts each the same way.
+const REQUESTS_PER_SEND: u64 = 3;
+
+impl CheckPlan {
+    /// Resolve a declaration against the compiled registry. `owner` is the
+    /// principal that plants and removes, normally the operator-bound owner;
+    /// the first principal by label otherwise.
+    pub fn new(
+        settings: &EngagementSettings,
+        principals: &BTreeMap<Label, Principal>,
+        properties: &BTreeMap<Label, Property>,
+        owner: Option<&Label>,
+    ) -> Self {
+        let mut unusable = Vec::new();
+        let mut probes = Vec::new();
+        let mut sessions = BTreeMap::new();
+        for (label, principal) in principals {
+            let stanza = format!("principal.{}", label.as_str());
+            let session = verifier_session(principal);
+            if let Some(session) = &session {
+                sessions.insert(label.clone(), session.clone());
+            }
+            if !operations::registered_identity_probe(&principal.identity_probe) {
+                unusable.push(StanzaFinding::static_gap(
+                    &stanza,
+                    Unusable::UnregisteredOperation,
+                ));
+                continue;
+            }
+            match session {
+                Some(session) => probes.push(PlannedProbe {
+                    stanza,
+                    principal: label.clone(),
+                    session,
+                }),
+                None => unusable.push(StanzaFinding::static_gap(
+                    &stanza,
+                    Unusable::SessionUnusable,
+                )),
+            }
+        }
+        let owner = owner
+            .filter(|owner| principals.contains_key(*owner))
+            .or_else(|| principals.keys().next())
+            .cloned();
+        let plant_allowed = settings.allow_effects.contains(&ActionEffect::Plant);
+        let mut planned = Vec::new();
+        for (label, property) in properties {
+            let stanza = format!("property.{}", label.as_str());
+            match operations::classify_property(property) {
+                Err(gaps) => unusable.extend(
+                    gaps.into_iter()
+                        .map(|gap| StanzaFinding::static_gap(&stanza, Unusable::from_gap(gap))),
+                ),
+                Ok(_) if !plant_allowed => unusable.push(StanzaFinding::static_gap(
+                    &stanza,
+                    Unusable::PlantNotAllowed,
+                )),
+                Ok(CheckResource { collection, fields }) => {
+                    let Some((owner, session)) = owner
+                        .as_ref()
+                        .and_then(|owner| Some((owner.clone(), sessions.get(owner)?.clone())))
+                    else {
+                        unusable.push(StanzaFinding::static_gap(
+                            &stanza,
+                            Unusable::SessionUnusable,
+                        ));
+                        continue;
+                    };
+                    planned.push(PlannedProperty {
+                        stanza,
+                        property: label.clone(),
+                        owner,
+                        plant: property.plant.operation.as_str().to_owned(),
+                        remove: property.remove.as_str().to_owned(),
+                        session,
+                        collection,
+                        fields,
+                    });
+                }
+            }
+        }
+        Self {
+            probes,
+            properties: planned,
+            unusable,
+            required_enforcement: settings.required_enforcement,
+        }
+    }
+
+    /// The effect classes, in the form `verify --plan` prints them.
+    pub fn effects(&self) -> Vec<ActionEffect> {
+        let mut effects = Vec::new();
+        if !self.probes.is_empty() {
+            effects.push(ActionEffect::Observe);
+        }
+        if !self.properties.is_empty() {
+            effects.push(ActionEffect::Plant);
+        }
+        effects
+    }
+
+    /// Sends, counting a removal that will be sent only if creation is
+    /// established.
+    pub fn sends(&self) -> u64 {
+        self.probes.len() as u64 + 2 * self.properties.len() as u64
+    }
+
+    /// The plan as printed before anything is sent: the `verify --plan`
+    /// effect list and compiled request bound, then every dispatch.
+    pub fn to_json(&self) -> Value {
+        let mut dispatches = Vec::new();
+        for probe in &self.probes {
+            dispatches.push(json!({
+                "flow": "I",
+                "stanza": probe.stanza,
+                "principal": probe.principal,
+                "operation": IDENTITY_OPERATION,
+                "effect": ActionEffect::Observe,
+                "actions": 1,
+            }));
+        }
+        for property in &self.properties {
+            dispatches.push(json!({
+                "flow": "P",
+                "stanza": property.stanza,
+                "principal": property.owner,
+                "operation": property.plant,
+                "effect": ActionEffect::Plant,
+                "actions": 1,
+            }));
+            dispatches.push(json!({
+                "flow": "C",
+                "stanza": property.stanza,
+                "principal": property.owner,
+                "operation": property.remove,
+                "effect": ActionEffect::Plant,
+                "actions": 1,
+                "only_if": "creation_established",
+            }));
+        }
+        let summary = self
+            .properties
+            .iter()
+            .map(|property| {
+                format!(
+                    "creates and removes one {} object as {}",
+                    property.property.as_str(),
+                    property.owner.as_str()
+                )
+            })
+            .chain(
+                self.probes
+                    .iter()
+                    .map(|probe| format!("reads the identity of {}", probe.principal.as_str())),
+            )
+            .collect::<Vec<_>>();
+        json!({
+            "target_traffic": self.sends() > 0,
+            "effects": self.effects(),
+            "summary": summary,
+            "dispatches": dispatches,
+            "sends": self.sends(),
+            "compiled_required_requests": self.sends() * REQUESTS_PER_SEND,
+            "unusable": self.unusable,
+        })
+    }
+
+    fn sessions(&self) -> Vec<SessionName> {
+        self.probes
+            .iter()
+            .map(|probe| probe.session.clone())
+            .chain(
+                self.properties
+                    .iter()
+                    .map(|property| property.session.clone()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn digest(&self) -> Sha256Digest {
+        Sha256Digest::of(
+            crate::wire::to_vec(&self.to_json())
+                .unwrap_or_default()
+                .as_slice(),
+        )
+    }
+}
+
+/// The session the verifier itself would use for this principal.
+fn verifier_session(principal: &Principal) -> Option<SessionName> {
+    operations::instrument_session(
+        principal
+            .verifier_session
+            .as_ref()
+            .unwrap_or(&principal.session)
+            .as_str(),
+    )
+    .ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProbeOutcome {
+    pub stanza: String,
+    pub effect: Effect,
+    pub status: Option<u16>,
+    /// SHA-256 of the subject, never the subject itself.
+    pub subject_digest: Option<Sha256Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RemoveOutcome {
+    pub effect: Effect,
+    pub status: Option<u16>,
+    pub outcome: CleanupObjectOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PropertyOutcome {
+    pub stanza: String,
+    pub plant_effect: Effect,
+    pub plant_status: Option<u16>,
+    pub ownership: CleanupOwnership,
+    /// Present only when the plant's response established creation. The
+    /// registry admits only `[A-Za-z0-9_-]{1,256}`.
+    pub object_id: Option<String>,
+    /// Absent when no removal was sent.
+    pub remove: Option<RemoveOutcome>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckReport {
+    pub acceptance: RunAcceptance,
+    pub probes: Vec<ProbeOutcome>,
+    pub properties: Vec<PropertyOutcome>,
+    /// Static findings first, then what the sends established.
+    pub unusable: Vec<StanzaFinding>,
+    pub effects: Effect,
+    pub cleanup: Cleanup,
+    /// Durable run state after settlement.
+    pub run: Run,
+}
+
+impl CheckReport {
+    /// The response code: none when every stanza is usable and nothing is
+    /// owed; otherwise the most severe stanza code, with an unresolved
+    /// removal as `EFFECT_UNKNOWN`.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        if !matches!(self.cleanup, Cleanup::Complete | Cleanup::NotRequired) {
+            return Some(ErrorCode::EffectUnknown);
+        }
+        self.unusable
+            .iter()
+            .map(|finding| finding.code)
+            .max_by_key(|code| code.exit_code())
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "run_id": self.acceptance.run.id,
+            "request_key": self.acceptance.run.request_key,
+            "probes": self.probes,
+            "properties": self.properties,
+            "unusable": self.unusable,
+            "effects": self.effects,
+            "cleanup": self.cleanup,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CheckFailure {
+    #[error("the instrument gate refused the check before any send")]
+    Gate(Box<GateRefusal>),
+    #[error("the check could not be persisted before any send")]
+    Declare(crate::store::StoreError),
+    /// After declaration. The run and its key are durable.
+    #[error("the check run could not be recorded")]
+    Record {
+        acceptance: Box<RunAcceptance>,
+        error: crate::store::StoreError,
+        effects: Effect,
+    },
+}
+
+impl CheckFailure {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Gate(refusal) => refusal.code(),
+            Self::Declare(error) | Self::Record { error, .. } => error.error_code(),
+        }
+    }
+}
+
+/// One send's established outcome. `body` is the exact terminal response
+/// body when that flow is complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckReply {
+    pub effect: Effect,
+    pub status: Option<u16>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl CheckReply {
+    fn unknown() -> Self {
+        Self {
+            effect: Effect::Unknown,
+            status: None,
+            body: None,
+        }
+    }
+}
+
+pub(crate) trait CheckIo {
+    fn send(&mut self, action: &RequestAction) -> CheckReply;
+}
+
+struct LiveCheckIo<'a> {
+    teapot: &'a Teapot,
+}
+
+impl CheckIo for LiveCheckIo<'_> {
+    fn send(&mut self, action: &RequestAction) -> CheckReply {
+        // A failed adapter call cannot prove nothing was sent.
+        let Ok(receipt) = teapot_dispatch(self.teapot, action, None) else {
+            return CheckReply::unknown();
+        };
+        let effect = combine_effect(Effect::None, receipt.dispatch);
+        let body = match receipt.flows.last() {
+            Some(flow) if matches!(flow.role, FlowRole::Request | FlowRole::Retry) => {
+                match flow.reference {
+                    FlowReference::Retained(id) => teapot_read(self.teapot, id)
+                        .ok()
+                        .filter(|readback| {
+                            readback.id == id
+                                && readback.completeness == Completeness::Complete
+                                && readback.status == receipt.status
+                        })
+                        .map(|readback| readback.response_body),
+                    FlowReference::Missing => None,
+                }
+            }
+            _ => None,
+        };
+        CheckReply {
+            effect,
+            status: receipt.status,
+            body,
+        }
+    }
+}
+
+/// Run the check through the operator-bound Teapot. `emit` receives the plan
+/// before the instrument gate, the run declaration or any send.
+pub fn execute_live(
+    store: &mut Store,
+    scope: &RequestScope,
+    manifest: &ManifestRevision,
+    plan: &CheckPlan,
+    teapot: &Teapot,
+    origin: &TargetOrigin,
+    emit: impl FnOnce(&CheckPlan),
+) -> Result<CheckReport, CheckFailure> {
+    let target = Target {
+        manifest,
+        origin,
+        emit,
+        gate: || {
+            teapot
+                .verifier_preflight(&plan.sessions(), plan.required_enforcement)
+                .map(|_| ())
+                .map_err(|refusal| CheckFailure::Gate(Box::new(refusal)))
+        },
+    };
+    execute(store, scope, plan, target, &mut LiveCheckIo { teapot })
+}
+
+/// What the check binds before it sends: the manifest revision, the
+/// operator-bound origin, the plan printer and the instrument gate.
+pub(crate) struct Target<'a, P, G> {
+    pub manifest: &'a ManifestRevision,
+    pub origin: &'a TargetOrigin,
+    pub emit: P,
+    pub gate: G,
+}
+
+pub(crate) fn execute<I, P, G>(
+    store: &mut Store,
+    scope: &RequestScope,
+    plan: &CheckPlan,
+    target: Target<'_, P, G>,
+    io: &mut I,
+) -> Result<CheckReport, CheckFailure>
+where
+    I: CheckIo,
+    P: FnOnce(&CheckPlan),
+    G: FnOnce() -> Result<(), CheckFailure>,
+{
+    let Target {
+        manifest,
+        origin,
+        emit,
+        gate,
+    } = target;
+    // The effects are printed before the gate, the declaration or any send.
+    emit(plan);
+    if plan.sends() > 0 {
+        gate()?;
+    }
+    // INV-12: the run and its key are durable before any external effect.
+    let input = Invocation::new(
+        ENGAGEMENT_CHECK_COMMAND,
+        json!({
+            "engagement_revision": Value::Null,
+            "manifest_digest": manifest.digest(),
+            "plan_digest": plan.digest(),
+        }),
+    )
+    .normalize()
+    .map_err(|_| CheckFailure::Declare(crate::store::StoreError::Schema))?;
+    let run = Run::declare(scope.engagement.clone(), plan.digest());
+    let acceptance = store
+        .declare_request(scope, &input, &run)
+        .map_err(CheckFailure::Declare)?;
+    let record_failure = |error, effects| CheckFailure::Record {
+        acceptance: Box::new(acceptance.clone()),
+        error,
+        effects,
+    };
+    store
+        .start_engagement_check(&acceptance.run.id)
+        .map_err(|error| record_failure(error, Effect::None))?;
+
+    let mut effects = Effect::None;
+    let mut unusable = plan.unusable.clone();
+    let mut probes = Vec::new();
+    let mut subjects: BTreeMap<String, String> = BTreeMap::new();
+    let identity = origin.join(IDENTITY_PATH);
+    for probe in &plan.probes {
+        let reply = match &identity {
+            Ok(url) => io.send(&RequestAction::send(
+                Method::Get,
+                url.clone(),
+                probe.session.clone(),
+            )),
+            Err(_) => CheckReply {
+                effect: Effect::None,
+                status: None,
+                body: None,
+            },
+        };
+        effects = merge(effects, reply.effect);
+        let subject = reply.body.as_deref().and_then(identity_subject);
+        match &subject {
+            None => unusable.push(StanzaFinding::new(
+                &probe.stanza,
+                Unusable::IdentityUnestablished,
+                ErrorCode::IdentityUnestablished,
+            )),
+            Some(subject) => {
+                if subjects.contains_key(subject) {
+                    unusable.push(StanzaFinding::new(
+                        &probe.stanza,
+                        Unusable::SameSubject,
+                        ErrorCode::IdentityUnestablished,
+                    ));
+                } else {
+                    subjects.insert(subject.clone(), probe.stanza.clone());
+                }
+            }
+        }
+        probes.push(ProbeOutcome {
+            stanza: probe.stanza.clone(),
+            effect: reply.effect,
+            status: reply.status,
+            subject_digest: subject.map(|subject| Sha256Digest::of(subject.as_bytes())),
+        });
+    }
+
+    let mut mint = CanaryMint::new(OsEntropy);
+    let mut properties = Vec::new();
+    for property in &plan.properties {
+        let action = origin
+            .join(property.collection)
+            .and_then(|url| {
+                let canaries = plant_canaries(&property.fields, &mut mint)?;
+                RequestAction::plant(url, property.session.clone(), &canaries)
+            })
+            .ok();
+        let reply = match &action {
+            Some(action) => io.send(action),
+            None => CheckReply {
+                effect: Effect::None,
+                status: None,
+                body: None,
+            },
+        };
+        effects = merge(effects, reply.effect);
+        let (ownership, id) = plant_ownership(
+            reply.effect,
+            reply.status,
+            reply.body.as_deref().and_then(plant_response_id),
+        );
+        let mut outcome = PropertyOutcome {
+            stanza: property.stanza.clone(),
+            plant_effect: reply.effect,
+            plant_status: reply.status,
+            ownership,
+            object_id: id.clone(),
+            remove: None,
+        };
+        match (ownership, id) {
+            (CleanupOwnership::Established, Some(id)) => {
+                let remove = object_url(origin, property.collection, &id)
+                    .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
+                    .map_err(|_: RoundError| ());
+                let reply = match &remove {
+                    Ok(action) => io.send(action),
+                    Err(()) => CheckReply {
+                        effect: Effect::None,
+                        status: None,
+                        body: None,
+                    },
+                };
+                effects = merge(effects, reply.effect);
+                outcome.remove = Some(RemoveOutcome {
+                    effect: reply.effect,
+                    status: reply.status,
+                    outcome: removal_outcome(reply.effect, reply.status, reply.body.is_some()),
+                });
+            }
+            (ownership, _) => unusable.push(StanzaFinding::new(
+                &property.stanza,
+                Unusable::CreationUnestablished,
+                if ownership == CleanupOwnership::Unknown {
+                    ErrorCode::EffectUnknown
+                } else {
+                    ErrorCode::CapabilityUnavailable
+                },
+            )),
+        }
+        properties.push(outcome);
+    }
+
+    let cleanup = cleanup_summary(&properties);
+    store
+        .settle_engagement_check(&acceptance.run.id, effects, cleanup)
+        .map_err(|error| record_failure(error, effects))?;
+    let run = store
+        .recover_run(&acceptance.run.id)
+        .map_err(|error| record_failure(error, effects))?;
+    Ok(CheckReport {
+        acceptance,
+        probes,
+        properties,
+        unusable,
+        effects,
+        cleanup,
+        run,
+    })
+}
+
+fn merge(current: Effect, next: Effect) -> Effect {
+    match (current, next) {
+        (Effect::Unknown, _) | (_, Effect::Unknown) => Effect::Unknown,
+        (Effect::Observed, _) | (_, Effect::Observed) => Effect::Observed,
+        _ => Effect::None,
+    }
+}
+
+/// The run's cleanup: owed objects (creation unknown) and unresolved
+/// removals are `unknown`; a failed removal is `failed`, or `partial` beside
+/// a completed one.
+fn cleanup_summary(properties: &[PropertyOutcome]) -> Cleanup {
+    let mut complete = 0;
+    let mut failed = 0;
+    let mut unknown = 0;
+    for property in properties {
+        match (property.ownership, &property.remove) {
+            (CleanupOwnership::Unknown | CleanupOwnership::Pending, _) => unknown += 1,
+            (CleanupOwnership::NotCreated, _) => {}
+            (CleanupOwnership::Established, Some(remove)) => match remove.outcome {
+                CleanupObjectOutcome::Complete | CleanupObjectOutcome::NotRequired => {
+                    complete += 1;
+                }
+                CleanupObjectOutcome::Failed => failed += 1,
+                _ => unknown += 1,
+            },
+            (CleanupOwnership::Established, None) => unknown += 1,
+        }
+    }
+    match (complete, failed, unknown) {
+        (_, _, 1..) => Cleanup::Unknown,
+        (0, 0, 0) => Cleanup::NotRequired,
+        (_, 0, 0) => Cleanup::Complete,
+        (0, _, 0) => Cleanup::Failed,
+        _ => Cleanup::Partial,
+    }
+}
+
+/// Wire text helper for callers that render a stanza list.
+pub fn stanza_list(findings: &[StanzaFinding]) -> Option<WireText> {
+    if findings.is_empty() {
+        return None;
+    }
+    let names = findings
+        .iter()
+        .map(|finding| format!("{} ({})", finding.stanza, finding.reason.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Stanzas that cannot support an oracle: {names}.")
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests;

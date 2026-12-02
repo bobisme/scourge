@@ -594,7 +594,7 @@ fn committed_failure(
     response
 }
 
-fn run_summary(run: &Run) -> RunSummary {
+pub(crate) fn run_summary(run: &Run) -> RunSummary {
     RunSummary {
         cleanup: run.cleanup,
         flags: run.flags.clone(),

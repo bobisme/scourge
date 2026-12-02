@@ -298,6 +298,101 @@ impl RegisteredOperations {
     }
 }
 
+/// What the compiled registry is missing for one declared property, as
+/// `engagement check` names it. Every gap is one the verifier's own
+/// [`RegisteredOperations::resolve`] would refuse, so a property with no gap
+/// resolves for a template and a property with any gap cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PropertyGap {
+    /// No compiled resource has this reference.
+    UnregisteredResource,
+    /// No declared plant field is a registered free-text field, so a plant
+    /// cannot carry a canary.
+    NoCanaryField,
+    /// Some declared plant fields are not the registered free-text fields.
+    UnregisteredField,
+    /// `remove` is not the registered removal for this resource.
+    NoRemoveRoute,
+    /// `read`, `plant.operation` or `plant.id_from` is not registered for
+    /// this resource.
+    UnregisteredOperation,
+}
+
+/// A registered property's executable shape, exposed only for the
+/// plant-and-remove probe of `engagement check`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckResource {
+    pub collection: &'static str,
+    pub fields: Vec<FieldSpec>,
+}
+
+/// Classify one property against the compiled registry without sending
+/// anything. Returns the resource shape only when there is no gap.
+pub(crate) fn classify_property(property: &Property) -> Result<CheckResource, Vec<PropertyGap>> {
+    let Some(spec) = RESOURCES
+        .iter()
+        .find(|spec| spec.resource == property.resource.as_str())
+    else {
+        return Err(vec![PropertyGap::UnregisteredResource]);
+    };
+    let expected = expected_fields(spec);
+    let mut gaps = Vec::new();
+    let canary_fields = property
+        .plant
+        .fields
+        .iter()
+        .filter(|field| expected.iter().any(|expected| expected == field.as_str()))
+        .count();
+    if canary_fields == 0 {
+        gaps.push(PropertyGap::NoCanaryField);
+    } else if property.plant.fields.len() != expected.len()
+        || property
+            .plant
+            .fields
+            .iter()
+            .zip(&expected)
+            .any(|(actual, expected)| actual.as_str() != expected)
+    {
+        gaps.push(PropertyGap::UnregisteredField);
+    }
+    if property.remove.as_str() != spec.remove {
+        gaps.push(PropertyGap::NoRemoveRoute);
+    }
+    if property.read.as_str() != spec.read
+        || property.plant.operation.as_str() != spec.plant
+        || property.plant.id_from.as_str() != spec.id_from
+    {
+        gaps.push(PropertyGap::UnregisteredOperation);
+    }
+    debug_assert_eq!(gaps.is_empty(), validate_property(property, spec).is_ok());
+    if gaps.is_empty() {
+        Ok(CheckResource {
+            collection: spec.collection,
+            fields: spec.fields.to_vec(),
+        })
+    } else {
+        Err(gaps)
+    }
+}
+
+/// Whether a principal's identity probe names the compiled identity probe.
+pub(crate) fn registered_identity_probe(probe: &crate::engagement::IdentityProbe) -> bool {
+    probe.operation.as_str() == IDENTITY_OPERATION && probe.subject.as_str() == IDENTITY_SELECTOR
+}
+
+fn expected_fields(spec: &ResourceSpec) -> Vec<String> {
+    spec.fields
+        .iter()
+        .map(|field| {
+            format!(
+                "selector.{}.{}",
+                resource_suffix(spec.resource),
+                field.selector
+            )
+        })
+        .collect()
+}
+
 fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), RegistryError> {
     let expected_fields = spec
         .fields

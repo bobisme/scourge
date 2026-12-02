@@ -24,6 +24,7 @@ use entry::ORIENTATION;
 
 mod demo;
 mod doctor;
+mod engagement_check;
 mod lead;
 mod managed_guide;
 mod read;
@@ -126,6 +127,12 @@ pub enum EngagementCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Probe each principal and plant and remove each property once, naming
+    /// stanzas that cannot support an oracle.
+    #[command(
+        after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established."
+    )]
+    Check(engagement_check::CheckArgs),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -161,6 +168,9 @@ impl Command {
             Self::Engagement {
                 action: Some(EngagementCommand::Show),
             } => "engagement show",
+            Self::Engagement {
+                action: Some(EngagementCommand::Check(_)),
+            } => "engagement check",
             Self::Engagement { action: None } => "engagement",
             Self::Lead {
                 action: Some(LeadCommand::Add(_)),
@@ -797,6 +807,29 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             ),
             LeadCommand::Duplicate(args) => lead::duplicate(context, &selected, engagement, args),
         };
+    }
+    if let Command::Engagement {
+        action: Some(EngagementCommand::Check(args)),
+    } = &invocation.command
+    {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(value) => value,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return engagement_check::execute(
+            context,
+            &selected,
+            engagement,
+            declaration,
+            args,
+            invocation.format,
+        );
     }
     if let Command::Verify(args) = &invocation.command {
         let (name, declaration) = match selected
