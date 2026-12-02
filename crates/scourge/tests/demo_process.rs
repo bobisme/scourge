@@ -775,6 +775,73 @@ fn qualified_cold_trial_preparation_exports_native_artifacts_for_both_guide_mode
     }
 }
 
+// No offline path exists: `verify` is live-only (it needs the pinned Teapot
+// adapter and Investigation evidence backend), so this runs under
+// `just demo-check TEAPOT INVESTIGATION`, or directly with
+// `SCOURGE_TEAPOT_BIN=... SCOURGE_INVESTIGATION_BIN=... cargo test -p scourge
+// --test demo_process -- --ignored false_oracle_verify_reports_not_verified`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn false_oracle_verify_reports_not_verified_as_success_with_no_finding() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let start = fixture.run(
+        &[
+            "--format",
+            "json",
+            "demo",
+            workspace,
+            "--teapot",
+            teapot.to_str().unwrap(),
+            "--investigation",
+            investigation.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    // The fixture's invoices are owner-only, so Bob reading Alice's invoice
+    // is the ground-truth `oracle: false, finding: none` control.
+    let lead = fixture.run(
+        &[
+            "--json",
+            "--workspace",
+            workspace,
+            "lead",
+            "add",
+            "bob reads alice's invoice",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "invoices",
+            "--slot",
+            "other=bob",
+        ],
+        0,
+    );
+    let lead_id = lead["lead"]["id"].as_str().unwrap();
+    let verified = fixture.run(&["--json", "--workspace", workspace, "verify", lead_id], 0);
+    assert_eq!(verified["ok"], true, "{verified}");
+    assert_eq!(verified["result"], "not-verified", "{verified}");
+    assert!(
+        verified.get("error").is_none_or(Value::is_null),
+        "{verified}"
+    );
+    assert!(
+        verified.get("finding").is_none_or(Value::is_null),
+        "{verified}"
+    );
+    assert!(
+        verified["verification"]["record_id"].is_string(),
+        "{verified}"
+    );
+    running.stop(&start["demo"]["stop_argv"]);
+}
+
 #[test]
 #[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
 fn committed_config_loss_stops_fixture_and_uses_private_fallback_control() {
