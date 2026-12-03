@@ -138,6 +138,12 @@
             "egress"
           ]
         },
+        "required_accounting": {
+          "enum": [
+            "none",
+            "exact_per_run"
+          ]
+        },
         "allow_effects": {
           "type": "array",
           "items": {

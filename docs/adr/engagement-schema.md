@@ -48,7 +48,11 @@ command.
 declared write with no `writers` rule admits nothing, which is the §4.6 draft
 state. `required_custody`, `required_enforcement`, `allow_effects`,
 `max_verify_runs`, `retest_miss_threshold` and `audience` carry the limits of
-plan §§4.6, 5.1, 7.8 and 6.8.
+plan §§4.6, 5.1, 7.8 and 6.8. `required_accounting` is optional (`none`, the
+default, or `exact_per_run`): an engagement that demands exact per-run
+accounting is refused with `ACCOUNTING_UNESTABLISHED` until an instrument can
+attribute units to a run (plan §7.4, F-44). Adding it did not change any
+existing field or required list.
 
 `engagement.target_version` is required for every schema-valid engagement.
 Every admitted engagement-source policy rule names a `target_version` that the

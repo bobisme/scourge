@@ -221,3 +221,31 @@ fn observe_refuses_an_executable_that_changed_since_admission() {
     );
     assert!(!fake.pass.with_file_name("argv").exists(), "it ran anyway");
 }
+
+#[test]
+fn the_requests_counter_remaining_is_read_from_the_status_reply() {
+    let file = Path::new(FILE);
+    assert_eq!(remaining_requests(ACTIVE, file), Ok(Some(100)));
+    // A pass with no request ceiling declares no such counter.
+    let mut reply: Value = serde_json::from_slice(ACTIVE).unwrap();
+    reply["counters"] = serde_json::json!([]);
+    assert_eq!(
+        remaining_requests(&serde_json::to_vec(&reply).unwrap(), file),
+        Ok(None)
+    );
+    // A reply for another file, a malformed counter or no counters are not relied on.
+    assert_eq!(
+        remaining_requests(ACTIVE, Path::new("/other/pass.toml")),
+        Err(HallpassError::Protocol)
+    );
+    reply["counters"] = serde_json::json!([{"name": "requests", "remaining": -1}]);
+    assert_eq!(
+        remaining_requests(&serde_json::to_vec(&reply).unwrap(), file),
+        Err(HallpassError::Protocol)
+    );
+    reply.as_object_mut().unwrap().remove("counters");
+    assert_eq!(
+        remaining_requests(&serde_json::to_vec(&reply).unwrap(), file),
+        Err(HallpassError::Protocol)
+    );
+}

@@ -167,6 +167,7 @@ const STANZA_FIELDS: &[&str] = &[
     "target_version",
     "required_custody",
     "required_enforcement",
+    "required_accounting",
     "allow_effects",
     "max_verify_runs",
     "retest_miss_threshold",

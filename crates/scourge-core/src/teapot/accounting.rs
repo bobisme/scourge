@@ -736,6 +736,22 @@ pub(crate) fn registered_capacity(
     }
 }
 
+/// The pass-wide ledger bound. Teapot's own counters are one engine's view and
+/// do not include another Teapot's spending on the same pass; Hallpass's
+/// ledger does. A run that needs more requests than the ledger still allows is
+/// refused before any send (plan 7.4, F-44).
+pub(crate) fn ledger_capacity(
+    required_requests: u64,
+    ledger_remaining: Option<u64>,
+) -> Result<(), AccountingRefusal> {
+    match ledger_remaining {
+        None => Ok(()),
+        Some(left) if left > MAX_SAFE_INTEGER => Err(AccountingRefusal::CountOutOfRange),
+        Some(left) if left >= required_requests => Ok(()),
+        Some(_) => Err(AccountingRefusal::CeilingExceeded),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct NativeCounters {
     total: u64,
@@ -996,6 +1012,29 @@ mod tests {
                     (second.artifact_id.as_str().to_owned(), retained_second,),
                 ])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn the_pass_wide_ledger_refuses_a_run_it_cannot_cover() {
+        // An absent counter adds no bound; the engine's own check stands.
+        assert_eq!(ledger_capacity(70, None), Ok(()));
+        assert_eq!(ledger_capacity(70, Some(70)), Ok(()));
+        assert_eq!(
+            ledger_capacity(70, Some(69)),
+            Err(AccountingRefusal::CeilingExceeded)
+        );
+        assert_eq!(
+            ledger_capacity(1, Some(0)),
+            Err(AccountingRefusal::CeilingExceeded)
+        );
+        assert_eq!(
+            ledger_capacity(1, Some(MAX_SAFE_INTEGER + 1)),
+            Err(AccountingRefusal::CountOutOfRange)
+        );
+        assert_eq!(
+            AccountingRefusal::CeilingExceeded.code(),
+            ErrorCode::BudgetRefused
         );
     }
 

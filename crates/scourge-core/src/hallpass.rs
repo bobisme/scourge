@@ -135,6 +135,21 @@ impl Hallpass {
         pass_file: &Path,
         pinned: &Sha256Digest,
     ) -> Result<PassObservation, HallpassError> {
+        let output = self.status(pass_file)?;
+        classify(output.status.code(), &output.stdout, pass_file, pinned)
+    }
+
+    /// The pass-wide request units Hallpass's ledger still allows, from the
+    /// same read-only `status` reply (plan 7.4). The ledger is the spender
+    /// shared by every Teapot engine on the pass, so it sees spending an
+    /// engine's own counters do not. `None` when the pass declares no request
+    /// ceiling.
+    pub fn requests_remaining(&self, pass_file: &Path) -> Result<Option<u64>, HallpassError> {
+        let output = self.status(pass_file)?;
+        remaining_requests(&output.stdout, pass_file)
+    }
+
+    fn status(&self, pass_file: &Path) -> Result<std::process::Output, HallpassError> {
         if executable_digest(&self.executable)? != self.sha256 {
             return Err(HallpassError::Executable);
         }
@@ -150,9 +165,28 @@ impl Hallpass {
             .stdin(std::process::Stdio::null())
             .args(["--format", "json", "status"])
             .arg(pass_file);
-        let output = process::run(&mut command, LIMITS).map_err(|_| HallpassError::Invocation)?;
-        classify(output.status.code(), &output.stdout, pass_file, pinned)
+        process::run(&mut command, LIMITS).map_err(|_| HallpassError::Invocation)
     }
+}
+
+/// The `requests` counter's remaining units in one `status` reply. A reply
+/// for another file, or a counter that is not a whole number, is not relied on.
+pub(crate) fn remaining_requests(
+    stdout: &[u8],
+    pass_file: &Path,
+) -> Result<Option<u64>, HallpassError> {
+    let reply: Value = serde_json::from_slice(stdout).map_err(|_| HallpassError::Protocol)?;
+    if reply["command"] != "status" || reply["file"].as_str() != pass_file.to_str() {
+        return Err(HallpassError::Protocol);
+    }
+    let counters = reply["counters"]
+        .as_array()
+        .ok_or(HallpassError::Protocol)?;
+    counters
+        .iter()
+        .find(|counter| counter["name"] == "requests")
+        .map(|counter| counter["remaining"].as_u64().ok_or(HallpassError::Protocol))
+        .transpose()
 }
 
 fn executable_digest(path: &Path) -> Result<Sha256Digest, HallpassError> {

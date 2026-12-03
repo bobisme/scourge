@@ -42,6 +42,16 @@ string_enum! {
     }
 }
 
+// How exactly a run's cost must be attributed (plan section 7.4). Absent
+// means `none`: pass-wide counters are recorded with their attribution left
+// `unestablished`.
+string_enum! {
+    pub enum RequiredAccounting {
+        None => "none",
+        ExactPerRun => "exact_per_run",
+    }
+}
+
 string_enum! {
     pub enum InstrumentKind {
         Teapot => "teapot",
@@ -71,6 +81,12 @@ pub struct EngagementSettings {
     pub target_version: Option<VersionRef>,
     pub required_custody: Custody,
     pub required_enforcement: RequiredEnforcement,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub required_accounting: Option<RequiredAccounting>,
     pub allow_effects: Vec<ActionEffect>,
     #[serde(
         default,

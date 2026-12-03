@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::{
     domain::LeadRevision,
-    engagement::{AccessAudience, ManifestRevision, RequiredEnforcement},
+    engagement::{AccessAudience, ManifestRevision, RequiredAccounting, RequiredEnforcement},
     ids::{EngagementId, WireText},
     json_input::MAX_SAFE_INTEGER,
     policy::{Access, Policy, PolicyContext, PolicyDecision},
@@ -213,6 +213,11 @@ pub fn bound_verification_plan(
             };
             if settings.required_custody != custody {
                 plan.blockers.push(ErrorCode::CapabilityUnavailable);
+            }
+            // No pinned instrument attributes units to a run, so an engagement
+            // that demands exact per-run accounting cannot verify (plan 7.4).
+            if settings.required_accounting == Some(RequiredAccounting::ExactPerRun) {
+                plan.blockers.push(ErrorCode::AccountingUnestablished);
             }
             plan.sampling =
                 observe_instrument(binding, &manifest, &mut execution, &mut plan.blockers);

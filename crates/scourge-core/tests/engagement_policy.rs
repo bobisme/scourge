@@ -80,6 +80,33 @@ fn full_development_fixture_and_engagement_source_rule_load() {
 }
 
 #[test]
+fn required_accounting_is_optional_and_round_trips() {
+    use scourge_core::engagement::RequiredAccounting;
+    assert_eq!(fixture_manifest().settings().required_accounting, None);
+    let source = std::str::from_utf8(FIXTURE).unwrap().replace(
+        "required_enforcement = \"none\"",
+        "required_enforcement = \"none\"\nrequired_accounting = \"exact_per_run\"",
+    );
+    let draft = EngagementDraft::parse_toml(source.as_bytes()).unwrap();
+    assert_eq!(
+        draft.settings().required_accounting,
+        Some(RequiredAccounting::ExactPerRun)
+    );
+    let manifest = pin(draft);
+    assert_eq!(
+        manifest.settings().required_accounting,
+        Some(RequiredAccounting::ExactPerRun)
+    );
+    let canonical = std::str::from_utf8(manifest.canonical_bytes()).unwrap();
+    assert!(canonical.contains("\"required_accounting\":\"exact_per_run\""));
+
+    let mut input = fixture_document();
+    input["engagement"]["required_accounting"] = json!("approximate");
+    let error = EngagementDraft::parse_json(&serde_json::to_vec(&input).unwrap()).unwrap_err();
+    assert_eq!(error.stanza(), "engagement.required_accounting");
+}
+
+#[test]
 fn amendments_preserve_previous_bytes_and_bind_their_parent() {
     let original = fixture_manifest();
     let original_bytes = original.canonical_bytes().to_vec();

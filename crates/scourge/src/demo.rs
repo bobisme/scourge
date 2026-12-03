@@ -894,7 +894,7 @@ pub(crate) fn provision_investigation(
     Ok(authority)
 }
 
-fn provision_hallpass(home: &Path, binary: &[u8]) -> io::Result<HallpassAuthority> {
+pub(crate) fn provision_hallpass(home: &Path, binary: &[u8]) -> io::Result<HallpassAuthority> {
     let authority = HallpassAuthority {
         executable: home.join("hallpass"),
         sha256: Sha256Digest::of(binary),

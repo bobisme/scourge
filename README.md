@@ -108,6 +108,7 @@ owner = "alice"                      # optional: binds the owner slot, as the de
 [executables]                        # must match the pinned builds
 teapot = "/opt/pins/teapot"
 investigation = "/opt/pins/investigation"
+hallpass = "/opt/pins/hallpass"      # optional: observes the pass before each run and reads its pass-wide ledger
 
 [credentials.alice_verify]           # Teapot session name: session.alice.verify
 cookie = "scourge_session"

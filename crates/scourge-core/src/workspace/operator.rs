@@ -70,6 +70,10 @@ struct RawRegistry {
 struct RawExecutables {
     teapot: PathBuf,
     investigation: PathBuf,
+    /// The pinned Hallpass that observes the pass before each run and reads
+    /// its pass-wide ledger (plan 7.1, 7.4). Optional.
+    #[serde(default)]
+    hallpass: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +186,8 @@ pub struct OperatorRuntime {
     pub owner: Option<Label>,
     pub teapot: PathBuf,
     pub investigation: PathBuf,
+    /// The operator's Hallpass executable, when the runtime names one.
+    pub hallpass: Option<PathBuf>,
     pub credentials: Vec<SessionCredential>,
     /// Every Teapot session the verifier may use: each principal's
     /// verifier session and the anonymous session.
@@ -218,6 +224,7 @@ const FIELDS: &[&str] = &[
     "executables",
     "teapot",
     "investigation",
+    "hallpass",
     "credentials",
     "cookie",
     "header",
@@ -517,6 +524,19 @@ pub fn load_runtime(
         "executables.investigation",
         ErrorCode::DependencyUnavailable,
     )?;
+    let hallpass = raw
+        .executables
+        .hallpass
+        .as_ref()
+        .map(|path| {
+            existing(
+                path,
+                root,
+                "executables.hallpass",
+                ErrorCode::DependencyUnavailable,
+            )
+        })
+        .transpose()?;
     let pass = existing(&raw.pass, root, "pass", ErrorCode::DependencyUnavailable)?;
     let (_, pass_bytes) = read_bounded(&pass, RUNTIME_LIMIT).map_err(|_| {
         refuse(
@@ -707,6 +727,7 @@ pub fn load_runtime(
         owner,
         teapot,
         investigation,
+        hallpass,
         credentials,
         verifier_sessions,
         registry,

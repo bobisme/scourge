@@ -549,9 +549,13 @@ pub fn execute(
                 &acceptance,
                 error.code(),
                 Effect::None,
-                reason
-                    .and_then(|reason| reason.enforcement_message())
-                    .unwrap_or("Verification preflight was refused."),
+                if error.is_exact_accounting_unavailable() {
+                    "The engagement requires exact per-run accounting and the instrument cannot attribute units to a run. No setting downgrades it."
+                } else {
+                    reason
+                        .and_then(|reason| reason.enforcement_message())
+                        .unwrap_or("Verification preflight was refused.")
+                },
                 None,
             );
             if engine {

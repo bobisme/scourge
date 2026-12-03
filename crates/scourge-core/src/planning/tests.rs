@@ -285,6 +285,36 @@ fn plan_without_verifier_sessions_shows_shared_principals() {
     );
 }
 
+/// An engagement that demands exact per-run accounting cannot verify while no
+/// instrument attributes units to a run (plan 7.4, F-44): the plan names
+/// ACCOUNTING_UNESTABLISHED, and an engagement that does not demand it does not.
+#[test]
+fn exact_per_run_accounting_blocks_the_plan_with_its_reason() {
+    let mut input = lead();
+    input.slots.insert("owner".parse().unwrap(), json!("alice"));
+    input.slots.insert("other".parse().unwrap(), json!("bob"));
+    let plain = workspace_for(runtime_for(DECLARATION), DECLARATION);
+    assert!(
+        !project(&plain, &input, &[])
+            .unwrap()
+            .blockers
+            .contains(&ErrorCode::AccountingUnestablished)
+    );
+
+    let exact = std::str::from_utf8(DECLARATION).unwrap().replace(
+        "required_enforcement = \"none\"",
+        "required_enforcement = \"none\"\nrequired_accounting = \"exact_per_run\"",
+    );
+    assert!(exact.contains("exact_per_run"));
+    let workspace = workspace_for(runtime_for(exact.as_bytes()), exact.as_bytes());
+    assert!(
+        project(&workspace, &input, &[])
+            .unwrap()
+            .blockers
+            .contains(&ErrorCode::AccountingUnestablished)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn bound_plan_reports_native_and_compiled_budgets_from_passive_argv() {

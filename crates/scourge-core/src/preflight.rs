@@ -13,8 +13,11 @@ use rustix::fs::{self as rfs, FileType, Mode, OFlags};
 use crate::{
     canonical::{JsonError, Sha256Digest},
     domain::Run,
-    engagement::{ManifestRevision, PassRef, PassRefusal, PassState, RequiredEnforcement},
+    engagement::{
+        ManifestRevision, PassRef, PassRefusal, PassState, RequiredAccounting, RequiredEnforcement,
+    },
     evidence::{Evidence, EvidenceError, RecordKind, RecordRequest},
+    hallpass::Hallpass,
     ids::{ArtifactId, SessionName, WireText},
     json_input::MAX_SAFE_INTEGER,
     operations::{
@@ -28,6 +31,7 @@ use crate::{
         GateRefusal, InstrumentObservation, Teapot,
         accounting::{
             AccountingBinding, AccountingCapture, AccountingFailure, AccountingRefusal, MacroPlan,
+            ledger_capacity,
         },
     },
     template::{Claim, FrozenExperiment, MissingSlots, ResolveError, Templates},
@@ -345,6 +349,8 @@ pub struct PreflightAccounting<'a> {
     run: &'a Run,
     pass_digest: &'a Sha256Digest,
     pass_file: &'a AbsolutePath,
+    /// The engagement demands exact per-run accounting (plan section 7.4).
+    exact_per_run: bool,
 }
 
 /// The checks whose implementations own the qualified Teapot and Evidence
@@ -534,6 +540,28 @@ impl<'a> PreflightServices for LiveServices<'a> {
                 }),
             )
             .map_err(PreflightError::Accounting)?;
+        // An engagement that demands exact per-run accounting is refused until
+        // the instrument can attribute units to a run (F-44, INV-16). It is
+        // refused before the ceiling is weighed: affordability does not
+        // establish who spent.
+        if binding.exact_per_run {
+            accounting
+                .preflight(true)
+                .map_err(PreflightError::AccountingPreflight)?;
+        }
+        // Hallpass's ledger is the pass-wide count: another Teapot spending on
+        // the same pass is invisible to this engine's counters. A run the
+        // ledger cannot cover is refused before any send, and a ledger that
+        // cannot be read leaves the accounting unestablished.
+        if let Some(hallpass) = Hallpass::from_runtime(self.runtime) {
+            let remaining = hallpass
+                .requests_remaining(Path::new(binding.pass_file.as_str()))
+                .map_err(|_| {
+                    PreflightError::AccountingPreflight(AccountingRefusal::PassUnavailable)
+                })?;
+            ledger_capacity(plan.required_requests, remaining)
+                .map_err(PreflightError::AccountingPreflight)?;
+        }
         accounting
             .preflight_registered(plan.required_requests, plan.expected_macro_requests)
             .map_err(PreflightError::AccountingPreflight)?;
@@ -760,6 +788,15 @@ pub enum PreflightError {
 }
 
 impl PreflightError {
+    /// The engagement demands exact per-run accounting and the instrument
+    /// cannot attribute units to a run (plan section 7.4, F-44).
+    pub fn is_exact_accounting_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::AccountingPreflight(AccountingRefusal::ExactAttributionUnavailable)
+        )
+    }
+
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Store(error) => error.error_code(),
@@ -980,6 +1017,8 @@ pub fn prepare_declared<'s, 'p, S: PreflightServices + 's>(
                 run: &acceptance.run,
                 pass_digest: engagement.pass_digest(),
                 pass_file: pass.pass_file,
+                exact_per_run: engagement.settings().required_accounting
+                    == Some(RequiredAccounting::ExactPerRun),
             },
         )?;
         let authority = ExecutionAuthority {

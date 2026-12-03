@@ -379,6 +379,74 @@ the reason-to-text mapping
 and the gate's refusals on recorded Teapot replies (`verifier_gate::tests`,
 `tests/teapot_invocation.rs`).
 
+## Budget and attribution (M2.7.2, INV-16, INV-18, F-44)
+
+`just budget-check TEAPOT HALLPASS INVESTIGATION` binds the development
+fixture as an external target (`scourge init --runtime`, no demo) with a pass
+the script writes and the pinned Hallpass bound through the optional
+`executables.hallpass` of the runtime file. It uses the instrumented build, so
+a verifier can be held at `cancel-window@round.1.P`. One line per case and one
+`scourge.budget-check.v1` summary. Outside `just check`.
+
+* **Budget.** A run whose compiled request count (35 per round, 70 by default)
+  exceeds what the pass allows is refused `BUDGET_REFUSED` (exit 8) at
+  admission, before any target request: Teapot's flows, Hallpass's ledger and
+  the counters are unchanged. The refusal is committed as a declared run with
+  no step. A one-round run then verifies, runs spend the pass, and the first
+  run that no longer fits is refused the same way.
+* **Pass-wide count.** Teapot's request counters are one engine's view. A
+  second Teapot project spending on the same pass is invisible to the
+  verifier's engine until that engine next draws, so the engine's `pass show`
+  can read plenty left while Hallpass's ledger is spent. Admission therefore
+  also reads Hallpass's `status` counters (the ledger) and refuses a run it
+  cannot cover. Without the ledger check, the same run was admitted and failed
+  at its first send as `EFFECT_UNKNOWN` (Teapot refused the draw; the draw
+  refusal carries no per-send reference to prove nothing was sent), which is
+  the conservative result and no budget refusal.
+* **Attribution (F-44).** Every record's accounting keeps attribution
+  `unestablished`, `charged` null, `observed_sent` null, no job IDs and no
+  ledger debits. With an outside spender sending during the run, the record
+  still reads one engine's counters, the ledger holds the extra units, and
+  nothing is charged to the run.
+* **Exact accounting.** `engagement.required_accounting = "exact_per_run"`
+  (optional; absent is `none`) makes `verify --plan` list
+  `ACCOUNTING_UNESTABLISHED` and `verify` refuse with that code (exit 8) and a
+  message naming exact per-run accounting. It refuses before the ceiling is
+  weighed and the same way on retry; the pinned Teapot cannot attribute units
+  to a run, so nothing downgrades it.
+* **INV-18.** While one verifier is held mid-run, a second `verify` of the same
+  lead and one for another property on the same principals are refused
+  `CONFLICTING_RUN` (exit 4), start no step and send nothing. When the held run
+  finishes, the next verify runs and its record starts after the first
+  finished.
+
+What this run establishes about the open items the custody ADR left
+(`docs/adr/custody-topology.md`):
+
+* *Pass-wide request count.* Teapot's own counter does not provide it. It
+  counts what that engine drew. Hallpass's `status` counters and ledger
+  provide it, one block per draw (observed block sizes shrink as the ceiling
+  nears: 6, 5, 4, 4, 4, 3, ... down to 1 unit at a 60 request ceiling), so
+  the pass-wide count is a ledger count, not a count of requests sent. Scourge
+  reads it at admission and never debits it.
+* *Exploration request ceiling.* One pass has one request ceiling, shared by
+  every project attached to it. A second project's sends draw from the same
+  ledger, and the verifier's refusal at that ceiling is real: a verify after an
+  outside spender drained the ledger is refused. There is no separate
+  exploration ceiling to enforce, and Scourge cannot reserve any share of the
+  ceiling for a run.
+* *Cost of a run.* One compiled round of 35 requests (13 actions) moved the
+  pass by 13 units; this is a count of Teapot's draws, and is not run-level
+  attribution.
+
+The fast suite covers each part: `engagement_policy::required_accounting_is_optional_and_round_trips`,
+`planning::tests::exact_per_run_accounting_blocks_the_plan_with_its_reason`,
+`teapot::accounting::tests::the_pass_wide_ledger_refuses_a_run_it_cannot_cover`,
+`hallpass::tests::the_requests_counter_remaining_is_read_from_the_status_reply`,
+`operator_runtime_process::a_named_hallpass_that_is_missing_is_refused_by_field`
+and, for F-44 on recorded counters, `tests/teapot_invocation.rs`
+(`accounting_keeps_plan_and_counter_provenance_without_attributing_jobs_or_blocks`).
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |
@@ -403,7 +471,8 @@ and the gate's refusals on recorded Teapot replies (`verifier_gate::tests`,
 | INV-03, 07, 08, 09, 20, 36, 37 | Second-oracle cases | bn-hnf5, bn-2t9h |
 | INV-04, 05, 35, 42, 47, 50 | Report snapshots, bundle checks, objection commands | bn-1vw, bn-2ey, bn-1td, bn-hy3g |
 | INV-10, 11, 51 | Retest and disposition commands | bn-2qeo, bn-akc7, bn-3jst |
-| INV-12, 13, 14, 18, 25, 41 | Native crash matrix, live shared-pass serialization | bn-2kqf, bn-3rtt, bn-398i (INV-18) |
+| INV-12, 13, 14, 25, 41 | Native crash matrix | bn-2kqf, bn-3rtt |
+| INV-18 (and INV-16 for accounting) | Budget, attribution and live shared-pass serialization: `just budget-check` | bn-398i |
 | INV-15, 21, 30–34, 43, 46 | Isolated setup, M2 read commands as they ship | bn-13w6, bn-3ftz, bn-39hx |
 | INV-16, 49 | Isolated broker, live enforced authority | bn-3qi8 |
 | INV-17 | Required enforcement unavailable: `just enforcement-check` | bn-3hvt |
@@ -511,7 +580,7 @@ Investigation for the rebuild, the repeat and a missing original.
 | --- | --- | --- |
 | F-12 | Native crash matrix | bn-2kqf |
 | F-13 | Failure effects (store test and the budget-draw row) | bn-2kqf |
-| F-44 | Real-backend accounting, outside spender | bn-398i |
+| F-44 | Real-backend accounting, outside spender: `just budget-check` | bn-398i |
 | F-15–F-19, F-47 | Live fix checks | bn-akc7 |
 | F-46 | Intermittent retest | bn-isz7, bn-1g9c |
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |

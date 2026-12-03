@@ -276,6 +276,26 @@ fn missing_executable_is_refused_by_field() {
 }
 
 #[test]
+fn a_named_hallpass_that_is_missing_is_refused_by_field() {
+    let op = Operator::new();
+    let text = op.runtime_text().replace(
+        "investigation = ",
+        &format!(
+            "hallpass = \"{}/hallpass\"\ninvestigation = ",
+            op.operator.display()
+        ),
+    );
+    op.write_runtime(&text);
+    let value = op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.hallpass",
+    );
+    assert_eq!(value["field_errors"][0]["problem"], "is missing");
+}
+
+#[test]
 fn unpinned_executable_is_refused_before_it_runs() {
     let op = Operator::new();
     // The stand-in would leave a marker if anything executed it.

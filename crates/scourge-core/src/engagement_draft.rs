@@ -495,6 +495,14 @@ fn settings(out: &mut String, base: &EngagementDraft) {
         quote(&wire_name(&settings.required_enforcement))
     )
     .unwrap();
+    if let Some(accounting) = settings.required_accounting {
+        writeln!(
+            out,
+            "required_accounting = {}",
+            quote(&wire_name(&accounting))
+        )
+        .unwrap();
+    }
     let effects = settings
         .allow_effects
         .iter()

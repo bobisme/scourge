@@ -253,6 +253,20 @@ enforcement-check teapot hallpass investigation playpen:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/enforcement-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --hallpass "$2" --investigation "$3" --playpen "$4"
 
+# Qualify budget, attribution and run serialization (M2.7.2, INV-16, INV-18,
+# F-44) with the pinned Teapot, Hallpass and Investigation and the instrumented
+# build, with no `scourge demo`: a pass whose ceiling is below the run refuses
+# BUDGET_REFUSED and a spent pass refuses the next run, both with nothing sent;
+# a second Teapot project spending on the same pass is not charged to a run
+# (attribution stays `unestablished`); an engagement requiring exact per-run
+# accounting is refused ACCOUNTING_UNESTABLISHED; a second verify while one is
+# held mid-run is refused CONFLICTING_RUN. Not part of `check`. See
+# docs/m2-checks.md.
+[positional-arguments]
+budget-check teapot hallpass investigation:
+    cargo build --offline --locked -p scourge-fixture
+    python3 -B scripts/budget-check.py --teapot "$1" --hallpass "$2" --investigation "$3" --fixture target/debug/scourge-fixture
+
 # Exercise the dry harness and live-hook preflight without a model.
 eval-check:
     evals/scripts/selftest.sh

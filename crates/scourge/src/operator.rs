@@ -91,6 +91,24 @@ pub(crate) fn init(
             ),
         );
     };
+    let hallpass = match runtime.hallpass.as_deref().map(std::fs::read) {
+        None => None,
+        Some(Ok(bytes))
+            if Sha256Digest::of(&bytes).as_str() == scourge_core::hallpass::PINNED_SHA256 =>
+        {
+            Some(bytes)
+        }
+        Some(_) => {
+            return refusal_response(
+                &context,
+                runtime_refusal(
+                    ErrorCode::DependencyUnavailable,
+                    "executables.hallpass",
+                    "is not the pinned Hallpass executable (its digest differs from the pinned build)",
+                ),
+            );
+        }
+    };
     let pass_digest = Sha256Digest::of(&runtime.pass_bytes);
     let pass_ref = draft.settings().pass_ref.clone();
     let project = draft.settings().instrument.project.as_str().to_owned();
@@ -233,6 +251,19 @@ pub(crate) fn init(
         owner,
     );
     bound.registry = runtime.registry.clone();
+    // The pinned Hallpass observes the pass before each run and reads the
+    // ledger Teapot's own counters cannot (INV-45, plan 7.4).
+    if let Some(bytes) = &hallpass {
+        let Ok(admitted) = demo::provision_hallpass(&runtime.home, bytes) else {
+            let _ = instrument.stop();
+            return setup_failure(
+                &context,
+                ErrorCode::DependencyUnavailable,
+                "Could not stage the pinned Hallpass executable in the runtime home.",
+            );
+        };
+        bound.hallpass = Some(admitted);
+    }
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| (error.code(), None))
         .and_then(|adapter| {
