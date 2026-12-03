@@ -4022,6 +4022,7 @@ requests = 100
             target.port
         ))
         .unwrap(),
+        paired_origin: None,
         environment_kind: scourge_core::wire::EnvironmentKind::Simulated,
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,

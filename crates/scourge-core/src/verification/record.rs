@@ -21,7 +21,9 @@ use crate::{
         VERIFICATION_TRANSFORMATION_VERSION as RECORD_TRANSFORMATION_VERSION, Withdrawal,
     },
     ids::{LeadId, PublicationIntentId, RunId, RunNonce, VerificationId, WireText},
-    rounds::{AcquiredFlow, AcquiredRound, ExecutedRounds, PlantedCanary, RoundFlow},
+    rounds::{
+        AcquiredFlow, AcquiredRound, ExecutedRetest, ExecutedRounds, PlantedCanary, RoundFlow,
+    },
     store::{
         PublicationReceipt, Store, StoreError,
         read::{LeadBinding, LinkedChain},
@@ -32,8 +34,9 @@ use crate::{
         self, AccountingV1, Artifact, Canary as RecordCanary, Cleanup, Completeness, Custody,
         DeterministicTag, Effect, Enforcement, EnvironmentKind, ErrorCode, Exposure, Flow,
         Identity, Instrument, OracleResult, PolicyRule, Profile, Property, PublicationIntentV1,
-        PublicationIntentV1Tag, PublicationState, RecordKind, Reproduction, Round, RoundPhase,
-        Slot, Target, TargetIsolation, Timestamp, VerificationV1, VerificationV1Tag, Verifier,
+        PublicationIntentV1Tag, PublicationState, RecordKind, Reproduction, Retest as WireRetest,
+        RetestMode, Round, RoundPhase, Slot, Target, TargetIsolation, Timestamp, VerificationV1,
+        VerificationV1Tag, Verifier,
     },
 };
 
@@ -41,7 +44,7 @@ use crate::verification::{
     CleanupDetail, CompiledOracle, ContentCoding, DecodeLimits, Decoding, Evaluation, FaultCause,
     FieldName, FlowId, ObjectKey, OracleRef, PlantDetail, PlantedCanary as ObservationCanary,
     SavedFlow, SavedObservations, Subject, Verdict, decode as decode_body, evaluate, registry,
-    supervise,
+    retest, supervise,
 };
 
 mod state_change;
@@ -389,6 +392,8 @@ struct Acquisition<'a> {
     accounting: &'a AccountingV1,
     cleanup: Cleanup,
     settlement: Option<&'a ExecutedRounds>,
+    /// What a retest planned for these rounds, if this is one.
+    retest: Option<&'a ExecutedRetest>,
 }
 
 impl<'a> From<&'a ExecutedRounds> for Acquisition<'a> {
@@ -409,6 +414,7 @@ impl<'a> From<&'a ExecutedRounds> for Acquisition<'a> {
             accounting: execution.accounting().record(),
             cleanup: execution.cleanup(),
             settlement: Some(execution),
+            retest: execution.retest(),
         }
     }
 }
@@ -737,7 +743,7 @@ pub(crate) fn reevaluate_offline(
 
 /// Re-evaluate an exact retained record without I/O or cached verdicts.
 fn snapshot_record(
-    evidence: &EvidenceSnapshot,
+    evidence: &impl RecordEvidence,
     artifact: &Artifact,
 ) -> Result<VerificationV1, RecordError> {
     let retained = read_record(evidence, artifact)?;
@@ -745,9 +751,11 @@ fn snapshot_record(
     for input in &retained.inputs {
         let _ = evidence.read(input)?;
     }
-    // M1 only implements the verify oracle. A schema-shaped retest is not
-    // evidence that its functional and property results were evaluated.
-    if retained.record.kind != RecordKind::Verify || retained.record.retest.is_some() {
+    // A retest is read like a verify: its rounds are re-evaluated from the
+    // retained originals, and its stored pair must be no stronger than they
+    // allow (`reevaluation_matches`). A record whose kind and retest object
+    // disagree is not a record this build wrote.
+    if (retained.record.kind == RecordKind::Verify) != retained.record.retest.is_none() {
         return Err(RecordError::OracleUnavailable);
     }
     let evaluated = reevaluate_record(evidence, &retained.record, &retained.inputs)?;
@@ -968,7 +976,20 @@ fn evaluate_and_prepare_with(
         return Err(RecordError::Schema);
     }
 
-    let summary = summarize(evaluated.iter().map(|(_, evaluation)| evaluation));
+    let retest_run = acquisition.retest;
+    if retest_run.is_some_and(|retest| retest.phases.len() != evaluated.len()) {
+        return Err(RecordError::ContextMismatch);
+    }
+    let candidate_only = |index: usize| {
+        retest_run.is_none_or(|retest| retest.phases[index] == RoundPhase::RetestCandidate)
+    };
+    let summary = summarize(
+        evaluated
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| candidate_only(*index))
+            .map(|(_, (_, evaluation))| evaluation),
+    );
     let record_id = VerificationId::generate();
     let run_nonce: RunNonce = record_id
         .as_str()
@@ -981,14 +1002,47 @@ fn evaluate_and_prepare_with(
         .property
         .as_ref()
         .ok_or(RecordError::PropertyUnavailable)?;
-    let rounds = evaluated
+    let owner_failed = evaluated
+        .iter()
+        .map(|(_, evaluation)| retest::owner_path_failed(evaluation))
+        .collect::<Vec<_>>();
+    let mut rounds = evaluated
         .into_iter()
         .map(|(round, evaluation)| record_round(round, evaluation, acquisition.experiment, oracle))
         .collect::<Result<Vec<_>, _>>()?;
+    let retest = match retest_run {
+        None => None,
+        Some(executed) => {
+            for (round, phase) in rounds.iter_mut().zip(&executed.phases) {
+                round.phase = *phase;
+            }
+            let results = retest::decide(
+                &rounds,
+                &owner_failed,
+                retest::Basis {
+                    required_rounds: executed.run.required_rounds,
+                    paired: executed.run.mode == RetestMode::Paired,
+                },
+            );
+            Some(WireRetest {
+                baseline_digest: executed.run.baseline_digest.clone(),
+                baseline_record: executed.run.baseline_record.clone(),
+                functional_result: results.functional,
+                intermittent_sampling: None,
+                mode: executed.run.mode,
+                paired_baseline_target: executed.paired_target.clone(),
+                property_result: results.property,
+            })
+        }
+    };
     let record = VerificationV1 {
         schema: VerificationV1Tag::VerificationV1,
         record_id: record_id.clone(),
-        kind: RecordKind::Verify,
+        kind: if retest.is_some() {
+            RecordKind::Retest
+        } else {
+            RecordKind::Verify
+        },
         engagement: acquisition.engagement.clone(),
         sequence: context.sequence,
         prev_record_digest: context.prev_record_digest,
@@ -1026,7 +1080,7 @@ fn evaluate_and_prepare_with(
         cleanup: acquisition.cleanup,
         instrument: context.instrument,
         verifier: context.verifier,
-        retest: None,
+        retest,
         operator_registry_digest: context.operator_registry_digest,
         limitations: oracle
             .known_misses()
@@ -1051,10 +1105,8 @@ fn evaluate_and_prepare_with(
     if !reevaluation_matches(&record, &reevaluated) {
         return Err(RecordError::ReevaluationMismatch);
     }
-    let reasons = record
-        .rounds
-        .iter()
-        .flat_map(|round| round.reason_codes.iter().cloned())
+    let reasons = retest::deciding_rounds(&record)
+        .flat_map(|(_, round)| round.reason_codes.iter().cloned())
         .collect::<Vec<_>>();
     Ok(PreparedVerification {
         bytes,
@@ -1507,7 +1559,7 @@ fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, Reco
     Ok(Some(ObjectKey::from(wire_text(&key)?)))
 }
 
-fn record_round(
+pub(crate) fn record_round(
     acquired: &AcquiredRound,
     evaluation: Evaluation,
     experiment: &FrozenExperiment,
@@ -1771,7 +1823,7 @@ fn reevaluate_record(
             }
         });
     }
-    let summary = summarize(evaluations.iter());
+    let summary = summarize(retest::deciding_rounds(record).map(|(index, _)| &evaluations[index]));
     Ok(Reevaluation {
         summary,
         rounds: evaluations,
@@ -1784,7 +1836,14 @@ struct Reevaluation {
 }
 
 fn reevaluation_matches(record: &VerificationV1, reevaluated: &Reevaluation) -> bool {
-    record.result == reevaluated.summary.result
+    retest::consistent(
+        record,
+        &reevaluated
+            .rounds
+            .iter()
+            .map(retest::owner_path_failed)
+            .collect::<Vec<_>>(),
+    ) && record.result == reevaluated.summary.result
         && record.exposure == reevaluated.summary.exposure
         && record.reproduction == reevaluated.summary.reproduction
         && record.rounds.len() == reevaluated.rounds.len()

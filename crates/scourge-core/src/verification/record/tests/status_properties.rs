@@ -15,7 +15,7 @@ use crate::verification::status::{
 use crate::{
     engagement::{EngagementDraft, ManifestRevision, PassPin},
     store::read::ReadStore,
-    wire::{FunctionalResult, PropertyResult, Retest, RetestMode},
+    wire::{FunctionalResult, PropertyResult, Retest, RetestMode, RoundPhase},
 };
 
 const SEEDS: [u64; 4] = [0x5354_0001, 0x5354_0002, 0x5354_0003, 0x5354_0004];
@@ -263,9 +263,9 @@ fn witnesses() -> impl IntoIterator<Item = (&'static str, Rule, Vec<Action>)> {
                     Some(("positive", "fix")),
                 )),
                 check(
-                    "M1 retest oracle unavailable",
+                    "a retest that re-evaluates stands in the public read",
                     Verified,
-                    Unestablished,
+                    FixedWithinTestedScope,
                     Some(("positive", "fix")),
                 ),
                 Action::LoseOriginal("fix"),
@@ -644,6 +644,9 @@ impl History {
                 assert_eq!(record.oracle, baseline.oracle);
                 assert_eq!(record.experiment_digest, baseline.experiment_digest);
                 record.kind = RecordKind::Retest;
+                for round in &mut record.rounds {
+                    round.phase = RoundPhase::RetestCandidate;
+                }
                 record.retest = Some(Retest {
                     baseline_record: baseline.record_id.clone(),
                     baseline_digest: artifact.digest.clone(),

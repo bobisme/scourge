@@ -16,7 +16,9 @@ use scourge_core::{
     },
     request::{self, DEFAULT_VERIFY_ROUNDS},
     response::Context,
-    rounds::{ExecutionFailure, execute_live},
+    rounds::{
+        ExecutionFailure, RetestRun, alternate_read_routes, execute_live, execute_live_retest,
+    },
     store::{RunAcceptance, Store, StoreError},
     teapot::Teapot,
     template::{SlotName, SlotValue, Templates},
@@ -136,7 +138,44 @@ pub fn execute(
         }
         return response;
     }
-    if args.rounds == 0 {
+    live(
+        context,
+        workspace,
+        engagement,
+        &args.lead,
+        args.rounds,
+        args.request_key.as_ref(),
+        Live::Verify(args.profile),
+    )
+}
+
+/// What a live run is: a verification, or a retest of a finding (plan 6.8).
+/// Both are the same trusted pipeline: one declared run, one capture, one
+/// evaluated record. A retest only changes which rounds the run plans and
+/// which kind of record the verifier writes.
+pub(crate) enum Live<'a> {
+    Verify(ProfileArg),
+    Retest(&'a RetestRun),
+}
+
+/// Declare, execute, evaluate and publish one run. `rounds` is the total the
+/// run plans; a retest replaces it with the total its own plan needs.
+pub(crate) fn live(
+    mut context: Context,
+    workspace: &BoundWorkspace,
+    engagement: EngagementId,
+    lead_id: &LeadId,
+    rounds: u64,
+    request_key: Option<&RequestKey>,
+    kind: Live<'_>,
+) -> ResponseV1 {
+    let profile = match kind {
+        Live::Verify(profile) => profile,
+        // A retest plans its own rounds under the controlled profile.
+        Live::Retest(_) => ProfileArg::Controlled,
+    };
+    context.engagement = Some(engagement.clone());
+    if rounds == 0 && matches!(kind, Live::Verify(_)) {
         return fail(
             &context,
             ErrorCode::UsageError,
@@ -149,7 +188,7 @@ pub fn execute(
     // Resolve every selector and freeze the experiment before any adapter or
     // evidence handle is opened. Unsupported classes and slot conflicts leave
     // no admission receipt and cannot reach target traffic.
-    let current = match lead::detail(workspace, &engagement, &args.lead) {
+    let current = match lead::detail(workspace, &engagement, lead_id) {
         Ok(value) => value,
         Err(error) => {
             return crate::name_store_file(
@@ -252,18 +291,47 @@ pub fn execute(
             );
         }
     };
-    let mut arguments = json!({
-        "lead_id": args.lead,
+    // A retest plans its own round total: the rounds on the build under test
+    // through the primary route and each alternate, plus the paired baseline.
+    let fitted;
+    let (kind, rounds) = match kind {
+        Live::Verify(profile) => (Live::Verify(profile), rounds),
+        Live::Retest(retest) => {
+            let planned = alternate_read_routes(&experiment, &manifest)
+                .ok()
+                .and_then(|alternates| retest.fit(alternates).map(|run| (run, alternates)));
+            let Some((run, alternates)) = planned else {
+                return fail(
+                    &context,
+                    ErrorCode::CapabilityUnavailable,
+                    CommitStatus::NotCommitted,
+                    Effect::None,
+                    "The retest needs more rounds than one record can cite. Plan fewer with --rounds.",
+                );
+            };
+            fitted = run;
+            let total = fitted.total_rounds(alternates).unwrap_or(0);
+            (Live::Retest(&fitted), total)
+        }
+    };
+    let mut run = Run::declare(engagement.clone(), experiment_digest);
+    if let Some(key) = request_key {
+        // A keyed resubmission only ever names an issued key (§7.5 "run
+        // declared, no step intent persisted"); it never mints one.
+        run.request_key = key.clone();
+    }
+    let mut body = json!({
+        "lead_id": lead_id,
         "lead_revision": current.lead.revision,
         "engagement_revision": manifest.revision(),
-        "rounds": args.rounds,
+        "rounds": rounds,
     });
     // The declared profile is part of the request. The controlled default is
     // left out so earlier request keys keep their bytes.
-    if args.profile == ProfileArg::Intermittent {
-        arguments["profile"] = json!(args.profile.wire());
+    if profile == ProfileArg::Intermittent {
+        body["profile"] = json!(profile.wire());
     }
-    let input = match request::Invocation::new("verify", arguments).normalize() {
+    let input = match request::Invocation::new("verify", body).normalize() {
         Ok(value) => value,
         Err(_) => {
             return fail(
@@ -275,12 +343,6 @@ pub fn execute(
             );
         }
     };
-    let mut run = Run::declare(engagement.clone(), experiment_digest);
-    if let Some(key) = &args.request_key {
-        // A keyed resubmission only ever names an issued key (§7.5 "run
-        // declared, no step intent persisted"); it never mints one.
-        run.request_key = key.clone();
-    }
     let scope = match workspace.request_scope(&engagement) {
         Ok(value) => value,
         Err(error) => {
@@ -368,7 +430,7 @@ pub fn execute(
         engagement: &manifest,
         manifest_artifact: &runtime.manifest.artifact.reference,
     };
-    if let Some(key) = &args.request_key {
+    if let Some(key) = request_key {
         match store.reopen_request(&scope, key, &input) {
             Ok(accepted) if has_started(&accepted.run) => {
                 let run = store
@@ -408,7 +470,7 @@ pub fn execute(
         Some(Ok(observation)) => {
             let state = observation.state(manifest.pass_digest());
             if let Err(refusal) = manifest.check_new_run(&manifest.settings().pass_ref, state) {
-                let audit = store.record_pass_refusal(&args.lead, refusal).ok();
+                let audit = store.record_pass_refusal(lead_id, refusal).ok();
                 let mut response = fail(
                     &context,
                     PreflightError::Pass(refusal).code(),
@@ -567,14 +629,26 @@ pub fn execute(
             return response;
         }
     };
-    let execution = match execute_live(
-        &mut store,
-        prepared,
-        &manifest,
-        &teapot,
-        qualified.evidence(),
-        &runtime.origin,
-    ) {
+    let executed = match &kind {
+        Live::Verify(_) => execute_live(
+            &mut store,
+            prepared,
+            &manifest,
+            &teapot,
+            qualified.evidence(),
+            &runtime.origin,
+        ),
+        Live::Retest(retest) => execute_live_retest(
+            &mut store,
+            prepared,
+            &manifest,
+            &teapot,
+            qualified.evidence(),
+            &runtime.origin,
+            retest,
+        ),
+    };
+    let execution = match executed {
         Ok(value) => value,
         Err(error) => {
             return execution_failure(&context, &store, &acceptance, error);
@@ -601,7 +675,7 @@ pub fn execute(
             prev_record_digest: head.record_digest,
             policy_rule: None,
             environment_kind: runtime.environment_kind,
-            profile: args.profile.wire(),
+            profile: profile.wire(),
         },
     ) {
         Ok(value) => value,
@@ -639,7 +713,7 @@ pub fn execute(
     let summary = Some(run_summary(&recovered));
     let disposition = published.stored.disposition;
     let (badge, after_owner_read) =
-        match crate::read::coherent_badge(workspace, &engagement, &args.lead, record.result) {
+        match crate::read::coherent_badge(workspace, &engagement, lead_id, record.result) {
             Ok(value) => value,
             Err(code) => {
                 let mut response = committed_failure(
@@ -662,7 +736,16 @@ pub fn execute(
                 return response;
             }
         };
-    let mut response = if let Some(code) = disposition.error {
+    // A retest's `invalid` rounds are a result it stores and reports (the
+    // owner's path failed, F-16), not a failure of the command. Only an
+    // oracle error is one.
+    let disposition_error = match &record.retest {
+        Some(_) => disposition
+            .error
+            .filter(|_| record.result == scourge_core::wire::OracleResult::Error),
+        None => disposition.error,
+    };
+    let mut response = if let Some(code) = disposition_error {
         committed_failure(
             &context,
             &store,
@@ -673,11 +756,19 @@ pub fn execute(
             None,
         )
     } else {
-        let mut response = context.success(result_label(badge.as_ref()));
+        let mut response = context.success(match &record.retest {
+            Some(retest) => crate::retest::label(retest),
+            None => result_label(badge.as_ref()),
+        });
         response.effects = record.effects;
         response
     };
     response.run = summary;
+    if let Some(retest) = &record.retest {
+        response
+            .extensions
+            .insert("retest".into(), crate::retest::result_json(record, retest));
+    }
     response.advice.extend(no_admitted_rule(badge.as_ref()));
     let mut verification = json!({
         "record_id": record.record_id,

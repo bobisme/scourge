@@ -32,8 +32,8 @@ use crate::{
     template::{FrozenExperiment, Method},
     wire::{
         Artifact, Cleanup, Completeness, Custody, Effect, Enforcement, EnvironmentKind, ErrorCode,
-        Flow, GitCommit, Instrument, OracleResult, Strength, Target, TargetIsolation, Timestamp,
-        Verifier,
+        Flow, GitCommit, Instrument, OracleResult, RetestMode, RoundPhase, Strength, Target,
+        TargetIsolation, Timestamp, Verifier,
     },
 };
 
@@ -260,7 +260,83 @@ pub struct ExecutedRounds {
     capture: Finalized,
     accounting: AccountingObservation,
     verification: VerificationMaterial,
+    retest: Option<ExecutedRetest>,
     _trusted_acquisition: TrustedAcquisition,
+}
+
+/// What a retest asks of the live acquisition (plan 6.8). The retest never
+/// names a target: every round runs against the operator-bound origin, and
+/// a paired baseline against the operator's paired origin.
+#[derive(Clone, Debug)]
+pub struct RetestRun {
+    pub mode: RetestMode,
+    pub baseline_record: crate::ids::VerificationId,
+    pub baseline_digest: Sha256Digest,
+    /// Rounds on each read route of the build under test.
+    pub rounds_per_route: u64,
+    /// The fewest rounds the plan needs on the build under test.
+    pub required_rounds: u64,
+    /// Rounds on the vulnerable build, in paired mode only.
+    pub paired: Option<PairedRun>,
+}
+
+/// The paired baseline: where the vulnerable build answers and how many
+/// rounds it is asked.
+#[derive(Clone, Debug)]
+pub struct PairedRun {
+    pub origin: TargetOrigin,
+    pub rounds: u64,
+}
+
+/// The most rounds one record can cite: Investigation takes at most 64 input
+/// artifacts, and a round names about thirteen beside the record's fixed
+/// inputs (two rounds cite 44, four cite 70).
+pub const MAX_RECORD_ROUNDS: u64 = 3;
+
+impl RetestRun {
+    /// This run, fitted to what one record can cite. The candidate rounds
+    /// the plan needs are spread over the primary route and its alternates,
+    /// so their total still reaches the plan's count; a paired baseline that
+    /// does not fit is cut to a single round. `None` when no fit exists.
+    pub fn fit(&self, alternate_routes: u64) -> Option<Self> {
+        let routes = alternate_routes.checked_add(1)?;
+        let mut fitted = self.clone();
+        fitted.rounds_per_route = self.rounds_per_route.div_ceil(routes).max(1);
+        if fitted.total_rounds(alternate_routes)? > MAX_RECORD_ROUNDS
+            && let Some(paired) = &mut fitted.paired
+        {
+            paired.rounds = 1;
+        }
+        (fitted.total_rounds(alternate_routes)? <= MAX_RECORD_ROUNDS).then_some(fitted)
+    }
+
+    /// Every round the run executes: the paired baseline, then the build
+    /// under test through its primary route and each alternate.
+    pub fn total_rounds(&self, alternate_routes: u64) -> Option<u64> {
+        self.rounds_per_route
+            .checked_mul(alternate_routes.checked_add(1)?)?
+            .checked_add(self.paired.as_ref().map_or(0, |paired| paired.rounds))
+    }
+}
+
+/// The retest facts a sealed acquisition carries into its record.
+#[derive(Clone, Debug)]
+pub struct ExecutedRetest {
+    pub run: RetestRun,
+    /// The phase of each round, in round order.
+    pub phases: Vec<RoundPhase>,
+    pub paired_target: Option<Target>,
+}
+
+/// How many read routes besides the primary one the registry declares for
+/// the experiment's resource.
+pub fn alternate_read_routes(
+    experiment: &FrozenExperiment,
+    manifest: &ManifestRevision,
+) -> Result<u64, ErrorCode> {
+    RegisteredOperations::resolve(experiment, manifest)
+        .map(|operations| operations.alternates.len() as u64)
+        .map_err(|_| ErrorCode::OracleUnavailable)
 }
 
 /// An unconstructible marker proving [`ExecutedRounds`] came from the live,
@@ -331,8 +407,14 @@ impl ExecutedRounds {
             rounds,
             capture,
             verification,
+            retest: None,
             _trusted_acquisition: TrustedAcquisition,
         }
+    }
+
+    /// The retest this acquisition ran, if it was one.
+    pub fn retest(&self) -> Option<&ExecutedRetest> {
+        self.retest.as_ref()
     }
 
     /// The durable run every acquired flow is bound to.
@@ -1628,6 +1710,41 @@ pub fn execute_live(
     evidence: &Evidence,
     origin: &TargetOrigin,
 ) -> Result<ExecutedRounds, ExecutionFailure> {
+    execute_live_as(store, prepared, manifest, teapot, evidence, origin, None)
+}
+
+/// [`execute_live`] for a retest: the same acquisition over the rounds the
+/// retest plans. `retest` fixes only counts and phases; the target and every
+/// request still come from the operator's binding and the compiled registry.
+pub fn execute_live_retest(
+    store: &mut Store,
+    prepared: Prepared<LiveAdmission<'_>>,
+    manifest: &ManifestRevision,
+    teapot: &Teapot,
+    evidence: &Evidence,
+    origin: &TargetOrigin,
+    retest: &RetestRun,
+) -> Result<ExecutedRounds, ExecutionFailure> {
+    execute_live_as(
+        store,
+        prepared,
+        manifest,
+        teapot,
+        evidence,
+        origin,
+        Some(retest),
+    )
+}
+
+fn execute_live_as(
+    store: &mut Store,
+    prepared: Prepared<LiveAdmission<'_>>,
+    manifest: &ManifestRevision,
+    teapot: &Teapot,
+    evidence: &Evidence,
+    origin: &TargetOrigin,
+    retest: Option<&RetestRun>,
+) -> Result<ExecutedRounds, ExecutionFailure> {
     let recovery = prepared.acceptance().recovery();
     with_execution_recovery(store, recovery, |store, capture_handle| {
         execute_live_inner(
@@ -1637,6 +1754,7 @@ pub fn execute_live(
             teapot,
             evidence,
             origin,
+            retest,
             capture_handle,
         )
     })
@@ -1658,6 +1776,7 @@ fn with_execution_recovery<T>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_live_inner(
     store: &mut Store,
     prepared: Prepared<LiveAdmission<'_>>,
@@ -1665,6 +1784,7 @@ fn execute_live_inner(
     teapot: &Teapot,
     evidence: &Evidence,
     origin: &TargetOrigin,
+    retest: Option<&RetestRun>,
     capture_handle: &mut Option<CaptureHandle>,
 ) -> Result<ExecutedRounds, RoundError> {
     if manifest.settings().required_custody == Custody::Isolated {
@@ -1703,6 +1823,7 @@ fn execute_live_inner(
     let experiment = prepared.experiment().clone();
     let experiment_artifact = prepared.artifact().clone();
     let target_origin = prepared.admission().target_origin.clone();
+    let bound_paired_origin = prepared.admission().paired_origin.clone();
     let target_version = prepared.admission().target_version.clone();
     let custody = prepared.admission().custody;
     // The binding admits a ceiling; the frozen experiment's sessions decide
@@ -1746,12 +1867,18 @@ fn execute_live_inner(
         };
     let mut state = AcquisitionState::default();
     let mut mint = CanaryMint::new(OsEntropy);
-    let execution = acquire_rounds(
-        &mut writer,
-        &run,
+    let (specs, executed_retest) = round_specs(
         &operations,
         &target_origin,
         round_count,
+        retest,
+        bound_paired_origin.as_ref(),
+    )?;
+    let execution = acquire_planned_rounds(
+        &mut writer,
+        &run,
+        &operations,
+        &specs,
         &mut mint,
         &mut io,
         &mut state,
@@ -1835,8 +1962,87 @@ fn execute_live_inner(
         capture,
         accounting,
         verification,
+        retest: executed_retest,
         _trusted_acquisition: trusted_acquisition,
     })
+}
+
+/// The rounds this run executes. A verify is `round_count` primary rounds. A
+/// retest is the paired baseline rounds, when paired, then the rounds on the
+/// build under test: the primary route and each alternate in registry order.
+/// The total must be exactly what admission bounded.
+fn round_specs(
+    operations: &RegisteredOperations,
+    origin: &TargetOrigin,
+    round_count: u64,
+    retest: Option<&RetestRun>,
+    bound_paired_origin: Option<&TargetOrigin>,
+) -> Result<(Vec<RoundSpec>, Option<ExecutedRetest>), RoundError> {
+    let Some(retest) = retest else {
+        let specs = (1..=round_count)
+            .map(|number| RoundSpec {
+                number,
+                origin: origin.clone(),
+                read_route: operations.read_path.clone(),
+                phase: RoundPhase::Verify,
+            })
+            .collect();
+        return Ok((specs, None));
+    };
+    let alternates = operations.alternates.len() as u64;
+    if retest.rounds_per_route == 0
+        || retest.total_rounds(alternates) != Some(round_count)
+        || (retest.mode == RetestMode::Paired) != retest.paired.is_some()
+    {
+        return Err(RoundError::AdmissionMismatch);
+    }
+    let mut specs = Vec::new();
+    let mut paired_target = None;
+    if let Some(paired) = &retest.paired {
+        if bound_paired_origin != Some(&paired.origin) {
+            return Err(RoundError::AdmissionMismatch);
+        }
+        paired_target = Some(Target {
+            origin: paired.origin.0.clone(),
+            addresses: Vec::new(),
+            tls_identity: None,
+            deployment_marker: None,
+            strength: Strength::OperatorAsserted,
+        });
+        for _ in 0..paired.rounds {
+            specs.push(RoundSpec {
+                number: specs.len() as u64 + 1,
+                origin: paired.origin.clone(),
+                read_route: operations.read_path.clone(),
+                phase: RoundPhase::PairedBaseline,
+            });
+        }
+    }
+    let routes = std::iter::once(operations.read_path.clone()).chain(
+        operations
+            .alternates
+            .iter()
+            .map(|alternate| format!("{alternate}/{}", operator_registry::KEY)),
+    );
+    for route in routes {
+        for _ in 0..retest.rounds_per_route {
+            specs.push(RoundSpec {
+                number: specs.len() as u64 + 1,
+                origin: origin.clone(),
+                read_route: route.clone(),
+                phase: RoundPhase::RetestCandidate,
+            });
+        }
+    }
+    let phases = specs.iter().map(|spec| spec.phase).collect();
+    Ok((
+        specs,
+        Some(ExecutedRetest {
+            run: retest.clone(),
+            phases,
+            paired_target,
+        }),
+    ))
 }
 
 fn seal_acquisition(
@@ -2145,6 +2351,21 @@ fn refresh_round_cleanup(
     Ok(())
 }
 
+/// One planned round: where it runs, which read route its treatments use and
+/// the phase the record gives it. A verify has `round_count` primary rounds on
+/// the bound origin. A retest adds the registry's other read routes and, in
+/// paired mode, rounds on the vulnerable build (plan 6.8).
+#[derive(Clone, Debug)]
+pub(crate) struct RoundSpec {
+    pub number: u64,
+    pub origin: TargetOrigin,
+    /// The route template the treatment and control reads go to. Planting
+    /// and removing always use the primary collection.
+    pub read_route: String,
+    pub phase: RoundPhase,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn acquire_rounds<E: Entropy, I: RoundIo>(
     store: &mut ExecutionStore<'_>,
@@ -2156,22 +2377,53 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
+    let specs = (1..=round_count)
+        .map(|number| RoundSpec {
+            number,
+            origin: origin.clone(),
+            read_route: operations.read_path.clone(),
+            phase: RoundPhase::Verify,
+        })
+        .collect::<Vec<_>>();
+    acquire_planned_rounds(store, run, operations, &specs, mint, io, state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
+    store: &mut ExecutionStore<'_>,
+    run: &RunId,
+    operations: &RegisteredOperations,
+    specs: &[RoundSpec],
+    mint: &mut CanaryMint<E>,
+    io: &mut I,
+    state: &mut AcquisitionState,
+) -> Result<Vec<AcquiredRound>, RoundError> {
     if operations.recipe == Recipe::StateChange {
+        // A retest of a state-change recipe is not built: every round of one
+        // is a plain verify round on the bound origin.
+        let Some(first) = specs.first() else {
+            return Err(RoundError::AdmissionMismatch);
+        };
+        if specs.iter().any(|spec| spec.phase != RoundPhase::Verify) {
+            return Err(RoundError::AdmissionMismatch);
+        }
         return acquire_state_change_rounds(
             store,
             run,
             operations,
-            origin,
-            round_count,
+            &first.origin,
+            specs.len() as u64,
             mint,
             io,
             state,
         );
     }
-    let collection = origin.join(&operations.collection)?;
-    let identity = origin.join(&operations.identity_path)?;
     let mut rounds = Vec::new();
-    for round in 1..=round_count {
+    for spec in specs {
+        let round = spec.number;
+        let origin = &spec.origin;
+        let collection = origin.join(&operations.collection)?;
+        let identity = origin.join(&operations.identity_path)?;
         let primary = plant_canaries(&operations.fields, mint)?;
         let control = plant_canaries(&operations.fields, mint)?;
         let mut acquired = AcquiredRound {
@@ -2230,6 +2482,10 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
 
         let mut primary_id = None;
         let mut control_id = None;
+        // A retest may not stop where a verify must: a build whose owner
+        // cannot create an object is a result of the retest (F-16), so the
+        // round keeps its twelve steps and sends nothing it has no object for.
+        let tolerant = spec.phase == RoundPhase::RetestCandidate;
         let acquisition: Result<(), RoundError> = (|| {
             let (id, flows) = plant_object(
                 store,
@@ -2247,7 +2503,10 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            primary_id = Some(id);
+            if id.is_none() && !tolerant {
+                return Err(RoundError::ObjectNotEstablished);
+            }
+            primary_id = id;
             acquired.flows.extend(flows);
 
             let (id, flows) = plant_object(
@@ -2266,23 +2525,20 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            control_id = Some(id);
+            if id.is_none() && !tolerant {
+                return Err(RoundError::ObjectNotEstablished);
+            }
+            control_id = id;
             acquired.flows.extend(flows);
 
-            let primary_url = item_url(
-                origin,
-                &operations.read_path,
-                primary_id
-                    .as_deref()
-                    .ok_or(RoundError::ObjectNotEstablished)?,
-            )?;
-            let control_url = item_url(
-                origin,
-                &operations.read_path,
-                control_id
-                    .as_deref()
-                    .ok_or(RoundError::ObjectNotEstablished)?,
-            )?;
+            let primary_url = primary_id
+                .as_deref()
+                .map(|id| item_url(origin, &spec.read_route, id))
+                .transpose()?;
+            let control_url = control_id
+                .as_deref()
+                .map(|id| item_url(origin, &spec.read_route, id))
+                .transpose()?;
             for (contract, session, url) in [
                 (
                     RoundFlow::F0,
@@ -2310,18 +2566,13 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                     control_url.clone(),
                 ),
             ] {
+                // No object, no read: the step is recorded and not sent.
+                let actions = url
+                    .map(|url| vec![RequestAction::send(Method::Get, url, session)])
+                    .unwrap_or_default();
                 acquired.flows.extend(
-                    execute_step(
-                        store,
-                        run,
-                        operations,
-                        round,
-                        contract,
-                        vec![RequestAction::send(Method::Get, url, session)],
-                        io,
-                        state,
-                    )?
-                    .flows,
+                    execute_step(store, run, operations, round, contract, actions, io, state)?
+                        .flows,
                 );
             }
 
@@ -2385,6 +2636,20 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             state,
         )?;
         acquired.flows.extend(cleanup.flows);
+        if tolerant && (primary_id.is_none() || control_id.is_none()) && acquisition.is_ok() {
+            // Cleanup sends no DELETE after an uncertain plant. The step is
+            // still recorded, empty, so the round stays a twelve-step round.
+            execute_step(
+                store,
+                run,
+                operations,
+                round,
+                RoundFlow::C,
+                Vec::new(),
+                io,
+                state,
+            )?;
+        }
         acquired.cleanup = store
             .recover_cleanup(run)?
             .into_iter()
@@ -2457,7 +2722,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             acquired.flows.extend(probe.flows);
         }
 
-        let mut object = None;
+        let mut object: Option<String> = None;
         let acquisition: Result<(), RoundError> = (|| {
             let (id, flows) = plant_object(
                 store,
@@ -2475,7 +2740,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            object = Some(id);
+            object = id;
             acquired.flows.extend(flows);
             let id = object.as_deref().ok_or(RoundError::ObjectNotEstablished)?;
             let url = item_url(origin, &operations.read_path, id)?;
@@ -2579,7 +2844,7 @@ fn plant_object<I: RoundIo>(
     action: RequestAction,
     io: &mut I,
     state: &mut AcquisitionState,
-) -> Result<(String, Vec<AcquiredFlow>), RoundError> {
+) -> Result<(Option<String>, Vec<AcquiredFlow>), RoundError> {
     let actions = vec![action];
     let (plant_step, plant_request_digest) = step_identity(operations, round, contract, &actions)?;
     let mut cleanup = RunCleanup {
@@ -2624,7 +2889,7 @@ fn plant_object<I: RoundIo>(
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
             cleanup.ownership = CleanupOwnership::Established;
             store.record_cleanup(run, &cleanup)?;
-            Ok((id, execution.flows))
+            Ok((Some(id), execution.flows))
         }
         (ownership, _) => {
             cleanup.ownership = ownership;
@@ -2632,7 +2897,10 @@ fn plant_object<I: RoundIo>(
                 cleanup.outcome = CleanupObjectOutcome::NotRequired;
             }
             store.record_cleanup(run, &cleanup)?;
-            Err(RoundError::ObjectNotEstablished)
+            // The step is complete and its flows are evidence. A verify
+            // cannot go on without the object; a retest records that the
+            // owner could not create one (the legitimate path failed).
+            Ok((None, execution.flows))
         }
     }
 }
@@ -2854,7 +3122,10 @@ fn execute_step<I: RoundIo>(
         .ok_or(RoundError::AdmissionMismatch)?;
     let expected_session = operations.session(dispatch.principal).as_str();
     let valid_action_count = actions.len() as u64 == dispatch.actions
-        || contract == RoundFlow::C && (1..=dispatch.actions).contains(&(actions.len() as u64));
+        || contract == RoundFlow::C && (1..=dispatch.actions).contains(&(actions.len() as u64))
+        // A step recorded and not sent: only a retest round whose owner could
+        // not create the object it would read plans one.
+        || actions.is_empty();
     if !valid_action_count
         || actions
             .iter()
@@ -3775,6 +4046,34 @@ write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { 
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_retest_is_fitted_to_the_rounds_one_record_can_cite() {
+        let run = |per_route, paired: Option<u64>| RetestRun {
+            mode: if paired.is_some() {
+                RetestMode::Paired
+            } else {
+                RetestMode::Sequential
+            },
+            baseline_record: "V-baseline".parse().unwrap(),
+            baseline_digest: Sha256Digest::of(b"baseline"),
+            rounds_per_route: per_route,
+            required_rounds: per_route,
+            paired: paired.map(|rounds| PairedRun {
+                origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+                rounds,
+            }),
+        };
+        // Two rounds over a primary and one alternate route: one each.
+        assert_eq!(run(2, None).fit(1).unwrap().total_rounds(1), Some(2));
+        // A paired baseline of two is cut to one when it would not fit.
+        let fitted = run(2, Some(2)).fit(1).unwrap();
+        assert_eq!(fitted.paired.as_ref().unwrap().rounds, 1);
+        assert_eq!(fitted.total_rounds(1), Some(3));
+        // No fit at all: three rounds on the primary route and a baseline.
+        assert!(run(3, Some(2)).fit(0).is_none());
+        assert!(run(4, None).fit(0).is_none());
     }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -6755,6 +7054,206 @@ write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { 
         )
         .unwrap();
         crate::verification::oracle::evaluate(&observations).result
+    }
+
+    /// Run `per_route` retest rounds on every read route of the fixture's
+    /// orders resource, as a live retest plans them, and evaluate each.
+    fn fixture_retest_rounds(
+        origin: &TargetOrigin,
+        manifest: &ManifestRevision,
+        experiment: &crate::template::FrozenExperiment,
+        cookies: &BTreeMap<String, String>,
+        per_route: u64,
+    ) -> (Vec<crate::wire::Round>, Vec<bool>) {
+        let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
+        assert_eq!(operations.alternates, ["/app/api/order-lookup"]);
+        let (_dir, _path, mut store, run) = open_run(manifest, experiment);
+        let retest = RetestRun {
+            mode: RetestMode::Sequential,
+            baseline_record: crate::ids::VerificationId::generate(),
+            baseline_digest: Sha256Digest::of(b"baseline"),
+            rounds_per_route: per_route,
+            required_rounds: per_route,
+            paired: None,
+        };
+        let total = retest
+            .total_rounds(operations.alternates.len() as u64)
+            .unwrap();
+        let (specs, executed) =
+            round_specs(&operations, origin, total, Some(&retest), None).unwrap();
+        assert_eq!(specs.len() as u64, total);
+        assert!(
+            specs
+                .iter()
+                .all(|spec| spec.phase == RoundPhase::RetestCandidate)
+        );
+        assert_eq!(executed.unwrap().phases.len(), specs.len());
+        let mut mint = CanaryMint::new(CounterEntropy { next: 0x7000 });
+        let mut io = FixtureIo {
+            cookies: cookies.clone(),
+            highest: 0,
+            reads: BTreeMap::new(),
+            attached: Vec::new(),
+        };
+        let mut state = AcquisitionState::default();
+        let mut rounds = acquire_planned_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &specs,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )
+        .unwrap();
+        let finalized = io.finalize(Completion::Complete).unwrap();
+        link_originals(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &mut state,
+            &finalized,
+            0,
+        )
+        .unwrap();
+        refresh_round_originals(&mut rounds, &state).unwrap();
+        rounds
+            .iter()
+            .map(|round| {
+                let observations = crate::verification::record::observations_from_acquired(
+                    &run.id, experiment, round,
+                )
+                .unwrap();
+                let evaluation = crate::verification::oracle::evaluate(&observations);
+                let failed = crate::verification::retest::owner_path_failed(&evaluation);
+                let mut recorded = crate::verification::record::record_round(
+                    round,
+                    evaluation,
+                    experiment,
+                    crate::verification::CompiledOracle::ObjectRead,
+                )
+                .unwrap();
+                recorded.phase = RoundPhase::RetestCandidate;
+                (recorded, failed)
+            })
+            .unzip()
+    }
+
+    /// F-15 to F-18 and F-47 against the development fixture, in process. Each
+    /// fix switch of `cross_user_order_read` produces the pair the referee's
+    /// ground truth names, from the same rounds a live retest runs.
+    #[test]
+    fn each_fixture_fix_mode_produces_its_specified_property_and_functional_pair() {
+        use crate::verification::retest::{Basis, FieldStanding, decide};
+        use crate::wire::{FunctionalResult as F, PropertyResult as P};
+        let truth: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../fixtures/target/referee/ground-truth.json"
+        ))
+        .unwrap();
+        let modes = &truth["fix_modes"]["modes"];
+        let target = DevelopmentTarget::start();
+        let origin = target.origin.0.as_str().trim_end_matches('/').to_owned();
+        let admin = [
+            "X-Fixture-Admin-Secret: rounds-admin".to_owned(),
+            "Content-Type: application/json".to_owned(),
+        ];
+        let cookies = [
+            ("alice", "alice", "alice-password"),
+            ("bob", "bob", "bob-password"),
+            ("alice_verify", "alice-verify", "rounds-alice-password"),
+            ("bob_verify", "bob-verify", "rounds-bob-password"),
+        ]
+        .into_iter()
+        .map(|(session, username, password)| {
+            (
+                session.to_owned(),
+                fixture_login(&origin, username, password),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+        let (manifest, experiment) = fixture();
+        let wire_property = |name: &str| match name {
+            "still_violated" => P::StillViolated,
+            "no_violation_within_tested_scope" => P::NoViolationWithinTestedScope,
+            "inconclusive" => P::Inconclusive,
+            other => panic!("{other}"),
+        };
+        let wire_functional = |name: &str| match name {
+            "preserved_within_tested_scope" => F::PreservedWithinTestedScope,
+            "regression_observed" => F::RegressionObserved,
+            "inconclusive" => F::Inconclusive,
+            "not_tested" => F::NotTested,
+            other => panic!("{other}"),
+        };
+        for mode in [
+            "vulnerable",
+            "real",
+            "partial_route",
+            "partial_field",
+            "broken_login",
+            "removed_route",
+        ] {
+            let (status, _, _) = fixture_http(
+                &format!("{origin}/app/_fix/cross_user_order_read"),
+                "POST",
+                &admin,
+                Some(&format!(r#"{{"mode":"{mode}"}}"#)),
+            );
+            assert_eq!(status, 204, "{mode}");
+            let (rounds, failures) =
+                fixture_retest_rounds(&target.origin, &manifest, &experiment, &cookies, 2);
+            let results = decide(
+                &rounds,
+                &failures,
+                Basis {
+                    required_rounds: 2,
+                    paired: false,
+                },
+            );
+            assert_eq!(
+                results.property,
+                wire_property(modes[mode]["property_result"].as_str().unwrap()),
+                "{mode}: property {:?}",
+                rounds
+                    .iter()
+                    .map(|round| (round.result, &round.reason_codes))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                results.functional,
+                wire_functional(modes[mode]["functional_result"].as_str().unwrap()),
+                "{mode}: functional {:?} {failures:?}",
+                rounds
+                    .iter()
+                    .map(|round| (
+                        round.result,
+                        round
+                            .reason_codes
+                            .iter()
+                            .map(|c| c.as_str().to_owned())
+                            .collect::<Vec<_>>()
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let exposed = results
+                .fields
+                .iter()
+                .filter(|field| field.standing == FieldStanding::StillExposed)
+                .map(|field| format!("/{}", field.field))
+                .collect::<Vec<_>>();
+            if let Some(expected) = modes[mode]["fields_exposed"].as_array() {
+                let expected = expected
+                    .iter()
+                    .map(|field| field.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>();
+                assert_eq!(exposed, expected, "{mode}: exposed fields");
+                // F-47: the hidden field is reported apart, as not exposed.
+                for hidden in modes[mode]["fields_hidden"].as_array().unwrap() {
+                    let hidden = hidden.as_str().unwrap().trim_start_matches('/');
+                    assert!(results.fields.iter().any(|field| field.field == hidden
+                        && field.standing == FieldStanding::NotExposed));
+                }
+            }
+        }
     }
 
     /// F-40 (plan §3.4, INV-38). Before the run the worker uses the owner's

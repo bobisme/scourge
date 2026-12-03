@@ -127,6 +127,7 @@ fn runtime(root: &Path, manifest: &ManifestRevision) -> VerifierRuntimeAuthority
         },
         target: manifest.target_version().clone(),
         origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+        paired_origin: None,
         environment_kind: EnvironmentKind::Simulated,
         // Runtime authority accepts only these labels until the isolated
         // tier records its own (bn-2ds1); the broker's refusals do not read

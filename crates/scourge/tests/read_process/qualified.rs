@@ -81,6 +81,7 @@ fn bind(
         investigation,
         target: manifest.target_version().clone(),
         origin: TargetOrigin::parse("http://fixture.invalid").unwrap(),
+        paired_origin: None,
         environment_kind: scourge_core::wire::EnvironmentKind::Simulated,
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,

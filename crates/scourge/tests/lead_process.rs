@@ -873,8 +873,13 @@ fn retest_plan_without_a_baseline_is_refused_and_sends_nothing() {
     assert_eq!(output.status.code(), Some(3), "{value:#}");
     let (output, _, value) = world.json(&["retest", id, "--plan", "--rounds", "0"]);
     assert_eq!(output.status.code(), Some(2), "{value:#}");
-    let (output, _, value) = world.json(&["retest", id]);
-    assert_eq!(output.status.code(), Some(2), "{value:#}");
+    // A live retest without a baseline refuses the same way and sends nothing.
+    let (output, response, value) = world.json(&["retest", id]);
+    assert_eq!(output.status.code(), Some(5), "{value:#}");
+    assert_eq!(
+        response.error.unwrap().code.as_str(),
+        "CAPABILITY_UNAVAILABLE"
+    );
     assert!(!world.log.exists(), "retest --plan started Teapot");
     assert!(
         listener.accept().is_err(),

@@ -264,6 +264,7 @@ pub(crate) fn init(
         };
         bound.hallpass = Some(admitted);
     }
+    bound.paired_origin = runtime.paired_origin.clone();
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| (error.code(), None))
         .and_then(|adapter| {

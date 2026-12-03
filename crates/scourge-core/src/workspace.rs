@@ -192,6 +192,10 @@ pub struct VerifierRuntimeAuthority {
     pub investigation: InvestigationAuthority,
     pub target: crate::engagement::VersionRef,
     pub origin: crate::rounds::TargetOrigin,
+    /// Where the vulnerable build answers, for a paired retest (plan 6.8).
+    /// Only the operator's runtime file sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_origin: Option<crate::rounds::TargetOrigin>,
     /// Operator-admitted environment classification for verification records.
     pub environment_kind: crate::wire::EnvironmentKind,
     /// Custody actually provided by this runtime. The current in-process
@@ -2300,6 +2304,7 @@ pub(crate) mod runtime_authority_tests {
             },
             target: manifest.target_version().clone(),
             origin: crate::rounds::TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+            paired_origin: None,
             environment_kind: crate::wire::EnvironmentKind::Simulated,
             custody: crate::wire::Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,

@@ -73,7 +73,10 @@ the record chain needs attention its first action is the `Next` line of
 `scourge retest FINDING --plan` plans a fix comparison against the finding's
 status record and sends nothing: it says whether a sequential comparison is
 valid, how many rounds the retest needs and what they cost in requests. The
-live `scourge retest FINDING` and `scourge report` are planned for M2.
+live `scourge retest FINDING` runs it and stores `property_result` and
+`functional_result` apart (never merged); `--mode paired` also re-runs the
+vulnerable build, bound by the operator as `paired_baseline_origin` in the
+runtime file. `scourge report` is planned for M2.
 
 ### Bind an external target (no demo)
 

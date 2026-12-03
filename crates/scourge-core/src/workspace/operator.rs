@@ -39,6 +39,8 @@ const SECRET_LIMIT: u64 = 4096;
 struct RawRuntime {
     schema_version: String,
     origin: String,
+    #[serde(default)]
+    paired_baseline_origin: Option<String>,
     environment: EnvironmentKind,
     home: PathBuf,
     pass: PathBuf,
@@ -176,6 +178,9 @@ fn valid_header_name(name: &str) -> bool {
 #[derive(Debug)]
 pub struct OperatorRuntime {
     pub origin: TargetOrigin,
+    /// The vulnerable build's origin for a paired retest. It must share the
+    /// target's host, so Teapot's scope and cookie domain cover both.
+    pub paired_origin: Option<TargetOrigin>,
     /// The origin's host, for Teapot's scope and cookie domain.
     pub host: String,
     pub environment: EnvironmentKind,
@@ -217,6 +222,7 @@ fn refuse(code: ErrorCode, field: impl Into<String>, problem: &str) -> RuntimeRe
 const FIELDS: &[&str] = &[
     "schema_version",
     "origin",
+    "paired_baseline_origin",
     "environment",
     "home",
     "pass",
@@ -493,6 +499,26 @@ pub fn load_runtime(
     })?;
     let host = origin_host(&origin)
         .ok_or_else(|| refuse(ErrorCode::SchemaInvalid, "origin", "names no host"))?;
+    let paired_origin = match &raw.paired_baseline_origin {
+        None => None,
+        Some(value) => {
+            let paired = TargetOrigin::parse(value).map_err(|_| {
+                refuse(
+                    ErrorCode::SchemaInvalid,
+                    "paired_baseline_origin",
+                    "must be an http:// or https:// origin with no path",
+                )
+            })?;
+            if origin_host(&paired).as_deref() != Some(host.as_str()) || paired == origin {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "paired_baseline_origin",
+                    "must name a different build on the same host as origin",
+                ));
+            }
+            Some(paired)
+        }
+    };
 
     let registry = match raw.registry {
         None => None,
@@ -719,6 +745,7 @@ pub fn load_runtime(
     );
     Ok(OperatorRuntime {
         origin,
+        paired_origin,
         host,
         environment: raw.environment,
         home,

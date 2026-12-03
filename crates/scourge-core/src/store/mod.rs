@@ -2666,8 +2666,7 @@ fn settle_publication_run(
         || acquired.oracle_result.is_some()
         || acquired.steps.is_empty()
         || acquired.cleanup != record.cleanup
-        || record.kind != RecordKind::Verify
-        || record.retest.is_some()
+        || (record.kind == RecordKind::Verify) != record.retest.is_none()
     {
         return Err(StoreError::Conflict);
     }
@@ -2837,8 +2836,7 @@ fn settled_publication_material(
         || accepted.engagement_revision != record.engagement_revision
         || input.arguments().get("rounds").and_then(Value::as_u64)
             != u64::try_from(record.rounds.len()).ok()
-        || record.kind != RecordKind::Verify
-        || record.retest.is_some()
+        || (record.kind == RecordKind::Verify) != record.retest.is_none()
         || settled.steps.is_empty()
         || !publication_flows_match(&settled, &record)
         || staged.inputs
@@ -2965,7 +2963,7 @@ fn publication_flows_match(acquired: &Run, record: &VerificationV1) -> bool {
             .all(|(index, (steps, round))| {
                 let flows = steps.iter().flat_map(|step| &step.flows);
                 round.number == index as u64 + 1
-                    && round.phase == RoundPhase::Verify
+                    && (record.kind == RecordKind::Verify) == (round.phase == RoundPhase::Verify)
                     && flows.clone().count() == round.flows.len()
                     && flows.zip(&round.flows).all(|(flow, candidate)| {
                         flow.step == candidate.step

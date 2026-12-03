@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use crate::wire::{FunctionalResult, PropertyResult};
 use crate::{
     canonical::Sha256Digest,
     domain::{
@@ -583,6 +584,7 @@ impl Fixture {
             accounting: &self.accounting,
             cleanup: self.cleanup,
             settlement: None,
+            retest: None,
         }
     }
 }
@@ -1173,6 +1175,127 @@ fn exact_record_stores_reads_and_reevaluates_from_originals() {
             .unwrap()
             .contains_key(stored.artifact.artifact_id.as_str())
     );
+}
+
+fn retest_run(mode: RetestMode, required_rounds: u64) -> crate::rounds::RetestRun {
+    crate::rounds::RetestRun {
+        mode,
+        baseline_record: "V-00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        baseline_digest: Sha256Digest::of(b"baseline record"),
+        rounds_per_route: 1,
+        required_rounds,
+        paired: None,
+    }
+}
+
+fn retest_acquisition<'a>(fixture: &'a Fixture, executed: &'a ExecutedRetest) -> Acquisition<'a> {
+    Acquisition {
+        retest: Some(executed),
+        ..fixture.acquisition()
+    }
+}
+
+/// INV-11: the retest record stores the two results apart, and each is
+/// derived from the retained rounds. Too few rounds make the property
+/// `inconclusive` without touching the functional result.
+#[test]
+fn a_retest_record_stores_the_two_results_apart_and_reevaluates_from_originals() {
+    let fixture = fixture(F2Case::False);
+    let executed = ExecutedRetest {
+        run: retest_run(RetestMode::Sequential, 1),
+        phases: vec![RoundPhase::RetestCandidate],
+        paired_target: None,
+    };
+    let stored = evaluate_and_store_with(
+        &fixture.evidence,
+        retest_acquisition(&fixture, &executed),
+        context(),
+    )
+    .unwrap();
+    let record = &stored.record;
+    assert_eq!(record.kind, RecordKind::Retest);
+    assert_eq!(record.result, OracleResult::False);
+    assert_eq!(record.rounds[0].phase, RoundPhase::RetestCandidate);
+    let retest = record.retest.as_ref().unwrap();
+    assert_eq!(retest.mode, RetestMode::Sequential);
+    assert_eq!(retest.baseline_digest, Sha256Digest::of(b"baseline record"));
+    assert_eq!(
+        retest.property_result,
+        PropertyResult::NoViolationWithinTestedScope
+    );
+    assert_eq!(
+        retest.functional_result,
+        FunctionalResult::PreservedWithinTestedScope
+    );
+    // A read from the store re-evaluates the originals and accepts the pair.
+    let evaluated = snapshot_record(&fixture.evidence, &stored.artifact).unwrap();
+    assert_eq!(&evaluated, record);
+
+    let short = ExecutedRetest {
+        run: retest_run(RetestMode::Sequential, 3),
+        ..executed.clone()
+    };
+    let stored = evaluate_and_store_with(
+        &fixture.evidence,
+        retest_acquisition(&fixture, &short),
+        context(),
+    )
+    .unwrap();
+    let retest = stored.record.retest.as_ref().unwrap();
+    assert_eq!(retest.property_result, PropertyResult::Inconclusive);
+    assert_eq!(
+        retest.functional_result,
+        FunctionalResult::PreservedWithinTestedScope
+    );
+    assert!(snapshot_record(&fixture.evidence, &stored.artifact).is_ok());
+}
+
+/// A retest cannot claim more than its rounds show: a stored pair stronger
+/// than the re-evaluated originals allow is not a record this build wrote.
+#[test]
+fn a_retest_record_claiming_more_than_its_rounds_show_is_refused_on_read() {
+    let fixture = fixture(F2Case::True);
+    let executed = ExecutedRetest {
+        run: retest_run(RetestMode::Sequential, 1),
+        phases: vec![RoundPhase::RetestCandidate],
+        paired_target: None,
+    };
+    let stored = evaluate_and_store_with(
+        &fixture.evidence,
+        retest_acquisition(&fixture, &executed),
+        context(),
+    )
+    .unwrap();
+    let retest = stored.record.retest.as_ref().unwrap();
+    assert_eq!(retest.property_result, PropertyResult::StillViolated);
+    assert_eq!(stored.record.result, OracleResult::True);
+
+    let inputs = read_record(&fixture.evidence, &stored.artifact)
+        .unwrap()
+        .inputs;
+    let reevaluated = reevaluate_record(&fixture.evidence, &stored.record, &inputs).unwrap();
+    assert!(reevaluation_matches(&stored.record, &reevaluated));
+    for forge in [
+        |record: &mut VerificationV1| {
+            record.retest.as_mut().unwrap().property_result =
+                PropertyResult::NoViolationWithinTestedScope;
+        },
+        // The retest object is gone: a retest kind with no results.
+        |record: &mut VerificationV1| record.retest = None,
+        // A verify cannot carry a retest's phase.
+        |record: &mut VerificationV1| {
+            record.kind = RecordKind::Verify;
+            record.retest = None;
+        },
+    ] {
+        let mut forged = stored.record.clone();
+        forge(&mut forged);
+        assert!(!reevaluation_matches(&forged, &reevaluated));
+    }
+    // A paired record needs its baseline rounds and its target.
+    let mut forged = stored.record.clone();
+    forged.retest.as_mut().unwrap().mode = RetestMode::Paired;
+    assert!(!reevaluation_matches(&forged, &reevaluated));
 }
 
 #[test]

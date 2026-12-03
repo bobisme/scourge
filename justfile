@@ -153,6 +153,17 @@ operator-registry-check teapot investigation hallpass:
     python3 -B scripts/operator-runtime-check.py --header-api --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --put-routes --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
+# Retest the development fixture's fix modes (real fix, partial route, one
+# hidden field, broken login, removed endpoint) on the native pins, in
+# sequential and paired mode (bn-akc7). Starts the fixture twice, as the
+# build under test and as the vulnerable build, and fails unless every stored
+# `property_result`/`functional_result` pair equals the referee's ground
+# truth. Same executables and loopback as operator-runtime-check.
+[positional-arguments]
+retest-fixture-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/retest-fixture-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored
 

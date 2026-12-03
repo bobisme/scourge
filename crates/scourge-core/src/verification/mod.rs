@@ -21,6 +21,7 @@ pub mod oracle;
 pub mod record;
 pub mod refutation;
 pub mod registry;
+pub mod retest;
 pub mod scope;
 pub mod state_change;
 pub mod status;

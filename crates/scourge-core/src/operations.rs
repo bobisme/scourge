@@ -48,6 +48,10 @@ struct ResourceSpec {
     shape: Shape,
     /// `(operation reference, path template)` of each alternate read route.
     alt_reads: Vec<(String, String)>,
+    /// Collection paths that serve the same objects by another route. A retest
+    /// reads through each of them (plan 6.8, F-18). Plant and remove never use
+    /// one, and an ordinary verify ignores them.
+    alternates: Vec<String>,
 }
 
 impl ResourceSpec {
@@ -77,6 +81,21 @@ struct StaticSpec {
     fields: &'static [(&'static str, &'static str)],
     collection: &'static str,
     macro_name: &'static str,
+}
+
+/// The compiled fixture's second read routes, by resource reference.
+const ALTERNATES: &[(&str, &str)] = &[
+    ("resource.orders", "/app/api/order-lookup"),
+    ("resource.private-reports", "/app/api/private-report-lookup"),
+    ("resource.cached-reports", "/app/api/cached-report-lookup"),
+];
+
+fn compiled_alternates(resource: &str) -> Vec<String> {
+    ALTERNATES
+        .iter()
+        .filter(|(reference, _)| *reference == resource)
+        .map(|(_, path)| (*path).to_owned())
+        .collect()
 }
 
 const NOTE: &[(&str, &str)] = &[("note", "note")];
@@ -344,6 +363,8 @@ pub(crate) struct RegisteredOperations {
     /// The read route template the property names: the item read or an
     /// alternate read of the same object.
     pub read_path: String,
+    /// Other read routes to the same objects, in registry order.
+    pub alternates: Vec<String>,
     /// The identity probe route (`GET`).
     pub identity_path: String,
     /// Passive Teapot dry-run probe only. Execution never replays this mutable macro.
@@ -421,6 +442,7 @@ impl Registry {
                     }),
                 ),
                 alt_reads: Vec::new(),
+                alternates: compiled_alternates(spec.resource),
             })
             .collect();
         let mut identity_path = IDENTITY_PATH.to_owned();
@@ -462,6 +484,7 @@ impl Registry {
                         .map(|(alt, path)| (format!("operation.{name}.read.{alt}"), path.clone()))
                         .collect(),
                     shape,
+                    alternates: Vec::new(),
                 });
             }
         }
@@ -647,6 +670,7 @@ impl RegisteredOperations {
                 .read_path(property.read.as_str())
                 .ok_or(RegistryError::Unsupported)?
                 .to_owned(),
+            alternates: spec.alternates.clone(),
             identity_path: registry.identity_path.clone(),
             macro_name: spec
                 .macro_name
@@ -867,7 +891,7 @@ fn compiled_digest() -> Sha256Digest {
                 .map(|(selector, json_name)| format!("{selector}={json_name}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(
+            let mut line = format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 spec.resource,
                 spec.read,
@@ -878,7 +902,11 @@ fn compiled_digest() -> Sha256Digest {
                 spec.collection,
                 spec.macro_name,
                 fields
-            )
+            );
+            for alternate in compiled_alternates(spec.resource) {
+                line.push_str(&format!("|alternate={alternate}"));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n");

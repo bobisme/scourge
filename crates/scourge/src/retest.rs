@@ -1,5 +1,8 @@
-//! `retest FINDING --plan`: plan a fix comparison against the finding's status
-//! record (plan §6.8). Planning sends nothing. The live retest is bn-akc7.
+//! `retest FINDING`: compare a fixed build with the finding's status record
+//! (plan §6.8). `--plan` sends nothing. Without it the retest runs: the same
+//! trusted pipeline as `verify`, over the rounds the plan needs, and stores a
+//! `retest` record carrying `property_result` and `functional_result` apart
+//! (INV-11).
 
 use std::str::FromStr;
 
@@ -12,9 +15,15 @@ use scourge_core::{
         check_sequential, current_experiment, round_plan,
     },
     response::Context,
-    verification::{coherent_read::Freshness, status::Status},
+    rounds::{PairedRun, RetestRun},
+    verification::{
+        coherent_read::Freshness,
+        retest::{Basis, decide},
+        status::Status,
+    },
     wire::{
-        ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, ResponseV1, RetestMode,
+        ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, FunctionalResult,
+        PropertyResult, ResponseV1, Retest, RetestMode, RoundPhase, VerificationV1,
     },
     workspace::BoundWorkspace,
 };
@@ -61,8 +70,8 @@ impl Mode {
 pub struct RetestArgs {
     #[arg(value_name = "FINDING")]
     pub finding: FindingRef,
-    /// Plan only. Sends no target traffic. Required until live retest ships.
-    #[arg(long, required = true)]
+    /// Plan only. Sends no target traffic.
+    #[arg(long)]
     pub plan: bool,
     /// What stands for the build before the fix.
     #[arg(long, value_enum, default_value_t = Mode::Sequential)]
@@ -154,6 +163,20 @@ pub fn execute(
         ));
         return response;
     };
+    // The reads end here: a live retest writes to the same store.
+    drop(view);
+    drop(store);
+    if !args.plan {
+        return run_against(
+            context,
+            workspace,
+            engagement,
+            declaration,
+            &current.lead,
+            &baseline,
+            args,
+        );
+    }
     plan_against(
         context,
         workspace,
@@ -163,6 +186,162 @@ pub fn execute(
         &baseline,
         args,
     )
+}
+
+/// Run the retest. Everything refused here is refused before the run is
+/// declared, so nothing is sent and no budget is spent.
+fn run_against(
+    context: Context,
+    workspace: &BoundWorkspace,
+    engagement: EngagementId,
+    declaration: &[u8],
+    lead: &LeadRevision,
+    baseline: &Baseline,
+    args: &RetestArgs,
+) -> ResponseV1 {
+    if baseline.intermittent() {
+        return fail(
+            &context,
+            ErrorCode::CapabilityUnavailable,
+            "Retesting an intermittent baseline is not available yet; plan it with --plan.",
+        );
+    }
+    let current = match current_experiment(workspace, &engagement, lead) {
+        Ok(value) => value,
+        Err(code) => {
+            return fail(
+                &context,
+                code,
+                "The experiment a retest would run could not be resolved.",
+            );
+        }
+    };
+    if args.mode == Mode::Sequential && check_sequential(baseline, &current).is_err() {
+        // F-19: the plan names why, and `--mode paired` as the way forward.
+        let mut planned = args.clone();
+        planned.plan = true;
+        return plan_against(
+            context,
+            workspace,
+            engagement,
+            declaration,
+            lead,
+            baseline,
+            &planned,
+        );
+    }
+    let rounds = match round_plan(baseline, current.miss_threshold, args.rounds) {
+        Ok(value) => value,
+        Err(code) => {
+            return fail(
+                &context,
+                code,
+                "No finite round count bounds the miss probability for this baseline.",
+            );
+        }
+    };
+    let paired = match args.mode {
+        Mode::Sequential => None,
+        Mode::Paired => {
+            let origin = workspace
+                .resolve_verifier_runtime(engagement.as_str())
+                .ok()
+                .and_then(|runtime| runtime.paired_origin.clone());
+            let Some(origin) = origin else {
+                return fail(
+                    &context,
+                    ErrorCode::CapabilityUnavailable,
+                    "A paired retest needs the vulnerable build's origin. The operator binds it as paired_baseline_origin in the runtime file.",
+                );
+            };
+            Some(PairedRun {
+                origin,
+                rounds: baseline.rounds,
+            })
+        }
+    };
+    let retest = RetestRun {
+        mode: args.mode.wire(),
+        baseline_record: baseline.record_id.clone(),
+        baseline_digest: baseline.record_digest.clone(),
+        rounds_per_route: rounds.planned,
+        required_rounds: rounds.required,
+        paired,
+    };
+    crate::verify::live(
+        context,
+        workspace,
+        engagement,
+        &lead.lead_id,
+        0,
+        None,
+        crate::verify::Live::Retest(&retest),
+    )
+}
+
+/// The result headline of a stored retest, with its mode (plan §6.8). The two
+/// results are read apart; only both passing is a fix.
+pub(crate) fn label(retest: &Retest) -> &'static str {
+    let paired = retest.mode == RetestMode::Paired;
+    let property = retest.property_result;
+    let functional = retest.functional_result;
+    match (
+        property == PropertyResult::NoViolationWithinTestedScope
+            && functional == FunctionalResult::PreservedWithinTestedScope,
+        property == PropertyResult::StillViolated,
+        functional == FunctionalResult::RegressionObserved,
+        paired,
+    ) {
+        (true, _, _, false) => "fixed-within-tested-scope (sequential; baseline historical)",
+        (true, _, _, true) => "fixed-within-tested-scope (paired)",
+        (_, true, _, false) => "still-violated (sequential; baseline historical)",
+        (_, true, _, true) => "still-violated (paired)",
+        (_, _, true, false) => "regression-observed (sequential; baseline historical)",
+        (_, _, true, true) => "regression-observed (paired)",
+        (_, _, _, false) => "inconclusive (sequential; baseline historical)",
+        (_, _, _, true) => "inconclusive (paired)",
+    }
+}
+
+/// The stored retest as the response states it: the two results apart, each
+/// declared field apart, and the rounds behind them. Nothing here merges the
+/// results; `passes` only says whether both are the passing value.
+pub(crate) fn result_json(record: &VerificationV1, retest: &Retest) -> Value {
+    let no_owner_flags = vec![false; record.rounds.len()];
+    let figures = decide(
+        &record.rounds,
+        &no_owner_flags,
+        Basis {
+            required_rounds: 0,
+            paired: retest.mode == RetestMode::Paired,
+        },
+    );
+    json!({
+        "mode": retest.mode,
+        "baseline": {
+            "record_id": retest.baseline_record,
+            "record_digest": retest.baseline_digest,
+        },
+        "property_result": retest.property_result,
+        "functional_result": retest.functional_result,
+        "passes": retest.property_result == PropertyResult::NoViolationWithinTestedScope
+            && retest.functional_result == FunctionalResult::PreservedWithinTestedScope,
+        "fields": figures.fields.iter().map(|field| json!({
+            "field": field.field,
+            "standing": field.standing.as_str(),
+        })).collect::<Vec<_>>(),
+        "rounds": {
+            "on_build_under_test": figures.candidate_rounds,
+            "paired_baseline": record
+                .rounds
+                .iter()
+                .filter(|round| round.phase == RoundPhase::PairedBaseline)
+                .count(),
+        },
+        "paired_baseline_reproduced": figures.paired_reproduced,
+        "paired_baseline_target": retest.paired_baseline_target.as_ref().map(|target| &target.origin),
+        "record_id": record.record_id,
+    })
 }
 
 /// Everything after the baseline is read: mode validity, the round count and
@@ -526,6 +705,7 @@ exit 99
                 },
                 target: manifest.target_version().clone(),
                 origin: TargetOrigin::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+                paired_origin: None,
                 environment_kind: EnvironmentKind::Simulated,
                 custody: Custody::Shared,
                 target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
@@ -784,5 +964,65 @@ exit 99
         assert_eq!(paired["retest"]["sequential"]["valid"], false);
         assert_eq!(paired["retest"]["rounds"]["planned"], 80);
         world.assert_sink_untouched();
+    }
+
+    fn run(world: &World, baseline: &Baseline, mode: Mode) -> Value {
+        let response = run_against(
+            Context::for_command("retest"),
+            &world.workspace,
+            engagement(),
+            DECLARATION,
+            &world.lead,
+            baseline,
+            &RetestArgs {
+                finding: FindingRef(world.lead.lead_id.clone()),
+                plan: false,
+                mode,
+                rounds: None,
+            },
+        );
+        assert_eq!(response.effects, Effect::None);
+        serde_json::to_value(&response).unwrap()
+    }
+
+    /// F-19: a live sequential retest whose oracle or experiment changed
+    /// since the baseline is refused before any run exists, and paired mode
+    /// is offered. An intermittent baseline and a paired retest with no
+    /// bound vulnerable build are refused too. None of them sends anything.
+    #[test]
+    fn a_live_retest_that_cannot_be_compared_is_refused_before_any_traffic() {
+        let world = World::new();
+        let mut changed = world.baseline(1, 1);
+        changed.profile = Profile::RuntimeControlledV1;
+        changed.oracle.version = "0".parse().unwrap();
+        let refused = run(&world, &changed, Mode::Sequential);
+        assert_eq!(refused["ok"], false, "{refused:#}");
+        assert_eq!(refused["error"]["code"], "CAPABILITY_UNAVAILABLE");
+        assert_eq!(refused["retest"]["sequential"]["reason"], "oracle_changed");
+        assert!(advice_of(&refused, "sequential-invalid").contains("--mode paired"));
+        assert!(refused.get("run").is_none() || refused["run"].is_null());
+
+        let intermittent = world.baseline(2, 10);
+        let refused = run(&world, &intermittent, Mode::Sequential);
+        assert_eq!(refused["error"]["code"], "CAPABILITY_UNAVAILABLE");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("intermittent")
+        );
+
+        let mut controlled = world.baseline(1, 1);
+        controlled.profile = Profile::RuntimeControlledV1;
+        let refused = run(&world, &controlled, Mode::Paired);
+        assert_eq!(refused["error"]["code"], "CAPABILITY_UNAVAILABLE");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("paired_baseline_origin")
+        );
+        world.assert_sink_untouched();
+        positive_control(&world.teapot, &world.sink);
     }
 }

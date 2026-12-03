@@ -435,6 +435,8 @@ pub struct LiveAdmission<'a> {
     pub(crate) requirement: RequiredEnforcement,
     pub(crate) started_at: Timestamp,
     pub(crate) target_origin: TargetOrigin,
+    /// The operator's vulnerable-build origin for paired retests, if bound.
+    pub(crate) paired_origin: Option<TargetOrigin>,
     pub(crate) target_version: crate::engagement::VersionRef,
     pub(crate) custody: Custody,
     pub(crate) target_isolation: TargetIsolation,
@@ -572,6 +574,7 @@ impl<'a> PreflightServices for LiveServices<'a> {
             requirement,
             started_at,
             target_origin: self.runtime.origin.clone(),
+            paired_origin: self.runtime.paired_origin.clone(),
             target_version: self.runtime.target.clone(),
             custody: self.runtime.custody,
             target_isolation: self.runtime.target_isolation,

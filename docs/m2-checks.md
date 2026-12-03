@@ -581,7 +581,7 @@ Investigation for the rebuild, the repeat and a missing original.
 | F-12 | Native crash matrix | bn-2kqf |
 | F-13 | Failure effects (store test and the budget-draw row) | bn-2kqf |
 | F-44 | Real-backend accounting, outside spender: `just budget-check` | bn-398i |
-| F-15–F-19, F-47 | Live fix checks | bn-akc7 |
+| F-15–F-19, F-47 | Live fix checks | bn-akc7 (`just retest-fixture-check TEAPOT INVESTIGATION HALLPASS`, plus the in-process `each_fixture_fix_mode_produces_its_specified_property_and_functional_pair`) |
 | F-46 | Intermittent retest | bn-isz7, bn-1g9c |
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
 | F-23, F-24, F-43 | Fix applicability, report | bn-3jst, bn-1vw |
