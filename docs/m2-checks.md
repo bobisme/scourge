@@ -156,6 +156,89 @@ F-13 also has a store test,
 not-started evidence keeps the charge in
 `not_started_evidence_settles_the_effect_but_not_the_charge`.
 
+## Storage faults (M2.9.1, INV-26, plan §9.1)
+
+`just storage-fault-check` (host lane, outside `just check`; needs `strace`)
+adds storage-loss results to the process-kill results of the crash matrix.
+`scripts/test-storage-fault.py`, which `just check` runs, tests the harness's
+parser, file model and mutants without `strace` or a `scourge` binary.
+
+**Storage assumptions (INV-26).** The evidence holds only on storage that
+honors flushes, under this profile:
+
+1. Data written with `write` reaches storage only after `fsync` or `fdatasync`
+   of that file. An unflushed write is lost whole.
+2. `fsync` of a file also persists the name the file was created under.
+   A rename, unlink or any other directory change persists only after `fsync`
+   of the parent directory. (`--profile strict` drops the first sentence: a
+   created file needs its directory flushed too. The sweep passes under it.)
+3. A completed flush means the data is on storage.
+4. A cut falls between two system calls. One system call is not torn, and a
+   loss drops every unflushed change; the harness does not model a subset of
+   unflushed changes reaching storage out of order, or a lying disk cache.
+5. SQLite's `-shm` is mapped memory. The trace records its size but not its
+   contents, so images carry it zero-filled; SQLite rebuilds the index from
+   the log. Local Linux file system, one writer process at a time.
+
+**Method.** The harness runs a fixed scenario with each process under
+`strace -f`: `init` (store and binding), a `lead add`, three leads committed
+by one long-lived writer (`crates/scourge-core/examples/storage_fault_driver.rs`,
+which acknowledges each commit before it closes the store; the CLI closes the
+store, and so checkpoints it, before it prints), the binding replacement
+(`engagement add`), and a last `lead add`. The strace output becomes a trace of
+file operations (open, write, truncate, fsync and fdatasync, rename, unlink,
+mkdir) and a model keeps the current and the durable state. At every cut it
+builds two images, `kill` (current state: the page cache survived) and `loss`
+(durable state: every unflushed write and directory change dropped), writes
+each distinct image at the original paths and restarts `scourge` from it.
+An acknowledgement is the response line the process wrote to its standard
+output; an image at a cut after it must hold the acknowledged work.
+
+**Checks per image.** The audit log is a prefix of the live log, with the store
+revision at its head and `integrity_check` ok. Leads and lead audit events
+match one for one. Every acknowledged lead has its lead row, its audit event
+and a store revision at least that event's. The operator binding is absent
+before `init` is acknowledged. After that it is exactly one complete version
+the live run published (same workspace identity), and it is the new one once
+the replacement was acknowledged. `scourge status` and a new `lead add` work,
+and the new commit advances the log by one; before `init` is acknowledged, an
+identical `init` retry completes.
+
+**Failures.** A failing image writes `fault-VARIANT-cutN.txt` under
+`target/storage-faults`: the problems, what had been acknowledged, the image's
+files with sizes and digests, the operations before the cut and a replay
+command. The run's trace is kept in `trace.json.gz`; `python3 -B
+scripts/storage-fault.py --replay trace.json.gz --cut N --variant loss`
+rebuilds that image and checks it again.
+
+**Mutants.** The lane then removes one flush from the recorded trace at a time
+and requires the sweep to catch each: the write-ahead log's `fsync`
+(`drop-wal-fsync`: acknowledged leads vanish), the binding's directory `fsync`
+(`drop-binding-dir-fsync`: the binding or its replacement vanishes) and the
+binding's temporary file `fsync` (`drop-binding-file-fsync`: the renamed name
+holds no data). The run fails if any mutant passes. The product was also
+edited once, by hand, to confirm it: with the directory flush removed from
+`atomic_write_with` the sweep reported 27 failing images, and with
+`synchronous=NORMAL` in place of `FULL` it reported 3, each with an
+acknowledged lead missing from its recovered store.
+
+**Recorded result** (unmodified product, one run): 1473 operations, 2946 cuts,
+549 distinct images, 0 failures; each of the three mutants fails. Acknowledged
+commits, revisions, audit events and bindings were intact in every image.
+
+**Restart refusals.** Some images are refused when `scourge` first opens them:
+36 `kill` and 21 `loss` images in that run. In each, the store's read-only
+guard refuses and SQLite has not yet recovered the files: the `-shm` file has
+an invalid size or is missing while the `-wal` remains (SQLite creates and
+extends it after the log), or a rollback journal is hot (the first writer
+switches a new store from the rollback journal to WAL, and a stop inside that
+switch leaves one). The harness opens the store once with SQLite, as the
+`-shm` refusal tells the operator to do, and then requires all of the checks
+above and a new commit to pass. They did, so no acknowledged data was lost, but
+these images do not restart without that step. Two of the refusals say only
+"Could not open local coordination metadata." and the `-shm` size refusal
+names no recovery. The product is unchanged and this is left open.
+
 ## Engagement close and prior objects (M2.3.5)
 
 `scourge engagement close [--accept NAME]...` (bn-18gy, plan §7.7) closes
@@ -326,7 +409,7 @@ and the gate's refusals on recorded Teapot replies (`verifier_gate::tests`,
 | INV-17 | Required enforcement unavailable: `just enforcement-check` | bn-3hvt |
 | INV-19, 40 | Live cleanup, prior objects, engagement closure: `just prior-object-check` | bn-18gy |
 | INV-22, 23, 24 | Seeded secrets in reports and exports, adversarial input, refusal | bn-22ck, bn-1jxq, bn-1xki, bn-1vw, bn-bv9 |
-| INV-26 | Storage-fault profile | bn-jjy |
+| INV-26 | Storage-fault profile: `just storage-fault-check` | bn-jjy |
 | INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |
 | INV-38 | Isolated custody and scored-harness preflight | bn-3pfw, bn-sdz3 |
 | INV-39 | Broker refuses worker admissions; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |

@@ -199,6 +199,21 @@ m1-qualification-check oracle_teapot recovery_teapot investigation:
 crash-matrix teapot hallpass investigation:
     python3 -B scripts/crash-matrix.py --teapot "$1" --hallpass "$2" --investigation "$3"
 
+# Storage-loss results for the coordination store and the operator binding
+# (plan §9.1, INV-26, M2.9.1). Records a fixed scenario through the real
+# `scourge` CLI and a long-lived writer under `strace`, replays it through a
+# file-system model, and restarts `scourge` from every distinct image that
+# drops the unflushed writes (and from every process-kill image). Then it
+# removes one flush at a time from the trace and requires each removal to be
+# caught. Needs `strace`. Writes fault traces under target/storage-faults.
+# Not part of `check`; `scripts/test-storage-fault.py` is. See
+# docs/m2-checks.md.
+storage-fault-check:
+    cargo build --locked -p scourge
+    cargo build --locked -p scourge-core --example storage_fault_driver
+    python3 -B scripts/storage-fault.py --all-mutants
+    python3 -B scripts/storage-fault.py --profile strict --out target/storage-faults-strict
+
 # Qualify engagement close and prior objects (M2.3.5, INV-19, INV-40, F-27) on
 # the development fixture with the real pinned instruments: an object the owner
 # created before the run survives a lost plant response (cleanup refused and
@@ -372,6 +387,7 @@ check:
     just investigation-conformance-check
     python3 -B scripts/test-m1-gates.py
     python3 -B scripts/test-crash-matrix.py
+    python3 -B scripts/test-storage-fault.py
     just tamper-check
     just tamper-matrix-check
     python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"
