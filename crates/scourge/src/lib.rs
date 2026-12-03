@@ -29,6 +29,7 @@ mod engagement_draft;
 mod lead;
 mod managed_guide;
 mod read;
+mod retest;
 mod run;
 mod verify;
 pub use demo::run_fixture_child_if_requested;
@@ -107,9 +108,14 @@ pub enum Command {
     },
     /// Plan or execute verification of a lead.
     #[command(
-        after_help = "Examples:\n  scourge verify \"$lead_id\" --plan\n\nUse a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. Retest is planned for M2."
+        after_help = "Examples:\n  scourge verify \"$lead_id\" --plan\n\nUse a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. retest FINDING --plan plans a fix comparison; a live retest is planned for M2."
     )]
     Verify(verify::VerifyArgs),
+    /// Plan a retest of a finding against its status record.
+    #[command(
+        after_help = "Example:\n  scourge retest \"finding:$lead_id\" --plan\n\nPlanning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. A live retest is planned for M2."
+    )]
+    Retest(retest::RetestArgs),
 }
 
 impl Default for Command {
@@ -206,6 +212,7 @@ impl Command {
             } => "run reconcile",
             Self::Run { action: None } => "run",
             Self::Verify(_) => "verify",
+            Self::Retest(_) => "retest",
         }
     }
 }
@@ -872,6 +879,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
         };
         return verify::execute(context, &selected, engagement, declaration, args);
+    }
+    if let Command::Retest(args) = &invocation.command {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(value) => value,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return retest::execute(context, &selected, engagement, declaration, args);
     }
     if let Some(runtime) = added_runtime {
         verifier_runtime_outcome(&mut response, &runtime);

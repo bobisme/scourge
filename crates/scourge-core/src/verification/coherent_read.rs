@@ -16,7 +16,7 @@ use crate::{
     },
     wire::{
         Applicability, Artifact, Checkpoint, Custody, ErrorCode, FindingStatus, FindingSummary,
-        OracleResult,
+        OracleResult, VerificationV1,
     },
     workspace::VerifierEvidence,
 };
@@ -53,6 +53,9 @@ pub struct CoherentRead {
     pub finding: Option<FindingSummary>,
     /// The typed caveat for the projected finding's exact status record.
     pub after_owner_read: Option<bool>,
+    /// The status record S itself and its artifact, present only for a
+    /// current read that has one. A retest compares against it (§6.8).
+    pub status_record: Option<(Artifact, VerificationV1)>,
 }
 
 impl CoherentRead {
@@ -71,6 +74,7 @@ struct Projection {
     records: Vec<Artifact>,
     finding: Option<FindingSummary>,
     after_owner_read: Option<bool>,
+    status_record: Option<(Artifact, VerificationV1)>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
@@ -244,6 +248,11 @@ pub(crate) fn read_with(
         } else {
             None
         },
+        status_record: if freshness == Freshness::Current {
+            projection.status_record
+        } else {
+            None
+        },
     })
 }
 
@@ -319,8 +328,16 @@ fn project(
     let (finding, after_owner_read) = projected
         .map(|(finding, caveat)| (Some(finding), caveat))
         .unwrap_or((None, None));
+    let status_record = computed.status_record.as_ref().and_then(|id| {
+        captured
+            .records()
+            .iter()
+            .find(|(_, record)| &record.record_id == id)
+            .cloned()
+    });
     Projection {
         computed,
+        status_record,
         standing_true,
         events: captured.events().to_vec(),
         lead_revision: captured.bindings().last().map(|binding| binding.revision),

@@ -1,5 +1,7 @@
 //! Read-only verification planning from operator-owned runtime authority.
 
+pub mod retest;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;

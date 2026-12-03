@@ -339,6 +339,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("NAME=VALUE") => vec!["owner=alice".into()],
             Some("ACTOR") => vec!["catalog-agent".into()],
             Some("LEAD") => vec!["L-00000".into(), "L-absent".into()],
+            Some("FINDING") => vec!["finding:L-00000".into(), "L-absent".into()],
             Some("ROUNDS") => vec!["2".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],

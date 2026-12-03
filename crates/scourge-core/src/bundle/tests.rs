@@ -239,6 +239,7 @@ fn read(records: Vec<Artifact>, status: Status) -> CoherentRead {
         }],
         lead_revision: Some(3),
         records,
+        status_record: None,
         finding: None,
         after_owner_read: None,
     }

@@ -62,7 +62,10 @@ against the local fixture. The fixture and engine stop after eight hours or
 when you run the stop command. The workspace and evidence remain available
 after stopping.
 
-`scourge report` and `scourge retest FINDING` are planned for M2.
+`scourge retest FINDING --plan` plans a fix comparison against the finding's
+status record and sends nothing: it says whether a sequential comparison is
+valid, how many rounds the retest needs and what they cost in requests. The
+live `scourge retest FINDING` and `scourge report` are planned for M2.
 
 ## Planned stack
 

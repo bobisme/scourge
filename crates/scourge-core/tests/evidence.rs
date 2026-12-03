@@ -841,6 +841,7 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
         }],
         lead_revision: Some(3),
         records: vec![shared.clone(), isolated.clone()],
+        status_record: None,
         finding: None,
         after_owner_read: None,
     };

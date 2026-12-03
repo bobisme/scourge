@@ -379,7 +379,7 @@ fn inspect(
     response
 }
 
-fn read_finding(
+pub(crate) fn read_finding(
     selected: &BoundWorkspace,
     store: &ReadStore,
     engagement: &EngagementId,
@@ -1105,6 +1105,7 @@ mod tests {
             records: Vec::new(),
             finding: Some(finding.clone()),
             after_owner_read: Some(true),
+            status_record: None,
         };
         let mut response = Context::for_command("show").success("shown");
         response.extensions.insert("depth".into(), json!("full"));

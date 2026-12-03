@@ -727,3 +727,47 @@ fn fixed_slots_are_refused_before_teapot_and_history_is_attributed() {
     assert_eq!(detail.events[2].actor.as_str(), "triage");
     assert!(matches!(detail.events[2].kind, LeadEventKind::Deferred));
 }
+
+/// `retest --plan` is wired to the bound workspace and refuses before any
+/// instrument or target contact when there is no baseline to read.
+#[test]
+fn retest_plan_without_a_baseline_is_refused_and_sends_nothing() {
+    let world = World::teapot();
+    let listener = UnixListener::bind(&world.target).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (_, _, created) = world.json(&[
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "owner=alice",
+        "--slot",
+        "other=bob",
+    ]);
+    let id = created["lead"]["id"].as_str().unwrap();
+    for finding in [format!("finding:{id}"), id.to_owned()] {
+        let (output, response, value) = world.json(&["retest", &finding, "--plan"]);
+        assert_eq!(output.status.code(), Some(5), "{value:#}");
+        assert_eq!(response.command.unwrap().as_str(), "retest");
+        assert_eq!(
+            response.error.unwrap().code.as_str(),
+            "CAPABILITY_UNAVAILABLE"
+        );
+        assert!(response.next.is_empty());
+    }
+    let (output, _, value) = world.json(&["retest", "finding:L-absent", "--plan"]);
+    assert_eq!(output.status.code(), Some(3), "{value:#}");
+    let (output, _, value) = world.json(&["retest", id, "--plan", "--rounds", "0"]);
+    assert_eq!(output.status.code(), Some(2), "{value:#}");
+    let (output, _, value) = world.json(&["retest", id]);
+    assert_eq!(output.status.code(), Some(2), "{value:#}");
+    assert!(!world.log.exists(), "retest --plan started Teapot");
+    assert!(
+        listener.accept().is_err(),
+        "retest --plan sent target traffic"
+    );
+}

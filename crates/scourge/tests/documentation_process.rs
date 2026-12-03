@@ -85,7 +85,7 @@ fn every_printed_future_command_is_milestone_labelled_and_unadvertised() {
 
     let help = response(command().args(["help", "verify"]).output().unwrap(), 0);
     let help = help.extensions["help"].as_str().unwrap();
-    assert!(help.contains("Retest is planned for M2."));
+    assert!(help.contains("a live retest is planned for M2."));
 
     for future in ["report", "retest"] {
         let refused = response(command().arg(future).output().unwrap(), 2);
