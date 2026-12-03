@@ -1,8 +1,9 @@
 # Reproduction bundle: `scourge.bundle-manifest.v1`
 
-**Status** · M2.5.2 (bn-bv9). The export side is implemented in
-`scourge_core::bundle`. The recipient check (`bundle check`, bn-2ey) reads this
-format and is not part of this change.
+**Status** · M2.5.2 (bn-bv9) and M2.5.3 (bn-2ey). The export side is
+`scourge_core::bundle`; the recipient check is `scourge bundle check PATH`
+(`scourge_core::bundle::check`), described in
+[Checking a bundle](#checking-a-bundle-scourge-bundle-check) below.
 
 A reproduction bundle is a directory. Scourge assembles it from a named
 snapshot (plan §10.3) and Investigation reads by artifact ID (plan §9.2). It
@@ -31,7 +32,7 @@ or a rule below is a new schema version, not an edit.
 To check integrity without Scourge: for each entry in `files`, hash the bytes
 at `path`. The hash must equal `digest` and the last path component. A
 promised file that is absent, or a file whose hash differs, is an integrity
-failure.
+failure. `scourge bundle check` does this and more; see below.
 
 ## Manifest
 
@@ -150,3 +151,139 @@ The native witness is
 `bundle_export_reads_by_id_and_records_redaction_lineage` in
 `crates/scourge-core/tests/evidence.rs`; run it with
 `SCOURGE_INVESTIGATION_BIN=... just evidence-bridge-check`.
+
+## Checking a bundle: `scourge bundle check`
+
+~~~text
+scourge [--format text|pretty|json] bundle check PATH
+~~~
+
+`PATH` is the bundle directory. The command needs no workspace, operator
+binding or state directory, and refuses `--workspace` and `--engagement`. It
+runs nothing from the bundle, opens no socket, starts no process and reads
+nothing outside `PATH` (plan §10.2, INV-15). It returns three separate results
+(plan §10.2), in the response member `bundle_check`
+(`scourge.bundle-check.v1`):
+
+| Result | Field | Values |
+| --- | --- | --- |
+| Integrity | `integrity.status`, `integrity.failures[]` | `passed` or `failed`; each failure has a `kind` and a `subject` (a promised path, artifact ID or record ID, never file content) |
+| Provenance | `provenance.status`, `provenance.reason` | always `unestablished`, `unsigned` in v1 (below) |
+| Inspectability | `findings[].records[].obligations[]` | per record and obligation (plan §5.4): `checkable`, or `uncheckable` with `reasons` |
+
+The response also carries `manifest_digest` (SHA-256 of the manifest bytes
+checked), `snapshot` and `audience` exactly as the manifest names them, and,
+per finding, `stated_at_snapshot`: the status the bundle states at that named
+snapshot. That status is history. The check does not recompute it from live
+state, and a historical receipt authorizes nothing (plan §10.2). Beside it,
+each record shows what this recipient could check: `reevaluation` (`agreed`,
+`disagreed` or `not_run`) and the obligations.
+
+Exit codes follow the registry: 0 when integrity passes (whatever provenance
+and inspectability say), 6 `INTEGRITY_FAILURE` when it fails (the full report
+is still in `bundle_check`), and 2 `USAGE_ERROR` when `PATH` is not a readable
+bundle. The text form prints one line per result, finding, record, obligation
+and failure; integrity failures also print the error line on stderr.
+
+### Integrity
+
+Integrity fails (INV-04) when:
+
+| `kind` | Meaning |
+| --- | --- |
+| `missing_file` | A promised file is absent. |
+| `unsafe_file` | A promised path, or a directory on it, is a symlink, FIFO, device or directory. It is not opened. |
+| `file_too_large` | A promised file is over 64 MiB, the most a recipient hashes. |
+| `unreadable_file` | A promised file exists and cannot be read. |
+| `size_mismatch`, `digest_mismatch` | The bytes differ from `size_bytes` or `digest`. |
+| `entry_mismatch` | `path`, `digest` and `artifact.digest` do not name the same bytes. |
+| `duplicate_artifact` | One artifact ID is promised with two digests. |
+| `omitted_and_shipped` | An artifact is both an original file and a declared omission. |
+| `omission_obligations` | An omission lists obligations other than its channel affects (table above). |
+| `undeclared_redaction` | A redacted file's original is not declared omitted with reason `redacted`. |
+| `record_invalid`, `duplicate_record` | A record file is not one canonical `scourge.verification.v1` record per record ID. |
+| `record_mismatch` | A record names another lead or engagement than its finding and snapshot. |
+| `section_mismatch` | A per-record section (versions, target, experiment, custody, oracle, effects, policy rule) differs from the one derived again from the shipped record. |
+| `undeclared_omission`, `record_missing` | A cited artifact or listed record is neither shipped as an original nor declared omitted. |
+| `reevaluation_disagrees` | The local oracle re-evaluated the shipped originals and disagrees with the record. |
+| `reevaluation_failed` | Re-evaluation refused the originals as malformed or inconsistent. |
+
+A declared omission and an unavailable oracle are never integrity failures
+(F-45).
+
+### Inspectability
+
+An obligation is `checkable` when every original it depends on is shipped
+intact and, for the five obligations the oracle decides (capability,
+observation, causality, oracle, reproduction), the record was re-evaluated by
+a locally installed oracle of the recorded ID, version and digest and agreed.
+The other six depend only on the channels that cite them (the table under
+[Channels](#channels-and-omissions)). Otherwise it is `uncheckable` with one or
+more reasons:
+
+| `reason` | Meaning |
+| --- | --- |
+| `omitted` (`channel`, `cause`) | The channel's originals are declared omitted, `excluded` or `redacted`. |
+| `integrity_failure` (`channel`) | The channel's originals failed integrity. |
+| `oracle_unavailable` | This recipient has no oracle of the recorded version and digest. Nothing is substituted. |
+| `reevaluation_disagrees` | The originals were re-evaluated and disagree. |
+
+Re-evaluation needs every lineage input of the record, so an omitted channel
+leaves all five oracle obligations uncheckable as well as the channel's own.
+A redacted derivative, a stored result and anything executable in the bundle
+never satisfy an obligation. The local oracles are the ones compiled into this
+build (`LocalOracles::installed`); the bundle cannot add one.
+
+### Withdrawn evidence
+
+`scourge.bundle-manifest.v1` has no withdrawal field. The exporter reads every
+artifact through Investigation's refusing `read`, so an export whose selected
+records cite withdrawn (retracted) evidence fails with `INTEGRITY_FAILURE` and
+writes nothing; it never ships withdrawn bytes as an original. `bundle check`
+therefore treats each shipped original as not withdrawn at export. A
+withdrawal made after export is invisible to an offline recipient, who has no
+evidence store to ask; the named snapshot is the limit of what the bundle can
+say. Shipping a lead whose evidence was retracted, with the affected channel
+declared rather than refused, needs a new manifest version.
+
+### Provenance
+
+A manifest names its producer, but nothing in an unsigned bundle can
+authenticate that claim, and a key or manifest supplied by the bundle itself
+never can (plan §10.2). `scourge.bundle-manifest.v1` carries no signature, so
+every v1 bundle is `unestablished` with reason `unsigned`, and can still be
+useful. A copy whose file was replaced and whose manifest entry was edited to
+the new digest passes integrity; only provenance could tell it from the
+original, and for an unsigned bundle it cannot.
+
+A signed bundle needs, in a new schema version: a detached signature over the
+exact manifest bytes (whose SHA-256 is `manifest_digest`) by a producer key;
+a recipient-owned trust policy outside every inspected tree, under the
+operator's state directory like the operator binding (plan §3.3), naming the
+keys and producers it accepts; and a check that verifies the signature only
+against that policy and returns `established` only on a match. A key, a
+certificate or a trust statement shipped inside the bundle is ignored.
+
+### Hostile input
+
+A bundle comes from someone else. The check fails closed:
+
+- Every promised `path` must be exactly `files/sha256/<64 lowercase hex>`. An
+  absolute path, `..`, `.`, an empty or extra component or any other spelling
+  refuses the whole manifest with `USAGE_ERROR` before any file is read.
+- Files are opened relative to a descriptor for `PATH`, one component at a
+  time with `O_NOFOLLOW`, and only after `fstatat(AT_SYMLINK_NOFOLLOW)` shows a
+  regular file; the opened descriptor must be that same file. A symlink on the
+  way fails as `unsafe_file` and its target is never opened, even when it
+  holds the right bytes. `manifest.json` itself must be a regular file.
+- A manifest over 8 MiB is refused unread; a manifest that is not canonical
+  JSON of this schema (malformed, duplicate member, unknown field, wrong
+  shape, non-canonical bytes) is `USAGE_ERROR`. Neither panics.
+- The manifest reader is the fuzz target `bundle_manifest`
+  ([fuzz/README.md](../fuzz/README.md)); its corpus replays in `just check`.
+
+The checked-in [`fixtures/contracts/bundle/complete`](../fixtures/contracts/bundle/complete)
+is a complete bundle exported from a genuine record; the unit tests in
+`crates/scourge-core/src/bundle/check_tests.rs` keep it current, and
+`crates/scourge/tests/bundle_process.rs` checks it with the stock binary under
+the Linux network, process and watched-path guard.

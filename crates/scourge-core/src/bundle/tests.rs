@@ -25,10 +25,12 @@ const EXPERIMENT_FIXTURE: &[u8] =
 
 /// Labeled in-memory evidence double: read by ID and derivative recording only.
 #[derive(Default)]
-struct DoubleEvidence {
+pub(super) struct DoubleEvidence {
     artifacts: RefCell<BTreeMap<ArtifactId, (evidence::Artifact, Vec<u8>)>>,
     reads: RefCell<Vec<ArtifactId>>,
     derivatives: RefCell<Vec<ArtifactId>>,
+    /// Artifacts whose evidentiary use Investigation refuses as withdrawn.
+    pub(super) withdrawn: RefCell<Vec<ArtifactId>>,
 }
 
 fn identity() -> InvestigationIdentity {
@@ -40,7 +42,7 @@ fn identity() -> InvestigationIdentity {
 }
 
 impl DoubleEvidence {
-    fn insert(
+    pub(super) fn insert(
         &self,
         id: &str,
         bytes: &[u8],
@@ -86,6 +88,12 @@ impl Source for DoubleEvidence {
 
     fn read(&self, id: &ArtifactId) -> Result<evidence::Read, EvidenceError> {
         self.reads.borrow_mut().push(id.clone());
+        if self.withdrawn.borrow().contains(id) {
+            return Err(EvidenceError::Withdrawn {
+                artifact: id.clone(),
+                state: evidence::Withdrawal::Entire,
+            });
+        }
         let (artifact, bytes) = self
             .artifacts
             .borrow()

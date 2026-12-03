@@ -54,6 +54,10 @@ test binaries on the stable toolchain, with no libFuzzer and no network:
   grammar and roots the producer uses, so an identifier-shaped leak such as a
   supplied `template_extension` key is rejected as non-schema text instead of
   passing a shape-only check.
+- `bundle_manifest` (bn-2ey, M2.5.3) covers the manifest a bundle recipient
+  reads. Its corpus pins each refusal (`UnsafePath` for an absolute, `..` or
+  upper-case promised path, `Derivation`, and the JSON classes) and the
+  accepted complete manifest.
 
 The fast suite is a regression net over a finite set. It says nothing about
 inputs nobody wrote down, which is what a bounded session adds — and even that
@@ -176,3 +180,16 @@ editing the numbers of an earlier one.
 | `body_decoder` | 15 | 16 | 118 311 | 571 | 0 |
 
 Each target ran a 15-second bound at the exact committed revision — a clean smoke over the 26-stage trace (18 argv shapes, five typed action replies, three passive reply checks), not a proof of panic-freedom.
+
+## Session 2026-12-02 — `bundle_manifest` smoke before commit (bn-2ey)
+
+| Field | Value |
+| --- | --- |
+| Revision under test | base `6e860ba4160076ffaaa9eb4312f1151103e49a26` with the bn-2ey change uncommitted (`tree=dirty`); the committed parser and entry are the ones run |
+| Toolchain | `nightly-2026-08-21`: `cargo 1.100.0-nightly (514c56dd7 2026-08-19)`, `cargo-fuzz 0.13.1` |
+| Sanitizer and limits | cargo-fuzz defaults (AddressSanitizer), `-max_len=16384 -timeout=5 -rss_limit_mb=1024 -max_total_time=60` |
+| Invocation | `just fuzz-parsers bundle_manifest 60` |
+| Result | 311 305 runs in 61 s from 11 seeds, corpus after 1 148 (scratch only), 0 crashes, no timeout, no OOM; nothing added to the checked-in corpus |
+
+One target, one minute: a sample of the manifest reader, not a campaign. The
+other six targets were not re-run.

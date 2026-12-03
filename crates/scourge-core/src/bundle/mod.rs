@@ -17,6 +17,7 @@
 //! lineage, that derivative ships, and the manifest declares the original's
 //! channel omitted with the obligations it affects (INV-23, INV-27).
 
+pub mod check;
 pub mod manifest;
 mod redact;
 
@@ -676,27 +677,11 @@ fn finding_sections(
         },
         versions: records
             .iter()
-            .map(|ExportedRecord { record, .. }| VersionsSection {
-                record_id: record.record_id.clone(),
-                profile: record.profile,
-                template: record.template.clone(),
-                oracle: record.oracle.clone(),
-                experiment_digest: record.experiment_digest.clone(),
-                verifier: record.verifier.clone(),
-                instrument: record.instrument.clone(),
-            })
+            .map(|exported| versions_section(&exported.record))
             .collect(),
         target: records
             .iter()
-            .map(|ExportedRecord { record, .. }| TargetSection {
-                record_id: record.record_id.clone(),
-                target: record.target.clone(),
-                environment_kind: record.environment_kind,
-                window: Window {
-                    start: record.started_at.clone(),
-                    end: record.finished_at.clone(),
-                },
-            })
+            .map(|exported| target_section(&exported.record))
             .collect(),
         principals: PrincipalsSection {
             principals: records
@@ -705,90 +690,140 @@ fn finding_sections(
                 .collect(),
             policy_rules: records
                 .iter()
-                .map(|ExportedRecord { record, .. }| RecordPolicy {
-                    record_id: record.record_id.clone(),
-                    policy_rule: record.policy_rule.clone(),
-                })
+                .map(|exported| record_policy(&exported.record))
                 .collect(),
             policy_source: finding.policy_source,
         },
         experiment: records
             .iter()
-            .map(|exported| ExperimentSection {
-                record_id: exported.record.record_id.clone(),
-                run_id: exported.record.run_id.clone(),
-                experiment: exported.experiment.clone(),
-                slots: exported.record.slots.clone(),
-                rounds: exported
-                    .record
-                    .rounds
-                    .iter()
-                    .map(|round| RoundFlows {
-                        number: round.number,
-                        phase: round.phase,
-                        flows: round.flows.clone(),
-                        identities: round.identities.clone(),
-                    })
-                    .collect(),
-            })
+            .map(|exported| experiment_section(&exported.record, &exported.experiment))
             .collect(),
         custody: records
             .iter()
-            .map(|ExportedRecord { record, .. }| CustodySection {
-                record_id: record.record_id.clone(),
-                custody: record.custody,
-                qualifies_for_audience: audience == Audience::Internal
-                    || record.custody == Custody::Isolated,
-                target_isolation: record.target_isolation,
-                enforcement: record.enforcement,
-                destination_time_enforced: record.destination_time_enforced,
-                request_ceiling_enforced: record.request_ceiling_enforced,
-                accounting: record.accounting.clone(),
-                edit_surface_start: record.edit_surface_start.clone(),
-                edit_surface_end: record.edit_surface_end.clone(),
-                limits: vec![
-                    match record.custody {
-                        Custody::Shared => SHARED_LIMIT,
-                        Custody::Isolated => ISOLATED_LIMIT,
-                    }
-                    .into(),
-                    isolation_limit(record.target_isolation).into(),
-                ],
-            })
+            .map(|exported| custody_section(&exported.record, audience == Audience::Internal))
             .collect(),
         oracle: records
             .iter()
-            .map(|ExportedRecord { record, .. }| OracleSection {
-                record_id: record.record_id.clone(),
-                result: record.result,
-                reproduction: record.reproduction,
-                rounds: record
-                    .rounds
-                    .iter()
-                    .map(|round| RoundResult {
-                        number: round.number,
-                        phase: round.phase,
-                        result: round.result,
-                        exposure: round.exposure,
-                        after_owner_read: round.after_owner_read,
-                        reason_codes: round.reason_codes.clone(),
-                    })
-                    .collect(),
-                known_misses: record.limitations.clone(),
-            })
+            .map(|exported| oracle_section(&exported.record))
             .collect(),
         challenges: ChallengesSection {
             lead_events: finding.events.clone(),
             effects: records
                 .iter()
-                .map(|ExportedRecord { record, .. }| RecordEffects {
-                    record_id: record.record_id.clone(),
-                    effects: record.effects,
-                    cleanup: record.cleanup,
-                })
+                .map(|exported| record_effects(&exported.record))
                 .collect(),
             invalidated_by: INVALIDATED_BY.iter().map(|line| (*line).into()).collect(),
         },
+    }
+}
+
+// Per-record sections are pure functions of the record, so a recipient can
+// derive them again from the shipped record and compare (`check`).
+
+pub(crate) fn versions_section(record: &VerificationV1) -> VersionsSection {
+    VersionsSection {
+        record_id: record.record_id.clone(),
+        profile: record.profile,
+        template: record.template.clone(),
+        oracle: record.oracle.clone(),
+        experiment_digest: record.experiment_digest.clone(),
+        verifier: record.verifier.clone(),
+        instrument: record.instrument.clone(),
+    }
+}
+
+pub(crate) fn target_section(record: &VerificationV1) -> TargetSection {
+    TargetSection {
+        record_id: record.record_id.clone(),
+        target: record.target.clone(),
+        environment_kind: record.environment_kind,
+        window: Window {
+            start: record.started_at.clone(),
+            end: record.finished_at.clone(),
+        },
+    }
+}
+
+pub(crate) fn record_policy(record: &VerificationV1) -> RecordPolicy {
+    RecordPolicy {
+        record_id: record.record_id.clone(),
+        policy_rule: record.policy_rule.clone(),
+    }
+}
+
+pub(crate) fn experiment_section(
+    record: &VerificationV1,
+    experiment: &Artifact,
+) -> ExperimentSection {
+    ExperimentSection {
+        record_id: record.record_id.clone(),
+        run_id: record.run_id.clone(),
+        experiment: experiment.clone(),
+        slots: record.slots.clone(),
+        rounds: record
+            .rounds
+            .iter()
+            .map(|round| RoundFlows {
+                number: round.number,
+                phase: round.phase,
+                flows: round.flows.clone(),
+                identities: round.identities.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `internal` is whether the bundle's audience is internal: any tier then
+/// qualifies; for a third party only isolated custody does (INV-47).
+pub(crate) fn custody_section(record: &VerificationV1, internal: bool) -> CustodySection {
+    CustodySection {
+        record_id: record.record_id.clone(),
+        custody: record.custody,
+        qualifies_for_audience: internal || record.custody == Custody::Isolated,
+        target_isolation: record.target_isolation,
+        enforcement: record.enforcement,
+        destination_time_enforced: record.destination_time_enforced,
+        request_ceiling_enforced: record.request_ceiling_enforced,
+        accounting: record.accounting.clone(),
+        edit_surface_start: record.edit_surface_start.clone(),
+        edit_surface_end: record.edit_surface_end.clone(),
+        limits: vec![
+            match record.custody {
+                Custody::Shared => SHARED_LIMIT,
+                Custody::Isolated => ISOLATED_LIMIT,
+            }
+            .into(),
+            isolation_limit(record.target_isolation).into(),
+        ],
+    }
+}
+
+pub(crate) fn oracle_section(record: &VerificationV1) -> OracleSection {
+    OracleSection {
+        record_id: record.record_id.clone(),
+        result: record.result,
+        reproduction: record.reproduction,
+        rounds: record
+            .rounds
+            .iter()
+            .map(|round| RoundResult {
+                number: round.number,
+                phase: round.phase,
+                result: round.result,
+                exposure: round.exposure,
+                after_owner_read: round.after_owner_read,
+                reason_codes: round.reason_codes.clone(),
+            })
+            .collect(),
+        known_misses: record.limitations.clone(),
+    }
+}
+
+pub(crate) fn record_effects(record: &VerificationV1) -> RecordEffects {
+    RecordEffects {
+        record_id: record.record_id.clone(),
+        effects: record.effects,
+        cleanup: record.cleanup,
     }
 }
 
@@ -906,5 +941,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod check_tests;
 #[cfg(test)]
 mod tests;

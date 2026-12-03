@@ -684,6 +684,47 @@ impl RecordEvidence for EvidenceSnapshot {
     }
 }
 
+/// One retained artifact that arrived from outside the evidence store, such as
+/// a file in a reproduction bundle. The caller has already checked its bytes
+/// against `artifact.digest`; the re-evaluation checks them again.
+#[derive(Clone, Debug)]
+pub(crate) struct OfflineArtifact {
+    pub artifact: Artifact,
+    pub bytes: Vec<u8>,
+    /// Lineage inputs; the record's are recomputed from the record itself.
+    pub inputs: Vec<Artifact>,
+    /// Whether this artifact is a verification record.
+    pub record_lineage: bool,
+    /// Withdrawn as far as the supplier can say. A v1 bundle declares no
+    /// withdrawal and its exporter refuses withdrawn evidence, so a shipped
+    /// original was not withdrawn at export; the bundle check passes `None`.
+    /// A withdrawn artifact is never read as input here either.
+    pub retracted: Option<Withdrawal>,
+}
+
+/// Re-evaluate one record from offline originals with the compiled oracle.
+/// No I/O and no stored verdict: the same path as a coherent snapshot read.
+/// `OracleUnavailable` means this build cannot evaluate the recorded oracle;
+/// `ReevaluationMismatch` means the originals do not support the record.
+pub(crate) fn reevaluate_offline(
+    artifacts: Vec<OfflineArtifact>,
+    record: &Artifact,
+) -> Result<VerificationV1, RecordError> {
+    let snapshot = EvidenceSnapshot {
+        artifacts: artifacts
+            .into_iter()
+            .map(|item| SnapshotArtifact {
+                artifact: item.artifact,
+                bytes: item.bytes,
+                inputs: item.inputs,
+                record_lineage: item.record_lineage,
+                retracted: item.retracted,
+            })
+            .collect(),
+    };
+    snapshot_record(&snapshot, record)
+}
+
 /// Re-evaluate an exact retained record without I/O or cached verdicts.
 fn snapshot_record(
     evidence: &EvidenceSnapshot,
@@ -2008,4 +2049,4 @@ fn wire_text(value: &str) -> Result<WireText, RecordError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

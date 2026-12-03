@@ -7,3 +7,7 @@ fuzz/corpus/** -text
 # non-UTF-8 output. Read them with `xxd` or the corpus replay test instead.
 fuzz/corpus/body_decoder/*.bin binary
 fuzz/corpus/*/bad-utf8.json binary
+
+# A complete reproduction bundle: content-addressed files whose names are the
+# SHA-256 of their exact bytes. Never normalize them.
+fixtures/contracts/bundle/complete/** -text

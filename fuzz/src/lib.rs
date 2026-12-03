@@ -7,7 +7,7 @@
 //!
 //! Each entry returns an [`Outcome`]: the ordered trace of the production
 //! calls it made and the typed decision each one took. The libFuzzer binaries
-//! and `fuzz/tests/corpus_replay.rs` call the *same* six functions, so a replay
+//! and `fuzz/tests/corpus_replay.rs` call the *same* seven functions, so a replay
 //! can assert that the entry really drove its parsers. An entry that returns
 //! immediately returns an empty trace, which no corpus seed accepts.
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@
 use std::fmt;
 
 use scourge_core::{
+    bundle::check::read_manifest,
     canonical::{self, CanonicalJson, JsonError, Sha256Digest},
     engagement::{EngagementDraft, ManifestRevision},
     is_schema_stanza,
@@ -157,6 +158,7 @@ pub const ENTRIES: &[(&str, Entry)] = &[
     ("teapot_output", teapot_output),
     ("oracle_observations", oracle_observations),
     ("body_decoder", body_decoder),
+    ("bundle_manifest", bundle_manifest),
 ];
 
 const CANONICAL_JSON_STAGES: &[&str] = &[
@@ -189,6 +191,8 @@ const DECLARATIONS_STAGES: &[&str] = &[
 ];
 
 const ORACLE_OBSERVATIONS_STAGES: &[&str] = &["oracle.record", "oracle.verdict"];
+
+const BUNDLE_MANIFEST_STAGES: &[&str] = &["bundle.manifest", "bundle.reread"];
 
 /// The trailing parsers of the three passive replies that carry a typed body
 /// beyond the schema: the engine identity, one bounded job page and the pass
@@ -366,6 +370,7 @@ pub fn stages(target: &str) -> Option<Vec<&'static str>> {
             .collect(),
         "oracle_observations" => ORACLE_OBSERVATIONS_STAGES.to_vec(),
         "body_decoder" => BODY_MATRIX.iter().map(|(stage, ..)| *stage).collect(),
+        "bundle_manifest" => BUNDLE_MANIFEST_STAGES.to_vec(),
         _ => return None,
     })
 }
@@ -903,5 +908,51 @@ pub fn body_decoder(input: &[u8]) -> Outcome {
         }
         outcome.record(stage, Decision::of(decoded.map(|_| ())));
     }
+    outcome
+}
+
+// -- bundle_manifest --------------------------------------------------------
+
+/// `scourge.bundle-manifest.v1` as `bundle check` reads it from a bundle someone
+/// else produced (plan §10.2). Never panics; every refusal is a typed
+/// `ManifestError`; an accepted manifest names only `files/sha256/<digest>`
+/// paths, so no promised path can be absolute, contain `..` or name anything
+/// but a content-addressed file; and it re-encodes to a manifest that reads
+/// back identically.
+pub fn bundle_manifest(input: &[u8]) -> Outcome {
+    if input.len() > MAX_INPUT_BYTES {
+        return Outcome::over_limit();
+    }
+    let mut outcome = Outcome::new();
+    let manifest = read_manifest(input);
+    outcome.record(
+        "bundle.manifest",
+        Decision::of(manifest.as_ref().map(|_| ())),
+    );
+    let Ok(manifest) = manifest else {
+        outcome.record("bundle.reread", Decision::Skipped);
+        return outcome;
+    };
+    for file in &manifest.files {
+        let hex = file
+            .path
+            .strip_prefix("files/sha256/")
+            .expect("an accepted path is content-addressed");
+        assert_eq!(hex.len(), 64, "an accepted path names one digest");
+        assert!(
+            hex.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "an accepted path is lowercase hex only"
+        );
+    }
+    let value = serde_json::to_value(&manifest).expect("an accepted manifest serializes");
+    let reread = wire::to_vec(&value).map_err(|error| error.to_string());
+    let reread = reread.and_then(|bytes| read_manifest(&bytes).map_err(|error| error.to_string()));
+    assert_eq!(
+        reread.as_ref(),
+        Ok(&manifest),
+        "an accepted manifest re-encodes to one that reads back identically"
+    );
+    outcome.record("bundle.reread", Decision::Accepted);
     outcome
 }

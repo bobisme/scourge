@@ -152,6 +152,20 @@ runner prints one line per case and one `scourge.cancel-check.v1` summary.
 Teapot sends are synchronous with no per-send cancellation in the pinned
 Teapot, so no instrument job is stopped by name.
 
+## Bundle check (M2.5.3)
+
+`scourge bundle check PATH` is specified in
+[bundle-manifest.md](bundle-manifest.md#checking-a-bundle-scourge-bundle-check).
+Its acceptance cases run in `just check`: `crates/scourge-core/src/bundle/check_tests.rs`
+exports a genuine record (complete, declared omission, missing promised file,
+altered file, the complete bundle with no local oracle for F-45, an unsigned
+copy with a replaced file and edited digest, a record the originals disagree
+with, a historical snapshot, and hostile paths, symlinks, FIFOs and manifests);
+`crates/scourge/tests/bundle_process.rs` runs the stock binary on the
+checked-in `fixtures/contracts/bundle/complete` under the Linux network,
+process and watched-path guard; the `bundle_manifest` fuzz corpus replays in
+`fuzz/tests/corpus_replay.rs`. The clean-machine recipient run is bn-1td.
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |

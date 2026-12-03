@@ -3976,3 +3976,61 @@ fn objection_status_property_covers_object_resolve_and_withdraw() {
     assert!(disputed > 0 && resolved > 0 && withdrawn > 0);
     assert!(sequences.len() > 4000);
 }
+
+/// A genuine stored record with every retained artifact it cites, for offline
+/// consumers outside this module (the bundle recipient check). Each artifact
+/// carries its exact bytes and lineage inputs.
+pub(crate) struct GenuineRecord {
+    pub record: Artifact,
+    pub verification: VerificationV1,
+    pub artifacts: Vec<(Artifact, Vec<u8>, Vec<Artifact>)>,
+}
+
+/// One true, reproduced shared-custody record from the frozen fixture,
+/// evaluated and stored through the production path.
+pub(crate) fn genuine_record() -> GenuineRecord {
+    let fixture = fixture(F2Case::True);
+    let stored =
+        evaluate_and_store_with(&fixture.evidence, fixture.acquisition(), context()).unwrap();
+    // The verifier mints a random record ID and nonce. Pin both so the record,
+    // and any bundle exported from it, are byte-stable.
+    const TOKEN: &str = "5c0f1e2d3c4b5a69788796a5b4c3d2e1";
+    let mut verification = stored.record;
+    verification.record_id = format!("V-{TOKEN}").parse().unwrap();
+    verification.run_nonce = TOKEN.parse().unwrap();
+    let record_bytes = wire::to_vec(&verification).unwrap();
+    let lineage =
+        fixture.evidence.inputs.lock().unwrap()[stored.artifact.artifact_id.as_str()].clone();
+    fixture
+        .evidence
+        .bytes
+        .lock()
+        .unwrap()
+        .remove(stored.artifact.artifact_id.as_str());
+    let record = fixture.evidence.insert("art_record_genuine", record_bytes);
+    fixture
+        .evidence
+        .inputs
+        .lock()
+        .unwrap()
+        .insert(record.artifact_id.as_str().to_owned(), lineage);
+    let bytes = fixture.evidence.bytes.lock().unwrap().clone();
+    let inputs = fixture.evidence.inputs.lock().unwrap().clone();
+    let mut artifacts: Vec<_> = bytes
+        .into_iter()
+        .map(|(id, bytes)| {
+            let artifact = Artifact {
+                artifact_id: id.parse().unwrap(),
+                digest: Sha256Digest::of(&bytes),
+            };
+            let inputs = inputs.get(&id).cloned().unwrap_or_default();
+            (artifact, bytes, inputs)
+        })
+        .collect();
+    artifacts.sort_by(|a, b| a.0.artifact_id.cmp(&b.0.artifact_id));
+    GenuineRecord {
+        record,
+        verification,
+        artifacts,
+    }
+}

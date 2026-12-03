@@ -19,6 +19,7 @@ just fuzz-parsers <target> [secs]   # optional coverage-guided run
 | `teapot_output` | the 18 frozen `scourge.teapot-argv.v1` output shapes, including the five live actions (`requests send`, `macros run`, `flows replay`, `flows show`, `jobs stop`), their trailing typed-reply parsers and the three passive replies (`version.identity`, `jobs.page`, `pass.ceiling`) | never panics; malformed bytes are a typed contract error and never a pass; a non-zero or signal exit never passes; a wrapper-only diagnostic on stderr always masks the result; a forwarded envelope decodes identically; strict acceptance is a subset of adapter acceptance and always decodes; a schema-valid but contradictory action reply (a dry run, another job's stop, a hop list past the follow bound, a body window that disagrees with its bytes) never becomes a typed reply |
 | `oracle_observations` | `scourge.oracle-observations.v1` records | never panics; a verdict is never derived from incomplete evidence; an undecodable, truncated or over-limit body is a typed `EvidenceIncomplete` cause and `EVIDENCE_INCOMPLETE`, never `false`; a panic inside the oracle is a harness failure, not an `error` verdict |
 | `body_decoder` | transfer, content and JSON-string codings under `DecodeLimits` | never panics; accepted bytes are within the size and expansion-ratio bounds; chunk framing, gzip members and deflate streams must end exactly at the end of the body; every refusal is a typed `DecodeError` |
+| `bundle_manifest` | `scourge.bundle-manifest.v1` as `scourge bundle check` reads it (`scourge_core::bundle::check::read_manifest`) | never panics; every refusal is a typed `ManifestError`; an accepted manifest names only `files/sha256/<64 lowercase hex>` paths, so no promised path is absolute, contains `..` or escapes the bundle root; an accepted manifest re-encodes to one that reads back identically |
 
 `fuzz/src/lib.rs` holds the shared entries. Each entry returns an `Outcome`: the
 ordered trace of the production calls it made and the typed decision each one
@@ -79,6 +80,14 @@ provenance:
 | `teapot_output/flows-show.json` | `fixtures/contracts/read-flow.json` (flow 3, body window 0..32 KiB) |
 | `teapot_output/jobs-stop.json` | the checked-in stop-reply fixture in `crates/scourge-core/tests/teapot_invocation.rs` (`jobs stop 41`, job `ending` with `stopped_now`) |
 | `teapot_output/jobs-stop-empty.json` | `fixtures/contracts/cancel.json` (`--all` with no running job: schema-valid, but no acknowledgment) |
+
+The `bundle_manifest` seeds derive from
+`fixtures/contracts/bundle/complete/manifest.json` (a complete bundle exported
+from a genuine record): `complete.json` is that manifest byte for byte,
+`no-findings.json` drops its findings, and each rejected seed changes one thing
+(an absolute, `..` or upper-case file path, a redacted form with no derivation,
+an unknown `signature` member, pretty-printed bytes, truncation, invalid UTF-8,
+an escaped duplicate member).
 
 Those bytes are the point, so `.gitattributes` marks the deliberately invalid
 UTF-8 seeds and the raw coded bodies as binary and keeps every corpus entry out

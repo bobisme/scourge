@@ -1,6 +1,6 @@
 //! Deterministic replay of every checked-in corpus entry.
 //!
-//! The first half replays each corpus through the same six shared entries the
+//! The first half replays each corpus through the same seven shared entries the
 //! libFuzzer binaries call, and pins the typed decision each production parser
 //! took. A replay that observed nothing, visited the wrong stages or called
 //! another target's parsers fails here, so an entry cannot become a no-op while
@@ -64,6 +64,7 @@ replay_targets!(
     teapot_output,
     oracle_observations,
     body_decoder,
+    bundle_manifest,
 );
 
 #[test]
@@ -77,6 +78,7 @@ fn the_entry_table_matches_the_replayed_targets() {
         targets,
         [
             "body_decoder",
+            "bundle_manifest",
             "canonical_json",
             "declarations",
             "oracle_observations",
@@ -560,6 +562,64 @@ fn observation_seed_outcomes() {
                 support::rejected(JsonError::Malformed),
             ),
         ],
+    );
+}
+
+#[test]
+fn bundle_manifest_seed_outcomes() {
+    use scourge_core::bundle::check::ManifestError;
+    let accepted = [
+        ("complete.json", "bundle.manifest", Decision::Accepted),
+        ("complete.json", "bundle.reread", Decision::Accepted),
+        ("no-findings.json", "bundle.manifest", Decision::Accepted),
+    ];
+    let unsafe_path = support::rejected(ManifestError::UnsafePath);
+    let malformed = |error| support::rejected(ManifestError::Malformed(error));
+    assert_decisions("bundle_manifest", &accepted);
+    assert_decisions(
+        "bundle_manifest",
+        &[
+            ("absolute-path.json", "bundle.manifest", unsafe_path.clone()),
+            ("dotdot-path.json", "bundle.manifest", unsafe_path.clone()),
+            ("uppercase-path.json", "bundle.manifest", unsafe_path),
+            ("absolute-path.json", "bundle.reread", Decision::Skipped),
+            (
+                "redacted-without-derivation.json",
+                "bundle.manifest",
+                support::rejected(ManifestError::Derivation),
+            ),
+            (
+                "unknown-field.json",
+                "bundle.manifest",
+                malformed(JsonError::InvalidShape),
+            ),
+            (
+                "non-canonical.json",
+                "bundle.manifest",
+                malformed(JsonError::NonCanonical),
+            ),
+            (
+                "truncated.json",
+                "bundle.manifest",
+                malformed(JsonError::Malformed),
+            ),
+            (
+                "bad-utf8.json",
+                "bundle.manifest",
+                malformed(JsonError::Malformed),
+            ),
+            (
+                "duplicate-escaped.json",
+                "bundle.manifest",
+                malformed(JsonError::DuplicateKey),
+            ),
+        ],
+    );
+    // The over-cap refusal is the entry's own, before any parser runs.
+    let oversized = vec![b' '; scourge_parser_fuzz::MAX_INPUT_BYTES + 1];
+    assert_eq!(
+        scourge_parser_fuzz::bundle_manifest(&oversized),
+        Outcome::over_limit()
     );
 }
 
