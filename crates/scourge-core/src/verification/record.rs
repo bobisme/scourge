@@ -280,6 +280,7 @@ pub(crate) const fn evidence_code(error: &EvidenceError) -> ErrorCode {
         | EvidenceError::StagingBusy
         | EvidenceError::ScratchUnsafe
         | EvidenceError::Backend
+        | EvidenceError::BackendReported { .. }
         | EvidenceError::BackendFailed { .. }
         | EvidenceError::Io(_) => ErrorCode::DependencyUnavailable,
         EvidenceError::InvalidInput

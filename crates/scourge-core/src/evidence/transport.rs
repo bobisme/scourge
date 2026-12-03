@@ -34,7 +34,9 @@ const SUPPORTED_SOURCE: &str = "6a0c5ed843d0f4870910d3a926298890290c916e";
 const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_CONTROL_BYTES: usize = 512 * 1024;
 const MAX_ATTACH_CONTROL_BYTES: usize = 64 * 1024;
-const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+// The version probe is the first run of a freshly staged executable; on a host
+// under heavy load it needs the same allowance as any other command.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const STAGING_WAIT: Duration = Duration::from_secs(2);
@@ -422,7 +424,13 @@ fn refused(reply: &Value) -> Option<EvidenceError> {
         "INVALID_INPUT" => EvidenceError::InvalidInput,
         "INTEGRITY_FAILURE" | "HASH_MISMATCH" => EvidenceError::Integrity,
         "GATE_FAILED" => EvidenceError::Refused,
-        _ => EvidenceError::Backend,
+        other => EvidenceError::BackendReported {
+            reported: other
+                .chars()
+                .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .take(48)
+                .collect(),
+        },
     })
 }
 
@@ -711,6 +719,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unmapped_error_code_is_kept_as_a_bounded_token() {
+        let reply = format!(
+            r#"{{"schema_version": "inv.response.v1", "ok": false, "error": {{"code": "DISK_FULL {} \u001b[31m"}}}}"#,
+            "x".repeat(200)
+        );
+        match interpret(synthetic(1, &reply, "")) {
+            Err(EvidenceError::BackendReported { reported }) => {
+                assert!(reported.starts_with("DISK_FULL"), "{reported}");
+                assert!(reported.len() <= 48);
+                assert!(
+                    reported
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                );
+            }
+            other => panic!("expected a reported backend code, got {other:?}"),
+        }
+        let error = EvidenceError::BackendReported {
+            reported: "DISK_FULL".into(),
+        };
+        assert_eq!(error.code(), crate::wire::ErrorCode::DependencyUnavailable);
+        assert!(error.to_string().contains("DISK_FULL"));
+    }
+
+    #[test]
     fn a_complete_error_envelope_keeps_its_mapping_under_a_nonzero_status() {
         let cases = [
             ("UNKNOWN_REFERENCE", EvidenceError::Missing),
@@ -721,7 +754,12 @@ mod tests {
             ("INTEGRITY_FAILURE", EvidenceError::Integrity),
             ("HASH_MISMATCH", EvidenceError::Integrity),
             ("GATE_FAILED", EvidenceError::Refused),
-            ("SOMETHING_NEW", EvidenceError::Backend),
+            (
+                "SOMETHING_NEW",
+                EvidenceError::BackendReported {
+                    reported: "SOMETHING_NEW".into(),
+                },
+            ),
         ];
         for (code, expected) in cases {
             let reply = format!(

@@ -368,7 +368,7 @@ fn inspect(
                     finding_unavailable(&mut response);
                 }
             }
-            Err(code) => return finding_failure(&context, code),
+            Err(failure) => return finding_failure(&context, &failure),
         }
     }
     if response.ok && rederive {
@@ -381,30 +381,66 @@ fn inspect(
     response
 }
 
+/// Why a finding's records could not be read: the wire code, plus the
+/// underlying cause when one exists (a deadline, a full disk, a busy store).
+/// A cause only ever explains an unavailable dependency; an integrity failure
+/// carries none, so a broken chain is never described as transient.
+#[derive(Debug)]
+pub(crate) struct ReadFailure {
+    pub(crate) code: ErrorCode,
+    pub(crate) cause: Option<String>,
+}
+
+impl From<ErrorCode> for ReadFailure {
+    fn from(code: ErrorCode) -> Self {
+        Self { code, cause: None }
+    }
+}
+
+impl From<ReadError> for ReadFailure {
+    fn from(error: ReadError) -> Self {
+        let code = error.code();
+        Self {
+            code,
+            cause: (code == ErrorCode::DependencyUnavailable).then(|| error.to_string()),
+        }
+    }
+}
+
+impl ReadFailure {
+    /// Add the cause to a failure response when there is one.
+    pub(crate) fn name(&self, response: ResponseV1) -> ResponseV1 {
+        match &self.cause {
+            Some(cause) => crate::name_cause(response, cause),
+            None => response,
+        }
+    }
+}
+
 pub(crate) fn read_finding(
     selected: &BoundWorkspace,
     store: &ReadStore,
     engagement: &EngagementId,
     lead: &LeadId,
-) -> Result<Option<CoherentRead>, ErrorCode> {
+) -> Result<Option<CoherentRead>, ReadFailure> {
     let evidence = match selected.open_verifier_evidence(engagement) {
         Ok(evidence) => evidence,
         Err(VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing)) => return Ok(None),
         Err(VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict)) => {
-            return Err(ErrorCode::IntegrityFailure);
+            return Err(ErrorCode::IntegrityFailure.into());
         }
         Err(VerifierEvidenceError::Evidence(EvidenceError::ChangedSnapshot)) => return Ok(None),
         Err(VerifierEvidenceError::Evidence(error)) => {
-            return Err(ReadError::Evidence(error).code());
+            return Err(ReadError::Evidence(error).into());
         }
     };
     match coherent_read::read_qualified(store, &evidence, lead, Audience::Internal, 3) {
         Ok(view) if view.computed.status == Status::IntegrityFailure => {
-            Err(ErrorCode::IntegrityFailure)
+            Err(ErrorCode::IntegrityFailure.into())
         }
         Ok(view) => Ok(Some(view)),
         Err(ReadError::NoCoherentRead) => Ok(None),
-        Err(error) => Err(error.code()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -415,15 +451,19 @@ pub(crate) fn coherent_badge(
     engagement: &EngagementId,
     lead: &LeadId,
     published: OracleResult,
-) -> Result<(Option<scourge_core::wire::FindingSummary>, Option<bool>), ErrorCode> {
-    let store = selected.open_coordination().map_err(|error| error.code())?;
+) -> Result<(Option<scourge_core::wire::FindingSummary>, Option<bool>), ReadFailure> {
+    let store = selected.open_coordination().map_err(|error| ReadFailure {
+        code: error.code(),
+        cause: Some(error.to_string()),
+    })?;
     let coherent =
         read_finding(selected, &store, engagement, lead)?.ok_or(ErrorCode::IntegrityFailure)?;
     if coherent.freshness != Freshness::Current {
-        return Err(ErrorCode::IntegrityFailure);
+        return Err(ErrorCode::IntegrityFailure.into());
     }
     badge_projection(coherent.finding, &coherent.computed.status, published)
         .map(|finding| (finding, coherent.after_owner_read))
+        .map_err(ReadFailure::from)
 }
 
 /// A current read with no finding is still a lead when the record just
@@ -457,7 +497,8 @@ fn badge_projection(
     }
 }
 
-fn finding_failure(context: &Context, code: ErrorCode) -> ResponseV1 {
+fn finding_failure(context: &Context, failure: &ReadFailure) -> ResponseV1 {
+    let code = failure.code;
     let message = match code {
         ErrorCode::IntegrityFailure => {
             "Finding evidence or its trusted binding failed an integrity check."
@@ -465,7 +506,7 @@ fn finding_failure(context: &Context, code: ErrorCode) -> ResponseV1 {
         ErrorCode::DependencyUnavailable => "Could not open the qualified finding evidence.",
         _ => "Could not assemble a coherent finding read.",
     };
-    context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
+    failure.name(context.failure(code, message, CommitStatus::NotCommitted, Effect::None))
 }
 
 fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
@@ -1287,6 +1328,54 @@ mod tests {
     use super::*;
     use scourge_core::verification::{coherent_read::SnapshotName, status};
     use scourge_core::{canonical::Sha256Digest, wire};
+
+    /// bn-7bam: an unavailable dependency names its cause in the message, so a
+    /// full disk or an exceeded deadline is not reported as an anonymous read
+    /// failure.
+    #[test]
+    fn an_unavailable_evidence_dependency_names_its_cause() {
+        let full = std::io::Error::from_raw_os_error(122);
+        let cases = [
+            (EvidenceError::Io(full.kind()), "quota exceeded"),
+            (
+                EvidenceError::BackendReported {
+                    reported: "DISK_FULL".into(),
+                },
+                "DISK_FULL",
+            ),
+            (EvidenceError::StagingBusy, "remained locked"),
+        ];
+        for (error, expected) in cases {
+            let failure = ReadFailure::from(ReadError::Evidence(error));
+            assert_eq!(failure.code, ErrorCode::DependencyUnavailable);
+            let response = finding_failure(&Context::for_command("show"), &failure);
+            let message = response.error.expect("failure").message;
+            assert!(
+                message.as_str().contains("Cause:") && message.as_str().contains(expected),
+                "{} must name {expected}",
+                message.as_str()
+            );
+        }
+    }
+
+    /// A broken chain is never described as a transient condition: integrity
+    /// failures carry no cause and keep their code.
+    #[test]
+    fn an_integrity_failure_carries_no_transient_cause() {
+        for error in [
+            EvidenceError::Integrity,
+            EvidenceError::LineageUnverified,
+            EvidenceError::ChangedSnapshot,
+        ] {
+            let failure = ReadFailure::from(ReadError::Evidence(error));
+            assert_eq!(failure.code, ErrorCode::IntegrityFailure);
+            assert!(failure.cause.is_none());
+            let response = finding_failure(&Context::for_command("show"), &failure);
+            assert!(!response.error.unwrap().message.as_str().contains("Cause:"));
+        }
+        let failure = ReadFailure::from(ErrorCode::IntegrityFailure);
+        assert!(failure.cause.is_none());
+    }
 
     /// F-40 and plan §3.4: the badge carries the tier and every target
     /// isolation weaker than private verifier accounts behind the boundary.

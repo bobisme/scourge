@@ -1027,6 +1027,17 @@ impl From<io::Error> for SetupFailure {
 }
 
 impl SetupFailure {
+    /// What went wrong underneath the fixed message, for callers that name it.
+    pub(crate) fn cause(&self) -> String {
+        match self {
+            Self::Io => "local I/O failed".to_owned(),
+            Self::Stage(message) => (*message).to_owned(),
+            Self::Evidence(error, _) => error.to_string(),
+            Self::Native(code) => format!("{code:?}"),
+            Self::Guide(_) => "the managed guide failed".to_owned(),
+        }
+    }
+
     /// The error code this failure reports, for callers outside the demo.
     pub(crate) fn code(&self) -> ErrorCode {
         match self {

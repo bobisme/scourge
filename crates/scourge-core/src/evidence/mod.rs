@@ -212,6 +212,11 @@ pub enum EvidenceError {
     Refused,
     #[error("Investigation could not complete the evidence operation")]
     Backend,
+    /// Investigation answered with an error code this bridge has no typed
+    /// mapping for (a full disk, a busy database). The code is kept so the
+    /// diagnostic names it; it is a bounded `[A-Z0-9_]` token.
+    #[error("Investigation reported {reported} and could not complete the evidence operation")]
+    BackendReported { reported: String },
     #[error("Investigation failed ({diagnostic})")]
     BackendFailed { diagnostic: BackendDiagnostic },
     #[error("Investigation returned an unexpected evidence response")]
@@ -238,6 +243,7 @@ impl EvidenceError {
             | Self::StagingBusy
             | Self::ScratchUnsafe
             | Self::Backend
+            | Self::BackendReported { .. }
             | Self::BackendFailed { .. }
             | Self::Io(_) => ErrorCode::DependencyUnavailable,
             Self::InvalidInput

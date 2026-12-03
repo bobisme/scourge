@@ -721,6 +721,21 @@ pub(crate) fn name_store_file(
     response
 }
 
+/// Append the underlying cause to a failure's generic message. The message
+/// says what was being attempted; the cause says why it failed (a deadline,
+/// a full disk, a busy lock), so an operator can tell a transient condition
+/// from a broken record. The cause is an error's `Display`, never a path or
+/// a credential.
+pub(crate) fn name_cause(mut response: ResponseV1, cause: impl std::fmt::Display) -> ResponseV1 {
+    if let Some(slot) = response.error.as_mut() {
+        let text = format!("{} Cause: {cause}.", slot.message.as_str());
+        if let Ok(message) = text.chars().take(480).collect::<String>().parse() {
+            slot.message = message;
+        }
+    }
+    response
+}
+
 fn workspace_failure(context: &Context, error: WorkspaceError) -> ResponseV1 {
     let code = error.code();
     let mut response = failure(

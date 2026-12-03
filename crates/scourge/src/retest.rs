@@ -134,16 +134,16 @@ pub fn execute(
                 "No current read of the finding's records is available through the operator's verifier evidence, so there is no baseline to plan against.",
             );
         }
-        Err(code) => {
-            return fail(
+        Err(failure) => {
+            return failure.name(fail(
                 &context,
-                code,
-                if code == ErrorCode::IntegrityFailure {
+                failure.code,
+                if failure.code == ErrorCode::IntegrityFailure {
                     "The finding's records failed an integrity check."
                 } else {
                     "The finding's records could not be read."
                 },
-            );
+            ));
         }
     };
     let baseline = view

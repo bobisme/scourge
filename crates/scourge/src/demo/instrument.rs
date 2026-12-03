@@ -154,8 +154,15 @@ impl Instrument {
             .create_new(true)
             .mode(0o500)
             .open(&self.paths.executable)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        // A failed write (a full disk, an exceeded quota) must not leave a
+        // partial executable behind: it would keep holding the space whose
+        // lack caused the failure, and it is not a qualified engine.
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if let Err(error) = written {
+            drop(file);
+            let _ = fs::remove_file(&self.paths.executable);
+            return Err(error);
+        }
         fs::create_dir(&self.paths.project)?;
         Ok(())
     }

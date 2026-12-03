@@ -58,19 +58,27 @@ pub(crate) fn dispatch(
     let qualified = match workspace.open_verifier_evidence(&engagement) {
         Ok(value) => value,
         Err(error) => {
-            return refused(
+            let (code, cause) = match &error {
+                VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing) => {
+                    (ErrorCode::CapabilityUnavailable, None)
+                }
+                VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict) => {
+                    (ErrorCode::IntegrityFailure, None)
+                }
+                VerifierEvidenceError::Evidence(error) => (
+                    error.code(),
+                    (error.code() == ErrorCode::DependencyUnavailable).then(|| error.to_string()),
+                ),
+            };
+            let response = refused(
                 &context,
-                match error {
-                    VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing) => {
-                        ErrorCode::CapabilityUnavailable
-                    }
-                    VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict) => {
-                        ErrorCode::IntegrityFailure
-                    }
-                    VerifierEvidenceError::Evidence(error) => error.code(),
-                },
+                code,
                 "The qualified Evidence workspace is unavailable, so the originals cannot be read; nothing was changed.",
             );
+            return match cause {
+                Some(cause) => crate::name_cause(response, cause),
+                None => response,
+            };
         }
     };
     let evidence = qualified.evidence();

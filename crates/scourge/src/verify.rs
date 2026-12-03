@@ -537,23 +537,31 @@ pub(crate) fn live(
     let qualified = match workspace.open_verifier_evidence(&engagement) {
         Ok(value) => value,
         Err(error) => {
-            return committed_failure(
+            let (code, cause) = match &error {
+                VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing) => {
+                    (ErrorCode::CapabilityUnavailable, None)
+                }
+                VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict) => {
+                    (ErrorCode::IntegrityFailure, None)
+                }
+                VerifierEvidenceError::Evidence(error) => (
+                    error.code(),
+                    (error.code() == ErrorCode::DependencyUnavailable).then(|| error.to_string()),
+                ),
+            };
+            let response = committed_failure(
                 &context,
                 &store,
                 &acceptance,
-                match error {
-                    VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing) => {
-                        ErrorCode::CapabilityUnavailable
-                    }
-                    VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict) => {
-                        ErrorCode::IntegrityFailure
-                    }
-                    VerifierEvidenceError::Evidence(error) => error.code(),
-                },
+                code,
                 Effect::None,
                 "The qualified Evidence workspace is unavailable.",
                 None,
             );
+            return match cause {
+                Some(cause) => crate::name_cause(response, cause),
+                None => response,
+            };
         }
     };
     let teapot = match Teapot::from_runtime(runtime) {
@@ -716,16 +724,16 @@ pub(crate) fn live(
     let (badge, after_owner_read) =
         match crate::read::coherent_badge(workspace, &engagement, lead_id, record.result) {
             Ok(value) => value,
-            Err(code) => {
-                let mut response = committed_failure(
+            Err(failure) => {
+                let mut response = failure.name(committed_failure(
                     &context,
                     &store,
                     &acceptance,
-                    code,
+                    failure.code,
                     record.effects,
                     "The verification was published but its coherent badge could not be read.",
                     None,
-                );
+                ));
                 response.extensions.insert(
                     "verification".into(),
                     json!({

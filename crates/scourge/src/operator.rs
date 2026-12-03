@@ -127,54 +127,74 @@ pub(crate) fn init(
         }
     };
 
-    if fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&runtime.home)
-        .is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists)
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&runtime.home)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
     {
-        return setup_failure(
-            &context,
-            ErrorCode::DependencyUnavailable,
-            "Could not create the operator runtime home.",
+        return crate::name_cause(
+            setup_failure(
+                &context,
+                ErrorCode::DependencyUnavailable,
+                "Could not create the operator runtime home.",
+            ),
+            io_cause(&error),
         );
     }
     let instrument = Instrument::operator(&runtime.home, &runtime.pass);
     let run_dir = runtime.home.join("run");
-    if fs::DirBuilder::new().mode(0o700).create(&run_dir).is_err()
-        || instrument.stage(&teapot).is_err()
+    if let Err(error) = fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&run_dir)
+        .and_then(|()| instrument.stage(&teapot))
     {
-        return setup_failure(
-            &context,
-            ErrorCode::DependencyUnavailable,
-            "Could not stage the qualified Teapot executable in the runtime home.",
+        return crate::name_cause(
+            setup_failure(
+                &context,
+                ErrorCode::DependencyUnavailable,
+                "Could not stage the qualified Teapot executable in the runtime home.",
+            ),
+            io_cause(&error),
         );
     }
-    let Ok(investigation) =
-        demo::provision_investigation(&runtime.home.join("evidence-root"), &investigation)
-    else {
-        return setup_failure(
-            &context,
-            ErrorCode::DependencyUnavailable,
-            "Could not stage the qualified Investigation executable in the runtime home.",
-        );
+    let investigation = match demo::provision_investigation(
+        &runtime.home.join("evidence-root"),
+        &investigation,
+    ) {
+        Ok(investigation) => investigation,
+        Err(error) => {
+            return crate::name_cause(
+                setup_failure(
+                    &context,
+                    ErrorCode::DependencyUnavailable,
+                    "Could not stage the qualified Investigation executable in the runtime home.",
+                ),
+                io_cause(&error),
+            );
+        }
     };
     let evidence = match Evidence::initialize_qualified(&investigation) {
         Ok(evidence) => evidence,
         Err(error) => {
-            return setup_failure(
-                &context,
-                error.code(),
-                "Could not initialize the qualified evidence root.",
+            return crate::name_cause(
+                setup_failure(
+                    &context,
+                    error.code(),
+                    "Could not initialize the qualified evidence root.",
+                ),
+                &error,
             );
         }
     };
     let retained = match demo::retain_manifest(&evidence, &manifest) {
         Ok(retained) => retained,
         Err(error) => {
-            return setup_failure(
-                &context,
-                error.code(),
-                "Could not retain the accepted engagement manifest.",
+            let cause = error.cause();
+            return crate::name_cause(
+                setup_failure(
+                    &context,
+                    error.code(),
+                    "Could not retain the accepted engagement manifest.",
+                ),
+                cause,
             );
         }
     };
@@ -425,4 +445,32 @@ fn setup_failure(context: &Context, code: ErrorCode, message: &'static str) -> R
         });
     }
     response
+}
+
+/// An I/O failure as an operator-readable cause: the error kind and the OS
+/// text, never a path.
+fn io_cause(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{} (os error {code})", error.kind()),
+        None => error.kind().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::io_cause;
+
+    /// bn-7bam: a full disk or an exceeded quota is named, with no path.
+    #[test]
+    fn a_setup_io_failure_names_the_os_condition() {
+        let quota = io_cause(&std::io::Error::from_raw_os_error(122));
+        assert_eq!(quota, "quota exceeded (os error 122)");
+        let full = io_cause(&std::io::Error::from_raw_os_error(28));
+        assert!(full.contains("os error 28"), "{full}");
+        let plain = io_cause(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "/secret/p",
+        ));
+        assert_eq!(plain, "timed out");
+    }
 }
