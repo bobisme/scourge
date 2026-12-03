@@ -211,6 +211,17 @@ cancel-check teapot investigation:
 pass-check teapot hallpass investigation:
     python3 -B scripts/pass-check.py --teapot "$1" --hallpass "$2" --investigation "$3"
 
+# Qualify required enforcement (M2.7.3, F-26, INV-17) with the pinned Playpen,
+# Teapot, Hallpass and Investigation: an engagement that requires egress
+# enforcement the instrument cannot give is refused at bind with
+# ENFORCEMENT_UNAVAILABLE naming the missing enforcement, binds nothing and is
+# refused again on retry; the same fixture with no requirement verifies. Not
+# part of `check`. See docs/m2-checks.md.
+[positional-arguments]
+enforcement-check teapot hallpass investigation playpen:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/enforcement-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --hallpass "$2" --investigation "$3" --playpen "$4"
+
 # Exercise the dry harness and live-hook preflight without a model.
 eval-check:
     evals/scripts/selftest.sh

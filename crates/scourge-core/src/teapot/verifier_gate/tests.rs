@@ -972,3 +972,43 @@ fn plan_sample_failures_keep_their_typed_cause() {
         ErrorCode::AccountingUnestablished
     );
 }
+
+/// F-26 / INV-17: a refusal about required enforcement names the missing
+/// enforcement and says nothing can downgrade it; an unreachable engine
+/// keeps its own cause and carries no enforcement text (bn-ros6).
+#[test]
+fn enforcement_refusals_name_the_missing_enforcement_and_an_unreachable_engine_does_not() {
+    let fixture = Fixture::new(false, false);
+    let refusal = fixture.check(RequiredEnforcement::Egress).unwrap_err();
+    assert_eq!(refusal.reason, GateRefusalReason::EnforcementRequired);
+    let text = refusal.reason.enforcement_message().unwrap();
+    assert!(
+        text.contains("Required egress enforcement is missing"),
+        "{text}"
+    );
+    assert!(text.contains("downgrades"), "{text}");
+
+    let text = GateRefusalReason::PassNotEnforceable
+        .enforcement_message()
+        .unwrap();
+    assert!(
+        text.contains("Required egress enforcement is unavailable"),
+        "{text}"
+    );
+    assert!(
+        GateRefusalReason::EnforcementUnestablished
+            .enforcement_message()
+            .is_some()
+    );
+    for reason in [
+        GateRefusalReason::EngineUnestablished,
+        GateRefusalReason::EditSurfaceUnestablished,
+        GateRefusalReason::ActiveRule,
+        GateRefusalReason::ActiveIntercept,
+        GateRefusalReason::ActiveScriptHook,
+        GateRefusalReason::SessionBehavior,
+        GateRefusalReason::EditableConfiguration,
+    ] {
+        assert_eq!(reason.enforcement_message(), None, "{reason:?}");
+    }
+}

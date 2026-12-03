@@ -137,6 +137,27 @@ pub struct GateRefusal {
     pub invocation: Option<Box<InvocationError>>,
 }
 
+impl GateRefusalReason {
+    /// The refusal text for a reason about required enforcement (INV-17), or
+    /// `None` for a reason that is about the engine or the edit surface. An
+    /// unreachable engine (`EngineUnestablished`) is deliberately not
+    /// enforcement: it names its own cause (bn-ros6).
+    pub fn enforcement_message(self) -> Option<&'static str> {
+        match self {
+            Self::EnforcementRequired => Some(
+                "Required egress enforcement is missing: Teapot reports the pass unenforced. No retry or setting downgrades a required enforcement.",
+            ),
+            Self::PassNotEnforceable => Some(
+                "Required egress enforcement is unavailable: the pass cannot be enforced (a loopback or otherwise non-enforceable destination). No retry or setting downgrades a required enforcement.",
+            ),
+            Self::EnforcementUnestablished => Some(
+                "Required egress enforcement could not be established: Teapot's enforcement state was unreadable. No retry or setting downgrades a required enforcement.",
+            ),
+            _ => None,
+        }
+    }
+}
+
 impl GateRefusal {
     pub fn code(&self) -> ErrorCode {
         match self.reason {

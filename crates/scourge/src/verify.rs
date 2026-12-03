@@ -480,19 +480,23 @@ pub fn execute(
         Ok(value) => value,
         Err(error) => {
             // The gate could not establish the bound engine: it stopped or
-            // another engine now answers for the project.
-            let engine = matches!(
-                &error,
-                scourge_core::preflight::PreflightError::Gate(refusal)
-                    if refusal.reason == scourge_core::teapot::GateRefusalReason::EngineUnestablished
-            );
+            // another engine now answers for the project. A refusal about
+            // required enforcement names the missing enforcement instead.
+            let reason = match &error {
+                scourge_core::preflight::PreflightError::Gate(refusal) => Some(refusal.reason),
+                _ => None,
+            };
+            let engine =
+                reason == Some(scourge_core::teapot::GateRefusalReason::EngineUnestablished);
             let mut response = committed_failure(
                 &context,
                 &store,
                 &acceptance,
                 error.code(),
                 Effect::None,
-                "Verification preflight was refused.",
+                reason
+                    .and_then(|reason| reason.enforcement_message())
+                    .unwrap_or("Verification preflight was refused."),
                 None,
             );
             if engine {

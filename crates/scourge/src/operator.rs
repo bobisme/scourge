@@ -220,19 +220,25 @@ pub(crate) fn init(
     );
     bound.registry = runtime.registry.clone();
     let preflight = Teapot::from_runtime(&bound)
-        .map_err(|error| error.code())
+        .map_err(|error| (error.code(), None))
         .and_then(|adapter| {
             adapter
                 .verifier_preflight(&runtime.verifier_sessions, required_enforcement)
                 .map(|_| ())
-                .map_err(|refusal| refusal.code())
+                .map_err(|refusal| (refusal.code(), Some(refusal.reason)))
         });
-    if let Err(code) = preflight {
+    if let Err((code, reason)) = preflight {
         let _ = instrument.stop();
+        // Required enforcement the instrument cannot give names itself, not
+        // a generic readiness failure (INV-17).
         return setup_failure(
             &context,
             code,
-            "The verifier's Teapot engine did not pass the verifier readiness checks.",
+            reason
+                .and_then(|reason| reason.enforcement_message())
+                .unwrap_or(
+                    "The verifier's Teapot engine did not pass the verifier readiness checks.",
+                ),
         );
     }
     let authority = Authority {

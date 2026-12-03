@@ -269,6 +269,30 @@ with recorded Hallpass replies (`hallpass::tests`), a stand-in Hallpass
 (`tests/pass_process.rs`) and the store
 (`engagement_stop_refuses_new_runs_and_requests_cancellation_of_the_active_one`).
 
+## Required enforcement (M2.7.3, F-26, INV-17)
+
+An engagement may set `required_enforcement = "egress"`. Scourge starts its
+Teapot engine unenforced, and a loopback pass is not enforceable by Playpen in
+any case, so that requirement cannot be met on this stack and the run is
+refused. The refusal is `ENFORCEMENT_UNAVAILABLE` (exit 8), and no flag or
+retry downgrades it. Its text names the missing enforcement ("Required egress
+enforcement is missing" or "is unavailable", chosen by Teapot's own reason),
+where an unreachable engine keeps its own cause (`engine-disturbed` advice,
+bn-ros6). `scourge init --runtime` refuses at bind and stops the engine it
+started; `verify` refuses at preflight with the same text if the engine later
+stops enforcing.
+
+`just enforcement-check TEAPOT HALLPASS INVESTIGATION PLAYPEN` runs it on the
+native pins with the pinned Playpen (digest checked; its `doctor` must report
+egress available) given to Teapot through `TEAPOT_PLAYPEN`. A control bind with
+`required_enforcement = "none"` verifies to oracle `true`; the same fixture
+with `"egress"` is refused at `init` twice with the identical error, no
+workspace and no engine left. It is outside `just check`. The fast suite covers
+the reason-to-text mapping
+(`verifier_gate::tests::enforcement_refusals_name_the_missing_enforcement_and_an_unreachable_engine_does_not`)
+and the gate's refusals on recorded Teapot replies (`verifier_gate::tests`,
+`tests/teapot_invocation.rs`).
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |
@@ -295,7 +319,8 @@ with recorded Hallpass replies (`hallpass::tests`), a stand-in Hallpass
 | INV-10, 11, 51 | Retest and disposition commands | bn-2qeo, bn-akc7, bn-3jst |
 | INV-12, 13, 14, 18, 25, 41 | Native crash matrix, live shared-pass serialization | bn-2kqf, bn-3rtt, bn-398i (INV-18) |
 | INV-15, 21, 30–34, 43, 46 | Isolated setup, M2 read commands as they ship | bn-13w6, bn-3ftz, bn-39hx |
-| INV-16, 17, 49 | Isolated broker, live enforced authority | bn-3qi8, bn-3hvt |
+| INV-16, 49 | Isolated broker, live enforced authority | bn-3qi8 |
+| INV-17 | Required enforcement unavailable: `just enforcement-check` | bn-3hvt |
 | INV-19, 40 | Live cleanup, prior objects, engagement closure: `just prior-object-check` | bn-18gy |
 | INV-22, 23, 24 | Seeded secrets in reports and exports, adversarial input, refusal | bn-22ck, bn-1jxq, bn-1xki, bn-1vw, bn-bv9 |
 | INV-26 | Storage-fault profile | bn-jjy |
@@ -335,7 +360,6 @@ asserts the labeled read for a direct, an inherited and an entire withdrawal.
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
 | F-23, F-24, F-43 | Fix applicability, report | bn-3jst, bn-1vw |
 | F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw |
-| F-26 | Real-backend enforcement | bn-3hvt |
 | F-27 | Live cleanup, prior objects | bn-18gy |
 | F-29 | Inert evidence (objection retention is `f29_refuting_a_verified_finding_that_cites_a_target_response_is_an_objection`) | bn-22ck |
 | F-30 | Hostile configuration; `crates/scourge/tests/poisoned_config_process.rs` | bn-vv5h |
