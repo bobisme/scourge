@@ -280,6 +280,26 @@ pub fn add(
 
     let mut property = args.property.clone();
     if let Some(flow_id) = args.flow {
+        // INV-49: a flow a verifier run recorded is not a hint the worker may
+        // read, whatever session the instrument filed it under.
+        if crate::broker::from_worker() {
+            match workspace.open_coordination().map(|reader| {
+                reader.snapshot(|snapshot| snapshot.scope(engagement.clone())?.flow(flow_id))
+            }) {
+                Ok(Err(StoreError::SelectorNotFound)) => {}
+                Ok(Ok(_)) => {
+                    return crate::broker::WorkerRefusal::VerifierFlow.refuse(&context);
+                }
+                Ok(Err(error)) => return store_failure(&context, error),
+                Err(error) => {
+                    return fail(
+                        &context,
+                        error.code(),
+                        "Could not read local coordination metadata.",
+                    );
+                }
+            }
+        }
         let reader = match passive_reader(workspace, &draft) {
             Ok(reader) => reader,
             Err(code) => return fail(&context, code, "Passive Teapot metadata is unavailable."),
@@ -418,7 +438,7 @@ pub fn add(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "The event reason is invalid."),
     };
-    let mut store = match workspace.open_coordination_writer() {
+    let mut store = match lead_writer(workspace) {
         Ok(store) => store,
         Err(error) => {
             return crate::name_store_file(
@@ -561,7 +581,7 @@ pub fn set(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "The event reason is invalid."),
     };
-    let mut store = match workspace.open_coordination_writer() {
+    let mut store = match lead_writer(workspace) {
         Ok(store) => store,
         Err(error) => {
             return crate::name_store_file(
@@ -606,7 +626,7 @@ pub fn disposition(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "The event reason is invalid."),
     };
-    let mut store = match workspace.open_coordination_writer() {
+    let mut store = match lead_writer(workspace) {
         Ok(store) => store,
         Err(error) => {
             return crate::name_store_file(
@@ -655,7 +675,7 @@ pub fn duplicate(
         Ok(value) => value,
         Err(code) => return fail(&context, code, "The event reason is invalid."),
     };
-    let mut store = match workspace.open_coordination_writer() {
+    let mut store = match lead_writer(workspace) {
         Ok(store) => store,
         Err(error) => {
             return crate::name_store_file(
@@ -1582,7 +1602,24 @@ pub(crate) fn engine_advice(workspace: &BoundWorkspace, observed: &str) -> Advic
     }
 }
 
+/// The coordination writer for lead mutations. For a command the broker runs
+/// for the worker, the store refuses in the writing transaction a disposition
+/// of a lead with verification records, or a change to what they bind
+/// (INV-39).
+fn lead_writer(
+    workspace: &BoundWorkspace,
+) -> Result<scourge_core::store::Store, scourge_core::workspace::WorkspaceError> {
+    let mut store = workspace.open_coordination_writer()?;
+    if crate::broker::from_worker() {
+        store.guard_recorded_leads();
+    }
+    Ok(store)
+}
+
 pub(crate) fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
+    if matches!(error, StoreError::RecordedLead) {
+        return crate::broker::WorkerRefusal::RecordedLead.refuse(context);
+    }
     crate::name_store_file(
         fail(
             context,

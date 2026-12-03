@@ -38,7 +38,10 @@ use scourge_core::{
     },
 };
 
-use crate::{Format, command_name, emit_response, format_selection};
+use crate::{
+    Command, EngagementCommand, Format, ObjectId, command_name, dispatched_command, emit_response,
+    format_selection,
+};
 
 /// Set by the operator's worker setup to the mounted broker socket. When it
 /// is present, `scourge` forwards every command to that socket.
@@ -322,20 +325,118 @@ fn outcome_unknown(context: &Context, message: &'static str) -> ResponseV1 {
     )
 }
 
-/// Decide whether the broker runs a forwarded command. This is the one place
-/// for worker-side refusals: the broker is outside the worker boundary, so a
-/// refusal here cannot be bypassed from inside it. M2.4.1 refuses only a
-/// nested broker. Engagement amendments, policy admissions and dispositions on
-/// verified records (INV-39, bn-3qi8) belong here.
-fn admit(context: &Context) -> Option<ResponseV1> {
-    match context.command.as_ref().map(WireText::as_str) {
-        Some("serve") => Some(refuse(
-            context,
-            ErrorCode::AuthorityRequired,
-            "The broker does not start a broker for a client.",
-        )),
-        _ => None,
+/// Why the broker refuses a worker's command. Every refusal is
+/// `AUTHORITY_REQUIRED` with nothing committed and nothing sent; the advice
+/// type names the reason. The worker/operator split is documented in the
+/// custody ADR's "Broker socket" section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkerRefusal {
+    /// `serve`: the broker never starts a broker for a client.
+    NestedBroker,
+    /// `init` and `engagement add`: creating or amending an engagement, which
+    /// is also the only route to admitting a policy rule (INV-39).
+    EngagementAmendment,
+    /// `demo` and `engagement draft`: operator setup that binds runtime
+    /// authority or reads operator files and the bound Teapot project.
+    OperatorSetup,
+    /// `engagement check`: sends identity probes and plants under the
+    /// verifier's sessions, outside the verification-run cap (INV-49).
+    VerifierSession,
+    /// `show teapot:flow:N`, or `lead add --flow N` for a flow a verifier run
+    /// recorded: the verifier's flows stay outside the boundary (INV-49).
+    VerifierFlow,
+    /// A disposition of a lead with linked verification records, or a change
+    /// to the class, property or slots those records bind (INV-39).
+    RecordedLead,
+}
+
+impl WorkerRefusal {
+    pub(crate) fn advice_type(self) -> &'static str {
+        match self {
+            Self::NestedBroker => "worker-nested-broker",
+            Self::EngagementAmendment => "worker-engagement-amendment",
+            Self::OperatorSetup => "worker-operator-setup",
+            Self::VerifierSession => "worker-verifier-session",
+            Self::VerifierFlow => "worker-verifier-flow",
+            Self::RecordedLead => "worker-recorded-lead",
+        }
     }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::NestedBroker => "The broker does not start a broker for a client.",
+            Self::EngagementAmendment => {
+                "Creating or amending an engagement, and admitting a policy rule with it, is an operator action. The broker refuses it from the worker."
+            }
+            Self::OperatorSetup => {
+                "This is operator setup, run outside the worker boundary. The broker refuses it from the worker."
+            }
+            Self::VerifierSession => {
+                "Engagement check sends under the verifier's sessions. Only the operator runs it; the worker reaches the target through verify."
+            }
+            Self::VerifierFlow => {
+                "Flows recorded by verifier runs stay outside the worker boundary. Use run show for run metadata."
+            }
+            Self::RecordedLead => {
+                "This lead has verification records. Only the operator disposes of it or changes its class, property or slots; record an objection with finding object instead."
+            }
+        }
+    }
+
+    /// The typed refusal: nothing committed, nothing sent.
+    pub(crate) fn refuse(self, context: &Context) -> ResponseV1 {
+        let mut response = refuse(context, ErrorCode::AuthorityRequired, self.message());
+        response.advice.push(Advice {
+            level: AdviceLevel::Error,
+            r#type: self.advice_type().parse().expect("valid advice type"),
+            message: text(self.message()),
+        });
+        response
+    }
+
+    /// The refusal that depends only on the command line.
+    fn of(command: &Command) -> Option<Self> {
+        match command {
+            Command::Serve(_) => Some(Self::NestedBroker),
+            Command::Init { .. }
+            | Command::Engagement {
+                action: Some(EngagementCommand::Add { .. }),
+            } => Some(Self::EngagementAmendment),
+            Command::Demo(_)
+            | Command::Engagement {
+                action: Some(EngagementCommand::Draft(_)),
+            } => Some(Self::OperatorSetup),
+            Command::Engagement {
+                action: Some(EngagementCommand::Check(_)),
+            } => Some(Self::VerifierSession),
+            Command::Show {
+                id: Some(ObjectId::TeapotFlow(_)),
+                ..
+            } => Some(Self::VerifierFlow),
+            _ => None,
+        }
+    }
+}
+
+/// Set by the broker on every command it runs for the worker, after removing
+/// any inherited value. Handlers read it only to refuse more: dispositions of
+/// recorded leads and verifier flows, which need the stores to decide. It
+/// grants nothing, so a value set outside the broker only restricts.
+pub(crate) const CALLER_ENV: &str = "SCOURGE_BROKER_CALLER";
+
+/// Whether this process runs a command the broker accepted from the worker.
+pub(crate) fn from_worker() -> bool {
+    env::var_os(CALLER_ENV).is_some_and(|value| value == "worker")
+}
+
+/// Decide whether the broker runs a forwarded command. This is the one place
+/// for worker-side refusals that the command line decides: the broker is
+/// outside the worker boundary, so a refusal here cannot be bypassed from
+/// inside it, and nothing is started. Refusals that depend on stored state
+/// are made by the handler the broker starts, which sees [`CALLER_ENV`].
+/// Help, a version and a parse error reach no handler, so they pass.
+fn admit(argv: &[OsString], context: &Context) -> Option<ResponseV1> {
+    WorkerRefusal::of(&dispatched_command(argv)?).map(|refusal| refusal.refuse(context))
 }
 
 /// `scourge serve`. Returns only when the broker cannot start; once it is
@@ -603,7 +704,7 @@ fn respond(stream: &UnixStream, request: &Request) -> Reply {
             format,
         );
     }
-    if let Some(refusal) = admit(&context) {
+    if let Some(refusal) = admit(&argv, &context) {
         return Reply::render(refusal, format);
     }
     match execute(request) {
@@ -642,6 +743,7 @@ fn execute(request: &Request) -> Result<Reply, Deferred> {
         .env_remove(SOCKET_ENV)
         .env_remove("FORMAT")
         .env_remove("AGENT")
+        .env(CALLER_ENV, "worker")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -937,10 +1039,56 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_broker_is_refused() {
-        let context = context_for(&["scourge".into(), "serve".into()]);
-        let refusal = admit(&context).unwrap();
-        assert_eq!(refusal.error.unwrap().code, ErrorCode::AuthorityRequired);
-        assert!(admit(&context_for(&["scourge".into(), "status".into()])).is_none());
+    fn admission_refuses_operator_commands_by_reason() {
+        let argv = |words: &[&str]| -> Vec<OsString> {
+            std::iter::once("scourge")
+                .chain(words.iter().copied())
+                .map(OsString::from)
+                .collect()
+        };
+        for (words, reason) in [
+            (&["serve"][..], WorkerRefusal::NestedBroker),
+            (&["init", "/w"], WorkerRefusal::EngagementAmendment),
+            (
+                &["--json", "engagement", "add", "f.toml"],
+                WorkerRefusal::EngagementAmendment,
+            ),
+            (&["demo", "/w"], WorkerRefusal::OperatorSetup),
+            (
+                &["engagement", "draft", "--from-teapot"],
+                WorkerRefusal::OperatorSetup,
+            ),
+            (
+                &["engagement", "check", "--plan"],
+                WorkerRefusal::VerifierSession,
+            ),
+            (&["engagement", "check"], WorkerRefusal::VerifierSession),
+            (
+                &["show", "teapot:flow:7", "--depth", "full"],
+                WorkerRefusal::VerifierFlow,
+            ),
+        ] {
+            let argv = argv(words);
+            let refusal = admit(&argv, &context_for(&argv)).unwrap();
+            let error = refusal.error.unwrap();
+            assert_eq!(error.code, ErrorCode::AuthorityRequired, "{words:?}");
+            assert_eq!(error.commit_status, CommitStatus::NotCommitted);
+            assert_eq!(refusal.effects, Effect::None);
+            assert_eq!(refusal.advice[0].r#type.as_str(), reason.advice_type());
+        }
+        for words in [
+            &["status"][..],
+            &["next"],
+            &["show", "R-1"],
+            &["run", "show", "R-1"],
+            &["lead", "withdraw", "L-1"],
+            &["verify", "L-1"],
+            &["init", "--help"],
+            &["help", "init"],
+            &["engagement", "add", "--bogus"],
+        ] {
+            let argv = argv(words);
+            assert!(admit(&argv, &context_for(&argv)).is_none(), "{words:?}");
+        }
     }
 }

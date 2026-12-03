@@ -134,7 +134,7 @@ pub enum Command {
     Retest(retest::RetestArgs),
     /// Serve the broker socket for an isolated worker.
     #[command(
-        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it."
+        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
     )]
     Serve(broker::ServeArgs),
 }
@@ -395,6 +395,18 @@ fn command_name(argv: &[OsString]) -> Option<&'static str> {
     match Args::from_arg_matches_mut(&mut matches).ok()?.command? {
         ParsedCommand::Dispatch(command) => Some(command.as_str()),
         ParsedCommand::Help { .. } => None,
+    }
+}
+
+/// The command a direct invocation of `argv` would dispatch to a handler.
+/// `None` when it would print help or a version, or fail to parse; none of
+/// those reaches a handler.
+fn dispatched_command(argv: &[OsString]) -> Option<Command> {
+    let mut matches = Args::command().try_get_matches_from(argv).ok()?;
+    let args = Args::from_arg_matches_mut(&mut matches).ok()?;
+    match args.command? {
+        ParsedCommand::Dispatch(command) if !args.help => Some(command),
+        _ => None,
     }
 }
 

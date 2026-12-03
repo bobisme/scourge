@@ -8,8 +8,10 @@ test:
     @echo 'Fast suite excludes native M1 qualification and later milestones. See docs/m1-checks.md.'
 
 # Run the M1 process suites again through `scourge serve` and the socket
-# client (isolated custody, bn-2v48). response_process renders in-process and
-# spawns no CLI, so it has nothing to route. broker_process compares bytes.
+# client (isolated custody, bn-2v48). Operator commands the broker refuses
+# from the worker (bn-3qi8) run directly, as the operator runs them.
+# response_process renders in-process and spawns no CLI, so it has nothing to
+# route. broker_process compares bytes; broker_refusal_process pins refusals.
 broker-transport-check:
     SCOURGE_TEST_TRANSPORT=broker cargo test --locked -p scourge --test entry_process --test read_process --test workspace_process --test lead_process
 

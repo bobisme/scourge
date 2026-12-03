@@ -152,6 +152,10 @@ pub enum StoreError {
     RevisionConflict,
     #[error("the engagement's verification run allowance is exhausted")]
     VerifyBudgetRefused,
+    /// A guarded writer (the isolated tier's worker, INV-39) tried to dispose
+    /// of a lead that has linked verification records or change its bindings.
+    #[error("the lead has verification records; only the operator may dispose of it")]
+    RecordedLead,
     #[error("stored coordination metadata failed its integrity check")]
     Integrity,
     #[error("coordination counter exceeds the SQLite integer range")]
@@ -205,6 +209,7 @@ impl StoreError {
             Self::IdempotencyKeyReused => ErrorCode::IdempotencyKeyReused,
             Self::RevisionConflict => ErrorCode::RevisionConflict,
             Self::VerifyBudgetRefused => ErrorCode::BudgetRefused,
+            Self::RecordedLead => ErrorCode::AuthorityRequired,
             Self::Conflict | Self::CancelRequested | Self::HeadMoved | Self::Busy => {
                 ErrorCode::ConflictingRun
             }
@@ -371,6 +376,9 @@ impl StoredRequest {
 pub struct Store {
     db: Connection,
     coordination_path: PathBuf,
+    /// Refuse lead events that would dispose of a lead with verification
+    /// records or change its bindings (INV-39). Set only for the worker.
+    guard_recorded_leads: bool,
     #[cfg(test)]
     execution_effects: Option<crate::execution_effects::ExecutionEffects>,
 }
@@ -599,6 +607,7 @@ impl Store {
         let store = Self {
             db,
             coordination_path,
+            guard_recorded_leads: false,
             #[cfg(test)]
             execution_effects: None,
         };
@@ -890,6 +899,7 @@ impl Store {
         }
         let lead_id = lead.lead_id.clone();
         let revision = lead.revision;
+        let guard = self.guard_recorded_leads;
         self.write("lead.revision", lead.lead_id.as_str(), |tx| {
             let owner: Option<String> = tx
                 .query_row(
@@ -912,7 +922,7 @@ impl Store {
                 return Err(StoreError::RevisionConflict);
             }
             insert_lead_revision(tx, engagement, lead, current)?;
-            insert_lead_event(tx, event)
+            insert_lead_event(tx, event, guard)
         })?;
         Ok(LeadAcceptance {
             lead_id,
@@ -963,7 +973,7 @@ impl Store {
             "INSERT INTO lead_imports (engagement_id, source_ref, lead_id) VALUES (?, ?, ?)",
             params![engagement.as_str(), source.as_str(), lead.lead_id.as_str()],
         )?;
-        insert_lead_event(&tx, event)?;
+        insert_lead_event(&tx, event, self.guard_recorded_leads)?;
         advance(&tx, "lead.revision", lead.lead_id.as_str())?;
         tx.commit()?;
         Ok(LeadAcceptance {
@@ -974,9 +984,18 @@ impl Store {
     }
 
     pub fn append_lead_event(&mut self, event: &LeadEvent) -> Result<u64> {
+        let guard = self.guard_recorded_leads;
         self.write("lead.event", event.lead_id.as_str(), |tx| {
-            insert_lead_event(tx, event)
+            insert_lead_event(tx, event, guard)
         })
+    }
+
+    /// From now on, refuse in the writing transaction any lead event that
+    /// disposes of a lead with linked verification records or changes its
+    /// class, property or slots ([`StoreError::RecordedLead`]). The broker's
+    /// worker writes through such a store (INV-39); objections stay open.
+    pub fn guard_recorded_leads(&mut self) {
+        self.guard_recorded_leads = true;
     }
 
     /// Update an existing run at its last run metadata revision. Historical
@@ -2963,7 +2982,32 @@ fn insert_lead_revision(
     )?)
 }
 
-fn insert_lead_event(tx: &Transaction<'_>, event: &LeadEvent) -> Result<()> {
+fn insert_lead_event(tx: &Transaction<'_>, event: &LeadEvent, guard: bool) -> Result<()> {
+    // INV-39: a guarded writer cannot dispose of a lead that has linked
+    // verification records or change what those records bind. Checked in the
+    // writing transaction, so a record published concurrently is seen.
+    let disposes_or_rebinds = match &event.kind {
+        LeadEventKind::Set {
+            class_changed,
+            slots_changed,
+        } => *class_changed || *slots_changed,
+        LeadEventKind::Withdrawn
+        | LeadEventKind::Duplicate { .. }
+        | LeadEventKind::Deferred
+        | LeadEventKind::Refuted
+        | LeadEventKind::Blocked { .. } => true,
+        LeadEventKind::Objection { .. } | LeadEventKind::ObjectionWithdrawn => false,
+    };
+    if guard
+        && disposes_or_rebinds
+        && exists(
+            tx,
+            "SELECT 1 FROM verifications WHERE lead_id=? LIMIT 1",
+            [event.lead_id.as_str()],
+        )?
+    {
+        return Err(StoreError::RecordedLead);
+    }
     match &event.kind {
         // An objection names the chain head it was recorded against. A head
         // that moved since the caller read it is a revision conflict, so the

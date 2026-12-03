@@ -1,10 +1,16 @@
 //! Harness switch for the M1 process suites (bn-2v48).
 //!
-//! `SCOURGE_TEST_TRANSPORT=broker` routes every CLI invocation through the
+//! `SCOURGE_TEST_TRANSPORT=broker` routes every worker invocation through the
 //! isolated-custody path: a private `scourge serve` started with the
 //! invocation's own environment, and the `scourge` socket client selected by
 //! `SCOURGE_BROKER_SOCKET`. The suites' assertions then apply to the bytes the
 //! client printed. Unset or `direct` runs the binary itself.
+//!
+//! The broker refuses operator commands from the worker (bn-3qi8): `init`,
+//! `demo`, `engagement add|check|draft` and `show teapot:flow:N`. In
+//! isolated custody the operator runs those outside the worker boundary, so
+//! the wrapper runs them directly, as the operator would. `broker_process`
+//! pins the refusals themselves.
 
 #![allow(dead_code)]
 
@@ -61,6 +67,23 @@ fn broker_wrapper() -> PathBuf {
             r#"#!/bin/sh
 dir={dir}
 real={real}
+# Operator commands run directly. Skip the global options and their values
+# to find the command words.
+first= second= flow= skip=
+for word in "$@"; do
+    if [ -n "$skip" ]; then skip=; continue; fi
+    case $word in
+    --) break ;;
+    --format|--workspace|--engagement) skip=1; continue ;;
+    teapot:flow:*) flow=1; continue ;;
+    -*) continue ;;
+    esac
+    if [ -z "$first" ]; then first=$word; elif [ -z "$second" ]; then second=$word; fi
+done
+case "$first:$second" in
+init:*|demo:*|engagement:add|engagement:check|engagement:draft) exec "$real" "$@" ;;
+show:*) [ -n "$flow" ] && exec "$real" "$@" ;;
+esac
 sock="$dir/broker-$$.sock"
 ready="$dir/ready-$$"
 log="$dir/broker-$$.err"

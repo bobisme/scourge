@@ -299,6 +299,7 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
             Some("SECS") => vec!["1".into()],
+            Some("HOST:PORT") => vec!["10.0.0.1:80".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs a seed here"),
             None => vec![word.clone()],
         };
@@ -316,9 +317,10 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
     expanded
 }
 
-/// Every catalogued argv, in a bound workspace and from an unrelated
+/// Every catalogued worker argv, in a bound workspace and from an unrelated
 /// directory, in JSON, text and FORMAT=pretty, gives the same stdout, stderr
-/// and exit status through the broker as directly. Effectful argv (lead
+/// and exit status through the broker as directly. Every operator argv is
+/// refused with `AUTHORITY_REQUIRED`. Effectful argv (lead
 /// mutations, `engagement add`) run against the same restored snapshot, so
 /// the two runs see identical state.
 #[test]
@@ -400,11 +402,9 @@ fn envelopes_are_byte_identical_through_the_broker() {
 
     let mut identical = 0;
     let mut minted = 0;
+    let mut refused = 0;
+    let mut read_only_next = 0;
     for seed in scourge::cli_action_discovery_seeds() {
-        // The broker refuses a nested broker by design (admission).
-        if seed.first().is_some_and(|word| word == "serve") {
-            continue;
-        }
         for seed in expand(&seed, &live) {
             let scoped: Vec<String> = ["--engagement", ENGAGEMENT]
                 .into_iter()
@@ -427,10 +427,35 @@ fn envelopes_are_byte_identical_through_the_broker() {
                 restore();
                 let actual = brokered(cwd, &args, format);
                 restore();
+                // Operator commands are refused from the worker and only
+                // they are; help and parse errors reach no handler.
+                // An argv the client itself rejects as a usage error is
+                // never forwarded, so it reaches neither the broker nor a
+                // handler on either path.
+                if operator_only(&seed)
+                    && actual.status.code() == Some(2)
+                    && expected.status.code() == Some(2)
+                {
+                    assert!(
+                        String::from_utf8_lossy(&[&actual.stdout[..], &actual.stderr[..]].concat())
+                            .contains("USAGE_ERROR"),
+                        "{args:?} {actual:?}"
+                    );
+                    continue;
+                }
+                if operator_only(&seed) {
+                    assert_eq!(actual.status.code(), Some(8), "{args:?} {actual:?}");
+                    let both = [&actual.stdout[..], &actual.stderr[..]].concat();
+                    let both = String::from_utf8_lossy(&both);
+                    assert!(both.contains("AUTHORITY_REQUIRED"), "{args:?} {both}");
+                    refused += 1;
+                    continue;
+                }
                 assert_eq!(expected.status.code(), actual.status.code(), "{args:?}");
                 assert_eq!(expected.stderr, actual.stderr, "{args:?}");
                 if expected.stdout == actual.stdout {
                     identical += 1;
+                    read_only_next += usize::from(seed == ["next"]);
                     continue;
                 }
                 // Two executions of a command that mints a lead draw two
@@ -445,7 +470,25 @@ fn envelopes_are_byte_identical_through_the_broker() {
         }
     }
     assert!(identical > 200, "identical {identical}");
+    assert!(refused > 20, "refused {refused}");
+    // `next` is a read-only worker command: it passes through unchanged.
+    assert_eq!(read_only_next, 4, "next in every transport case");
     assert!(minted > 0 && minted < identical / 10, "minted {minted}");
+}
+
+/// The operator commands the broker refuses from the worker (bn-3qi8),
+/// stated here apart from the broker's own classifier. A seed that asks for
+/// help or does not parse reaches no handler and passes through unchanged.
+fn operator_only(seed: &[String]) -> bool {
+    let dispatched = !seed
+        .iter()
+        .any(|word| word == "--help" || word == "--scourge-action-catalog-invalid");
+    let words: Vec<&str> = seed.iter().map(String::as_str).collect();
+    dispatched
+        && matches!(
+            words.as_slice(),
+            ["serve" | "init" | "demo", ..] | ["engagement", "add" | "check" | "draft", ..]
+        )
 }
 
 /// Replace each minted lead ID (`L-` and 32 lowercase hex digits).

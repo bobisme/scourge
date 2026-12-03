@@ -168,7 +168,7 @@ Teapot, so no instrument job is stopped by name.
 | INV-26 | Storage-fault profile | bn-jjy |
 | INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |
 | INV-38 | Isolated custody and scored-harness preflight | bn-3pfw, bn-sdz3 |
-| INV-39 | Broker refuses worker admissions | bn-3qi8 |
+| INV-39 | Broker refuses worker admissions; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |
 | INV-45 | Changed, expired and revoked pass | bn-t48j |
 | INV-48 | Report treatment | bn-1vw |
 
@@ -210,7 +210,7 @@ asserts the labeled read for a direct, an inherited and an entire withdrawal.
 | F-31 | Model-refusal scoring | bn-1xki |
 | F-32 | Eight attempts against isolated custody | bn-33ix |
 | F-40 | Shared versus separate principals; `rounds::tests::pre_shared_owner_objects_are_false_with_separate_principals_only` | bn-2ds1 |
-| F-49 | Broker refuses verifier material | bn-3qi8 |
+| F-49 | Broker refuses verifier material; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |
 | F-33, F-34, F-35 | Scored trials and adjudication | bn-33g4, bn-1p5h, bn-xg39 |
 | F-41 | Second-oracle qualification | bn-9ddv, bn-hnf5 |
 | F-48 | Report treatment | bn-1vw |

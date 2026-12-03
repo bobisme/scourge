@@ -10,12 +10,13 @@ use scourge_core::{
     ids::{EngagementId, LeadId, RequestKey},
     planning::verification_claim,
     preflight::{
-        LiveServices, PreflightDeclaration, PreflightPass, RunLocks, declare, prepare_declared,
+        LiveServices, PreflightDeclaration, PreflightError, PreflightPass, RunLocks, declare,
+        prepare_declared,
     },
     request::{self, DEFAULT_VERIFY_ROUNDS},
     response::Context,
     rounds::{ExecutionFailure, execute_live},
-    store::{RunAcceptance, Store},
+    store::{RunAcceptance, Store, StoreError},
     teapot::Teapot,
     template::{SlotName, SlotValue, Templates},
     verification::{VerificationContext, VerificationRecordOptions, evaluate_and_publish},
@@ -323,6 +324,9 @@ pub fn execute(
     scourge_core::fault::reach(scourge_core::fault::BEFORE_RUN_ROW, "verify");
     let declared = match declare(&mut store, declaration) {
         Ok(value) => value,
+        Err(PreflightError::Store(StoreError::VerifyBudgetRefused)) => {
+            return verify_run_cap(&context, manifest.settings().max_verify_runs);
+        }
         Err(error) => {
             return fail(
                 &context,
@@ -568,6 +572,31 @@ fn result_label(finding: Option<&scourge_core::wire::FindingSummary>) -> &'stati
         Some(FindingStatus::IntegrityFailure) => "integrity-failure",
         None => "not-verified",
     }
+}
+
+/// The engagement's `max_verify_runs` cap is reached. The run was refused in
+/// the declaring transaction, before any run row, adapter or send, so nothing
+/// was committed or sent. The advice names the cap apart from the pass's
+/// request ceiling, which shares the code.
+fn verify_run_cap(context: &Context, cap: Option<u64>) -> ResponseV1 {
+    let mut response = fail(
+        context,
+        ErrorCode::BudgetRefused,
+        CommitStatus::NotCommitted,
+        Effect::None,
+        "The engagement's cap on verification runs is reached. Nothing was sent.",
+    );
+    response.advice.push(scourge_core::wire::Advice {
+        level: scourge_core::wire::AdviceLevel::Error,
+        r#type: "verify-run-cap".parse().expect("valid advice type"),
+        message: format!(
+            "This engagement allows {} verification runs (engagement.max_verify_runs). Only the operator can raise the cap, by amending the engagement.",
+            cap.map_or_else(|| "no more".to_owned(), |cap| cap.to_string())
+        )
+        .parse()
+        .expect("valid advice text"),
+    });
+    response
 }
 
 /// A true result on a property whose rule is unset is `conditional` because

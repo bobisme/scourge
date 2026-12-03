@@ -63,6 +63,7 @@ fn open_v14(path: &std::path::Path) -> Store {
     Store {
         db,
         coordination_path: path.to_owned(),
+        guard_recorded_leads: false,
         execution_effects: None,
     }
 }

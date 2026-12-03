@@ -68,9 +68,56 @@ The broker accepts a peer only when `SO_PEERCRED` shows the broker's own uid.
 This is the uid that a rootless container's user maps to. A request is at
 most 1 MiB and must arrive within 10 seconds. Each relayed stream is at most
 8 MiB. The broker drains the rest and never kills a command mid-effect. The
-broker handles at most 16 connections at once. The broker's admission step
-refuses a nested `serve`. The INV-39 refusals (bn-3qi8) belong at the same
-point.
+broker handles at most 16 connections at once.
+
+### Worker and operator commands
+
+Every command that reaches the socket comes from the worker. M2.4.2
+(bn-3qi8) splits the commands. The operator runs the commands in the table
+directly, outside the worker boundary. The broker refuses them from the
+worker. Each refusal is `AUTHORITY_REQUIRED` with
+`commit_status = "not_committed"` and `effects = "none"`. An `advice` entry
+gives the reason as a type. Nothing is committed and nothing is sent.
+
+| Worker request | Advice type | Why (plan) |
+|---|---|---|
+| `init`, `engagement add` | `worker-engagement-amendment` | An amendment, and the only way to admit a policy rule (INV-39, §4.5). |
+| `demo`, `engagement draft` | `worker-operator-setup` | Operator setup: binds runtime authority or reads operator files and the bound project. |
+| `engagement check` (with or without `--plan`) | `worker-verifier-session` | Sends under verifier sessions and is not counted against the run cap (INV-49, F-49). |
+| `show teapot:flow:N` | `worker-verifier-flow` | Every locally recorded flow belongs to a verifier run (INV-49, F-49). |
+| `lead add --flow N` where a verifier run recorded flow N | `worker-verifier-flow` | Same flows, used as a hint. |
+| `lead withdraw`, `defer`, `block`, `duplicate` on a lead with a linked verification record | `worker-recorded-lead` | A disposition on verified records (INV-39). |
+| `lead set` that changes such a lead's class, property or slots | `worker-recorded-lead` | Equal in effect: it makes the records stale (F-22). |
+| `serve` | `worker-nested-broker` | The broker does not start a broker for a client. |
+
+The broker's admission step refuses the command-line cases before it starts
+any process. The cases that need the stores (`worker-recorded-lead` and
+`lead add --flow`) are decided by the handler that the broker starts. The
+broker sets `SCOURGE_BROKER_CALLER=worker` on that process, and the worker
+cannot set it. The variable only adds refusals. The recorded-lead check runs
+in the same transaction as the write, so a record that is published at the
+same time is seen. Help, `version` and parse errors reach no handler and
+pass through unchanged.
+
+All other commands are worker commands and run unchanged. These are
+`status`, `next`, `list`, `show` of leads, findings, runs and records, `run show`,
+`run reconcile`, `doctor`, `lead add`, `lead set`, dispositions of leads
+with no records, `finding object`, `verify` and `retest --plan`. An objection
+stays open to the worker, because it removes no record (INV-42). `run show`
+and `show R-…` keep step flow IDs and request digests. These are references,
+not flow contents. The worker cannot open the verifier's project. A verifier
+flow is absent from `lead add --flow` for two reasons. The lookup filters on
+the exploration sessions only. The broker also refuses a flow that a verifier
+run recorded.
+
+The verification-run cap is the engagement's `max_verify_runs`. `verify`
+checks it in the transaction that declares the run, before any run row,
+adapter or send. A request past the cap is `BUDGET_REFUSED` with the advice
+type `verify-run-cap`. Only the operator can raise the cap, with an
+amendment. `engagement check` declares its runs without that check. For this
+reason the broker refuses `engagement check` from the worker, as listed
+above. The process tests run through a real broker in
+`crates/scourge/tests/broker_refusal_process.rs`.
 
 ## Worker boundary
 
