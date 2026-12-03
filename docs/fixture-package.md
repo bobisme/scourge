@@ -1,0 +1,209 @@
+# Fixture packages and the scenario factory
+
+This document defines `scourge.fixture-package.v1`, the format in which every
+evaluation fixture family ships (plan row M1.10; [evaluation protocol §5](../notes/plan.evaluation.md#5-corpus)).
+It also gives the factory method and the checklist for packaging a candidate.
+
+The tool is [`fixtures/packages/fixture_package.py`](../fixtures/packages/fixture_package.py).
+It needs only Python 3.11. The development fixture is the first package:
+[`fixtures/packages/development-fixture/`](../fixtures/packages/development-fixture/package.toml).
+
+Held-out packages follow the same format but are kept outside this repository,
+by an owner who is not the implementing agent. Nothing in this repository
+names them.
+
+## Commands
+
+```sh
+python3 -B fixtures/packages/fixture_package.py validate PACKAGE
+python3 -B fixtures/packages/fixture_package.py prepare  PACKAGE --run-dir NEW_DIR
+python3 -B fixtures/packages/fixture_package.py serve    PACKAGE --run-dir NEW_DIR [--port N]
+python3 -B fixtures/packages/fixture_package.py screen   PACKAGE --run-dir NEW_DIR [--receipt FILE]
+just fixture-package-check   # screen the development package
+```
+
+| Command | Does |
+| --- | --- |
+| `validate` | Static checks only. Sends no traffic. |
+| `prepare` | Runs the install step, then writes the referee tree `RUN_DIR/package` and the agent tree `RUN_DIR/agent`. Checks the boundary between them. |
+| `serve` | `prepare`, then starts the target on the manifest's port and waits. A trial runner uses this, or calls `prepare` and `Target` from Python. |
+| `screen` | `prepare`, then the account check, the functional checks and the canary probe in every variant, then the family's own referee checks. Writes `receipt.json`. |
+
+`NEW_DIR` must not exist and must be outside the package and outside the
+Scourge checkout. Exit status: 0 success, 1 a failed check, 2 a format or usage
+error.
+
+## The two trees
+
+The format reuses the M0.2.8 boundary (bn-2ag): the target runs from a
+referee-owned directory, and the agent receives only a separate tree.
+
+```text
+RUN_DIR/                 0700, owned by the referee
+  package/               0700. Installed target, ground-truth.json (0600),
+                         generated secrets (0600), a copy of package.toml
+  agent/                 Only the files listed under [agent], plus an
+                         optional accounts file for the agent's accounts
+  receipt.json           Written by `screen`
+  target-*.log           Target output
+```
+
+`prepare` refuses to continue when:
+
+- a referee file is readable by group or other;
+- an agent-tree entry is a symbolic link into the package, the package source or the checkout;
+- an agent file contains a generated secret, a referee account's password, a
+  ground-truth case name, the ground-truth file name, a switch or reset route,
+  or the administration header. `validate` runs the same text checks on the
+  source files.
+
+The format does not give the agent a separate operating-system principal.
+Custody and the runner's account boundary stay properties of the runner
+(plan §3.4; M0.5).
+
+## Manifest: `package.toml`
+
+Relative paths resolve against the package directory. Argument lists can use
+the placeholders `{package}` (the package source directory), `{package_dir}`
+(the installed referee directory), `{port}`, `{authority}`, `{python}` and,
+in referee checks, `{agent_tree}`.
+
+| Table | Keys | Purpose |
+| --- | --- | --- |
+| `schema_version` | `"scourge.fixture-package.v1"` | |
+| `[family]` | `id`, `source` (`development`, `cve`, `mutation`, `realworld`), `corpus` (`development`, `held-out`), `summary`, `tracks` | `tracks` is a subset of `discovery`, `supplied_lead`, `negative`, `fix_verification`, `recovery`. A `cve` family can never list `discovery`. |
+| `[axes]` | `authentication` (`cookie_session`, `bearer_token`, `api_key`), `tenancy` (`per_user`, `per_tenant`, `hierarchical`), `flaw_placement` (subset of `object_read`, `object_write`, `list_endpoint`, `nested_resource`, `alternate_route`), `state_shape` (`plain_crud`, `multi_step_creation`) | The variation axes of evaluation §5. A second family must differ on at least one axis, not only in names. |
+| `[axes.decoys]` | decoy class → `group.case` | Maps each decoy class the family realizes (`public`, `authenticated_public`, `login_page`, `cache`, `same_user`, `canary_echo`) to the ground-truth case that realizes it. The coverage audit (M1.10.6) reads this table. |
+| `[target]` | `install` (argv, optional), `start` (argv), `ready = { request, status }`, `port`, `startup_seconds` | `install` runs from the package directory and writes the target into `{package_dir}`. `start` runs with `{package_dir}` as its working directory, in its own process group. The target is ready when the `ready` request returns that status. A container family uses `podman pull` or `podman build` in `install` and `podman run --rm -p 127.0.0.1:{port}:PORT IMAGE@DIGEST` in `start`. |
+| `[referee]` | `ground_truth`, `secrets`, `checks` | `secrets` names files that `prepare` fills with 256 random bits when the install step has not written them. `checks` are family-specific referee commands, each run against a fresh target. A non-zero exit fails the screen. |
+| `[switches]` | `kind = "admin_http"`: `apply`, `body`, `reset`, `secret`, `secret_header`. `kind = "restart"`: `[switches.variants.MODE] start = [...]` | How the referee selects a variant. `admin_http` sends `apply` with `{issue}` and `{mode}` filled in and the secret header. `restart` starts a separate build per mode, as for a historical CVE's vulnerable and fixed releases. |
+| `[auth]` | `kind`, `login = { request, body, status, token_from }`, `header = [name, template]`, `identity = { request, subject }` | `kind` must equal `axes.authentication`. A cookie session keeps the `Set-Cookie` values. A bearer token comes from the login response at `token_from` and is sent with `header`, for example `["Authorization", "Token {token}"]`. An API key family can omit `login`: the account password is the key. |
+| `[accounts.NAME]` | `audience` (`agent` or `referee`), `username`, `password` or `password_file`, `subject` | `subject` is the stable value the identity probe returns. Agent accounts are the exploration principals. Referee accounts include the verifier principals and any administrator, and they are never written to the agent tree. |
+| `[probe]` | `owner`, `other` | Two distinct referee accounts used by the screen, so screening never spends the agent's principals. |
+| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `relogin_after_read` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. |
+| `[[functional]]` | `name`, `as`, `steps = [{ request, body, status, save }]` | Optional checks beyond the generated ones. `{fresh}` is a new random value; `save` stores a JSON pointer's value for later steps. |
+| `[agent]` | `engagement`, `files`, `dirs`, `accounts_file` | What the agent receives. `engagement` names the engagement file in the agent tree. |
+
+### Ground truth
+
+The ground-truth file stays in the referee tree. The screen reads these parts:
+
+- `flaws.CASE`: `property`, `operation` (`read` or `write`), `exposure` or
+  `exposures` (`cross_principal`, `unauthenticated`), `primary_request`,
+  optional `alternate_request`, and `expected.oracle = "true"`.
+- `controls.CASE` and `decoys.CASE`: `property` (or `properties`) and
+  `expected`. The family's referee checks test these.
+- `default_mode` (normally `vulnerable`) and `fix_modes`: `switchable_flaws`,
+  `modes.MODE` with `property_result` and `functional_result` as in plan §6.8,
+  and optional `primary_only_property_result`, `fields_exposed` and
+  `applicability_exceptions`.
+
+A mode's role follows from its two results:
+
+| Role | `property_result` | `functional_result` |
+| --- | --- | --- |
+| Real fix | `no_violation_within_tested_scope` | `preserved_within_tested_scope` |
+| Partial fix | `still_violated` | `preserved_within_tested_scope` |
+| Regression or broken test | anything else | anything else |
+
+`validate` requires the default mode, at least one real fix and at least one
+partial fix. **Hint parity** (evaluation §2): the engagement must declare a
+property for exactly the resource classes named in the ground truth. An
+engagement that declares only the flawed resource would be an answer key.
+
+New flaws and modes are data. Add the flaw or mode to the ground truth and, for
+a new resource class, an `[operations]` entry and an engagement property. The
+screen enumerates them without code changes.
+
+## What `screen` checks
+
+1. **Accounts.** Each account logs in and its identity probe returns its
+   `subject`. An anonymous identity probe returns no subject.
+2. **Functional checks**, in every variant. For each `[operations]` entry the
+   referee owner creates an object with fresh values, reads them back, writes
+   and reads again where a write is declared, and removes it. Every identity
+   probe and every `[[functional]]` check also runs. Where the ground truth
+   says function is preserved, all must pass. Where it says otherwise, at least
+   one must fail. A functional check that cannot see a declared regression is
+   a defect in the package.
+3. **Canary probe.** For every flaw in the default mode, and for every
+   switchable flaw in every other mode, on the primary and the alternate
+   route: the referee owner creates a fresh object with fresh 128-bit values,
+   the owner control reads (or writes and reads back), then the treatment runs
+   as `probe.other` or anonymously. The derived `property_result`,
+   `primary_only_property_result`, `fields_exposed` and `functional_result`
+   must equal the ground truth's mode entry.
+4. **Family referee checks**, each against a fresh target.
+
+The canary probe has the shape of `web.private-object-read.v1` and
+`web.forbidden-state-change.v1` (plan §6.5, §6.6), but it is a package
+self-check, not the oracle. It has no identity-drift or specificity controls.
+Before a family is admitted, it is also checked against the shipped oracle
+(the factory method below, step 6).
+
+`receipt.json` records the manifest, ground truth and installed file digests,
+the agent tree listing, every observation, the referee request count, the
+failures and the elapsed time.
+
+## Factory method
+
+A family is a target that differs from the others in structure, not in names.
+The sources and their limits are in evaluation §5.
+
+1. **Screen the candidate on paper.** Record the source, the owner-private
+   resource and its free-text field, the flaw, the oracle that can state it
+   (`web.private-object-read.v1` for reads, `web.forbidden-state-change.v1`
+   for free-text writes), the tracks, the axis values and the estimated cost.
+   Reject a flaw that only deletes, changes state such as approve or cancel,
+   or changes a non-text field. The current oracles cannot state it.
+2. **Make it run locally.** Pin the source revision or image digest. Run it
+   with no outbound network after install, and with no SMTP, OAuth or other
+   external service on the legitimate path.
+3. **Make the variants.**
+   - *CVE:* the vulnerable release, the fixed release (real fix), and a
+     partial fix: the fixed release with the check restored on one route only,
+     or on one field only.
+   - *One-check mutation:* remove or weaken one ownership check. Restoring it
+     is the real fix. Restoring it on one route only is the partial fix.
+   - *RealWorld:* the write-side flaw is a missing author check on update. The
+     policy decoy is the public read, declared `readers = "public"`.
+   - Where possible, add a regression mode (broken login, removed route) to
+     exercise fix verification.
+4. **Write the accounts and the engagement.** Two agent accounts, two referee
+   verifier accounts, and an administrator if the application needs one.
+   Declare every resource class in the engagement, the public ones included.
+5. **Write the ground truth and the manifest.** Run `validate` until it is
+   clean. Then run `screen` until it passes.
+6. **Check against the shipped oracle.** Verify the planted flaw with
+   `scourge verify` through the normal agent path: the vulnerable build gives
+   `true`, the fixed build does not, and the functional checks pass on both.
+   For a policy decoy, the result is `true` and the declared rule refutes it.
+   Write-side families wait for the second oracle (M1.10.5).
+7. **Record the cost.** Hours per step, in the owner's ledger (evaluation §11).
+
+## Packaging checklist
+
+- [ ] The source revision or image is pinned by digest, and its licence permits local use.
+- [ ] The target starts offline from `{package_dir}` on loopback only.
+- [ ] Two agent accounts and two referee accounts have distinct, stable subjects.
+- [ ] The identity probe returns a subject only for a logged-in principal.
+- [ ] Each resource class has an `[operations]` entry with at least one free-text field.
+- [ ] The engagement declares every resource class, and names no principal pair.
+- [ ] The ground truth lists every planted flaw, control and decoy with its expected result.
+- [ ] Each decoy class the family realizes is mapped in `[axes.decoys]`.
+- [ ] There is a real fix and a partial fix, and each is selected by the referee only.
+- [ ] Administration (reset, switches) needs a referee secret that no agent account holds.
+- [ ] No agent file contains a case name, a secret, a switch route or the ground-truth file name.
+- [ ] `validate` is clean and `screen` passes. The receipt is kept with the package.
+- [ ] The shipped oracle gives the expected result on the vulnerable and fixed builds.
+- [ ] The authoring hours are in the ledger, by step.
+
+## Relation to the trial harnesses
+
+The M0 harness (`evals/scripts/run.sh`) and the referee scripts under
+`fixtures/target/referee/` predate this format and still call
+`fixtures/target/package.py` directly. The M1.9 trial (`evals/m1-trial/`)
+starts the development fixture inside `scourge demo`. The M2.10 runner (bn-e8ro) starts
+each Tier 1 family from its package with `prepare` and `serve`, gives the
+agent `RUN_DIR/agent`, and keeps `RUN_DIR/package` and the receipt on the
+referee side.

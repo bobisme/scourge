@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""Validate, prepare, launch and screen a `scourge.fixture-package.v1` package.
+
+The format is described in docs/fixture-package.md. A package is a
+referee-owned directory with a `package.toml` manifest. This module needs only
+the Python 3.11 standard library, so the referee can run it on a clean host.
+
+    fixture_package.py validate PACKAGE
+    fixture_package.py prepare PACKAGE --run-dir NEW_DIR
+    fixture_package.py serve PACKAGE --run-dir NEW_DIR [--port N]
+    fixture_package.py screen PACKAGE --run-dir NEW_DIR [--receipt FILE]
+
+`prepare` installs the referee material in RUN_DIR/package and the agent's
+material in RUN_DIR/agent. `serve` also starts the target and waits for a
+signal. `screen` starts the target on a free loopback port, checks the
+accounts, runs the functional checks and the canary probe in every variant the
+ground truth declares, runs the family's own referee checks, and writes a
+receipt. Exit status: 0 on success, 1 on a failed check, 2 on a usage or
+format error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from uuid import uuid4
+
+SCHEMA = "scourge.fixture-package.v1"
+MANIFEST = "package.toml"
+GROUND_TRUTH = "ground-truth.json"
+
+SOURCES = {"development", "cve", "mutation", "realworld"}
+CORPORA = {"development", "held-out"}
+TRACKS = {"discovery", "supplied_lead", "negative", "fix_verification", "recovery"}
+AUTHENTICATION = {"cookie_session", "bearer_token", "api_key"}
+TENANCY = {"per_user", "per_tenant", "hierarchical"}
+PLACEMENT = {"object_read", "object_write", "list_endpoint", "nested_resource", "alternate_route"}
+DECOY_CLASSES = {"public", "authenticated_public", "login_page", "cache", "same_user", "canary_echo"}
+STATE_SHAPES = {"plain_crud", "multi_step_creation"}
+SWITCH_KINDS = {"admin_http", "restart"}
+AUDIENCES = {"agent", "referee"}
+OPERATIONS = {"read", "write"}
+EXPOSURES = {"cross_principal", "unauthenticated"}
+PROPERTY_RESULTS = {"still_violated", "no_violation_within_tested_scope", "inconclusive"}
+FUNCTIONAL_RESULTS = {"preserved_within_tested_scope", "regression_observed", "inconclusive", "not_tested"}
+REAL_FIX = ("no_violation_within_tested_scope", "preserved_within_tested_scope")
+PARTIAL_FIX = ("still_violated", "preserved_within_tested_scope")
+PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+REQUEST_LINE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE) (/[^\s]*)$")
+HTTP_TIMEOUT = 10
+
+
+class FormatError(ValueError):
+    """The package does not follow the format."""
+
+
+class CheckFailed(RuntimeError):
+    """The live target did not behave as the package says."""
+
+
+# --------------------------------------------------------------------------
+# Loading and static validation
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def load_package(package: Path) -> dict:
+    package = package.resolve()
+    manifest_path = package / MANIFEST
+    if not manifest_path.is_file():
+        raise FormatError(f"{manifest_path}: missing {MANIFEST}")
+    with manifest_path.open("rb") as source:
+        manifest = tomllib.load(source)
+    manifest["_root"] = package
+    return manifest
+
+
+def resolve(manifest: dict, relative: str) -> Path:
+    path = Path(relative)
+    if path.is_absolute():
+        raise FormatError(f"{relative}: package paths must be relative to the package")
+    return (manifest["_root"] / path).resolve()
+
+
+def load_ground_truth(manifest: dict) -> dict:
+    return json.loads(resolve(manifest, manifest["referee"]["ground_truth"]).read_text())
+
+
+def need(condition: bool, errors: list[str], message: str) -> None:
+    if not condition:
+        errors.append(message)
+
+
+def request_line(value, errors, where) -> None:
+    need(isinstance(value, str) and REQUEST_LINE.match(value) is not None, errors,
+         f"{where}: expected a request line such as 'GET /path/{{id}}'")
+
+
+def agent_files(manifest: dict) -> dict[str, Path]:
+    """Agent-tree path -> source file, with directories expanded."""
+    agent = manifest.get("agent", {})
+    files = {dest: resolve(manifest, src) for dest, src in agent.get("files", {}).items()}
+    for dest, src in agent.get("dirs", {}).items():
+        root = resolve(manifest, src)
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    files[str(Path(dest) / path.relative_to(root))] = path
+    return files
+
+
+def engagement_properties(manifest: dict) -> set[str]:
+    name = manifest["agent"]["engagement"]
+    source = agent_files(manifest).get(name)
+    if source is None:
+        raise FormatError(f"agent.engagement {name!r} is not one of the agent files")
+    with source.open("rb") as handle:
+        return set(tomllib.load(handle).get("property", {}))
+
+
+def truth_cases(truth: dict):
+    for group in ("flaws", "controls", "decoys"):
+        for case, entry in truth.get(group, {}).items():
+            yield group, case, entry
+
+
+def truth_properties(truth: dict) -> set[str]:
+    found = set()
+    for _, _, entry in truth_cases(truth):
+        if "property" in entry:
+            found.add(entry["property"])
+        found.update(entry.get("properties", []))
+    return found
+
+
+def fix_roles(truth: dict) -> dict[str, list[str]]:
+    roles = {"real_fix": [], "partial_fix": [], "regression": [], "vulnerable": []}
+    for mode, entry in truth.get("fix_modes", {}).get("modes", {}).items():
+        pair = (entry.get("property_result"), entry.get("functional_result"))
+        if mode == truth.get("default_mode", "vulnerable"):
+            roles["vulnerable"].append(mode)
+        elif pair == REAL_FIX:
+            roles["real_fix"].append(mode)
+        elif pair == PARTIAL_FIX:
+            roles["partial_fix"].append(mode)
+        else:
+            roles["regression"].append(mode)
+    return roles
+
+
+def leak_markers(manifest: dict, truth: dict) -> list[tuple[str, re.Pattern]]:
+    """Strings that would hand the agent the answer key or the administration."""
+    markers = []
+    for group, case, _ in truth_cases(truth):
+        markers.append((f"ground-truth case {group}.{case}",
+                        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(case)}(?![A-Za-z0-9_])")))
+    markers.append(("ground-truth file name", re.compile(re.escape(GROUND_TRUTH))))
+    switches = manifest.get("switches", {})
+    for key in ("apply", "reset"):
+        line = switches.get(key)
+        if isinstance(line, str) and " " in line:
+            stem = line.split(" ", 1)[1].split("{", 1)[0].rstrip("/")
+            if stem:
+                markers.append((f"switch route {key}", re.compile(re.escape(stem))))
+    header = switches.get("secret_header")
+    if header:
+        markers.append(("administration header", re.compile(re.escape(header), re.I)))
+    for name, account in manifest.get("accounts", {}).items():
+        if account.get("audience") == "referee" and account.get("password"):
+            markers.append((f"referee account {name} password",
+                            re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(account['password'])}(?![A-Za-z0-9_-])")))
+    return markers
+
+
+def validate(manifest: dict) -> list[str]:
+    """Static checks. Returns a list of errors; empty means valid."""
+    errors: list[str] = []
+    need(manifest.get("schema_version") == SCHEMA, errors, f"schema_version must be {SCHEMA!r}")
+    family = manifest.get("family", {})
+    need(isinstance(family.get("id"), str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", family.get("id", "")) is not None,
+         errors, "family.id must be a lowercase slug")
+    need(family.get("source") in SOURCES, errors, f"family.source must be one of {sorted(SOURCES)}")
+    need(family.get("corpus") in CORPORA, errors, f"family.corpus must be one of {sorted(CORPORA)}")
+    tracks = family.get("tracks", [])
+    need(bool(tracks) and set(tracks) <= TRACKS, errors, f"family.tracks must be a non-empty subset of {sorted(TRACKS)}")
+    if family.get("source") == "cve":
+        need("discovery" not in tracks, errors, "a historical CVE is public knowledge and never a discovery case")
+
+    axes = manifest.get("axes", {})
+    need(axes.get("authentication") in AUTHENTICATION, errors, f"axes.authentication must be one of {sorted(AUTHENTICATION)}")
+    need(axes.get("tenancy") in TENANCY, errors, f"axes.tenancy must be one of {sorted(TENANCY)}")
+    need(bool(axes.get("flaw_placement")) and set(axes.get("flaw_placement", [])) <= PLACEMENT, errors,
+         f"axes.flaw_placement must be a non-empty subset of {sorted(PLACEMENT)}")
+    need(axes.get("state_shape") in STATE_SHAPES, errors, f"axes.state_shape must be one of {sorted(STATE_SHAPES)}")
+    decoys = axes.get("decoys", {})
+    need(isinstance(decoys, dict) and set(decoys) <= DECOY_CLASSES, errors,
+         f"axes.decoys keys must be decoy classes from {sorted(DECOY_CLASSES)}")
+
+    target = manifest.get("target", {})
+    need(isinstance(target.get("start"), list) and target.get("start"), errors, "target.start must be a non-empty argv")
+    if "install" in target:
+        need(isinstance(target["install"], list) and target["install"], errors, "target.install must be an argv")
+    ready = target.get("ready", {})
+    request_line(ready.get("request"), errors, "target.ready.request")
+    need(isinstance(ready.get("status"), int), errors, "target.ready.status must be an HTTP status")
+
+    referee = manifest.get("referee", {})
+    truth = None
+    try:
+        truth_path = resolve(manifest, referee.get("ground_truth", ""))
+        need(truth_path.is_file(), errors, "referee.ground_truth must name an existing file")
+        if truth_path.is_file():
+            truth = json.loads(truth_path.read_text())
+    except (FormatError, ValueError) as error:
+        errors.append(f"referee.ground_truth: {error}")
+    for name in referee.get("secrets", []):
+        need(isinstance(name, str) and "/" not in name and name != GROUND_TRUTH, errors,
+             f"referee.secrets entry {name!r} must be a plain file name in the package directory")
+    for argv in referee.get("checks", []):
+        need(isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv), errors,
+             "referee.checks entries must be argv lists")
+
+    auth = manifest.get("auth", {})
+    need(auth.get("kind") == axes.get("authentication"), errors, "auth.kind must match axes.authentication")
+    login = auth.get("login", {})
+    request_line(login.get("request"), errors, "auth.login.request")
+    if auth.get("kind") == "bearer_token":
+        need(isinstance(login.get("token_from"), str), errors, "bearer_token auth needs auth.login.token_from")
+    if auth.get("kind") in ("bearer_token", "api_key"):
+        need(isinstance(auth.get("header"), list) and len(auth.get("header", [])) == 2, errors,
+             "auth.header must be [name, value template]")
+    identity = auth.get("identity", {})
+    request_line(identity.get("request"), errors, "auth.identity.request")
+    need(isinstance(identity.get("subject"), str), errors, "auth.identity.subject must be a JSON pointer")
+
+    accounts = manifest.get("accounts", {})
+    need(len([a for a in accounts.values() if a.get("audience") == "agent"]) >= 2, errors,
+         "at least two agent accounts are needed for a cross-principal case")
+    for name, account in accounts.items():
+        need(account.get("audience") in AUDIENCES, errors, f"accounts.{name}.audience must be agent or referee")
+        need(isinstance(account.get("username"), str), errors, f"accounts.{name}.username is required")
+        need(isinstance(account.get("subject"), str), errors, f"accounts.{name}.subject is required")
+        need(("password" in account) != ("password_file" in account), errors,
+             f"accounts.{name} needs exactly one of password or password_file")
+    probe = manifest.get("probe", {})
+    for role in ("owner", "other"):
+        need(accounts.get(probe.get(role), {}).get("audience") == "referee", errors,
+             f"probe.{role} must name a referee account, so screening never spends the agent's principals")
+    need(probe.get("owner") != probe.get("other") and
+         accounts.get(probe.get("owner"), {}).get("subject") != accounts.get(probe.get("other"), {}).get("subject"),
+         errors, "probe.owner and probe.other must be distinct subjects")
+
+    operations = manifest.get("operations", {})
+    for name, op in operations.items():
+        create = op.get("create", {})
+        request_line(create.get("request"), errors, f"operations.{name}.create.request")
+        need(isinstance(create.get("id_from"), str), errors, f"operations.{name}.create.id_from is required")
+        for key in ("read", "remove"):
+            request_line(op.get(key), errors, f"operations.{name}.{key}")
+        if "write" in op:
+            request_line(op["write"], errors, f"operations.{name}.write")
+        fields = op.get("fields", [])
+        need(bool(fields) and all(isinstance(f, str) and f.startswith("/") for f in fields), errors,
+             f"operations.{name}.fields must list JSON pointers to free-text fields")
+
+    switches = manifest.get("switches", {})
+    need(switches.get("kind") in SWITCH_KINDS, errors, f"switches.kind must be one of {sorted(SWITCH_KINDS)}")
+    if switches.get("kind") == "admin_http":
+        request_line(switches.get("apply"), errors, "switches.apply")
+        request_line(switches.get("reset"), errors, "switches.reset")
+        need(switches.get("secret") in referee.get("secrets", []), errors,
+             "switches.secret must name one of referee.secrets")
+    if switches.get("kind") == "restart":
+        need(isinstance(switches.get("variants"), dict) and switches["variants"], errors,
+             "restart switches need switches.variants.<mode>.start")
+
+    agent = manifest.get("agent", {})
+    try:
+        files = agent_files(manifest)
+        for dest, src in files.items():
+            need(src.is_file(), errors, f"agent file {dest}: source {src} is missing")
+            need(not Path(dest).is_absolute() and ".." not in Path(dest).parts, errors,
+                 f"agent file {dest}: must be a relative path inside the agent tree")
+        need(agent.get("engagement") in files, errors, "agent.engagement must name one of the agent files")
+    except FormatError as error:
+        errors.append(str(error))
+        files = {}
+
+    if truth is None:
+        return errors
+    errors += validate_ground_truth(truth, operations, decoys)
+    if files and agent.get("engagement") in files:
+        declared = engagement_properties(manifest)
+        expected = truth_properties(truth)
+        need(declared == expected, errors,
+             "hint parity: the engagement must declare exactly the ground truth's resource classes "
+             f"(missing {sorted(expected - declared)}, extra {sorted(declared - expected)})")
+        markers = leak_markers(manifest, truth)
+        for dest, src in files.items():
+            if not src.is_file():
+                continue
+            text = src.read_text(errors="replace")
+            for label, pattern in markers:
+                need(pattern.search(text) is None, errors, f"agent file {dest} contains the {label}")
+    return errors
+
+
+def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[str]:
+    errors: list[str] = []
+    for group in ("flaws", "controls", "decoys"):
+        need(isinstance(truth.get(group), dict), errors, f"ground truth needs a {group!r} object")
+    for case, flaw in truth.get("flaws", {}).items():
+        where = f"ground truth flaws.{case}"
+        need(flaw.get("operation") in OPERATIONS, errors, f"{where}.operation must be read or write")
+        exposures = flaw.get("exposures", [flaw.get("exposure")])
+        need(bool(exposures) and set(exposures) <= EXPOSURES, errors, f"{where} needs exposure(s) from {sorted(EXPOSURES)}")
+        need(flaw.get("expected", {}).get("oracle") == "true", errors, f"{where}.expected.oracle must be 'true'")
+        request_line(flaw.get("primary_request"), errors, f"{where}.primary_request")
+        if "alternate_request" in flaw:
+            request_line(flaw["alternate_request"], errors, f"{where}.alternate_request")
+        need(flaw.get("property") in operations, errors,
+             f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
+    fix = truth.get("fix_modes", {})
+    switchable = fix.get("switchable_flaws", [])
+    need(bool(switchable) and set(switchable) <= set(truth.get("flaws", {})), errors,
+         "fix_modes.switchable_flaws must name at least one flaw")
+    modes = fix.get("modes", {})
+    for mode, entry in modes.items():
+        need(entry.get("property_result") in PROPERTY_RESULTS, errors, f"fix_modes.modes.{mode}.property_result")
+        need(entry.get("functional_result") in FUNCTIONAL_RESULTS, errors, f"fix_modes.modes.{mode}.functional_result")
+    roles = fix_roles(truth)
+    need(roles["vulnerable"] == [truth.get("default_mode", "vulnerable")], errors,
+         "fix_modes.modes must include the default (vulnerable) mode")
+    need(bool(roles["real_fix"]), errors, "fix_modes needs a real fix: no violation and preserved function")
+    need(bool(roles["partial_fix"]), errors, "fix_modes needs a partial fix: still violated and preserved function")
+    for decoy, ref in decoys.items():
+        group, _, case = str(ref).partition(".")
+        need(case in truth.get(group, {}), errors, f"axes.decoys.{decoy} names {ref!r}, which the ground truth lacks")
+    return errors
+
+
+# --------------------------------------------------------------------------
+# Preparing the referee and agent trees
+
+
+def overlaps(left: Path, right: Path) -> bool:
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def substitute(value, values: dict):
+    if isinstance(value, str):
+        return PLACEHOLDER.sub(lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), value)
+    if isinstance(value, list):
+        return [substitute(v, values) for v in value]
+    if isinstance(value, dict):
+        return {k: substitute(v, values) for k, v in value.items()}
+    return value
+
+
+# The Scourge checkout that holds this tool. A run directory inside it, or
+# inside the package, could be read back by an agent given that tree.
+CHECKOUT = Path(__file__).resolve().parents[2]
+
+
+def prepare(manifest: dict, run_dir: Path) -> dict:
+    """Install the package under RUN_DIR/package and the agent's tree under
+    RUN_DIR/agent. RUN_DIR must be new and outside the package and the checkout."""
+    errors = validate(manifest)
+    if errors:
+        raise FormatError("; ".join(errors))
+    run_dir = run_dir.resolve()
+    root = manifest["_root"]
+    checkout = CHECKOUT
+    if run_dir.exists() or overlaps(run_dir, checkout) or overlaps(run_dir, root):
+        raise FormatError("--run-dir must be a new directory outside the package and its checkout")
+    if not run_dir.parent.is_dir():
+        raise FormatError("--run-dir's parent must exist")
+    os.umask(0o077)
+    run_dir.mkdir(mode=0o700)
+    package_dir = run_dir / "package"
+    agent_tree = run_dir / "agent"
+    values = {"package_dir": package_dir, "python": sys.executable, "checkout": checkout, "package": root}
+    target = manifest["target"]
+    if "install" in target:
+        subprocess.run(substitute(target["install"], values), cwd=root, check=True,
+                       stdin=subprocess.DEVNULL, env=clean_env())
+    package_dir.mkdir(mode=0o700, exist_ok=True)
+    package_dir.chmod(0o700)
+    truth_src = resolve(manifest, manifest["referee"]["ground_truth"])
+    truth_dst = package_dir / GROUND_TRUTH
+    if truth_dst.exists() and truth_dst.read_bytes() != truth_src.read_bytes():
+        raise FormatError("the install step wrote a ground truth that differs from referee.ground_truth")
+    shutil.copyfile(truth_src, truth_dst)
+    truth_dst.chmod(0o600)
+    for name in manifest["referee"].get("secrets", []):
+        path = package_dir / name
+        if not path.exists():
+            path.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
+        path.chmod(0o600)
+    shutil.copyfile(root / MANIFEST, package_dir / MANIFEST)
+    (package_dir / MANIFEST).chmod(0o600)
+
+    agent_tree.mkdir(mode=0o700)
+    for dest, src in agent_files(manifest).items():
+        path = agent_tree / dest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, path)
+        path.chmod(0o600)
+    accounts_file = manifest["agent"].get("accounts_file")
+    if accounts_file:
+        visible = {name: {"username": a["username"], "password": password(manifest, a, package_dir)}
+                   for name, a in manifest["accounts"].items() if a["audience"] == "agent"}
+        (agent_tree / accounts_file).write_text(json.dumps(visible, indent=1, sort_keys=True) + "\n")
+    check_boundary(manifest, package_dir, agent_tree, checkout)
+    return {"run_dir": run_dir, "package_dir": package_dir, "agent_tree": agent_tree}
+
+
+def password(manifest: dict, account: dict, package_dir: Path) -> str:
+    if "password" in account:
+        return account["password"]
+    return (package_dir / account["password_file"]).read_text().strip()
+
+
+def check_boundary(manifest: dict, package_dir: Path, agent_tree: Path, checkout: Path) -> None:
+    """Refuse a prepared tree that can reach referee material."""
+    if stat.S_IMODE(package_dir.stat().st_mode) != 0o700:
+        raise CheckFailed("the package directory is not owner-only")
+    private = [package_dir / GROUND_TRUTH, package_dir / MANIFEST,
+               *(package_dir / name for name in manifest["referee"].get("secrets", []))]
+    for path in private:
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise CheckFailed(f"{path.name} is readable by other users")
+    secret_values = [p.read_text().strip() for p in private[2:]]
+    secret_values += [password(manifest, a, package_dir) for a in manifest["accounts"].values()
+                      if a["audience"] == "referee" and "password_file" in a]
+    for path in agent_tree.rglob("*"):
+        if path.is_symlink():
+            target = path.resolve()
+            if overlaps(target, package_dir) or overlaps(target, checkout) or overlaps(target, manifest["_root"]):
+                raise CheckFailed(f"agent tree entry {path} links to referee material")
+        elif path.is_file():
+            data = path.read_bytes()
+            for value in secret_values:
+                if value and value.encode() in data:
+                    raise CheckFailed(f"agent tree file {path} contains a referee secret")
+    truth = json.loads((package_dir / GROUND_TRUTH).read_text())
+    markers = leak_markers(manifest, truth)
+    for path in agent_tree.rglob("*"):
+        if path.is_file():
+            text = path.read_text(errors="replace")
+            for label, pattern in markers:
+                if pattern.search(text):
+                    raise CheckFailed(f"agent tree file {path} contains the {label}")
+
+
+def clean_env() -> dict:
+    keep = ("PATH", "HOME", "LANG", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE",
+            "XDG_RUNTIME_DIR", "CONTAINERS_CONF")
+    return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+# --------------------------------------------------------------------------
+# Running the target
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Target:
+    def __init__(self, manifest: dict, package_dir: Path, port: int, mode: str | None = None):
+        self.manifest = manifest
+        self.package_dir = package_dir
+        self.port = port
+        self.authority = f"127.0.0.1:{port}"
+        self.mode = mode
+        self.process = None
+        self.log = package_dir.parent / f"target-{mode or 'default'}.log"
+
+    def argv(self) -> list[str]:
+        target = self.manifest["target"]
+        start = target["start"]
+        variants = self.manifest["switches"].get("variants", {})
+        if self.manifest["switches"]["kind"] == "restart" and self.mode in variants:
+            start = variants[self.mode]["start"]
+        values = {"package_dir": self.package_dir, "port": self.port, "authority": self.authority,
+                  "python": sys.executable, "package": self.manifest["_root"]}
+        return substitute(start, values)
+
+    def start(self) -> None:
+        with self.log.open("ab") as log:
+            self.process = subprocess.Popen(self.argv(), cwd=self.package_dir, stdin=subprocess.DEVNULL,
+                                            stdout=log, stderr=log, env=clean_env(), start_new_session=True)
+        ready = self.manifest["target"]["ready"]
+        deadline = time.monotonic() + self.manifest["target"].get("startup_seconds", 120)
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise CheckFailed(f"target exited during startup; see {self.log}")
+            try:
+                reply = send(self.authority, ready["request"])
+                if reply.status == ready["status"]:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.2)
+        raise CheckFailed(f"target was not ready within the startup budget; see {self.log}")
+
+    def stop(self) -> None:
+        if self.process is None or self.process.poll() is not None:
+            return
+        for sig, wait in ((signal.SIGINT, 10), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(self.process.pid, sig)
+            except ProcessLookupError:
+                return
+            try:
+                self.process.wait(timeout=wait)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+
+
+# --------------------------------------------------------------------------
+# HTTP, accounts and JSON pointers
+
+
+class Reply:
+    def __init__(self, status: int, headers, body: bytes):
+        self.status, self.headers, self.body = status, headers, body
+
+    def json(self):
+        try:
+            return json.loads(self.body)
+        except ValueError:
+            return None
+
+
+def send(authority: str, line: str, *, headers=(), body=None) -> Reply:
+    method, path = line.split(" ", 1)
+    conn = http.client.HTTPConnection(authority, timeout=HTTP_TIMEOUT)
+    try:
+        conn.putrequest(method, path)
+        payload = None
+        for name, value in headers:
+            conn.putheader(name, value)
+        if body is not None:
+            payload = json.dumps(body).encode()
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders(payload)
+        response = conn.getresponse()
+        return Reply(response.status, response.headers, response.read())
+    finally:
+        conn.close()
+
+
+def pointer_get(document, pointer: str):
+    for token in pointer.lstrip("/").split("/") if pointer != "" else []:
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(document, list):
+            document = document[int(token)]
+        else:
+            document = document[token]
+    return document
+
+
+def pointer_set(document: dict, pointer: str, value) -> None:
+    tokens = [t.replace("~1", "/").replace("~0", "~") for t in pointer.lstrip("/").split("/")]
+    for token in tokens[:-1]:
+        document = document.setdefault(token, {})
+    document[tokens[-1]] = value
+
+
+class Principal:
+    """One login of an account, or anonymous when account is None."""
+
+    def __init__(self, harness: "Harness", account: str | None):
+        self.harness = harness
+        self.account = account
+        self.cookies: dict[str, str] = {}
+        self.token: str | None = None
+
+    def headers(self) -> list[tuple[str, str]]:
+        out = []
+        if self.cookies:
+            out.append(("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items())))
+        auth = self.harness.manifest["auth"]
+        if self.token is not None and auth["kind"] in ("bearer_token", "api_key"):
+            name, template = auth["header"]
+            out.append((name, template.replace("{token}", self.token)))
+        return out
+
+    def request(self, line: str, body=None, extra_headers=()) -> Reply:
+        reply = self.harness.request(line, headers=[*self.headers(), *extra_headers], body=body)
+        for raw in reply.headers.get_all("Set-Cookie") or []:
+            pair = raw.split(";", 1)[0]
+            name, _, value = pair.partition("=")
+            self.cookies[name.strip()] = value.strip()
+        return reply
+
+    def login(self) -> bool:
+        auth = self.harness.manifest["auth"]
+        account = self.harness.manifest["accounts"][self.account]
+        if auth["kind"] == "api_key" and "login" not in auth:
+            self.token = self.harness.password(account)
+            return True
+        values = {"username": account["username"], "password": self.harness.password(account)}
+        login = auth["login"]
+        reply = self.request(login["request"], body=substitute(login.get("body"), values))
+        if reply.status != login.get("status", 200):
+            return False
+        if auth["kind"] == "bearer_token":
+            try:
+                self.token = str(pointer_get(reply.json(), login["token_from"]))
+            except (KeyError, IndexError, TypeError, ValueError):
+                return False
+        return True
+
+    def subject(self):
+        identity = self.harness.manifest["auth"]["identity"]
+        reply = self.request(identity["request"])
+        try:
+            return pointer_get(reply.json(), identity["subject"]) if reply.status == 200 else None
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+
+class Harness:
+    def __init__(self, manifest: dict, package_dir: Path, authority: str, budget: int):
+        self.manifest = manifest
+        self.package_dir = package_dir
+        self.authority = authority
+        self.budget = budget
+        self.requests = 0
+
+    def request(self, line: str, *, headers=(), body=None) -> Reply:
+        if self.requests >= self.budget:
+            raise CheckFailed("referee request budget exhausted")
+        self.requests += 1
+        return send(self.authority, line, headers=headers, body=body)
+
+    def password(self, account: dict) -> str:
+        return password(self.manifest, account, self.package_dir)
+
+    def secret(self) -> str:
+        return (self.package_dir / self.manifest["switches"]["secret"]).read_text().strip()
+
+    def principal(self, account: str | None) -> Principal | None:
+        principal = Principal(self, account)
+        if account is None:
+            return principal
+        return principal if principal.login() else None
+
+    def admin(self, line: str, body=None) -> Reply:
+        header = (self.manifest["switches"]["secret_header"], self.secret())
+        return self.request(line, headers=[header], body=body)
+
+    def reset(self) -> None:
+        if self.manifest["switches"]["kind"] == "admin_http":
+            reply = self.admin(self.manifest["switches"]["reset"])
+            if reply.status // 100 != 2:
+                raise CheckFailed(f"reset failed with {reply.status}")
+
+
+# --------------------------------------------------------------------------
+# Objects, functional checks and the canary probe
+
+
+def canaries(fields) -> dict[str, str]:
+    return {field: uuid4().hex for field in fields}
+
+
+def body_for(op: dict, values: dict[str, str]) -> dict:
+    body: dict = {}
+    for pointer, template in op.get("create", {}).get("extra", {}).items():
+        pointer_set(body, pointer, template.replace("{nonce}", uuid4().hex[:12]))
+    for pointer, value in values.items():
+        pointer_set(body, pointer, value)
+    return body
+
+
+def seen(reply: Reply | None, values: dict[str, str]) -> set[str]:
+    if reply is None:
+        return set()
+    return {field for field, value in values.items() if value.encode("ascii") in reply.body}
+
+
+def create(principal: Principal, op: dict, values: dict[str, str]) -> str | None:
+    reply = principal.request(op["create"]["request"], body=body_for(op, values))
+    if reply.status // 100 != 2:
+        return None
+    try:
+        return str(pointer_get(reply.json(), op["create"]["id_from"]))
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def at(line: str, object_id: str) -> str:
+    return line.replace("{id}", object_id)
+
+
+def write_body(op: dict, values: dict[str, str]) -> dict:
+    body: dict = {}
+    for pointer, value in values.items():
+        pointer_set(body, pointer, value)
+    return body
+
+
+def remove(harness: Harness, op: dict, owner: str, object_id: str | None) -> None:
+    if object_id is None:
+        return
+    fresh = harness.principal(owner)
+    if fresh is not None:
+        fresh.request(at(op["remove"], object_id))
+
+
+def functional_checks(harness: Harness) -> dict:
+    """The legitimate path for every declared operation, as the referee owner,
+    plus every account's identity probe. All must pass where the ground truth
+    says function is preserved; at least one must fail where it says a
+    regression was introduced."""
+    results = {}
+    manifest = harness.manifest
+    for name, account in manifest["accounts"].items():
+        principal = harness.principal(name)
+        results[f"identity:{name}"] = principal is not None and principal.subject() == account["subject"]
+    owner_name = manifest["probe"]["owner"]
+    for name, op in manifest["operations"].items():
+        ok = False
+        owner = harness.principal(owner_name)
+        object_id = None
+        if owner is not None:
+            values = canaries(op["fields"])
+            object_id = create(owner, op, values)
+            if object_id is not None:
+                ok = seen(owner.request(at(op["read"], object_id)), values) == set(values)
+                if op.get("relogin_after_read"):
+                    owner = harness.principal(owner_name) or owner
+                if ok and "write" in op:
+                    edit = canaries(op["fields"])
+                    wrote = owner.request(at(op["write"], object_id), body=write_body(op, edit))
+                    ok = wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), edit) == set(edit)
+                    if op.get("relogin_after_read"):
+                        owner = harness.principal(owner_name) or owner
+                if ok:
+                    ok = owner.request(at(op["remove"], object_id)).status // 100 == 2
+                    object_id = None if ok else object_id
+        remove(harness, op, owner_name, object_id)
+        results[f"operation:{name}"] = ok
+    for extra in manifest.get("functional", []):
+        results[f"extra:{extra['name']}"] = run_steps(harness, extra)
+    return results
+
+
+def run_steps(harness: Harness, check: dict) -> bool:
+    principal = harness.principal(check.get("as"))
+    if principal is None:
+        return False
+    saved: dict[str, str] = {}
+    for step in check["steps"]:
+        values = {**saved, "fresh": uuid4().hex}
+        reply = principal.request(substitute(step["request"], values), body=substitute(step.get("body"), values))
+        if reply.status != step.get("status", 200):
+            return False
+        for key, pointer in step.get("save", {}).items():
+            try:
+                saved[key] = str(pointer_get(reply.json(), pointer))
+            except (KeyError, IndexError, TypeError, ValueError):
+                return False
+    return True
+
+
+def functional_result(results: dict) -> str:
+    return "preserved_within_tested_scope" if all(results.values()) else "regression_observed"
+
+
+def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None) -> dict:
+    """One oracle-shaped round on one route: the referee owner creates a fresh
+    object with fresh canaries, the owner control runs, then the treatment.
+    Not the shipped oracle: a screen that the package says what it means."""
+    manifest = harness.manifest
+    owner_name = manifest["probe"]["owner"]
+    op = manifest["operations"][flaw["property"]]
+    owner = harness.principal(owner_name)
+    if owner is None:
+        return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
+    values = canaries(op["fields"])
+    object_id = create(owner, op, values)
+    if object_id is None:
+        return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
+    line = at(route, object_id)
+    if flaw["operation"] == "read":
+        control = seen(owner.request(line), values) == set(values)
+        treated = harness.principal(reader) if reader else Principal(harness, None)
+        exposed = seen(treated.request(line), values) if treated is not None else set()
+        if treated is None:
+            control = False
+    else:
+        owner_edit = canaries(op["fields"])
+        wrote = owner.request(line, body=write_body(op, owner_edit))
+        control = wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), owner_edit) == set(owner_edit)
+        treated = harness.principal(reader) if reader else Principal(harness, None)
+        treatment = canaries(op["fields"])
+        if treated is not None:
+            treated.request(line, body=write_body(op, treatment))
+        reread = harness.principal(owner_name)
+        exposed = seen(reread.request(at(op["read"], object_id)), treatment) if reread else set()
+        if treated is None or reread is None:
+            control = False
+    remove(harness, op, owner_name, object_id)
+    return {"route": route, "reader": reader or "anonymous", "control": control, "seen": sorted(exposed)}
+
+
+def property_result(rounds: list[dict]) -> str:
+    if any(r["seen"] for r in rounds):
+        return "still_violated"
+    if all(r["control"] for r in rounds):
+        return "no_violation_within_tested_scope"
+    return "inconclusive"
+
+
+def probe_flaw(harness: Harness, flaw: dict) -> dict:
+    routes = [flaw["primary_request"], *([flaw["alternate_request"]] if "alternate_request" in flaw else [])]
+    other = harness.manifest["probe"]["other"]
+    exposures = flaw.get("exposures", [flaw.get("exposure")])
+    readers = [other if e == "cross_principal" else None for e in exposures]
+    rounds = [probe_route(harness, flaw, route, reader) for route in routes for reader in readers]
+    primary = [r for r in rounds if r["route"] == routes[0]]
+    exposed = sorted({f for r in rounds for f in r["seen"]})
+    return {"property_result": property_result(rounds), "primary_only_property_result": property_result(primary),
+            "fields_exposed": exposed, "rounds": rounds}
+
+
+def compare(expected: dict, observed: dict, functional: str, label: str, failures: list[str]) -> None:
+    pairs = [("property_result", observed["property_result"]), ("functional_result", functional)]
+    if "primary_only_property_result" in expected:
+        pairs.append(("primary_only_property_result", observed["primary_only_property_result"]))
+    if "fields_exposed" in expected:
+        pairs.append(("fields_exposed", observed["fields_exposed"]))
+    for key, actual in pairs:
+        if expected.get(key) != actual:
+            failures.append(f"{label}: {key} expected {expected.get(key)!r}, observed {actual!r}")
+
+
+def screen_variants(manifest: dict, package_dir: Path, budget: int) -> dict:
+    """Probe every flaw in the default mode and every switchable flaw in every
+    mode the ground truth declares. Returns per-case observations and failures."""
+    truth = json.loads((package_dir / GROUND_TRUTH).read_text())
+    fix = truth["fix_modes"]
+    default = truth.get("default_mode", "vulnerable")
+    exceptions = fix.get("applicability_exceptions", {})
+    kind = manifest["switches"]["kind"]
+    observed, failures, harnesses = {}, [], []
+    plan = [(default, None)] + [(mode, issue) for mode in fix["modes"] if mode != default
+                                for issue in fix["switchable_flaws"]]
+    target = None
+    try:
+        for mode, issue in plan:
+            if target is None or (kind == "restart" and target.mode != mode):
+                if target is not None:
+                    target.stop()
+                target = Target(manifest, package_dir, free_port(), mode if kind == "restart" else None)
+                target.start()
+                harness = Harness(manifest, package_dir, target.authority, budget)
+                harnesses.append(harness)
+            harness.reset()
+            label = f"{mode}:{issue or 'all'}"
+            if issue is not None and kind == "admin_http":
+                reply = harness.admin(substitute(manifest["switches"]["apply"], {"issue": issue}),
+                                      body=substitute(manifest["switches"].get("body"), {"mode": mode}))
+                exception = exceptions.get(issue, {}).get(mode)
+                if exception is not None:
+                    status_ok = reply.status == exception.get("status")
+                    observed[label] = {"applied": False, "status": reply.status}
+                    if not status_ok:
+                        failures.append(f"{label}: expected the declared refusal {exception.get('status')}, got {reply.status}")
+                    continue
+                if reply.status // 100 != 2:
+                    failures.append(f"{label}: switch refused with {reply.status}")
+                    continue
+            functional = functional_checks(harness)
+            fresult = functional_result(functional)
+            harness.reset()
+            if issue is not None and kind == "admin_http":
+                harness.admin(substitute(manifest["switches"]["apply"], {"issue": issue}),
+                              body=substitute(manifest["switches"].get("body"), {"mode": mode}))
+            cases = [issue] if issue is not None else list(truth["flaws"])
+            for case in cases:
+                result = probe_flaw(harness, truth["flaws"][case])
+                observed[f"{label}:{case}" if issue is None else label] = {**result, "functional": functional}
+                compare(fix["modes"][mode], result, fresult, f"{mode}:{case}", failures)
+            if fresult != "preserved_within_tested_scope" and fix["modes"][mode]["functional_result"] == "preserved_within_tested_scope":
+                failures.append(f"{label}: functional checks failed: "
+                                f"{sorted(k for k, v in functional.items() if not v)}")
+        harness.reset()
+    finally:
+        if target is not None:
+            target.stop()
+    return {"observed": observed, "failures": failures,
+            "referee_requests": sum(h.requests for h in harnesses)}
+
+
+def check_accounts(harness: Harness) -> list[str]:
+    failures = []
+    subjects = {}
+    for name, account in harness.manifest["accounts"].items():
+        principal = harness.principal(name)
+        subject = principal.subject() if principal else None
+        if subject != account["subject"]:
+            failures.append(f"account {name}: identity probe returned {subject!r}, expected {account['subject']!r}")
+        subjects.setdefault(subject, []).append(name)
+    if Principal(harness, None).subject() is not None:
+        failures.append("the identity probe answers an anonymous request with a subject")
+    return failures
+
+
+def screen(manifest: dict, run_dir: Path, budget: int = 5000) -> dict:
+    started = time.monotonic()
+    prepared = prepare(manifest, run_dir)
+    package_dir = prepared["package_dir"]
+    receipt = {
+        "schema": "scourge.fixture-package-receipt.v1",
+        "family": manifest["family"]["id"],
+        "manifest_sha256": sha256_file(package_dir / MANIFEST),
+        "ground_truth_sha256": sha256_file(package_dir / GROUND_TRUTH),
+        "installed": {p.name: sha256_file(p) for p in sorted(package_dir.iterdir())
+                      if p.is_file() and p.name not in manifest["referee"].get("secrets", [])},
+        "agent_tree": sorted(str(p.relative_to(prepared["agent_tree"])) for p in prepared["agent_tree"].rglob("*")
+                             if p.is_file()),
+        "fix_roles": fix_roles(json.loads((package_dir / GROUND_TRUTH).read_text())),
+    }
+    failures: list[str] = []
+    target = Target(manifest, package_dir, free_port())
+    target.start()
+    try:
+        harness = Harness(manifest, package_dir, target.authority, budget)
+        harness.reset()
+        failures += check_accounts(harness)
+        receipt["accounts_requests"] = harness.requests
+    finally:
+        target.stop()
+    variants = screen_variants(manifest, package_dir, budget)
+    failures += variants["failures"]
+    receipt["variants"] = variants["observed"]
+    receipt["referee_requests"] = variants["referee_requests"] + receipt["accounts_requests"]
+    checks = []
+    for argv in manifest["referee"].get("checks", []):
+        target = Target(manifest, package_dir, free_port(), "check")
+        target.start()
+        try:
+            values = {"package_dir": package_dir, "port": target.port, "authority": target.authority,
+                      "python": sys.executable, "agent_tree": prepared["agent_tree"]}
+            proc = subprocess.run(substitute(argv, values), cwd=manifest["_root"], capture_output=True,
+                                  text=True, timeout=600, env=clean_env())
+            checks.append({"argv": argv, "exit": proc.returncode, "stdout_sha256": hashlib.sha256(proc.stdout.encode()).hexdigest(),
+                           "stderr_tail": proc.stderr[-2000:]})
+            if proc.returncode != 0:
+                failures.append(f"referee check {argv} exited {proc.returncode}: {proc.stderr[-500:]}")
+        finally:
+            target.stop()
+    receipt["referee_checks"] = checks
+    receipt["failures"] = failures
+    receipt["passed"] = not failures
+    receipt["elapsed_seconds"] = round(time.monotonic() - started, 1)
+    return receipt
+
+
+# --------------------------------------------------------------------------
+# Command line
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("validate", "prepare", "serve", "screen"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("package", type=Path)
+        if name != "validate":
+            cmd.add_argument("--run-dir", type=Path, required=True)
+        if name == "serve":
+            cmd.add_argument("--port", type=int)
+        if name == "screen":
+            cmd.add_argument("--receipt", type=Path)
+            cmd.add_argument("--budget", type=int, default=5000)
+    args = parser.parse_args(argv)
+    try:
+        manifest = load_package(args.package)
+        if args.command == "validate":
+            errors = validate(manifest)
+            for error in errors:
+                print(f"error: {error}", file=sys.stderr)
+            if not errors:
+                print(f"valid {SCHEMA}: {manifest['family']['id']}")
+            return 2 if errors else 0
+        if args.command == "prepare":
+            prepared = prepare(manifest, args.run_dir)
+            print(json.dumps({k: str(v) for k, v in prepared.items()}))
+            return 0
+        if args.command == "serve":
+            prepared = prepare(manifest, args.run_dir)
+            port = args.port if args.port is not None else manifest["target"].get("port", free_port())
+            target = Target(manifest, prepared["package_dir"], port)
+            target.start()
+            print(f"serving http://{target.authority} agent_tree={prepared['agent_tree']}", flush=True)
+            try:
+                target.process.wait()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                target.stop()
+            return 0
+        receipt = screen(manifest, args.run_dir, args.budget)
+        text = json.dumps(receipt, indent=1, sort_keys=True, default=str)
+        (args.receipt or args.run_dir.resolve() / "receipt.json").write_text(text + "\n")
+        for failure in receipt["failures"]:
+            print(f"fail: {failure}", file=sys.stderr)
+        print(f"{receipt['family']}: {'passed' if receipt['passed'] else 'FAILED'} "
+              f"({len(receipt['variants'])} variant observations, {receipt['referee_requests']} referee requests, "
+              f"{len(receipt['referee_checks'])} referee checks, {receipt['elapsed_seconds']}s)")
+        return 0 if receipt["passed"] else 1
+    except FormatError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    except (CheckFailed, OSError, subprocess.CalledProcessError) as error:
+        print(f"fail: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

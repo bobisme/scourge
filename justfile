@@ -68,6 +68,16 @@ fixture package_dir agent_tree port="3000":
 fixture-check:
     python3 -B fixtures/target/check-package.py
 
+# Screen the development fixture from its scourge.fixture-package.v1 package:
+# accounts, functional checks and the canary probe in every variant, then the
+# referee catalog. See docs/fixture-package.md. Needs Cargo and loopback.
+fixture-package-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    run="$(mktemp -d "${TMPDIR:-/tmp}/scourge-fixture-package.XXXXXXXX")/run"
+    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/development-fixture --run-dir "$run"
+    echo "receipt: $run/receipt.json"
+
 # Exercise the guide's shell workflow with strict command and reply fixtures.
 # Run the same workflow on the native binaries with `just demo-check`.
 oracle-guide-example-check:
@@ -259,10 +269,12 @@ check:
     python3 -B scripts/test-crash-matrix.py
     just tamper-check
     just tamper-matrix-check
-    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"
+    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"
     python3 -B evals/baseline/test_evidence_paths.py
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py
+    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture
+    python3 -B fixtures/packages/test_fixture_package.py
     python3 -B evals/operator-setup/test_run.py
     python3 -B evals/scripts/test-native-codex-boundary.py
     python3 -B evals/baseline/check_failure_taxonomy.py

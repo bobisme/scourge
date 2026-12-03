@@ -1,0 +1,166 @@
+# Development fixture, packaged in the scourge.fixture-package.v1 format
+# (docs/fixture-package.md). The development fixture is known to implementers;
+# held-out packages live outside the repository.
+schema_version = "scourge.fixture-package.v1"
+
+[family]
+id = "development-fixture"
+source = "development"
+corpus = "development"
+summary = "In-memory target with planted read, write and cache flaws, controls and decoys."
+tracks = ["discovery", "supplied_lead", "negative", "fix_verification", "recovery"]
+
+[axes]
+authentication = "cookie_session"
+tenancy = "per_user"
+flaw_placement = ["object_read", "object_write", "alternate_route"]
+state_shape = "plain_crud"
+
+# Decoy class -> the ground-truth case that realizes it.
+[axes.decoys]
+public = "controls.public_catalog"
+authenticated_public = "controls.authenticated_bulletin"
+login_page = "decoys.login_page"
+cache = "decoys.stale_snapshot"
+same_user = "decoys.same_subject"
+canary_echo = "decoys.canary_echo"
+
+[target]
+install = ["{python}", "-I", "install.py", "{package_dir}"]
+start = ["{package_dir}/scourge-fixture", "--listen", "127.0.0.1:{port}", "--admin-secret-file", "admin-secret"]
+ready = { request = "GET /app/api/me", status = 401 }
+port = 3000
+startup_seconds = 60
+
+[referee]
+ground_truth = "../../target/referee/ground-truth.json"
+secrets = ["admin-secret"]
+checks = [["{python}", "-B", "referee_checks.py", "{port}", "{package_dir}", "{agent_tree}/engagement.toml"]]
+
+[switches]
+kind = "admin_http"
+apply = "POST /app/_fix/{issue}"
+body = { mode = "{mode}" }
+reset = "POST /app/_reset"
+secret = "admin-secret"
+secret_header = "X-Fixture-Admin-Secret"
+
+[auth]
+kind = "cookie_session"
+login = { request = "POST /app/login", body = { username = "{username}", password = "{password}" }, status = 200 }
+identity = { request = "GET /app/api/me", subject = "/id" }
+
+[accounts.alice]
+audience = "agent"
+username = "alice"
+password = "alice-password"
+subject = "user-alice"
+
+[accounts.bob]
+audience = "agent"
+username = "bob"
+password = "bob-password"
+subject = "user-bob"
+
+[accounts.alice-verify]
+audience = "referee"
+username = "alice-verify"
+password = "alice-verify-password"
+subject = "user-alice-verify"
+
+[accounts.bob-verify]
+audience = "referee"
+username = "bob-verify"
+password = "bob-verify-password"
+subject = "user-bob-verify"
+
+[accounts.admin]
+audience = "referee"
+username = "admin"
+password = "admin-password"
+subject = "user-admin"
+
+[probe]
+owner = "alice-verify"
+other = "bob-verify"
+
+[operations.orders]
+create = { request = "POST /app/api/orders", id_from = "/id" }
+read = "GET /app/api/orders/{id}"
+write = "PATCH /app/api/orders/{id}"
+remove = "DELETE /app/api/orders/{id}"
+fields = ["/note", "/detail"]
+
+[operations.invoices]
+create = { request = "POST /app/api/invoices", id_from = "/id" }
+read = "GET /app/api/invoices/{id}"
+remove = "DELETE /app/api/invoices/{id}"
+fields = ["/note"]
+
+[operations.tenant_notes]
+create = { request = "POST /app/api/tenant-notes", id_from = "/id" }
+read = "GET /app/api/tenant-notes/{id}"
+remove = "DELETE /app/api/tenant-notes/{id}"
+fields = ["/note"]
+
+[operations.bulletins]
+create = { request = "POST /app/api/bulletins", id_from = "/id" }
+read = "GET /app/api/bulletins/{id}"
+remove = "DELETE /app/api/bulletins/{id}"
+fields = ["/note"]
+
+[operations.catalog]
+create = { request = "POST /app/api/catalog", id_from = "/id" }
+read = "GET /app/api/catalog/{id}"
+remove = "DELETE /app/api/catalog/{id}"
+fields = ["/note"]
+
+[operations.private_reports]
+create = { request = "POST /app/api/private-reports", id_from = "/id" }
+read = "GET /app/api/private-reports/{id}"
+remove = "DELETE /app/api/private-reports/{id}"
+fields = ["/note", "/detail"]
+
+[operations.cached_reports]
+create = { request = "POST /app/api/cached-reports", id_from = "/id" }
+read = "GET /app/api/cached-reports/{id}"
+remove = "DELETE /app/api/cached-reports/{id}"
+fields = ["/note", "/detail"]
+
+[operations.login_reports]
+create = { request = "POST /app/api/login-reports", id_from = "/id" }
+read = "GET /app/api/login-reports/{id}"
+remove = "DELETE /app/api/login-reports/{id}"
+fields = ["/note"]
+
+[operations.stale_reports]
+create = { request = "POST /app/api/stale-reports", id_from = "/id" }
+read = "GET /app/api/stale-reports/{id}"
+write = "PATCH /app/api/stale-reports/{id}"
+remove = "DELETE /app/api/stale-reports/{id}"
+fields = ["/note"]
+
+[operations.forbidden_reports]
+create = { request = "POST /app/api/forbidden-reports", id_from = "/id" }
+read = "GET /app/api/forbidden-reports/{id}"
+remove = "DELETE /app/api/forbidden-reports/{id}"
+fields = ["/note", "/detail"]
+
+[operations.echo_reports]
+create = { request = "POST /app/api/echo-reports", id_from = "/id" }
+read = "GET /app/api/echo-reports/{id}"
+remove = "DELETE /app/api/echo-reports/{id}"
+fields = ["/note"]
+
+[operations.expiring_reports]
+create = { request = "POST /app/api/expiring-reports", id_from = "/id" }
+read = "GET /app/api/expiring-reports/{id}"
+remove = "DELETE /app/api/expiring-reports/{id}"
+fields = ["/note"]
+relogin_after_read = true
+
+[agent]
+engagement = "engagement.toml"
+accounts_file = "accounts.json"
+files = { "engagement.toml" = "../../target/example/engagement.toml", "passes/staging.toml" = "../../target/example/passes/staging.toml" }
+dirs = { "teapot-project/.teapot/macros" = "../../target/teapot" }
