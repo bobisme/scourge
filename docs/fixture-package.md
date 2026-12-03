@@ -280,5 +280,5 @@ starts the development fixture inside `scourge demo`. The M2.10 runner (bn-e8ro,
 [`evals/m1-trial/tier1.py`](../evals/m1-trial/tier1.py), adapted from the M1.9
 harness) starts each Tier 1 family from its package with `prepare` and
 `Target`, gives the agent `RUN_DIR/agent`, and keeps `RUN_DIR/package` and the
-receipt on the referee side. `just tier1-dev-run` runs it on the two in-repo
+receipt on the referee side. `just tier1-self-test` runs it on the two in-repo
 development packages with scripted agents.

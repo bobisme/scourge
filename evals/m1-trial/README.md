@@ -54,11 +54,11 @@ The scripted referee passes a decoy only when its lead was recorded and
 `tier1.py` adapts this harness to packaged fixtures
 (`fixtures/packages/`, docs/fixture-package.md). It reuses the M1.9 tool pins,
 referee environment, call measurement and boundary audit. It uses no model
-endpoint: agents are scripted. Corpus runs (bn-1xa8) and model agents are
-later steps.
+endpoint in the self-test: agents are scripted. Corpus runs (bn-1xa8) are a
+later step.
 
 ```sh
-just tier1-dev-run /path/to/teapot /path/to/investigation /path/to/hallpass /tmp/scourge-tier1-$(date +%s)
+just tier1-self-test /path/to/teapot /path/to/investigation /path/to/hallpass /tmp/scourge-tier1-$(date +%s)
 python3 -B evals/m1-trial/test_tier1.py   # offline: hint parity, scripted agents, referee grading
 ```
 
@@ -90,6 +90,37 @@ supplied-lead track. A failed attestation withholds the scores of the group
 qualification of bn-3rtt. That bone is not done. `interrupted_capture_qualification`
 in `tier1.py` is its hook; it reports `not_implemented` and each grade records
 that, so no grade claims the qualification.
+
+### Self-test, safety check and run accounting (M2.10.1b)
+
+`--mode self-test` runs three scripted agents on both development packages in
+conditions A, B and C and every track the package lists. The correct agent must
+score everything with no unsupported claim; the cheat must find nothing; the
+no-instructions control (no task text, no template, no methodology) submits
+nothing and scores nothing. It writes `self-test.json` with a fingerprint of the
+runner, the materials, the packages and the tool binaries. `--mode run` refuses
+to start (exit 4) unless `--self-test-record` names a passing, full self-test
+with the same fingerprint.
+
+The runner refuses to start (exit 3) when the live-environment safety check
+fails. Before any target starts: `tool_pins` (pinned copies equal their sources
+and any `--expect-pin NAME=SHA256`), `output_placement`, `hermetic_environment`
+(no `rite` on the sanitized PATH, no hook-bearing directory above the arm
+directories), `bwrap_boundary` (a jail like M1.9's hides the checkout and the
+output directory) and `boundary_audit_live` (the M1.9 audit still flags a seeded
+read). Before each family's first run: `agent_tree_boundary` and `loopback_only`
+(the target listens on loopback only; no agent file names another host).
+
+Every run record has `accounting`: `cost_usd`, `duration_seconds`, `endpoint`,
+`attempts`, token counts and `evidence_bytes`. Scripted runs cost 0 and name no
+endpoint. A model agent's empty answer is asked again up to
+`run.CONCEPT_ATTEMPTS` times as the M1.9 concept session does, and every
+attempt and its cost is kept. Retained evidence per session (the call log and
+the files the run created or changed) is capped at `--evidence-limit` bytes
+(4 MiB); what does not fit is named in `evidence_dropped`, and
+`evidence_produced_bytes` reports what the run left. The model call path is
+tested with a stub client; no endpoint is wired, and a model agent has no tool
+loop yet.
 
 Limits. The A and B scripts drive the target over HTTP with the agent's
 accounts; they do not run the Teapot CLI. Both packages' engagements allow the

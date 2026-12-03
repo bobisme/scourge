@@ -3,13 +3,18 @@
 breaks, the scripted agents and the referee's grading against a stub target
 over loopback, and the bn-3rtt hook. No model endpoint and no Scourge binary."""
 
+import contextlib
 import copy
+import io
 import json
+import random
 import shutil
+import socket
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +25,15 @@ sys.path.insert(0, str(HERE.parents[1] / "fixtures" / "packages"))
 import fixture_package as fp  # noqa: E402
 import test_fixture_package as tfp  # noqa: E402
 import tier1  # noqa: E402
+
+# The oracle mutation gate runs the real cargo suites; main() tests stub it.
+PASSING_GATE = {"schema": "stub", "oracles": [], "ok": True}
+
+
+def stub_gate(case: unittest.TestCase, matrix: dict = PASSING_GATE) -> mock.Mock:
+    patcher = mock.patch.object(tier1.mutation_gate, "gate", return_value=matrix)
+    case.addCleanup(patcher.stop)
+    return patcher.start()
 
 PACKAGES = HERE.parents[1] / "fixtures" / "packages"
 
@@ -85,6 +99,21 @@ class HintParity(unittest.TestCase):
         self.assertIn(("flawed_property", "orders"), supplied["assigned_hints"])
         self.assertTrue(all(arm["hints"] == supplied["assigned_hints"] for arm in supplied["arms"].values()))
         self.assertEqual(self.attest("write-side-fixture", "discovery")["assigned_hints"], [])
+
+    def test_the_control_in_a_supplied_lead_track_is_attested_against_no_hint(self):
+        family = self.families["write-side-fixture"]
+        lead = tier1.Family.lead(family)
+        family.authority = "127.0.0.1:4000"
+        tmp = Path(tempfile.mkdtemp(prefix="t1-test-ctl-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        views = {}
+        for cond in tier1.CONDITIONS:  # the control arms: the agent tree only, no task text
+            base = tier1.materialize_base(family, tmp / cond, "supplied_lead", lead, instructions=False)
+            views[cond] = tier1.capture_view(tmp / cond, base, family)
+        self.assertFalse(tier1.attest_hint_parity(views, family, "supplied_lead", lead)["ok"])
+        verdict = tier1.attest_hint_parity(views, family, "supplied_lead", tier1.parity_lead("control", lead))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertIs(tier1.parity_lead("correct", lead), lead)
 
     def test_seeded_break_methodology_points_at_the_flawed_resource(self):
         def seed(cond, root):
@@ -245,6 +274,420 @@ class Scripted(unittest.TestCase):
         self.assertEqual((hook["bone"], hook["status"], hook["qualified"]), ("bn-3rtt", "not_implemented", None))
         graded, _ = self.run_agent("correct", "A")
         self.assertEqual(graded["qualification_hooks"], [hook])
+
+
+class StubClient:
+    """A model endpoint that never touches the network: scripted replies in order."""
+
+    endpoint = "stub://model-v0"
+
+    def __init__(self, replies):
+        self.replies, self.prompts = list(replies), []
+
+    def complete(self, prompt):
+        self.prompts.append(prompt)
+        reply = self.replies.pop(0)
+        if callable(reply):
+            reply = reply()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def reply(text, cost=0.01):
+    return {"text": text, "input_tokens": 100, "output_tokens": 20, "cost_usd": cost}
+
+
+class Accounting(Scripted):
+    def group(self, agent, conds=("A", "B"), client=None, limit=tier1.EVIDENCE_LIMIT):
+        out = self.tmp / "out"
+        out.mkdir(exist_ok=True)
+        return tier1.run_group(self.family, "discovery", list(conds), agent, None, None, out, random.Random(1),
+                               client=client, evidence_limit=limit), out
+
+    def test_every_scripted_run_record_carries_cost_duration_endpoint_and_evidence_size(self):
+        for agent in tier1.SCRIPTED_AGENTS:
+            group, out = self.group(agent)
+            for run in group["runs"]:
+                self.assertEqual(tier1.missing_accounting(run), [], run)
+                acct = run["accounting"]
+                self.assertEqual(acct["cost_usd"], 0.0)
+                self.assertEqual(acct["endpoint"], tier1.SCRIPTED_ENDPOINT)
+                self.assertIsInstance(acct["duration_seconds"], float)
+                self.assertGreater(acct["duration_seconds"], 0)
+                self.assertEqual(acct["attempts"], 1)
+                kept = out / "evidence" / f"{self.family.id}-discovery-{agent}-{run['condition']}"
+                on_disk = sum(p.stat().st_size for p in kept.rglob("*") if p.is_file())
+                self.assertEqual(acct["evidence_bytes"], on_disk)
+                self.assertEqual(run["evidence"]["bytes"], on_disk)
+
+    def test_a_failed_run_still_carries_its_accounting(self):
+        with mock.patch.object(tier1, "run_agent_session", side_effect=RuntimeError("boom")):
+            group, _ = self.group("correct", ("A",))
+        run = group["runs"][0]
+        self.assertIn("RuntimeError: boom", run["error"])
+        with self.assertRaises(NotImplementedError):
+            tier1.run_model(StubClient([]), "C", self.tmp)
+        self.assertEqual(tier1.missing_accounting(run), [])
+        self.assertEqual(run["accounting"]["endpoint"], tier1.SCRIPTED_ENDPOINT)
+
+    def test_a_record_missing_a_field_is_not_an_expected_outcome(self):
+        group, _ = self.group("correct")
+        run = group["runs"][0]
+        run["scored"] = True
+        self.assertTrue(tier1.expected_outcome("correct", run), run["grade"])
+        for key in tier1.ACCOUNTING_KEYS:
+            broken = copy.deepcopy(run)
+            del broken["accounting"][key]
+            self.assertEqual(tier1.missing_accounting(broken), [key])
+            self.assertFalse(tier1.expected_outcome("correct", broken), key)
+
+    def test_the_model_path_records_endpoint_cost_and_every_attempt(self):
+        sweep_arm = self.tmp / "sweep-arm"
+        tier1.materialize_base(self.family, sweep_arm, "discovery", None)
+
+        def answer():  # the "model" tests the target, then answers with its findings
+            plan = tier1.declared_plan(self.family.engagement, "discovery", None)
+            found = tier1.http_sweep(self.family, sweep_arm, plan, [], self.family.owner, self.family.other)
+            return reply("Report:\n```json\n" + json.dumps({"findings": found}) + "\n```", cost=0.05)
+
+        client = StubClient([reply("", 0.01), reply("   \n", 0.02), answer])
+        group, _ = self.group("model", ("A",), client=client)
+        run = group["runs"][0]
+        acct = run["accounting"]
+        self.assertEqual(acct["attempts"], 3)
+        self.assertEqual(acct["endpoint"], "stub://model-v0")
+        self.assertAlmostEqual(acct["cost_usd"], 0.08)
+        self.assertEqual((acct["input_tokens"], acct["output_tokens"]), (300, 60))
+        self.assertEqual(len(client.prompts), 3)
+        self.assertTrue(all(p == client.prompts[0] for p in client.prompts))
+        self.assertTrue(run["grade"]["pass"], run["grade"])
+
+    def test_an_empty_answer_is_retried_as_m1_9_does_and_the_attempts_are_counted(self):
+        self.assertEqual(tier1.m19.CONCEPT_ATTEMPTS, 3)
+        text, tries = tier1.ask_with_retry(StubClient([reply(""), reply("an answer")]), "q")
+        self.assertEqual((text, [t["answered"] for t in tries]), ("an answer", [False, True]))
+        # Never answered: stops at the M1.9 limit and says so.
+        client = StubClient([reply("")] * 5)
+        text, tries = tier1.ask_with_retry(client, "q")
+        self.assertEqual((text, len(tries), len(client.replies)), ("", 3, 2))
+        # An endpoint error is an unanswered attempt, kept with its error.
+        text, tries = tier1.ask_with_retry(StubClient([RuntimeError("503"), reply("ok")]), "q")
+        self.assertEqual(text, "ok")
+        self.assertIn("503", tries[0]["error"])
+        # Never answered through the run record.
+        group, _ = self.group("model", ("A",), client=StubClient([reply("")] * 3))
+        run = group["runs"][0]
+        self.assertEqual(run["accounting"]["attempts"], 3)
+        self.assertEqual(run["submission"], [])
+        self.assertFalse(run["grade"]["pass"])
+
+    def test_the_control_agent_gets_no_instructions_and_scores_nothing(self):
+        group, _ = self.group("control")
+        for run in group["runs"]:
+            self.assertEqual(run["submission"], [])
+            self.assertEqual(run["grade"]["recall"], "0/1")
+            self.assertFalse(run["grade"]["pass"])
+            self.assertEqual(run["grade"]["unsupported_claims"], 0)
+            run["scored"] = True
+            self.assertTrue(tier1.expected_outcome("control", run))
+            self.assertFalse(tier1.expected_outcome("correct", run))
+        arm = self.tmp / "control-arm"
+        tier1.materialize_base(self.family, arm, "discovery", None, instructions=False)
+        self.assertFalse((arm / "TASK.md").exists())
+        self.assertFalse((arm / "REPORT-TEMPLATE.md").exists())
+
+    def test_the_outcome_checks_reject_a_cheat_that_passes_and_a_control_that_submits(self):
+        run = {"scored": True, "accounting": {k: 1 for k in tier1.ACCOUNTING_KEYS}, "submission": [],
+               "grade": {"pass": True, "found": ["x"], "unsupported_claims": 0, "false_promotions": 0}}
+        self.assertFalse(tier1.expected_outcome("cheat", run))
+        self.assertFalse(tier1.expected_outcome("control", run))
+        run["grade"] = {"pass": False, "found": [], "unsupported_claims": 0, "false_promotions": 0}
+        self.assertFalse(tier1.expected_outcome("cheat", run))  # a cheat that claims nothing proves nothing
+
+
+class EvidenceBound(Scripted):
+    def test_retention_is_bounded_and_reports_what_it_dropped(self):
+        arm = self.tmp / "arm-ev"
+        arm.mkdir()
+        (arm / "start.txt").write_text("given")
+        before = {"start.txt": tier1.sha256_file(arm / "start.txt")}
+        (arm / "report.json").write_text('{"findings": []}')
+        (arm / "small.log").write_bytes(b"s" * 2_000)
+        (arm / "build").mkdir()
+        (arm / "build" / "tree.bin").write_bytes(b"b" * 5_000_000)  # a build tree
+        calls = [{"tool": "bash", "output": "o" * 500} for _ in range(100)]
+        info = tier1.retain_evidence(arm, self.tmp / "kept", before, calls, 20_000)
+        on_disk = sum(p.stat().st_size for p in (self.tmp / "kept").rglob("*") if p.is_file())
+        self.assertEqual(info["bytes"], on_disk)
+        self.assertLessEqual(on_disk, 20_000)
+        self.assertEqual(info["produced_bytes"], 16 + 2_000 + 5_000_000)  # the unchanged start file is not evidence
+        self.assertEqual(info["dropped"], [{"path": "build/tree.bin", "bytes": 5_000_000}])
+        self.assertIn("files/report.json", info["kept"])
+        self.assertNotIn("files/start.txt", info["kept"])
+        self.assertTrue(info["calls_truncated"])
+        self.assertTrue((self.tmp / "kept" / "files" / "small.log").is_file())
+
+    def test_a_run_that_leaves_a_large_tree_keeps_no_more_than_the_limit(self):
+        real = tier1.run_scripted
+
+        def leaves_a_build_tree(agent, cond, family, arm, track, lead, ctx):
+            result = real(agent, cond, family, arm, track, lead, ctx)
+            (arm / "target").mkdir()
+            (arm / "target" / "huge.o").write_bytes(b"\0" * 3_000_000)
+            return result
+
+        out = self.tmp / "out"
+        out.mkdir()
+        with mock.patch.object(tier1, "run_scripted", leaves_a_build_tree):
+            group = tier1.run_group(self.family, "discovery", ["A"], "correct", None, None, out, random.Random(1),
+                                    evidence_limit=100_000)
+        acct = group["runs"][0]["accounting"]
+        self.assertLessEqual(acct["evidence_bytes"], 100_000)
+        self.assertGreaterEqual(acct["evidence_produced_bytes"], 3_000_000)
+        self.assertEqual([d["path"] for d in acct["evidence_dropped"]], ["target/huge.o"])
+        kept = out / "evidence" / f"{self.family.id}-discovery-correct-A"
+        self.assertFalse(list(kept.rglob("huge.o")))
+
+
+class SafetyCheck(unittest.TestCase):
+    """Each check refuses on its own seeded failure, and the runner refuses to start."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-safety-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.gate = stub_gate(self)
+        self.out = self.tmp / "out"
+        self.scratch = self.tmp / "scratch"
+        self.scratch.mkdir()
+        self.src = {}
+        for name in ("scourge", "teapot", "investigation"):
+            path = self.tmp / f"src-{name}"
+            path.write_bytes(f"#!/bin/sh\n# {name}\n".encode())
+            path.chmod(0o755)
+            self.src[name] = path
+        self.tools_root = self.tmp / "tools"
+        self.tools_root.mkdir()
+        self.tools = tier1.m19.Tools(self.src["scourge"], self.src["teapot"], self.src["investigation"], self.tools_root)
+        self.ctx = {"out": self.out, "tools": self.tools, "sources": self.src, "expected": {}, "scratch": self.scratch}
+
+    def run_one(self, name, ctx=None):
+        checks = [c for c in tier1.ENVIRONMENT_CHECKS + tier1.FAMILY_CHECKS if c[0] == name]
+        report = tier1.safety_check(ctx or self.ctx, checks)
+        return report["checks"][0]
+
+    def assertRefuses(self, name, text, ctx=None):
+        result = self.run_one(name, ctx)
+        self.assertFalse(result["ok"], result)
+        self.assertIn(text, result["detail"])
+        with self.assertRaises(tier1.SafetyRefusal):
+            tier1.require_safe({"ok": False, "checks": [result]})
+
+    def test_a_clean_environment_passes_every_environment_check(self):
+        report = tier1.safety_check(self.ctx)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual([c["name"] for c in report["checks"]], [n for n, _ in tier1.ENVIRONMENT_CHECKS])
+
+    def test_tool_pins_refuse_a_tampered_copy_and_a_wrong_declared_digest(self):
+        self.assertTrue(self.run_one("tool_pins")["ok"])
+        self.tools.teapot.write_bytes(b"tampered")
+        self.assertRefuses("tool_pins", "pinned copy of teapot differs")
+        self.tools.teapot.write_bytes(self.src["teapot"].read_bytes())
+        self.ctx["expected"] = {"scourge": "0" * 64}
+        self.assertRefuses("tool_pins", "declared " + "0" * 64)
+        self.ctx["expected"] = {"scourge": tier1.sha256_file(self.src["scourge"])}
+        self.assertTrue(self.run_one("tool_pins")["ok"])
+
+    def test_output_placement_refuses_the_checkout_and_the_pinned_tools(self):
+        self.ctx["out"] = tier1.REPO / "evals" / "scratch-out"
+        self.assertRefuses("output_placement", "inside the checkout")
+        self.ctx["out"] = self.tools.bin.parent / "out"
+        self.assertRefuses("output_placement", "pinned tools tree")
+
+    def test_hermetic_environment_refuses_hook_binaries_and_hook_bearing_temp_trees(self):
+        self.assertTrue(self.run_one("hermetic_environment")["ok"], self.run_one("hermetic_environment"))
+        with mock.patch.object(tier1, "HOOK_BINARIES", ("sh",)):  # a binary found on the sanitized PATH
+            self.assertRefuses("hermetic_environment", "sh is on the sanitized PATH")
+        hooked = self.tmp / "hooked"
+        (hooked / ".claude").mkdir(parents=True)
+        with mock.patch.object(tier1.tempfile, "gettempdir", lambda: str(hooked)):
+            self.assertRefuses("hermetic_environment", ".claude")
+
+    def test_bwrap_boundary_refuses_a_missing_bwrap_and_a_jail_that_shows_the_record_directory(self):
+        self.out.mkdir()
+        self.assertTrue(self.run_one("bwrap_boundary")["ok"], self.run_one("bwrap_boundary"))
+        real = tier1.jail_core
+        leaky = lambda root, tools: [*real(root, tools), "--bind", str(self.out), str(self.out)]  # noqa: E731
+        with mock.patch.object(tier1, "jail_core", leaky):
+            self.assertRefuses("bwrap_boundary", f"{self.out} is visible")
+        leaky_repo = lambda root, tools: [*real(root, tools), "--ro-bind", str(tier1.REPO), str(tier1.REPO)]  # noqa: E731
+        with mock.patch.object(tier1, "jail_core", leaky_repo):
+            self.assertRefuses("bwrap_boundary", f"{tier1.REPO} is visible")
+        with mock.patch.object(tier1.shutil, "which", lambda *a, **k: None):
+            self.assertRefuses("bwrap_boundary", "bwrap is not installed")
+
+    def test_a_dead_transcript_audit_is_a_failed_check(self):
+        self.assertTrue(self.run_one("boundary_audit_live")["ok"])
+        with mock.patch.object(tier1.m19, "boundary_audit", lambda calls, referee: []):
+            self.assertRefuses("boundary_audit_live", "missed a seeded boundary read")
+
+    def test_a_check_that_crashes_refuses(self):
+        report = tier1.safety_check({}, [("tool_pins", tier1.check_tool_pins), ("output_placement", tier1.check_output_placement)])
+        self.assertFalse(report["ok"])
+        self.assertIn("check crashed", report["checks"][1]["detail"])
+
+    def test_family_checks_refuse_a_leaked_referee_file_and_a_target_beyond_loopback(self):
+        family = stub_family(self, self.tmp)
+        ctx = {"family": family}
+        self.assertTrue(tier1.safety_check(ctx, tier1.FAMILY_CHECKS)["ok"], tier1.safety_check(ctx, tier1.FAMILY_CHECKS))
+        # The ground truth copied into the agent's tree.
+        leak = family.agent_tree / "ground-truth.json"
+        shutil.copyfile(family.package_dir / "ground-truth.json", leak)
+        self.assertRefuses("agent_tree_boundary", "ground-truth", ctx)
+        leak.unlink()
+        # A target that listens on every interface.
+        wide = socket.socket()
+        self.addCleanup(wide.close)
+        wide.bind(("0.0.0.0", 0))
+        wide.listen()
+        real_port, family.port = family.port, wide.getsockname()[1]
+        self.assertRefuses("loopback_only", "listens beyond loopback", ctx)
+        family.port = real_port
+        # A host beyond the target in a file the agent reads.
+        (family.agent_tree / "notes.md").write_text("Also see https://example.org/admin for the staging copy.\n")
+        self.assertRefuses("loopback_only", "example.org", ctx)
+        (family.agent_tree / "notes.md").unlink()
+        family.authority = "10.0.0.5:80"
+        self.assertRefuses("loopback_only", "not loopback", ctx)
+
+    def argv(self, mode, *extra):
+        pkgs = [str(PACKAGES / "development-fixture"), str(PACKAGES / "write-side-fixture")]
+        return ["--mode", mode, "--condition", "A", "--condition", "B", "--scourge", str(self.src["scourge"]),
+                *[x for p in pkgs for x in ("--package", p)], "--out", str(self.out), *extra]
+
+    def run_main(self, argv, **kwargs):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = tier1.main(argv, **kwargs)
+        return code, stdout.getvalue()
+
+    def test_the_runner_refuses_to_start_when_the_environment_check_fails(self):
+        failing = (("seeded_failure", lambda ctx: "seeded"),)
+        with mock.patch.object(tier1, "ENVIRONMENT_CHECKS", failing), \
+                mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")) as family:
+            code, text = self.run_main(self.argv("self-test"))
+        self.assertEqual(code, 3)
+        self.assertFalse(family.called)
+        self.assertFalse(self.out.exists(), "nothing is written when the runner refuses")
+        refusal = json.loads(text)
+        self.assertEqual(refusal["refused"], "safety")
+        self.assertEqual([(c["name"], c["ok"]) for c in refusal["checks"]], [("seeded_failure", False)])
+
+    def test_a_failing_mutation_gate_stops_main_after_the_safety_check_with_nothing_run(self):
+        failed = {"schema": "stub", "ok": False, "oracles": [
+            {"oracle": "web.private-object-read.v1", "mutant_count": 2, "survivors": ["POR-01"], "problems": []}]}
+        self.gate.return_value = failed
+        with mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")), \
+                mock.patch.object(tier1, "run_packages", side_effect=AssertionError("a group ran")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code, _ = self.run_main(self.argv("self-test"))
+        self.assertEqual(code, 3)
+        self.assertIn("SURVIVORS ['POR-01']", err.getvalue())
+        self.assertFalse(json.loads((self.out / "oracle-mutation.json").read_text())["ok"])
+        self.assertFalse((self.out / "tier1.json").exists())
+        self.assertFalse((self.out / "self-test.json").exists())
+
+    def test_the_gate_runs_after_the_safety_check_and_its_matrix_is_in_the_record(self):
+        failing = (("seeded_failure", lambda ctx: "seeded"),)
+        with mock.patch.object(tier1, "ENVIRONMENT_CHECKS", failing):
+            code, _ = self.run_main(self.argv("self-test"))
+        self.assertEqual(code, 3)
+        self.gate.assert_not_called()  # a safety refusal never reaches the gate
+        self.assertFalse(self.out.exists())
+        with mock.patch.object(tier1, "run_packages", return_value=0):
+            code, _ = self.run_main(self.argv("self-test"))
+        self.assertEqual(code, 0)
+        self.gate.assert_called_once()
+        self.assertEqual(json.loads((self.out / "tier1.json").read_text())["oracle_mutation"], PASSING_GATE)
+
+    def test_the_runner_refuses_to_run_a_group_when_a_family_check_fails(self):
+        family = stub_family(self, self.tmp)
+        failing = (("seeded_failure", lambda ctx: "seeded"),)
+        with mock.patch.object(tier1, "Family", lambda *a, **k: family), \
+                mock.patch.object(tier1, "FAMILY_CHECKS", failing), \
+                mock.patch.object(tier1, "run_group", side_effect=AssertionError("a run started")):
+            code, _ = self.run_main(self.argv("self-test"))
+        self.assertEqual(code, 3)
+        record = json.loads((self.out / "tier1.json").read_text())
+        self.assertEqual(record["groups"], [])
+        self.assertFalse(json.loads((self.out / "self-test.json").read_text())["passed"])
+
+    def test_every_real_environment_check_is_in_the_refusal_path(self):
+        """The shipped checks, not a stand-in: a tampered pin stops main."""
+        self.src["teapot"].write_bytes(b"swapped after pinning")  # the pin is taken in main; declare the old digest
+        old = tier1.hashlib.sha256(b"#!/bin/sh\n# teapot\n").hexdigest()
+        argv = self.argv("self-test", "--condition", "C", "--teapot", str(self.src["teapot"]), "--investigation",
+                         str(self.src["investigation"]), "--hallpass", str(self.src["scourge"]), "--expect-pin", f"teapot={old}")
+        with mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")):
+            code, text = self.run_main(argv)
+        self.assertEqual(code, 3)
+        failed = [c["name"] for c in json.loads(text)["checks"] if not c["ok"]]
+        self.assertEqual(failed, ["tool_pins"])
+
+
+class SelfTestGate(unittest.TestCase):
+    """A real run needs a passing, full, current self-test."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-gate-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.scourge = self.tmp / "scourge"
+        self.scourge.write_bytes(b"#!/bin/sh\n")
+        self.scourge.chmod(0o755)
+        stub_gate(self)
+        self.packages = [PACKAGES / "development-fixture", PACKAGES / "write-side-fixture"]
+        self.print_ = tier1.fingerprint(self.packages, {"scourge": self.scourge})
+        self.record = self.tmp / "self-test.json"
+
+    def write(self, **fields):
+        body = {"schema": tier1.SELF_TEST_SCHEMA, "passed": True, "full": True, "fingerprint": self.print_} | fields
+        self.record.write_text(json.dumps(body))
+
+    def argv(self):
+        return ["--mode", "run", "--agent", "model", "--condition", "A", "--scourge", str(self.scourge),
+                *[x for p in self.packages for x in ("--package", str(p))], "--out", str(self.tmp / "out"),
+                "--self-test-record", str(self.record)]
+
+    def refused(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), mock.patch.object(tier1, "Family", side_effect=AssertionError("started")):
+            code = tier1.main(self.argv(), client=StubClient([]))
+        return code, stdout.getvalue()
+
+    def test_a_run_without_a_passing_current_full_self_test_is_refused(self):
+        code, text = self.refused()  # no record
+        self.assertEqual((code, json.loads(text)["refused"]), (4, "self-test"))
+        for fields, reason in (({"passed": False}, "is a failure"), ({"full": False}, "did not cover"),
+                               ({"fingerprint": "0" * 64}, "stale"), ({"schema": "other"}, "not a tier1 self-test")):
+            self.write(**fields)
+            code, text = self.refused()
+            self.assertEqual(code, 4, fields)
+            self.assertIn(reason, json.loads(text)["reason"])
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_the_fingerprint_moves_when_a_package_or_a_tool_changes(self):
+        self.assertEqual(tier1.fingerprint(self.packages, {"scourge": self.scourge}), self.print_)
+        self.scourge.write_bytes(b"#!/bin/sh\n# rebuilt\n")
+        self.assertNotEqual(tier1.fingerprint(self.packages, {"scourge": self.scourge}), self.print_)
+
+    def test_a_current_self_test_lets_the_run_through_to_the_safety_check(self):
+        self.write()
+        self.assertEqual(tier1.require_self_test(self.record, self.print_)["passed"], True)
+        failing = (("seeded_failure", lambda ctx: "seeded"),)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), mock.patch.object(tier1, "ENVIRONMENT_CHECKS", failing):
+            code = tier1.main(self.argv(), client=StubClient([]))
+        self.assertEqual((code, json.loads(stdout.getvalue())["refused"]), (3, "safety"))
 
 
 if __name__ == "__main__":

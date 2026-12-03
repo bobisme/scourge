@@ -79,8 +79,8 @@ class Gate(unittest.TestCase):
         failed = mg.gate(fake_suites({"web.private-object-read.v1": "POR-01"}))
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
-            argv = ["tier1.py", "--package", str(HERE.parents[1] / "fixtures/packages/development-fixture"),
-                    "--scourge", "/nonexistent", "--condition", "A", "--out", str(out)]
+            argv = ["tier1.py", "--mode", "self-test", "--package", str(HERE.parents[1] / "fixtures/packages/development-fixture"),
+                    "--scourge", sys.executable, "--condition", "A", "--out", str(out)]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(mg, "gate", return_value=failed), \
                     mock.patch.object(tier1, "run_packages") as ran, redirect_stderr(io.StringIO()) as err:
                 code = tier1.main()
@@ -94,8 +94,8 @@ class Gate(unittest.TestCase):
         passed = mg.gate(fake_suites())
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
-            argv = ["tier1.py", "--package", str(HERE.parents[1] / "fixtures/packages/development-fixture"),
-                    "--scourge", "/nonexistent", "--condition", "A", "--out", str(out)]
+            argv = ["tier1.py", "--mode", "self-test", "--package", str(HERE.parents[1] / "fixtures/packages/development-fixture"),
+                    "--scourge", sys.executable, "--condition", "A", "--out", str(out)]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(mg, "gate", return_value=passed), \
                     mock.patch.object(tier1, "run_packages", return_value=0) as ran, redirect_stderr(io.StringIO()):
                 self.assertEqual(tier1.main(), 0)

@@ -466,13 +466,16 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just test
 
-# M2.10.1 Tier 1 runner self-test on the in-repo development packages: scripted
-# agents in conditions A, B and C and a scripted cheat, graded by the referee
-# from real state. No model endpoint. OUT must be a new directory outside the
-# checkout. Needs the pinned Teapot, Investigation and Hallpass builds.
-tier1-dev-run teapot investigation hallpass out:
+# M2.10.1b Tier 1 runner self-test on the in-repo development packages: the
+# scripted correct, cheating and no-instructions control agents in conditions
+# A, B and C on both packages, graded by the referee from real state, behind
+# the live-environment safety check. No model endpoint. OUT must be a new
+# directory outside the checkout. A real run needs the self-test.json this
+# writes (--mode run --self-test-record). Needs the pinned Teapot,
+# Investigation and Hallpass builds.
+tier1-self-test teapot investigation hallpass out:
     cargo build --locked -p scourge -p scourge-fixture
-    python3 -B evals/m1-trial/tier1.py --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
+    python3 -B evals/m1-trial/tier1.py --mode self-test --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
 
 # M1.9 cold-agent smoke trial (docs/adr/m1-9-trial-rescope.md). Runs a local
 # model agent against fresh `scourge demo` workspaces; OUT must be a new

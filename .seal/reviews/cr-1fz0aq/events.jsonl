@@ -1,0 +1,3 @@
+{"ts":"2026-12-03T23:37:29.949259097Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-1fz0aq","jj_change_id":"detached:38172feb35b36984d3ba2156c2ec5abb3982ae20","scm_kind":"git","scm_anchor":"detached:38172feb35b36984d3ba2156c2ec5abb3982ae20","initial_commit":"38172feb35b36984d3ba2156c2ec5abb3982ae20","base_commit":"0a6e16eb073bd69fc2f750248c257c3eec8c9aad","title":"bn-33g4"}}
+{"ts":"2026-12-03T23:37:30.083788310Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-1fz0aq","target_commit":"38172feb35b36984d3ba2156c2ec5abb3982ae20"}}
+{"ts":"2026-12-03T23:56:50.620015674Z","author":"scourge-dev","event":"ReviewAbandoned","data":{"review_id":"cr-1fz0aq","reason":"superseded by cr-124jt9 after stale-workspace retries"}}

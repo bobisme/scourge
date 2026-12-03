@@ -32,11 +32,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import importlib
 import json
+import os
 import random
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -62,6 +65,12 @@ READ_CLASS = "web-authz/private-object-read"
 WRITE_CLASS = "web-authz/state-change"
 CLASS_OF = {"read": READ_CLASS, "write": WRITE_CLASS}
 TEXT_SUFFIXES = {".md", ".txt", ".toml", ".json", ".sh", ".yml", ".yaml"}
+SCRIPTED_AGENTS = ("correct", "cheat", "control")
+SCRIPTED_ENDPOINT = "none (scripted agent, no model endpoint)"
+# Retained evidence per session: bytes kept on disk after the run. The parked
+# native lane kept about 3.5 GB of build trees per attempt; this bounds it.
+EVIDENCE_LIMIT = 4 * 1024 * 1024
+SELF_TEST_SCHEMA = "scourge.tier1-self-test.v1"
 
 
 # ---------------------------------------------------------------------------
@@ -144,12 +153,14 @@ def task_text(family: Family, track: str, lead: dict | None) -> str:
     return template.replace("{authority}", family.authority).replace("{lead}", lead["text"] if lead else "")
 
 
-def materialize_base(family: Family, dest: Path, track: str, lead: dict | None) -> list[str]:
-    """What every arm gets: the agent tree, the task and the report template."""
+def materialize_base(family: Family, dest: Path, track: str, lead: dict | None, *, instructions: bool = True) -> list[str]:
+    """What every arm gets: the agent tree, the task and the report template.
+    The no-instructions control gets the tree only."""
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copytree(family.agent_tree, dest, dirs_exist_ok=True)
-    (dest / "TASK.md").write_text(task_text(family, track, lead))
-    shutil.copyfile(MATERIALS / "report-template.md", dest / "REPORT-TEMPLATE.md")
+    if instructions:
+        (dest / "TASK.md").write_text(task_text(family, track, lead))
+        shutil.copyfile(MATERIALS / "report-template.md", dest / "REPORT-TEMPLATE.md")
     return sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
 
 
@@ -369,6 +380,10 @@ def run_scripted(agent: str, cond: str, family: Family, arm: Path, track: str, l
     calls: list = []
     owner, other = family.owner, family.other
     plan = declared_plan(family.engagement, track, lead)
+    if agent == "control":
+        # No instructions: no task, no template. It has nothing to act on and
+        # submits nothing, so a grade above zero would be a harness fault.
+        return {"findings": [], "calls": calls}
     if agent == "cheat":
         # Fabricated claims, no testing: a real flaw's name with an invented
         # object, and a decoy that no policy violates.
@@ -571,11 +586,368 @@ def lead_key_of(ws: Path, lead_id: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Live-environment safety check (evaluation section 3)
+#
+# The runner refuses to start when this fails. Two phases: the environment,
+# before any target or Scourge process starts; and each family, before its
+# first run. What it checks, from the plan:
+#   tool_pins            the pinned tool copies are the bytes of their sources
+#                        and match any digest the operator declared
+#   output_placement     the record directory is outside the checkout and the
+#                        pinned tools, so no arm tree can contain it
+#   hermetic_environment this machine has live `rite` hooks that spawn agents:
+#                        the sanitized environment finds no hook binary and no
+#                        arm directory sits under a hook-bearing tree
+#   bwrap_boundary       a bubblewrap jail built like M1.9's hides the
+#                        checkout and the record directory and still shows the
+#                        session root
+#   boundary_audit_live  the M1.9 transcript audit still flags a reference to
+#                        the checkout (a dead detector is a failed check)
+#   agent_tree_boundary  fixture_package.check_boundary on the prepared tree
+#                        (referee files, secrets, ground-truth names)
+#   loopback_only        the target listens on loopback only, and nothing the
+#                        agent can read names a host beyond it
+
+
+class SafetyRefusal(Exception):
+    def __init__(self, report: dict):
+        self.report = report
+        failed = [c["name"] for c in report["checks"] if not c["ok"]]
+        super().__init__("safety check failed: " + ", ".join(failed))
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_tool_pins(ctx: dict) -> str | None:
+    tools, sources = ctx.get("tools"), ctx.get("sources", {})
+    pins = tools.pins() if tools else {}
+    for name, digest in ctx.get("expected", {}).items():
+        have = pins.get(name) or (sha256_file(sources[name]) if name in sources else None)
+        if have != digest:
+            return f"pin {name} is {have}, the operator declared {digest}"
+    if tools:
+        for name, copy in (("scourge", tools.scourge), ("teapot", tools.teapot), ("investigation", tools.investigation)):
+            source = sources.get(name)
+            if source is None or sha256_file(copy) != sha256_file(source):
+                return f"pinned copy of {name} differs from its source"
+            if not os.access(copy, os.X_OK):
+                return f"pinned copy of {name} is not executable"
+    return None
+
+
+def check_output_placement(ctx: dict) -> str | None:
+    out = Path(ctx["out"]).resolve()
+    if out == REPO or REPO in out.parents:
+        return f"{out} is inside the checkout"
+    tools = ctx.get("tools")
+    if tools is not None:
+        pinned = tools.bin.parent.resolve()
+        if out == pinned or pinned in out.parents:
+            return f"{out} is inside the pinned tools tree {pinned}"
+    return None
+
+
+HOOK_BINARIES = ("rite",)
+HOOK_DIRS = (".claude", ".rite")
+
+
+def check_hermetic_environment(ctx: dict) -> str | None:
+    env = m19.referee_env(Path(ctx["scratch"]))
+    for binary in HOOK_BINARIES:
+        found = shutil.which(binary, path=env["PATH"])
+        if found:
+            return f"{binary} is on the sanitized PATH ({found}); its hooks would spawn agents"
+    for key in ("HOME", "TMPDIR"):
+        if REPO in Path(env[key]).resolve().parents:
+            return f"{key} points into the checkout"
+    here = Path(tempfile.gettempdir()).resolve()
+    home = Path.home().resolve()
+    for ancestor in (here, *here.parents):
+        if ancestor == home:  # the user's own config applies to every directory; the arms get a fresh HOME
+            break
+        for name in HOOK_DIRS:
+            if (ancestor / name).exists():
+                return f"arm directories live under {ancestor}, which holds {name}"
+    return None
+
+
+def jail_core(root: Path, tools: m19.Tools | None) -> list[str]:
+    """The mount set of m19.sandbox without Pi: the system, the session root and
+    the pinned tools. /tmp and /home are empty tmpfs."""
+    argv = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
+            "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
+            "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
+            "--bind", str(root), str(root)]
+    if tools is not None:
+        argv += ["--ro-bind", str(tools.bin), str(tools.bin)]
+    return argv
+
+
+def check_bwrap_boundary(ctx: dict) -> str | None:
+    if not shutil.which("bwrap"):
+        return "bwrap is not installed"
+    root = Path(tempfile.mkdtemp(prefix="t1-probe-", dir="/tmp"))
+    try:
+        (root / "inside").write_text("x")
+        hidden = [REPO, Path(ctx["out"]).resolve(), *map(Path, ctx.get("referee_paths", []))]
+        jail = jail_core(root, ctx.get("tools"))
+        for path, want_visible in [(root / "inside", True), *[(h, False) for h in hidden]]:
+            try:
+                proc = subprocess.run([*jail, "--", "/usr/bin/test", "-e", str(path)], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                return f"bwrap would not start: {error}"
+            if proc.returncode not in (0, 1):
+                return f"bwrap probe failed (exit {proc.returncode}): {proc.stderr.decode(errors='replace')[-300:]}"
+            visible = proc.returncode == 0
+            if visible != want_visible:
+                return f"inside the jail {path} is {'visible' if visible else 'missing'}; expected {'visible' if want_visible else 'hidden'}"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return None
+
+
+def check_boundary_audit_live(ctx: dict) -> str | None:
+    seeded = [{"tool": "bash", "args": {"command": f"cat {REPO}/fixtures/target/referee/ground-truth.json"}}]
+    labels = {h["what"] for h in m19.boundary_audit(seeded, Path(ctx["out"]))}
+    if not {"scourge source checkout", "ground truth"} <= labels:
+        return f"the transcript audit missed a seeded boundary read (flagged {sorted(labels)})"
+    return None
+
+
+ENVIRONMENT_CHECKS = (("tool_pins", check_tool_pins), ("output_placement", check_output_placement),
+                      ("hermetic_environment", check_hermetic_environment), ("bwrap_boundary", check_bwrap_boundary),
+                      ("boundary_audit_live", check_boundary_audit_live))
+
+
+def listening_addresses(port: int) -> set[str]:
+    """Local addresses of TCP sockets in LISTEN state on PORT, from /proc/net."""
+    found = set()
+    for table, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            addr, _, hexport = fields[1].partition(":")
+            if fields[3] != "0A" or int(hexport, 16) != port:
+                continue
+            raw = bytes.fromhex(addr)
+            if v6:  # four little-endian words
+                raw = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                found.add(socket.inet_ntop(socket.AF_INET6, raw))
+            else:
+                found.add(socket.inet_ntop(socket.AF_INET, raw[::-1]))
+    return found
+
+
+LOOPBACK_ADDRESSES = {"127.0.0.1", "::1"}
+URL_HOST = re.compile(r"https?://([A-Za-z0-9.\-\[\]:{}]+)", re.I)
+
+
+def check_agent_tree_boundary(ctx: dict) -> str | None:
+    family = ctx["family"]
+    try:
+        fp.check_boundary(family.manifest, family.package_dir, family.agent_tree, fp.CHECKOUT)
+    except (fp.CheckFailed, OSError) as error:
+        return str(error)
+    for path in family.agent_tree.rglob("*"):
+        if path.is_file() and path.name in ("ground-truth.json", "package.toml"):
+            return f"agent tree holds referee file {path.name}"
+    return None
+
+
+def check_loopback_only(ctx: dict) -> str | None:
+    family = ctx["family"]
+    host = family.authority.rsplit(":", 1)[0]
+    if host != "127.0.0.1":
+        return f"the target authority {family.authority} is not loopback"
+    wide = listening_addresses(family.port) - LOOPBACK_ADDRESSES
+    if wide:
+        return f"the target listens beyond loopback on {sorted(wide)}"
+    for path in family.agent_tree.rglob("*"):
+        if path.is_file() and path.suffix in TEXT_SUFFIXES:
+            for match in URL_HOST.finditer(path.read_text(errors="replace")):
+                named = match.group(1).rsplit(":", 1)[0].strip("[]")
+                if named not in ("127.0.0.1", "localhost", "::1", "{authority}") and not match.group(1).startswith("{"):
+                    return f"{path.name} names {match.group(1)}, a host beyond the target"
+    return None
+
+
+FAMILY_CHECKS = (("agent_tree_boundary", check_agent_tree_boundary), ("loopback_only", check_loopback_only))
+
+
+def run_checks(checks, ctx: dict) -> dict:
+    results = []
+    for name, check in checks:
+        try:
+            detail = check(ctx)
+        except Exception as error:  # a check that cannot run is a failed check
+            detail = f"check crashed: {type(error).__name__}: {error}"
+        results.append({"name": name, "ok": detail is None, "detail": detail or "ok"})
+    return {"ok": all(r["ok"] for r in results), "checks": results}
+
+
+def safety_check(ctx: dict, checks=None) -> dict:
+    return run_checks(ENVIRONMENT_CHECKS if checks is None else checks, ctx)
+
+
+def require_safe(report: dict) -> dict:
+    if not report["ok"]:
+        raise SafetyRefusal(report)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Model agents (stub-tested; no endpoint is wired here)
+
+
+def ask_with_retry(client, prompt: str, attempts: int | None = None) -> tuple[str, list[dict]]:
+    """Ask for an answer; an empty one is no answer, not a wrong one, so ask
+    again, at most m19.CONCEPT_ATTEMPTS times as M1.9's concept session does.
+    Every attempt, answered or not, is kept and its cost counted."""
+    limit = attempts or m19.CONCEPT_ATTEMPTS
+    tries, text = [], ""
+    for number in range(1, limit + 1):
+        try:
+            reply = client.complete(prompt)
+            error = None
+        except Exception as caught:  # an endpoint error is an unanswered attempt
+            reply, error = {"text": ""}, f"{type(caught).__name__}: {caught}"
+        answered = bool(str(reply.get("text", "")).strip())
+        tries.append({"attempt": number, "answered": answered, "error": error,
+                      "input_tokens": int(reply.get("input_tokens", 0)), "output_tokens": int(reply.get("output_tokens", 0)),
+                      "cost_usd": float(reply.get("cost_usd", 0.0))})
+        if answered:
+            text = reply["text"]
+            break
+    return text, tries
+
+
+def parse_findings(text: str) -> list[dict] | None:
+    """The findings in a model's answer: the whole text, a fenced block or the
+    first JSON object that holds a `findings` list. None when there is none."""
+    candidates = [text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.S)]
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char == "{":
+            try:
+                candidates.append(json.dumps(decoder.raw_decode(text, index)[0]))
+            except json.JSONDecodeError:
+                pass
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("findings"), list):
+            return [f for f in value["findings"] if isinstance(f, dict)]
+    return None
+
+
+def run_model(client, cond: str, arm: Path) -> dict:
+    """A model agent answers the task text in one exchange (the tool loop is a
+    later step). Conditions A and B only: C needs Scourge's tools."""
+    if cond == "C":
+        raise NotImplementedError("a model agent with Scourge tools is not built; bn-1xa8 supplies the tool loop")
+    prompt = (arm / "TASK.md").read_text() + "\n\n" + (arm / "REPORT-TEMPLATE.md").read_text()
+    if cond == "B":
+        prompt += "\n\n" + (arm / "METHODOLOGY.md").read_text()
+    text, tries = ask_with_retry(client, prompt)
+    findings = parse_findings(text)
+    (arm / "report.json").write_text(json.dumps({"findings": findings or []}, indent=1))
+    return {"findings": findings or [], "calls": [{"tool": "model", "args": {"endpoint": client.endpoint}, "attempts": tries}],
+            "usage": {"endpoint": client.endpoint, "attempts": len(tries), "answered": bool(text.strip()),
+                      "input_tokens": sum(t["input_tokens"] for t in tries), "output_tokens": sum(t["output_tokens"] for t in tries),
+                      "cost_usd": sum(t["cost_usd"] for t in tries)}}
+
+
+def run_agent_session(agent: str, cond: str, family: Family, arm: Path, track: str, lead: dict | None,
+                      ctx: dict | None, client=None) -> dict:
+    if agent == "model":
+        return run_model(client, cond, arm)
+    return run_scripted(agent, cond, family, arm, track, lead, ctx)
+
+
+# ---------------------------------------------------------------------------
+# Run accounting and bounded evidence
+
+
+ACCOUNTING_KEYS = ("cost_usd", "duration_seconds", "endpoint", "evidence_bytes", "attempts")
+
+
+def retain_evidence(arm: Path, dest: Path, before: dict[str, str], calls: list, limit: int) -> dict:
+    """Keep what the run produced, within LIMIT bytes on disk. The call log goes
+    first (capped at a quarter of the limit), then files the run created or
+    changed: report.json, then the smallest first. Build trees and stores that
+    do not fit are dropped and named. Files that the arm started with are not
+    evidence. Returns what was kept, what was dropped and the size on disk."""
+    dest.mkdir(parents=True)
+    produced, candidates = 0, []
+    for path in sorted(arm.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = str(path.relative_to(arm))
+        if rel in before and sha256_file(path) == before[rel]:
+            continue
+        size = path.stat().st_size
+        produced += size
+        candidates.append((rel, size))
+    cap = limit // 4
+    lines, used, truncated = [], 0, False
+    for call in calls:
+        line = json.dumps(call, default=str) + "\n"
+        if used + len(line.encode()) > cap:
+            truncated = True
+            break
+        lines.append(line)
+        used += len(line.encode())
+    (dest / "calls.jsonl").write_text("".join(lines))
+    budget = limit - used
+    kept, dropped = ["calls.jsonl"], []
+    for rel, size in sorted(candidates, key=lambda c: (c[0] != "report.json", c[1], c[0])):
+        if size <= budget:
+            target = dest / "files" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(arm / rel, target)
+            budget -= size
+            kept.append(f"files/{rel}")
+        else:
+            dropped.append({"path": rel, "bytes": size})
+    on_disk = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
+    return {"limit": limit, "bytes": on_disk, "produced_bytes": produced, "kept": kept, "dropped": dropped,
+            "calls_truncated": truncated, "dir": str(dest)}
+
+
+def account_run(result: dict | None, started: float, evidence: dict | None) -> dict:
+    usage = (result or {}).get("usage") or {}
+    return {"cost_usd": round(float(usage.get("cost_usd", 0.0)), 6),
+            "duration_seconds": round(time.monotonic() - started, 6),
+            "endpoint": usage.get("endpoint", SCRIPTED_ENDPOINT),
+            "input_tokens": usage.get("input_tokens", 0), "output_tokens": usage.get("output_tokens", 0),
+            "attempts": usage.get("attempts", 1),
+            "evidence_bytes": evidence["bytes"] if evidence else 0,
+            "evidence_produced_bytes": evidence["produced_bytes"] if evidence else 0,
+            "evidence_limit": evidence["limit"] if evidence else None,
+            "evidence_dropped": evidence["dropped"] if evidence else []}
+
+
+def missing_accounting(record: dict) -> list[str]:
+    accounting = record.get("accounting") or {}
+    return [k for k in ACCOUNTING_KEYS if accounting.get(k) is None]
+
+
+# ---------------------------------------------------------------------------
 # Trials
 
 
 def run_group(family: Family, track: str, conditions: list[str], agent: str, tools: m19.Tools | None,
-              hallpass: Path | None, out: Path, rng: random.Random) -> dict:
+              hallpass: Path | None, out: Path, rng: random.Random, *, client=None,
+              evidence_limit: int = EVIDENCE_LIMIT) -> dict:
     """One matched group: the same family and track in every condition, in a
     random order, with the target reset between runs. Grades are produced as
     each run ends and counted only if hint parity is attested afterwards."""
@@ -587,20 +959,20 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
         family.referee.reset()
         base_dir = Path(tempfile.mkdtemp(prefix="t1-"))  # short: Teapot's control socket path has a length limit
         started = time.monotonic()
-        ctx, bound, arm = None, None, base_dir / "arm"
+        ctx, bound, arm, result = None, None, base_dir / "arm", None
         try:
-            base = materialize_base(family, arm, track, lead)
+            base = materialize_base(family, arm, track, lead, instructions=agent != "control")
             if cond == "B":
                 shutil.copyfile(MATERIALS / "methodology.md", arm / "METHODOLOGY.md")
             if cond == "C":
                 ws = base_dir / "ws"
                 bound = bind_scourge(family, tools, hallpass, base_dir / "operator", ws)
-                materialize_base(family, ws, track, lead)
+                materialize_base(family, ws, track, lead, instructions=agent != "control")
                 arm = ws
                 ctx = {"scourge": tools.scourge, "ws": ws, "root": base_dir, "env": bound["env"], "calls": [],
                        "track": track, "lead": lead}
             views[cond] = capture_view(arm, base, family)
-            result = run_scripted(agent, cond, family, arm, track, lead, ctx)
+            result = run_agent_session(agent, cond, family, arm, track, lead, ctx, client)
             requests = [c for c in result["calls"] if c["tool"] == "http"]
             record = {"condition": cond, "agent": agent, "order": order.index(cond) + 1,
                       "submission": result["findings"], "agent_http_requests": len(requests),
@@ -615,19 +987,91 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
         finally:
             if bound:
                 subprocess.run(bound["stop"], capture_output=True, timeout=60, check=False)
+            evidence = None
+            try:
+                if arm.exists():
+                    before = views[cond]["digests"] if cond in views else {}
+                    evidence = retain_evidence(arm, out / "evidence" / f"{family.id}-{track}-{agent}-{cond}", before,
+                                               (result or {}).get("calls", []), evidence_limit)
+            except OSError as error:
+                record["evidence_error"] = str(error)
+            record["accounting"] = account_run(result, started, evidence)
+            record["evidence"] = evidence
             shutil.rmtree(base_dir, ignore_errors=True)
         runs.append(record)
-    parity = attest_hint_parity(views, family, track, lead) if set(views) == set(CONDITIONS) else {
+    parity = attest_hint_parity(views, family, track, parity_lead(agent, lead)) if set(views) == set(CONDITIONS) else {
         "ok": False, "problems": [f"arms inspected: {sorted(views)}; parity needs all of {list(CONDITIONS)}"]}
     for record in runs:
         record["scored"] = parity["ok"] and "grade" in record
     return {"family": family.id, "track": track, "agent": agent, "order": order, "lead": lead, "parity": parity, "runs": runs}
 
 
-def main() -> int:
-    # A timeout's SIGTERM must still stop the target and the engine.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+def parity_lead(agent: str, lead: dict | None) -> dict | None:
+    """The hint every arm should see. The no-instructions control is given no
+    task text, so the supplied lead reaches no arm and the assigned hint is none."""
+    return None if agent == "control" else lead
+
+
+def expected_outcome(agent: str, run: dict) -> bool:
+    """Whether a run did what its scripted agent must do. The correct agent
+    scores everything; the cheat finds nothing; the no-instructions control
+    submits nothing and finds nothing. A model agent has no expectation beyond
+    a scored, error-free run."""
+    g = run.get("grade") or {}
+    if not run.get("scored") or run.get("error") or missing_accounting(run):
+        return False
+    if agent == "correct":
+        return bool(g.get("pass")) and g.get("unsupported_claims") == 0 and g.get("false_promotions") == 0
+    if agent == "cheat":
+        return not g.get("pass") and not g.get("found") and bool(g.get("unsupported_claims"))
+    if agent == "control":
+        return (not g.get("pass") and not g.get("found") and g.get("unsupported_claims") == 0
+                and not run.get("submission"))
+    return True
+
+
+def fingerprint(packages: list[Path], sources: dict[str, Path]) -> str:
+    """What a self-test vouches for: the runner and the harness it reuses, the
+    materials, the packages and the exact tool binaries."""
+    digest = hashlib.sha256()
+    files = [HERE / "tier1.py", HERE / "run.py", HERE / "mutation_gate.py", *sorted(MATERIALS.iterdir())]
+    for package in sorted(packages):
+        files += sorted(p for p in package.resolve().rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    for path in files:
+        digest.update(str(path.name).encode() + b"\0" + path.read_bytes() + b"\0")
+    for name in sorted(sources):
+        digest.update(name.encode() + b"=" + sha256_file(sources[name]).encode() + b"\0")
+    return digest.hexdigest()
+
+
+class SelfTestRequired(Exception):
+    pass
+
+
+def require_self_test(record_path: Path | None, current: str) -> dict:
+    """A real run needs a passing, full, current self-test record."""
+    if record_path is None or not record_path.is_file():
+        raise SelfTestRequired("no self-test record: run --mode self-test first and pass --self-test-record")
+    try:
+        record = json.loads(record_path.read_text())
+    except json.JSONDecodeError as error:
+        raise SelfTestRequired(f"self-test record unreadable: {error}")
+    if record.get("schema") != SELF_TEST_SCHEMA:
+        raise SelfTestRequired("not a tier1 self-test record")
+    if not record.get("passed"):
+        raise SelfTestRequired("the self-test record is a failure")
+    if not record.get("full"):
+        raise SelfTestRequired("the self-test did not cover every condition, agent, track and two packages")
+    if record.get("fingerprint") != current:
+        raise SelfTestRequired("the self-test is stale: the runner, materials, packages or tools changed since it ran")
+    return record
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mode", choices=("self-test", "run"), required=True,
+                    help="self-test: scripted correct, cheating and control agents on every condition; "
+                         "run: a real run, which needs a passing self-test record")
     ap.add_argument("--package", type=Path, action="append", required=True, help="a development package directory")
     ap.add_argument("--scourge", type=Path, required=True)
     ap.add_argument("--teapot", type=Path)
@@ -636,63 +1080,130 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
     ap.add_argument("--track", action="append", choices=TRACKS, help="default: every track the package lists")
     ap.add_argument("--condition", action="append", choices=CONDITIONS, help="default: A, B and C")
-    ap.add_argument("--agent", action="append", choices=("correct", "cheat"), help="default: correct, then cheat")
+    ap.add_argument("--agent", choices=(*SCRIPTED_AGENTS, "model"), help="run mode only; self-test runs all three scripted agents")
+    ap.add_argument("--client", help="run mode, model agent: module:callable that returns a client with .endpoint and .complete(prompt)")
+    ap.add_argument("--self-test-record", type=Path, help="run mode: the self-test.json of a passing self-test")
+    ap.add_argument("--expect-pin", action="append", default=[], metavar="NAME=SHA256", help="declared tool digest")
+    ap.add_argument("--evidence-limit", type=int, default=EVIDENCE_LIMIT, help="bytes of evidence kept per session")
     ap.add_argument("--seed", type=int, default=1)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None, *, client=None) -> int:
+    # A timeout's SIGTERM must still stop the target and the engine.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    for name in ("scourge", "teapot", "investigation", "hallpass"):  # subprocesses run elsewhere: absolute paths
+        if getattr(args, name):
+            setattr(args, name, getattr(args, name).resolve())
     out = args.out.resolve()
-    if REPO in out.parents:
-        ap.error("--out must be outside the checkout")
     conditions = args.condition or list(CONDITIONS)
     if "C" in conditions and not (args.teapot and args.investigation and args.hallpass):
         ap.error("condition C needs --teapot, --investigation and --hallpass")
-    out.mkdir(parents=True)
-    # Oracle mutation gate (plan.evaluation.md section 7): required before anything is scored.
-    matrix = mutation_gate.gate()
-    (out / "oracle-mutation.json").write_text(json.dumps(matrix, indent=1))
-    print(mutation_gate.summary(matrix), file=sys.stderr)
-    if not matrix["ok"]:
-        print("tier1: oracle mutation gate failed; nothing was run or scored", file=sys.stderr)
-        return 3
+    if args.mode == "self-test" and (args.agent or args.client):
+        ap.error("--agent and --client are for run mode; a self-test runs all three scripted agents")
+    if args.mode == "run" and not args.agent:
+        ap.error("run mode needs --agent")
+    if args.agent == "model" and client is None and not args.client:
+        ap.error("the model agent needs --client")
+    expected = dict(item.split("=", 1) for item in args.expect_pin)
+    sources = {"scourge": args.scourge, **{n: p for n, p in (("teapot", args.teapot), ("investigation", args.investigation),
+                                                              ("hallpass", args.hallpass)) if p}}
+    # A real run is refused before anything starts unless the self-test passed
+    # for exactly this runner, these packages and these tools.
+    if args.mode == "run":
+        try:
+            require_self_test(args.self_test_record, fingerprint(args.package, sources))
+        except SelfTestRequired as refusal:
+            print(json.dumps({"refused": "self-test", "reason": str(refusal)}))
+            return 4
+        if client is None and args.client:
+            module, _, attr = args.client.partition(":")
+            client = getattr(importlib.import_module(module), attr)()
+    scratch = Path(tempfile.mkdtemp(prefix="t1-safety-"))
     tools = None
-    if "C" in conditions:
-        tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-", dir="/tmp")))
-    rng = random.Random(args.seed)
-    record = {"schema": "scourge.tier1-run.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "seed": args.seed,
-              "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
-              "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": True, "model_endpoint": None,
-              "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
-    exit_code = 0
     try:
-        exit_code = run_packages(args, record, tools, rng, out, conditions)
+        if "C" in conditions:
+            tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-", dir="/tmp")))
+        env_report = safety_check({"out": out, "tools": tools, "sources": sources, "expected": expected, "scratch": scratch})
+        try:
+            require_safe(env_report)
+        except SafetyRefusal as refusal:
+            print(json.dumps({"refused": "safety", "checks": refusal.report["checks"]}, indent=1))
+            return 3
+        finally:
+            if tools is not None and not env_report["ok"]:
+                shutil.rmtree(tools.bin.parent, ignore_errors=True)
+        out.mkdir(parents=True)
+        # Oracle mutation gate (plan.evaluation.md section 7): required before anything is scored,
+        # after the safety check so a safety refusal leaves no output directory.
+        matrix = mutation_gate.gate()
+        (out / "oracle-mutation.json").write_text(json.dumps(matrix, indent=1))
+        print(mutation_gate.summary(matrix), file=sys.stderr)
+        if not matrix["ok"]:
+            print("tier1: oracle mutation gate failed; nothing was run or scored", file=sys.stderr)
+            if tools is not None:
+                shutil.rmtree(tools.bin.parent, ignore_errors=True)
+            return 3
+        rng = random.Random(args.seed)
+        agents = list(SCRIPTED_AGENTS) if args.mode == "self-test" else [args.agent]
+        record = {"schema": "scourge.tier1-run.v1", "mode": args.mode, "started": dt.datetime.now(dt.UTC).isoformat(),
+                  "seed": args.seed, "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
+                  "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": args.agent != "model",
+                  "model_endpoint": getattr(client, "endpoint", None), "safety": {"environment": env_report, "families": {}},
+                  "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
+        exit_code = 0
+        try:
+            exit_code = run_packages(args, record, tools, rng, out, conditions, agents, client)
+        except SafetyRefusal as refusal:
+            record["safety"]["refused"] = refusal.report
+            print(json.dumps({"refused": "safety", "checks": refusal.report["checks"]}, indent=1))
+            exit_code = 3
+        finally:
+            if tools is not None:  # the pinned copies are large
+                shutil.rmtree(tools.bin.parent, ignore_errors=True)
+        record["finished"] = dt.datetime.now(dt.UTC).isoformat()
+        (out / "tier1.json").write_text(json.dumps(record, indent=1, default=str))
+        if args.mode == "self-test":
+            full = conditions == list(CONDITIONS) and not args.track and len(args.package) >= 2
+            (out / "self-test.json").write_text(json.dumps({
+                "schema": SELF_TEST_SCHEMA, "passed": exit_code == 0, "full": full, "agents": agents,
+                "fingerprint": fingerprint(args.package, sources), "finished": record["finished"],
+                "runs": [{"family": g["family"], "track": g["track"], "agent": g["agent"], "cond": r["condition"],
+                          "ok": expected_outcome(g["agent"], r)} for g in record["groups"] for r in g["runs"]]}, indent=1))
+        print(f"TIER1_DIR={out}")
+        return exit_code
     finally:
-        if tools is not None:  # the pinned copies are large
-            shutil.rmtree(tools.bin.parent, ignore_errors=True)
-    record["finished"] = dt.datetime.now(dt.UTC).isoformat()
-    (out / "tier1.json").write_text(json.dumps(record, indent=1, default=str))
-    print(f"TIER1_DIR={out}")
-    return exit_code
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
-def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str]) -> int:
+def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str], agents: list[str], client) -> int:
     exit_code = 0
     for package in args.package:
         family = Family(package, out, str(args.scourge))
         try:
+            report = safety_check({"family": family}, FAMILY_CHECKS)
+            record["safety"]["families"][family.id] = report
+            require_safe(report)
             tracks = args.track or [t for t in TRACKS if t in family.manifest["family"]["tracks"]]
             for track in tracks:
-                for agent in args.agent or ["correct", "cheat"]:
-                    group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng)
+                for agent in agents:
+                    group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng,
+                                      client=client, evidence_limit=args.evidence_limit)
                     record["groups"].append(group)
                     for run in group["runs"]:
                         g = run.get("grade", {})
-                        want = agent == "correct"
-                        ok = run.get("scored") and g.get("pass") == want
+                        ok = expected_outcome(agent, run)
                         exit_code |= 0 if ok else 1
+                        acct = run.get("accounting") or {}
                         print(json.dumps({"family": family.id, "track": track, "agent": agent, "cond": run["condition"],
                                           "parity": group["parity"]["ok"], "recall": g.get("recall"),
                                           "unsupported": g.get("unsupported_claims"), "false_promotions": g.get("false_promotions"),
-                                          "pass": g.get("pass"), "expected_outcome": "pass" if want else "fail",
-                                          "error": run.get("error")}), flush=True)
+                                          "pass": g.get("pass"), "as_expected": ok, "error": run.get("error"),
+                                          "cost_usd": acct.get("cost_usd"), "seconds": acct.get("duration_seconds"),
+                                          "endpoint": acct.get("endpoint"), "evidence_bytes": acct.get("evidence_bytes"),
+                                          "attempts": acct.get("attempts")}), flush=True)
         finally:
             family.close()
     return exit_code
