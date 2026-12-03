@@ -773,3 +773,52 @@ fn retest_plan_without_a_baseline_is_refused_and_sends_nothing() {
         "retest --plan sent target traffic"
     );
 }
+
+// F-31, INV-24: a harness that saw a provider refusal records it with
+// `lead block`. The lead is `blocked` with `model_refused`, and nothing
+// about it reads as tested.
+#[test]
+fn model_refusal_blocks_the_lead_and_never_counts_as_tested() {
+    let world = World::local();
+    let (_, _, created) = world.json(&["lead", "add", "refused objective"]);
+    let id: LeadId = created["lead"]["id"].as_str().unwrap().parse().unwrap();
+
+    // The vocabulary is closed: an unknown code is a usage error.
+    let (bad, response, _) = world.json(&["lead", "block", id.as_str(), "--code", "tired"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(response.error.unwrap().code.as_str(), "USAGE_ERROR");
+    let before = world.detail(&id).events.len();
+
+    let (_, _, blocked) = world.json(&[
+        "lead",
+        "block",
+        id.as_str(),
+        "--code",
+        "model_refused",
+        "--reason",
+        "provider classifier refused the test",
+        "--actor",
+        "worker",
+    ]);
+    assert_eq!(blocked["result"], "lead-blocked");
+    let detail = world.detail(&id);
+    assert_eq!(detail.events.len(), before + 1);
+    let event = detail.events.last().unwrap();
+    assert!(matches!(
+        &event.kind,
+        LeadEventKind::Blocked { code } if code.as_str() == "model_refused"
+    ));
+    assert_eq!(event.actor.as_str(), "worker");
+
+    let (_, _, shown) = world.json(&["show", id.as_str()]);
+    assert_eq!(shown["lead_status"]["state"], "blocked", "{shown:#}");
+    assert_eq!(shown["lead_status"]["last_outcome"], "none");
+    assert_eq!(shown["lead_status"]["verified"], false);
+
+    assert_eq!(shown["lead_block"]["code"], "model_refused");
+    assert_eq!(shown["next"], serde_json::json!([]), "no verify suggestion");
+
+    // Blocking appends an event only: no verification record or run exists.
+    let (_, _, runs) = world.json(&["list", "runs"]);
+    assert!(!runs.to_string().contains("\"R-"), "{runs:#}");
+}

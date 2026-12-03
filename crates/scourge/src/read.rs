@@ -494,10 +494,31 @@ fn show(
         ObjectId::Lead(id) => {
             let lead = scope.lead(&id)?;
             response.extensions.insert("lead".into(), lead_json(&lead));
+            // The latest disposition event decides the lead's state. A block
+            // reason is an event and never a record, so it never reads as
+            // tested (INV-24).
+            let block = block_code(&scope.lead_detail(&id)?.events);
+            if let Some(code) = &block {
+                response
+                    .extensions
+                    .insert("lead_block".into(), json!({ "code": code }));
+            }
             if lead.has_records {
                 finding_lead = Some(id);
             } else {
-                response.next.push(plan_action(context, &id));
+                if block.is_some() {
+                    response.extensions.insert(
+                        "lead_status".into(),
+                        json!({
+                            "status": "lead",
+                            "state": "blocked",
+                            "last_outcome": "none",
+                            "verified": false,
+                        }),
+                    );
+                } else {
+                    response.next.push(plan_action(context, &id));
+                }
             }
         }
         ObjectId::Finding(id) => {
@@ -626,6 +647,19 @@ fn objection_json(standing: &ObjectionStanding) -> Value {
         "withdrawn_at": standing.withdrawal.as_ref().map(|event| &event.recorded_at),
         "text_withheld": true,
     })
+}
+
+/// The block code when the latest state-changing event blocks the lead.
+fn block_code(events: &[scourge_core::domain::LeadEvent]) -> Option<String> {
+    use scourge_core::domain::LeadEventKind;
+    events.iter().rev().find_map(|event| match &event.kind {
+        LeadEventKind::Blocked { code } => Some(Some(code.as_str().to_owned())),
+        LeadEventKind::Withdrawn
+        | LeadEventKind::Duplicate { .. }
+        | LeadEventKind::Deferred
+        | LeadEventKind::Set { .. } => Some(None),
+        _ => None,
+    })?
 }
 
 fn lead_state(state: LeadState) -> &'static str {

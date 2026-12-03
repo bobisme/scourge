@@ -174,6 +174,8 @@ pub enum LeadCommand {
     Withdraw(lead::LeadDispositionArgs),
     /// Defer a lead without deleting history.
     Defer(lead::LeadDispositionArgs),
+    /// Block a lead the runtime could not test, with a reason code. Never counts as tested.
+    Block(lead::LeadBlockArgs),
     /// Mark a lead as a duplicate of another lead.
     Duplicate(lead::LeadDuplicateArgs),
 }
@@ -213,6 +215,9 @@ impl Command {
             Self::Lead {
                 action: Some(LeadCommand::Defer(_)),
             } => "lead defer",
+            Self::Lead {
+                action: Some(LeadCommand::Block(_)),
+            } => "lead block",
             Self::Lead {
                 action: Some(LeadCommand::Duplicate(_)),
             } => "lead duplicate",
@@ -880,6 +885,10 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
                 scourge_core::domain::LeadEventKind::Deferred,
                 "lead-deferred",
             ),
+            LeadCommand::Block(args) => {
+                let (args, kind) = args.clone().into_disposition();
+                lead::disposition(context, &selected, engagement, &args, kind, "lead-blocked")
+            }
             LeadCommand::Duplicate(args) => lead::duplicate(context, &selected, engagement, args),
         };
     }

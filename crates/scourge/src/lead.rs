@@ -82,6 +82,52 @@ pub struct LeadDispositionArgs {
     pub actor: Option<String>,
 }
 
+/// The closed vocabulary of block reason codes. A worker runtime or harness
+/// records one on a lead it could not test (plan 8.10, INV-24).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum BlockCode {
+    /// A provider's safety classifier refused the authorized test.
+    #[value(name = "model_refused")]
+    ModelRefused,
+}
+
+impl BlockCode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelRefused => "model_refused",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct LeadBlockArgs {
+    pub id: LeadId,
+    /// Why the lead is blocked. A blocked lead is never tested.
+    #[arg(long, value_enum)]
+    pub code: BlockCode,
+    #[arg(long, value_name = "TEXT", default_value = "lead blocked")]
+    pub reason: String,
+    #[arg(long, value_name = "ACTOR")]
+    pub actor: Option<String>,
+}
+
+impl LeadBlockArgs {
+    /// The disposition arguments and event kind this block records.
+    pub fn into_disposition(self) -> (LeadDispositionArgs, LeadEventKind) {
+        let kind = LeadEventKind::Blocked {
+            code: wire(self.code.as_str()).expect("block codes are valid wire text"),
+        };
+        (
+            LeadDispositionArgs {
+                id: self.id,
+                reason: self.reason,
+                actor: self.actor,
+            },
+            kind,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct LeadDuplicateArgs {
     pub id: LeadId,
