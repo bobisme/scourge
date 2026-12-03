@@ -517,6 +517,11 @@ struct PlanObservation {
     within_ceiling: Option<bool>,
 }
 
+/// The most Teapot readings one run's accounting cites. Before the run it
+/// reads the job list, the pass and the macro dry run; after it, the pass
+/// and the job list. Each reading is bracketed by an engine version read.
+pub const MAX_RUN_READINGS: u64 = (3 + 2) * 3;
+
 #[derive(Debug)]
 struct Recorder<'a> {
     teapot: &'a Teapot,

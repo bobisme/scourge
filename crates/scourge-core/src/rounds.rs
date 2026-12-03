@@ -288,26 +288,74 @@ pub struct PairedRun {
     pub rounds: u64,
 }
 
-/// The most rounds one record can cite: Investigation takes at most 64 input
-/// artifacts, and a round names about thirteen beside the record's fixed
-/// inputs (two rounds cite 44, four cite 70).
-pub const MAX_RECORD_ROUNDS: u64 = 3;
+/// The most input Artifact revisions the pinned Investigation accepts for one
+/// derivation ("Name 1–64 exact input Artifact revisions"). A verification
+/// record is one derivation over every artifact it cites.
+pub const INVESTIGATION_MAX_INPUTS: u64 = 64;
+
+/// The inputs a record cites whatever its round count: the frozen
+/// experiment, the instrument's edit-surface observations at start and end,
+/// and the run's accounting readings. A reading Investigation retains under
+/// an artifact another one already has counts once, so a record may cite
+/// fewer.
+pub const RECORD_FIXED_INPUTS: u64 = 1 + 2 + crate::teapot::accounting::MAX_RUN_READINGS;
+
+/// How many rounds one record of an oracle can cite (plan §5.3). Plan,
+/// admission and a retest's fit all use this one bound, so a run that one
+/// record could not cite is refused before it sends anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RecordRoundLimit {
+    /// The most rounds one record can cite.
+    pub max_rounds: u64,
+    /// The inputs each round adds: one original per dispatched action.
+    pub inputs_per_round: u64,
+    /// The inputs every record cites.
+    pub fixed_inputs: u64,
+    /// The pinned Investigation's per-record input limit.
+    pub max_inputs: u64,
+}
+
+impl RecordRoundLimit {
+    /// The limit for a registered oracle identity; `None` for an oracle the
+    /// compiled registry does not run.
+    pub fn for_oracle(oracle: &crate::wire::VersionedDigest) -> Option<Self> {
+        let inputs_per_round = crate::operations::Recipe::for_oracle(oracle)
+            .ok()?
+            .inputs_per_round();
+        Some(Self::from_counts(inputs_per_round, RECORD_FIXED_INPUTS))
+    }
+
+    fn from_counts(inputs_per_round: u64, fixed_inputs: u64) -> Self {
+        Self {
+            max_rounds: INVESTIGATION_MAX_INPUTS.saturating_sub(fixed_inputs) / inputs_per_round,
+            inputs_per_round,
+            fixed_inputs,
+            max_inputs: INVESTIGATION_MAX_INPUTS,
+        }
+    }
+
+    /// Whether one record can cite `rounds` rounds.
+    pub fn admits(&self, rounds: u64) -> bool {
+        rounds <= self.max_rounds
+    }
+}
 
 impl RetestRun {
-    /// This run, fitted to what one record can cite. The candidate rounds
-    /// the plan needs are spread over the primary route and its alternates,
-    /// so their total still reaches the plan's count; a paired baseline that
-    /// does not fit is cut to a single round. `None` when no fit exists.
-    pub fn fit(&self, alternate_routes: u64) -> Option<Self> {
+    /// This run, fitted to what one record can cite (`max_rounds`, from
+    /// [`RecordRoundLimit`]). The candidate rounds the plan needs are spread
+    /// over the primary route and its alternates, so their total still
+    /// reaches the plan's count; a paired baseline that does not fit is cut
+    /// to a single round. `None` when no fit exists.
+    pub fn fit(&self, alternate_routes: u64, max_rounds: u64) -> Option<Self> {
         let routes = alternate_routes.checked_add(1)?;
         let mut fitted = self.clone();
         fitted.rounds_per_route = self.rounds_per_route.div_ceil(routes).max(1);
-        if fitted.total_rounds(alternate_routes)? > MAX_RECORD_ROUNDS
+        if fitted.total_rounds(alternate_routes)? > max_rounds
             && let Some(paired) = &mut fitted.paired
         {
             paired.rounds = 1;
         }
-        (fitted.total_rounds(alternate_routes)? <= MAX_RECORD_ROUNDS).then_some(fitted)
+        (fitted.total_rounds(alternate_routes)? <= max_rounds).then_some(fitted)
     }
 
     /// Every round the run executes: the paired baseline, then the build
@@ -4149,15 +4197,60 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 rounds,
             }),
         };
+        let max = record_limit(crate::verification::registry::ORACLE_ID).max_rounds;
         // Two rounds over a primary and one alternate route: one each.
-        assert_eq!(run(2, None).fit(1).unwrap().total_rounds(1), Some(2));
+        assert_eq!(run(2, None).fit(1, max).unwrap().total_rounds(1), Some(2));
         // A paired baseline of two is cut to one when it would not fit.
-        let fitted = run(2, Some(2)).fit(1).unwrap();
+        let fitted = run(2, Some(2)).fit(1, max).unwrap();
         assert_eq!(fitted.paired.as_ref().unwrap().rounds, 1);
         assert_eq!(fitted.total_rounds(1), Some(3));
         // No fit at all: three rounds on the primary route and a baseline.
-        assert!(run(3, Some(2)).fit(0).is_none());
-        assert!(run(4, None).fit(0).is_none());
+        assert!(run(3, Some(2)).fit(0, max).is_none());
+        assert!(run(4, None).fit(0, max).is_none());
+        // The fit follows the limit it is given, not a constant of its own.
+        assert!(run(4, None).fit(0, 4).is_some());
+    }
+
+    fn record_limit(oracle_id: &str) -> RecordRoundLimit {
+        let template = crate::template::Templates::registry()
+            .iter()
+            .find(|template| template.oracle.id.as_str() == oracle_id)
+            .expect("a shipped template runs the oracle");
+        RecordRoundLimit::for_oracle(&template.oracle).expect("a compiled recipe")
+    }
+
+    /// The pinned Investigation refuses a record past 64 inputs. Each
+    /// oracle's limit comes from its own dispatch table and the record's
+    /// fixed inputs. Natively, a state-change record of three rounds cites
+    /// 53 inputs and one of four cites 65, which Investigation refuses.
+    #[test]
+    fn each_oracle_record_round_limit_comes_from_its_dispatch_table() {
+        let read = record_limit(crate::verification::registry::ORACLE_ID);
+        let change = record_limit(crate::verification::state_change::registry::ORACLE_ID);
+        assert_eq!(
+            (read.inputs_per_round, read.fixed_inputs, read.max_inputs),
+            (13, 18, 64)
+        );
+        assert_eq!(
+            (
+                change.inputs_per_round,
+                change.fixed_inputs,
+                change.max_inputs
+            ),
+            (12, 18, 64)
+        );
+        for limit in [read, change] {
+            assert_eq!(limit.max_rounds, 3);
+            assert!(limit.fixed_inputs + limit.inputs_per_round * limit.max_rounds <= 64);
+            assert!(limit.fixed_inputs + limit.inputs_per_round * (limit.max_rounds + 1) > 64);
+            assert!(limit.admits(limit.max_rounds) && !limit.admits(limit.max_rounds + 1));
+        }
+        // Another round shape gets another limit from the same rule.
+        assert_eq!(RecordRoundLimit::from_counts(5, 18).max_rounds, 9);
+        assert_eq!(RecordRoundLimit::from_counts(5, 70).max_rounds, 0);
+        let mut unknown = crate::template::Templates::registry()[0].oracle.clone();
+        unknown.id = "web.unregistered".parse().unwrap();
+        assert_eq!(RecordRoundLimit::for_oracle(&unknown), None);
     }
 
     #[cfg(unix)]

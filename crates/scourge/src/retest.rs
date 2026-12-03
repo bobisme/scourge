@@ -431,6 +431,7 @@ fn plan_against(
         &lead.lead_id,
         rounds.planned,
         &[],
+        lead::PlannedRounds::Statistical,
     );
     // Live retest is not offered yet, and a live verify is not a retest.
     response

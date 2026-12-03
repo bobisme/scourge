@@ -64,6 +64,15 @@ requires each piece, so a broken implementation fails the lane:
     owed cleanup.
 Three leads reach `verified` (object read of a doc, state change of a sheet
 through its container routes, and through the alternate write route).
+
+With --record-cap (bn-4khu) the target is the --header-api proxy and its two
+leads. For each lead, `verify --plan` and `verify` with `--rounds 4`, under
+both profiles, must be refused as CAPABILITY_UNAVAILABLE naming a maximum of
+3 rounds, with no run and no request at the proxy. Then each lead runs an
+intermittent verify of the maximum, 3 rounds: the record must cite every
+round, report 3 of 3, and fit the pinned Investigation (at most 64 inputs).
+The lane prints each record's input count beside the bound it was planned
+under.
 """
 
 import argparse
@@ -76,6 +85,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -731,6 +741,76 @@ def check_owed_cleanup(scourge_bin, workspace, seen, violations):
         fail(f"the verifier used a route built from the unusable key: {violations[:3]}")
 
 
+def record_inputs(investigation, workspace, evidence_workspace, run_id):
+    """The input Artifact revisions Investigation holds for a run's record:
+    the transforms of the record artifact, read from Investigation itself."""
+    store = sqlite3.connect(f"file:{workspace / '.scourge/state.sqlite3'}?mode=ro", uri=True)
+    try:
+        (artifact, case) = store.execute(
+            "SELECT v.artifact_id, c.evidence_case_id FROM verifications v "
+            "JOIN publication_candidates c ON c.intent_id = v.intent_id WHERE v.run_id = ?",
+            (run_id,)).fetchone()
+    finally:
+        store.close()
+    shown = json.loads(subprocess.run(
+        [str(investigation), "--format", "json", "--workspace", str(evidence_workspace),
+         "--case", case, "show", artifact, "--depth", "full"],
+        capture_output=True, text=True, timeout=120, check=True, cwd=evidence_workspace).stdout)
+    if not shown.get("ok"):
+        fail(f"Investigation could not show the record {artifact}: {json.dumps(shown)[:400]}")
+    return len(shown["record"]["body"]["transforms"])
+
+
+def check_record_cap(scourge_bin, workspace, leads, seen, investigation, evidence_workspace):
+    """bn-4khu: over-cap rounds are refused before any run or request, under
+    both profiles; a run of the maximum records every round."""
+    lead_ids = []
+    for text_, claim_class, property_name, slots in leads:
+        slot_args = [arg for slot in slots for arg in ("--slot", slot)]
+        _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add", text_,
+                          "--class", claim_class, "--property", property_name, *slot_args)
+        lead_ids.append((lead["lead"]["id"], claim_class))
+    before = len(seen)
+    for lead_id, claim_class in lead_ids:
+        for profile in ("controlled", "intermittent"):
+            for plan in (["--plan"], []):
+                code, refused = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
+                                        *plan, "--profile", profile, "--rounds", "4",
+                                        expect_ok=False)
+                label = f"{claim_class} {profile} {'plan' if plan else 'verify'} --rounds 4"
+                limit = refused.get("record_rounds") or {}
+                if refused.get("ok") or (refused.get("error") or {}).get("code") != \
+                        "CAPABILITY_UNAVAILABLE" or limit.get("max_rounds") != 3 \
+                        or refused.get("run_id") is not None:
+                    fail(f"{label} was not refused naming the maximum: {json.dumps(refused)[:600]}")
+                print(f"{label}: refused (exit {code}), max_rounds {limit['max_rounds']}, "
+                      f"{limit['inputs_per_round']} inputs per round + {limit['fixed_inputs']} "
+                      f"fixed, limit {limit['max_inputs']}")
+    if len(seen) != before:
+        fail(f"an over-cap verify sent traffic: {seen[before:][:5]}")
+    _, runs = scourge(scourge_bin, "--workspace", workspace, "list", "runs")
+    if runs.get("runs"):
+        fail(f"an over-cap verify left a run: {json.dumps(runs['runs'])[:400]}")
+    print(f"over-cap refusals: 0 requests at the target, 0 runs")
+
+    for lead_id, claim_class in lead_ids:
+        code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
+                                "--profile", "intermittent", "--rounds", "3", expect_ok=False)
+        show(f"verify --profile intermittent --rounds 3 ({claim_class})", verdict)
+        finding = verdict.get("finding") or {}
+        run = verdict.get("run") or {}
+        if code != 0 or run.get("oracle_result") != "true" \
+                or (finding.get("true_rounds"), finding.get("declared_rounds")) != (3, 3):
+            fail(f"the 3-round intermittent run of {claim_class} did not record 3 of 3 "
+                 f"(exit {code}): {json.dumps(verdict)[:800]}")
+        inputs = record_inputs(investigation, workspace, evidence_workspace, run["id"])
+        per_round = 12 if claim_class.endswith("state-change") else 13
+        if inputs > 64 or inputs > 18 + per_round * 3:
+            fail(f"the {claim_class} record cites {inputs} inputs, over its planned bound")
+        print(f"{claim_class}: 3 of 3 rounds recorded; the record cites {inputs} inputs "
+              f"(bound {18 + per_round * 3}, limit 64)")
+
+
 def show(label, response):
     keep = {key: response.get(key) for key in
             ("ok", "command", "result", "effects", "error", "finding", "run", "next")}
@@ -792,8 +872,12 @@ def main():
                         help="a proxy that needs identity templates, slash keys, three credentials "
                              "per session, per-principal write routes and a shared create "
                              "collection (bn-1oe2)")
+    parser.add_argument("--record-cap", action="store_true",
+                        help="the --header-api target: a verify of more rounds than one record "
+                             "can cite is refused before any run or request, and a run of the "
+                             "maximum records every round (bn-4khu)")
     args = parser.parse_args()
-    variant = ("round2" if args.round2 else "header" if args.header_api
+    variant = ("round2" if args.round2 else "header" if args.header_api or args.record_cap
                else "put" if args.put_routes
                else "routed" if args.routed else "classic")
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
@@ -1000,6 +1084,14 @@ def main():
         _, status = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
         print(f"--- status --details setup: result={status.get('result')} "
               f"blockers={json.dumps(status.get('blockers'))}")
+
+        if args.record_cap:
+            check_record_cap(scourge_bin, workspace, leads, seen, args.investigation.resolve(),
+                             operator / "home" / "evidence-root" / "workspace")
+            scan_for_secrets(secrets, [workspace, base / "state"])
+            print("operator-runtime-check: OK (record-cap): every over-cap verify refused "
+                  "before any run or request; each 3-round intermittent run recorded 3 of 3")
+            return
 
         verified = []
         for text_, claim_class, property_name, slots in leads:

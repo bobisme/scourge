@@ -11,6 +11,7 @@ use scourge_core::{
     planning::{BoundVerificationPlan, SamplingFailure, SamplingStage, bound_verification_plan},
     preflight::RegisteredExecutionPlan,
     response::Context,
+    rounds::RecordRoundLimit,
     store::{StoreError, read::LeadDetail},
     teapot::{
         Environment, ExecutableKind, native_session,
@@ -705,6 +706,17 @@ pub fn duplicate(
     }
 }
 
+/// What a plan's round count is. A `verify --plan` count is the run it
+/// offers, so it must fit one record. A `retest --plan` count is the
+/// statistical plan's total, which live retest fits to the record limit
+/// before it runs, so it is shown as planned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedRounds {
+    OneRecord,
+    Statistical,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     mut context: Context,
     workspace: &BoundWorkspace,
@@ -713,6 +725,7 @@ pub fn plan(
     id: &LeadId,
     round_count: u64,
     preview_slots: &[SlotValue],
+    rounds: PlannedRounds,
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
     let draft = match parse_engagement(declaration) {
@@ -748,6 +761,19 @@ pub fn plan(
         },
     ) {
         return response;
+    }
+    // A run of more rounds than its one record can cite is refused here as it
+    // is at admission, from the same per-oracle limit, before any sample.
+    if rounds == PlannedRounds::OneRecord
+        && let Some(limit) = current
+            .lead
+            .class
+            .as_ref()
+            .and_then(|class| registered_template(class.as_str()).ok())
+            .and_then(|template| RecordRoundLimit::for_oracle(&template.oracle))
+        && !limit.admits(round_count)
+    {
+        return crate::verify::record_rounds_refusal(&context, round_count, limit);
     }
     let mut experiment = json!({
         "lead_id": current.lead.lead_id,

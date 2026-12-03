@@ -26,8 +26,8 @@ use serde_json::Value;
 const DECLARATION: &[u8] =
     include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
 
-fn runtime() -> VerifierRuntimeAuthority {
-    let draft = EngagementDraft::parse_toml(DECLARATION).unwrap();
+fn runtime(declaration: &[u8]) -> VerifierRuntimeAuthority {
+    let draft = EngagementDraft::parse_toml(declaration).unwrap();
     let reference = draft.settings().pass_ref.clone();
     let digest = scourge_core::canonical::Sha256Digest::of(b"pass");
     let manifest = draft
@@ -107,15 +107,19 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with(DECLARATION)
+    }
+
+    fn with(declaration: &[u8]) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         let state = temporary.path().join("state");
         fs::create_dir(&state).unwrap();
         let authority = Authority {
-            verifier_runtime: [("demo".to_owned(), runtime())].into(),
+            verifier_runtime: [("demo".to_owned(), runtime(declaration))].into(),
             ..Authority::default()
         };
-        workspace::init(&workspace, &state, "demo", DECLARATION, authority).unwrap();
+        workspace::init(&workspace, &state, "demo", declaration, authority).unwrap();
         Self {
             temporary,
             workspace,
@@ -327,11 +331,11 @@ fn an_intermittent_plan_records_its_declared_rounds_and_refuses_fewer_than_two()
         "--profile",
         "intermittent",
         "--rounds",
-        "10",
+        "3",
     ]);
     assert!(ok, "{planned:#}");
     assert_eq!(planned["experiment"]["profile"], "runtime-intermittent.v1");
-    assert_eq!(planned["experiment"]["declared_rounds"], 10);
+    assert_eq!(planned["experiment"]["declared_rounds"], 3);
     assert_eq!(planned["experiment"]["early_stop"], false);
 
     let (ok, controlled) = world.json(&["--engagement", "demo", "verify", &id, "--plan"]);
@@ -350,4 +354,107 @@ fn an_intermittent_plan_records_its_declared_rounds_and_refuses_fewer_than_two()
         assert_eq!(refused["error"]["code"], "USAGE_ERROR", "{refused:#}");
         assert!(refused["run_id"].is_null(), "{refused:#}");
     }
+}
+
+// bn-4khu: every round is retained in the run's one record, and the pinned
+// Investigation refuses a record past 64 inputs. A verify declared with more
+// rounds than one record of its oracle can cite is refused, in the plan and
+// at admission, under both profiles and for both oracles, before any run row
+// or adapter: every runtime path is `/never-open`, so a run that got further
+// would fail with another code. The refusal names the maximum. At the
+// maximum, admission goes on and fails only on the unreachable runtime.
+#[test]
+fn a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run() {
+    let world = World::with(&edited(
+        "allow_effects = [\"observe\", \"plant\"]",
+        "allow_effects = [\"observe\", \"plant\", \"mutate\"]",
+    ));
+    let mut leads = Vec::new();
+    for class in ["web-authz/private-object-read", "web-authz/state-change"] {
+        let (ok, added) = world.json(&[
+            "--engagement",
+            "demo",
+            "lead",
+            "add",
+            "Another account can reach my order",
+            "--class",
+            class,
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ]);
+        assert!(ok, "{added:#}");
+        leads.push((class, added["lead"]["id"].as_str().unwrap().to_owned()));
+    }
+    for (class, id) in &leads {
+        for profile in ["controlled", "intermittent"] {
+            for plan in [true, false] {
+                let mut words = vec!["--engagement", "demo", "verify", id.as_str()];
+                if plan {
+                    words.push("--plan");
+                }
+                words.extend(["--profile", profile, "--rounds", "4"]);
+                let (ok, refused) = world.json(&words);
+                let label = format!("{class} {profile} plan={plan}");
+                assert!(!ok, "{label}: {refused:#}");
+                assert_eq!(
+                    refused["error"]["code"], "CAPABILITY_UNAVAILABLE",
+                    "{label}: {refused:#}"
+                );
+                assert_eq!(refused["effects"], "none", "{label}");
+                assert!(refused["run_id"].is_null(), "{label}: {refused:#}");
+                let limit = &refused["record_rounds"];
+                assert_eq!(limit["declared_rounds"], 4, "{label}: {refused:#}");
+                assert_eq!(limit["max_rounds"], 3, "{label}: {refused:#}");
+                assert_eq!(limit["max_inputs"], 64, "{label}");
+                assert_eq!(limit["fixed_inputs"], 18, "{label}");
+                let per_round = if class.ends_with("state-change") {
+                    12
+                } else {
+                    13
+                };
+                assert_eq!(limit["inputs_per_round"], per_round, "{label}");
+                assert_eq!(refused["advice"][0]["type"], "record-rounds", "{label}");
+                assert!(
+                    refused["advice"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--rounds 3 or fewer"),
+                    "{label}: {refused:#}"
+                );
+            }
+            // At the maximum the plan is offered and admission goes on, to
+            // fail only on the unreachable runtime.
+            let (ok, planned) = world.json(&[
+                "--engagement",
+                "demo",
+                "verify",
+                id,
+                "--plan",
+                "--profile",
+                profile,
+                "--rounds",
+                "3",
+            ]);
+            assert!(ok, "{class} {profile}: {planned:#}");
+            assert!(planned.get("record_rounds").is_none(), "{planned:#}");
+            let (ok, admitted) = world.json(&[
+                "--engagement",
+                "demo",
+                "verify",
+                id,
+                "--profile",
+                profile,
+                "--rounds",
+                "3",
+            ]);
+            assert!(!ok, "{admitted:#}");
+            assert!(admitted.get("record_rounds").is_none(), "{admitted:#}");
+            assert!(admitted["run_id"].is_null(), "{admitted:#}");
+        }
+    }
+    let (ok, runs) = world.json(&["--engagement", "demo", "list", "runs"]);
+    assert!(ok, "{runs:#}");
+    assert_eq!(runs["runs"], serde_json::json!([]), "{runs:#}");
 }

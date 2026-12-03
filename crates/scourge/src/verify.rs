@@ -17,7 +17,8 @@ use scourge_core::{
     request::{self, DEFAULT_VERIFY_ROUNDS},
     response::Context,
     rounds::{
-        ExecutionFailure, RetestRun, alternate_read_routes, execute_live, execute_live_retest,
+        ExecutionFailure, RecordRoundLimit, RetestRun, alternate_read_routes, execute_live,
+        execute_live_retest,
     },
     store::{RunAcceptance, Store, StoreError},
     teapot::Teapot,
@@ -116,6 +117,7 @@ pub fn execute(
             &args.lead,
             args.rounds,
             &slots,
+            lead::PlannedRounds::OneRecord,
         );
         if args.profile == ProfileArg::Intermittent {
             if let Some(experiment) = response.extensions.get_mut("experiment") {
@@ -291,23 +293,41 @@ pub(crate) fn live(
             );
         }
     };
+    // Every round is retained in the one record the run writes, so a run of
+    // more rounds than that record can cite is refused here, before any run
+    // row or traffic, rather than failing to record after it sent them all.
+    let Some(limit) = RecordRoundLimit::for_oracle(&experiment.oracle) else {
+        return fail(
+            &context,
+            ErrorCode::OracleUnavailable,
+            CommitStatus::NotCommitted,
+            Effect::None,
+            "No compiled recipe runs this experiment's oracle.",
+        );
+    };
     // A retest plans its own round total: the rounds on the build under test
     // through the primary route and each alternate, plus the paired baseline.
     let fitted;
     let (kind, rounds) = match kind {
-        Live::Verify(profile) => (Live::Verify(profile), rounds),
+        Live::Verify(profile) => {
+            if !limit.admits(rounds) {
+                return record_rounds_refusal(&context, rounds, limit);
+            }
+            (Live::Verify(profile), rounds)
+        }
         Live::Retest(retest) => {
-            let planned = alternate_read_routes(&experiment, &manifest)
-                .ok()
-                .and_then(|alternates| retest.fit(alternates).map(|run| (run, alternates)));
-            let Some((run, alternates)) = planned else {
+            let Ok(alternates) = alternate_read_routes(&experiment, &manifest) else {
                 return fail(
                     &context,
                     ErrorCode::CapabilityUnavailable,
                     CommitStatus::NotCommitted,
                     Effect::None,
-                    "The retest needs more rounds than one record can cite. Plan fewer with --rounds.",
+                    "The retest's read routes could not be resolved.",
                 );
+            };
+            let Some(run) = retest.fit(alternates, limit.max_rounds) else {
+                let declared = retest.total_rounds(alternates).unwrap_or(u64::MAX);
+                return record_rounds_refusal(&context, declared, limit);
             };
             fitted = run;
             let total = fitted.total_rounds(alternates).unwrap_or(0);
@@ -887,6 +907,49 @@ fn no_admitted_rule(
 }
 
 const NO_ADMITTED_RULE: &str = "Conditional because no admitted rule covers this property: its readers (or writers) are unset, and an unset rule admits nothing. The observation stands; once the operator admits a rule in an engagement revision, the finding is judged under it with no new run.";
+
+/// A run declared with more rounds than one record can cite (plan §5.3).
+/// Every round must be retained in the run's record, and the pinned
+/// Investigation refuses a record past its input limit, so the run is refused
+/// before any run row or traffic and the refusal names the maximum.
+pub(crate) fn record_rounds_refusal(
+    context: &Context,
+    declared: u64,
+    limit: RecordRoundLimit,
+) -> ResponseV1 {
+    let mut response = fail(
+        context,
+        ErrorCode::CapabilityUnavailable,
+        CommitStatus::NotCommitted,
+        Effect::None,
+        "One record cannot cite this many rounds. Nothing was sent; declare fewer with --rounds.",
+    );
+    response.extensions.insert(
+        "record_rounds".into(),
+        json!({
+            "declared_rounds": declared,
+            "max_rounds": limit.max_rounds,
+            "inputs_per_round": limit.inputs_per_round,
+            "fixed_inputs": limit.fixed_inputs,
+            "max_inputs": limit.max_inputs,
+        }),
+    );
+    response.advice.push(scourge_core::wire::Advice {
+        level: scourge_core::wire::AdviceLevel::Error,
+        r#type: "record-rounds".parse().expect("valid advice type"),
+        message: format!(
+            "One record of this oracle cites at most {} rounds: each round adds {} input artifacts to the record's {} fixed ones, and the pinned Investigation takes at most {}. Declare --rounds {} or fewer.",
+            limit.max_rounds,
+            limit.inputs_per_round,
+            limit.fixed_inputs,
+            limit.max_inputs,
+            limit.max_rounds,
+        )
+        .parse()
+        .expect("valid advice text"),
+    });
+    response
+}
 
 fn fail(
     context: &Context,

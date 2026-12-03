@@ -12,6 +12,7 @@ use crate::{
     ids::{SessionName, WireText},
     operator_registry::{OperatorRegistry, Shape, WriteShape},
     template::{BoundPrincipal, FrozenExperiment, Method},
+    wire::VersionedDigest,
 };
 
 pub(crate) const REGISTRY_ID: &str = "scourge.fixture-operations.v1";
@@ -201,14 +202,26 @@ pub(crate) enum Recipe {
 
 impl Recipe {
     fn of(experiment: &FrozenExperiment) -> Result<Self, RegistryError> {
-        match (
-            experiment.oracle.id.as_str(),
-            experiment.oracle.version.as_str(),
-        ) {
+        Self::for_oracle(&experiment.oracle)
+    }
+
+    /// The recipe a registered oracle identity runs. A template names the
+    /// same identity its experiments freeze, so a plan can know the recipe
+    /// before any slot is resolved.
+    pub(crate) fn for_oracle(oracle: &VersionedDigest) -> Result<Self, RegistryError> {
+        match (oracle.id.as_str(), oracle.version.as_str()) {
             (crate::verification::registry::ORACLE_ID, "1") => Ok(Self::ObjectRead),
             (crate::verification::state_change::registry::ORACLE_ID, "1") => Ok(Self::StateChange),
             _ => Err(RegistryError::Unsupported),
         }
+    }
+
+    /// The input artifacts one round adds to its record. Every dispatched
+    /// action retains one original flow, and a round's identity probes cite
+    /// the originals of their own flows, so the count is the dispatch
+    /// table's action total.
+    pub(crate) fn inputs_per_round(self) -> u64 {
+        self.dispatches().iter().map(|spec| spec.actions).sum()
     }
 
     /// The exact per-round dispatch table for this recipe.

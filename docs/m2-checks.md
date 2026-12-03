@@ -90,6 +90,19 @@ object whose returned key the rule cannot use and fails unless `run show` and
 `status` list the object as owed cleanup and no removal was sent. The script
 scans for every credential value in Scourge's output and stored files.
 
+`just record-cap-check TEAPOT INVESTIGATION HALLPASS` (bn-4khu) uses the
+header-API target and both of its leads. One record cites at most 3 rounds of
+either shipped oracle ([record round limit ADR](adr/record-round-limit.md)).
+For each lead, `verify --plan` and `verify` with `--rounds 4`, under both
+profiles, must be refused as `CAPABILITY_UNAVAILABLE`, with
+`record_rounds.max_rounds` 3, no run and no request at the proxy. Then each
+lead runs `verify --profile intermittent --rounds 3`. The script reads the
+record's input count from Investigation and fails unless the record reports
+3 of 3 within its planned bound. The run of 2026-12-03 measured 57 inputs for
+the object read and 54 for the state change. The fast form is
+`a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run`
+in `runtime_binding_process.rs`. Host lane, outside `just check`.
+
 ## Crash matrix runner (M2.3)
 
 `just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan
