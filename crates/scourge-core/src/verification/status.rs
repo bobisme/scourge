@@ -1,7 +1,7 @@
 //! Pure status and applicability decisions over a captured, linked snapshot.
 
 use crate::{
-    domain::LeadEventKind,
+    domain::{LeadEvent, LeadEventKind},
     engagement::ManifestRevision,
     evidence::Evidence,
     ids::{LeadId, VerificationId},
@@ -86,6 +86,78 @@ impl RegistrySnapshot {
             revoked: vec![oracle],
         }
     }
+}
+
+/// Where one objection stands at a read. An objection changes a label and
+/// hides nothing: every state keeps the objection and any withdrawal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectionState {
+    /// The finding's answer still rests only on records at or before it.
+    Unresolved,
+    /// A run published after the objection now decides the finding (§5.5).
+    Resolved,
+    /// The objector withdrew it with a reason.
+    Withdrawn,
+}
+
+/// One recorded objection with its withdrawal and resolution, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectionStanding {
+    /// One-based position among this lead's objections, in history order.
+    pub number: usize,
+    pub objection: LeadEvent,
+    /// The engagement chain head the objection was recorded against.
+    pub chain_sequence: u64,
+    pub withdrawal: Option<LeadEvent>,
+    /// The record published after the objection that now decides the finding.
+    pub resolved_by: Option<VerificationId>,
+    pub state: ObjectionState,
+}
+
+/// Read every objection in a lead's append-only history.
+///
+/// `deciding` is the deciding record D of this read (§5.1), when there is one.
+/// An objection is resolved by a new run: a record later on the chain than the
+/// objection that the status function selected as S or D. D is never older
+/// than S, and an invalid or errored run never becomes D (INV-07), so such a
+/// run resolves nothing. A withdrawal by the same actor withdraws each of that
+/// actor's earlier objections not already withdrawn.
+pub fn objections(
+    events: &[LeadEvent],
+    deciding: Option<(u64, &VerificationId)>,
+) -> Vec<ObjectionStanding> {
+    let mut found: Vec<ObjectionStanding> = Vec::new();
+    for event in events {
+        match &event.kind {
+            LeadEventKind::Objection { chain_sequence, .. } => {
+                let resolved_by = deciding
+                    .filter(|(sequence, _)| sequence > chain_sequence)
+                    .map(|(_, record)| record.clone());
+                found.push(ObjectionStanding {
+                    number: found.len() + 1,
+                    objection: event.clone(),
+                    chain_sequence: *chain_sequence,
+                    withdrawal: None,
+                    state: if resolved_by.is_some() {
+                        ObjectionState::Resolved
+                    } else {
+                        ObjectionState::Unresolved
+                    },
+                    resolved_by,
+                });
+            }
+            LeadEventKind::ObjectionWithdrawn => {
+                for standing in found.iter_mut().filter(|standing| {
+                    standing.withdrawal.is_none() && standing.objection.actor == event.actor
+                }) {
+                    standing.withdrawal = Some(event.clone());
+                    standing.state = ObjectionState::Withdrawn;
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 #[derive(Default, Clone, Copy)]
@@ -411,9 +483,13 @@ impl StatusComputer {
             .slots
             .iter()
             .any(|slot| slot.name.as_str() == "owner" && slot.source == SlotSource::Lead);
+        let disputed = facts.objection
+            || objections(snapshot.events(), Some((d.1.sequence, &d.1.record_id)))
+                .iter()
+                .any(|standing| standing.state == ObjectionState::Unresolved);
         let status = if policy == Some(true) {
             Status::Refuted
-        } else if facts.objection {
+        } else if disputed {
             Status::Disputed
         } else if policy.is_none() || owner_from_lead {
             Status::Conditional

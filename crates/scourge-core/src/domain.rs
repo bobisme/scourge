@@ -70,7 +70,16 @@ pub enum LeadEventKind {
         class_changed: bool,
         slots_changed: bool,
     },
-    Objection,
+    /// A material objection to a finding (§5.5). It names the engagement
+    /// chain head it was recorded against, so a run published after it is
+    /// ordered by chain sequence, never by a timestamp.
+    Objection {
+        chain_sequence: u64,
+        chain_digest: Option<Sha256Digest>,
+    },
+    /// The actor withdraws each of its earlier objections on this lead that
+    /// it has not already withdrawn. The objections stay in the history.
+    ObjectionWithdrawn,
     Withdrawn,
     Duplicate {
         lead_id: LeadId,

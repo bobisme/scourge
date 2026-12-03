@@ -4189,7 +4189,10 @@ fn every_write_has_one_revision_and_audit_including_an_objection_after_publicati
     let mut event = LeadEvent {
         lead_id: lead.lead_id,
         lead_revision: 2,
-        kind: LeadEventKind::Objection,
+        kind: LeadEventKind::Objection {
+            chain_sequence: head.sequence,
+            chain_digest: head.record_digest.clone(),
+        },
         actor: "operator".parse().unwrap(),
         reason: "review".parse().unwrap(),
         evidence: vec![asset],
@@ -4214,5 +4217,115 @@ fn every_write_has_one_revision_and_audit_including_an_objection_after_publicati
             .enumerate()
             .map(|(i, op)| ((i + 1) as i64, op.to_string()))
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn objections_bind_the_chain_head_and_only_the_objector_withdraws_append_only_history() {
+    let (dir, mut s) = open();
+    let id: EngagementId = "local".parse().unwrap();
+    let asset = artifact();
+    s.append_manifest(&id, &asset, &asset.digest).unwrap();
+    let lead = LeadRevision {
+        lead_id: LeadId::generate(),
+        revision: 1,
+        text: "review".parse().unwrap(),
+        class: None,
+        property: None,
+        slots: Default::default(),
+        proposed_policy: None,
+        origin: crate::domain::LeadOrigin::Local,
+        source_ref: None,
+        endpoint: None,
+        flow_ids: Vec::new(),
+        producer_confidence: None,
+    };
+    s.append_lead_revision(&id, &lead).unwrap();
+    let head = s.checkpoint(&id).unwrap().1;
+    let event = |kind, actor: &str| LeadEvent {
+        lead_id: lead.lead_id.clone(),
+        lead_revision: 1,
+        kind,
+        actor: actor.parse().unwrap(),
+        reason: "review".parse().unwrap(),
+        evidence: vec![],
+        recorded_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+    };
+    let objection = |sequence, digest: Option<Sha256Digest>| LeadEventKind::Objection {
+        chain_sequence: sequence,
+        chain_digest: digest,
+    };
+    // An objection that names a head other than the current one is a
+    // revision conflict and writes nothing.
+    let before = s.revision().unwrap();
+    for stale in [
+        objection(head.sequence + 1, head.record_digest.clone()),
+        objection(head.sequence, Some(Sha256Digest::of(b"another head"))),
+    ] {
+        assert!(matches!(
+            s.append_lead_event(&event(stale, "alice")),
+            Err(StoreError::RevisionConflict)
+        ));
+    }
+    // Nobody has an objection to withdraw yet.
+    assert!(matches!(
+        s.append_lead_event(&event(LeadEventKind::ObjectionWithdrawn, "alice")),
+        Err(StoreError::SelectorNotFound)
+    ));
+    assert_eq!(s.revision().unwrap(), before);
+    let current = objection(head.sequence, head.record_digest.clone());
+    s.append_lead_event(&event(current.clone(), "alice"))
+        .unwrap();
+    // Another actor cannot withdraw alice's objection.
+    assert!(matches!(
+        s.append_lead_event(&event(LeadEventKind::ObjectionWithdrawn, "bob")),
+        Err(StoreError::SelectorNotFound)
+    ));
+    s.append_lead_event(&event(LeadEventKind::ObjectionWithdrawn, "alice"))
+        .unwrap();
+    // A withdrawn objection cannot be withdrawn again; a new one can.
+    assert!(matches!(
+        s.append_lead_event(&event(LeadEventKind::ObjectionWithdrawn, "alice")),
+        Err(StoreError::SelectorNotFound)
+    ));
+    s.append_lead_event(&event(current, "alice")).unwrap();
+    s.append_lead_event(&event(LeadEventKind::ObjectionWithdrawn, "alice"))
+        .unwrap();
+
+    // The history is append-only: no write changes or removes an objection
+    // or its withdrawal.
+    let raw = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    for statement in [
+        "UPDATE lead_events SET kind='\"deferred\"' WHERE kind LIKE '%objection%'",
+        "UPDATE lead_events SET reason='edited'",
+        "DELETE FROM lead_events WHERE kind='\"objection_withdrawn\"'",
+        "DELETE FROM lead_events",
+    ] {
+        let error = raw.execute(statement, []).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lead event history is immutable"),
+            "{statement}: {error}"
+        );
+    }
+    let read = crate::store::read::ReadStore::open(&dir.path().join("state.sqlite3")).unwrap();
+    let (view, detail) = read
+        .snapshot(|snapshot| {
+            let scope = snapshot.scope(id.clone())?;
+            Ok((
+                scope.lead(&lead.lead_id)?,
+                scope.lead_detail(&lead.lead_id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((view.objections, view.objection_withdrawals), (2, 2));
+    assert_eq!(
+        detail
+            .events
+            .iter()
+            .map(|event| matches!(event.kind, LeadEventKind::Objection { .. }))
+            .collect::<Vec<_>>(),
+        [true, false, true, false]
     );
 }

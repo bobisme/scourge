@@ -777,6 +777,9 @@ pub struct LeadView {
     pub id: LeadId,
     pub revision: u64,
     pub has_records: bool,
+    /// Objections in the lead's append-only history, and withdrawals of them.
+    pub objections: u64,
+    pub objection_withdrawals: u64,
 }
 
 pub struct LeadDetail {
@@ -948,7 +951,11 @@ impl Scope<'_> {
     pub fn lead(&self, id: &LeadId) -> Result<LeadView> {
         let row = self.db.query_row(
             "SELECT l.id, (SELECT MAX(revision) FROM lead_revisions WHERE lead_id=l.id),
-                    EXISTS(SELECT 1 FROM verifications WHERE engagement_id=l.engagement_id AND lead_id=l.id)
+                    EXISTS(SELECT 1 FROM verifications WHERE engagement_id=l.engagement_id AND lead_id=l.id),
+                    (SELECT count(*) FROM lead_events
+                     WHERE lead_id=l.id AND json_type(kind, '$.objection')='object'),
+                    (SELECT count(*) FROM lead_events
+                     WHERE lead_id=l.id AND kind='\"objection_withdrawn\"')
              FROM leads l WHERE l.engagement_id=?1 AND l.id=?2",
             params![self.engagement.as_str(), id.as_str()],
             lead_row,
@@ -959,7 +966,11 @@ impl Scope<'_> {
     pub fn leads(&self, limit: u32, offset: u32) -> Result<Vec<LeadView>> {
         let mut query = self.db.prepare(
             "SELECT l.id, (SELECT MAX(revision) FROM lead_revisions WHERE lead_id=l.id),
-                    EXISTS(SELECT 1 FROM verifications WHERE engagement_id=l.engagement_id AND lead_id=l.id)
+                    EXISTS(SELECT 1 FROM verifications WHERE engagement_id=l.engagement_id AND lead_id=l.id),
+                    (SELECT count(*) FROM lead_events
+                     WHERE lead_id=l.id AND json_type(kind, '$.objection')='object'),
+                    (SELECT count(*) FROM lead_events
+                     WHERE lead_id=l.id AND kind='\"objection_withdrawn\"')
              FROM leads l WHERE l.engagement_id=? ORDER BY l.id LIMIT ? OFFSET ?",
         )?;
         query
@@ -1364,8 +1375,16 @@ impl Scope<'_> {
     }
 }
 
-fn lead_row(row: &Row<'_>) -> rusqlite::Result<(String, i64, bool)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+type LeadRow = (String, i64, bool, i64, i64);
+
+fn lead_row(row: &Row<'_>) -> rusqlite::Result<LeadRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn index_record(
@@ -1388,11 +1407,13 @@ fn index_record(
     }
 }
 
-fn decode_lead((id, revision, has_records): (String, i64, bool)) -> Result<LeadView> {
+fn decode_lead((id, revision, has_records, objections, withdrawals): LeadRow) -> Result<LeadView> {
     Ok(LeadView {
         id: id.parse().map_err(|_| StoreError::Decode)?,
         revision: unsigned(revision)?,
         has_records,
+        objections: unsigned(objections)?,
+        objection_withdrawals: unsigned(withdrawals)?,
     })
 }
 

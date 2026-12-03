@@ -3247,10 +3247,16 @@ fn coordination_commit_during_evidence_read_is_observed_or_historical() {
         .unwrap();
         let lead = published.stored.record.lead_id.clone();
         let reader = ReadStore::open(&publication.path).unwrap();
+        let (_, head) = reader
+            .snapshot(|snap| snap.checkpoint(&fixture.engagement))
+            .unwrap();
         let event = LeadEvent {
             lead_id: lead.clone(),
             lead_revision: 4,
-            kind: LeadEventKind::Objection,
+            kind: LeadEventKind::Objection {
+                chain_sequence: head.sequence,
+                chain_digest: head.record_digest,
+            },
             actor: "operator".parse().unwrap(),
             reason: "review".parse().unwrap(),
             evidence: vec![],
@@ -3278,25 +3284,32 @@ fn coordination_commit_during_evidence_read_is_observed_or_historical() {
         let has_objection = view
             .events
             .iter()
-            .any(|event| event.kind == LeadEventKind::Objection);
+            .any(|event| matches!(event.kind, LeadEventKind::Objection { .. }));
+        assert_eq!(has_objection, !view.objections.is_empty());
         if attempts == 1 {
             assert_eq!(view.freshness, Freshness::Historical);
             assert!(view.name.coordination_revision < latest.0);
             assert!(!has_objection);
-            assert!(!view.has_unassessed_objection());
         } else {
             assert_eq!(view.freshness, Freshness::Current);
             assert_eq!(
                 (view.name.coordination_revision, view.name.chain.clone()),
                 latest
             );
+            // The objection is material: the newer state is disputed, and
+            // the record it challenges is still the status record.
             assert!(has_objection);
-            assert!(matches!(
-                view.computed.status,
-                Status::Verified | Status::Conditional
-            ));
-            assert!(view.has_unassessed_objection());
-            assert!(view.finding.is_none());
+            assert_eq!(view.computed.status, Status::Disputed);
+            assert_eq!(
+                view.objections[0].state,
+                crate::verification::status::ObjectionState::Unresolved
+            );
+            let finding = view.finding.as_ref().unwrap();
+            assert_eq!(finding.status, crate::wire::FindingStatus::Disputed);
+            assert_eq!(
+                finding.status_record.as_ref(),
+                Some(&published.stored.record.record_id)
+            );
         }
     }
 }
@@ -3601,3 +3614,245 @@ fn coherent_standing_excludes_reevaluable_mixed_profiles() {
 }
 
 mod status_properties;
+
+/// Status property test for objections (§5.5, INV-42). Every sequence of up
+/// to four operations after a published true record is checked against a
+/// small reference model: object, withdraw (by the objector or anyone else),
+/// a later true, false or invalid verify run, and a passing retest.
+#[test]
+fn objection_status_property_covers_object_resolve_and_withdraw() {
+    use crate::domain::{LeadEvent, LeadEventKind};
+    use crate::verification::status::{
+        Audience, ObjectionState, RegistrySnapshot, Status, StatusComputer, objections,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Object(usize),
+        Withdraw(usize),
+        Verify(OracleResult),
+        Retest,
+    }
+    const ACTORS: [&str; 2] = ["alice", "bob"];
+    const ALPHABET: [Op; 8] = [
+        Op::Object(0),
+        Op::Object(1),
+        Op::Withdraw(0),
+        Op::Withdraw(1),
+        Op::Verify(OracleResult::True),
+        Op::Verify(OracleResult::False),
+        Op::Verify(OracleResult::Invalid),
+        Op::Retest,
+    ];
+
+    let fixture = fixture(F2Case::True);
+    let mut publication = publication_store(&fixture, OracleResult::True);
+    let published = evaluate_and_publish_with(
+        &fixture.evidence,
+        &mut publication.store,
+        fixture.acquisition(),
+        context(),
+    )
+    .unwrap();
+    let lead = published.stored.record.lead_id.clone();
+    let chain = crate::store::read::ReadStore::open(&publication.path)
+        .unwrap()
+        .snapshot(|snapshot| {
+            snapshot
+                .scope(fixture.engagement.clone())?
+                .linked_chain(&lead)
+        })
+        .unwrap();
+    let base = capture_linked_with(&fixture.evidence, &chain, &lead).unwrap();
+    assert_eq!(base.records.len(), 1);
+    let inputs = base
+        .evidence
+        .artifacts
+        .iter()
+        .find(|item| item.artifact == published.stored.artifact)
+        .unwrap()
+        .inputs
+        .clone();
+    let compute = |snapshot: &LinkedEvidenceSnapshot| {
+        StatusComputer::compute_for_test(
+            &lead,
+            snapshot,
+            Audience::Internal,
+            &RegistrySnapshot::compiled(),
+            false,
+            false,
+            |_, _| Some(true),
+        )
+    };
+    assert_eq!(compute(&base).status, Status::Verified);
+
+    let mut sequences: Vec<Vec<Op>> = vec![Vec::new()];
+    let mut frontier = sequences.clone();
+    for _ in 0..4 {
+        frontier = frontier
+            .iter()
+            .flat_map(|prefix| {
+                ALPHABET.iter().map(move |op| {
+                    let mut next = prefix.clone();
+                    next.push(*op);
+                    next
+                })
+            })
+            .collect();
+        sequences.extend(frontier.iter().cloned());
+    }
+    let (mut disputed, mut resolved, mut withdrawn) = (0, 0, 0);
+    for ops in &sequences {
+        let mut snapshot = base.clone();
+        // Reference model: (S sequence, S artifact, S record id), the
+        // deciding sequence, and each objection as (actor, head, withdrawn).
+        let mut s = (
+            1_u64,
+            published.stored.artifact.clone(),
+            published.stored.record.record_id.clone(),
+        );
+        let mut d = 1_u64;
+        let mut model: Vec<(usize, u64, bool)> = Vec::new();
+        for op in ops {
+            let head = snapshot.records.len() as u64;
+            let event = |kind, actor: usize| LeadEvent {
+                lead_id: lead.clone(),
+                lead_revision: published.stored.record.lead_revision,
+                kind,
+                actor: ACTORS[actor].parse().unwrap(),
+                reason: "material objection".parse().unwrap(),
+                evidence: vec![],
+                recorded_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+            };
+            match *op {
+                Op::Object(actor) => {
+                    snapshot.events.push(event(
+                        LeadEventKind::Objection {
+                            chain_sequence: head,
+                            chain_digest: None,
+                        },
+                        actor,
+                    ));
+                    model.push((actor, head, false));
+                }
+                Op::Withdraw(actor) => {
+                    // The store refuses a withdrawal with nothing to withdraw.
+                    let mine = model
+                        .iter_mut()
+                        .filter(|(by, _, gone)| *by == actor && !gone)
+                        .collect::<Vec<_>>();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    for objection in mine {
+                        objection.2 = true;
+                    }
+                    snapshot
+                        .events
+                        .push(event(LeadEventKind::ObjectionWithdrawn, actor));
+                }
+                Op::Verify(result) => {
+                    let mut record = published.stored.record.clone();
+                    record.sequence = head + 1;
+                    record.record_id = format!("V-p{}", head + 1).parse().unwrap();
+                    record.result = result;
+                    if result != OracleResult::True {
+                        for round in &mut record.rounds {
+                            round.result = result;
+                        }
+                        record.reproduction = Reproduction::NotReproduced;
+                        record.exposure = None;
+                    }
+                    let id = format!("art_p{}", head + 1);
+                    push_synthetic_record(&mut snapshot, &id, record.clone(), inputs.clone());
+                    match result {
+                        OracleResult::True => {
+                            s = (
+                                head + 1,
+                                snapshot.records.last().unwrap().0.clone(),
+                                record.record_id,
+                            );
+                            d = head + 1;
+                        }
+                        OracleResult::False => d = head + 1,
+                        _ => {}
+                    }
+                }
+                Op::Retest => {
+                    let mut record = published.stored.record.clone();
+                    record.sequence = head + 1;
+                    record.record_id = format!("V-p{}", head + 1).parse().unwrap();
+                    record.kind = RecordKind::Retest;
+                    record.retest = Some(crate::wire::Retest {
+                        baseline_record: s.2.clone(),
+                        baseline_digest: s.1.digest.clone(),
+                        mode: crate::wire::RetestMode::Sequential,
+                        property_result: crate::wire::PropertyResult::NoViolationWithinTestedScope,
+                        functional_result:
+                            crate::wire::FunctionalResult::PreservedWithinTestedScope,
+                        paired_baseline_target: None,
+                        intermittent_sampling: None,
+                    });
+                    let id = format!("art_p{}", head + 1);
+                    push_synthetic_record(&mut snapshot, &id, record, inputs.clone());
+                    d = head + 1;
+                }
+            }
+        }
+        let computed = compute(&snapshot);
+        // Objections change a label and hide nothing: the same snapshot with
+        // every objection event removed has the same records and answer.
+        let mut plain = snapshot.clone();
+        plain.events.retain(|event| {
+            !matches!(
+                event.kind,
+                LeadEventKind::Objection { .. } | LeadEventKind::ObjectionWithdrawn
+            )
+        });
+        let undisputed = compute(&plain);
+        assert_eq!(undisputed.status, Status::Verified, "{ops:?}");
+        assert_eq!(computed.status_record, undisputed.status_record, "{ops:?}");
+        assert_eq!(
+            computed.deciding_record, undisputed.deciding_record,
+            "{ops:?}"
+        );
+        assert_eq!(computed.applicability, undisputed.applicability, "{ops:?}");
+        assert_eq!(
+            computed.status_record.as_ref(),
+            Some(&s.2),
+            "{ops:?}: the status record is the latest true record"
+        );
+        let unresolved = model.iter().any(|(_, head, gone)| !gone && *head >= d);
+        let expected = if unresolved {
+            Status::Disputed
+        } else {
+            Status::Verified
+        };
+        assert_eq!(computed.status, expected, "{ops:?}");
+
+        // Every objection and withdrawal stays in the read with its state.
+        let deciding = computed.deciding_record.as_ref().unwrap();
+        let standing = objections(&snapshot.events, Some((d, deciding)));
+        assert_eq!(standing.len(), model.len(), "{ops:?}");
+        for (read, (actor, head, gone)) in standing.iter().zip(&model) {
+            assert_eq!(read.objection.actor.as_str(), ACTORS[*actor]);
+            assert_eq!(read.chain_sequence, *head);
+            assert_eq!(read.withdrawal.is_some(), *gone, "{ops:?}");
+            let state = if *gone {
+                withdrawn += 1;
+                ObjectionState::Withdrawn
+            } else if *head < d {
+                resolved += 1;
+                assert_eq!(read.resolved_by.as_ref(), Some(deciding));
+                ObjectionState::Resolved
+            } else {
+                ObjectionState::Unresolved
+            };
+            assert_eq!(read.state, state, "{ops:?}");
+        }
+        disputed += usize::from(unresolved);
+    }
+    // The bounded space reaches every branch, so the property is not vacuous.
+    assert!(disputed > 0 && resolved > 0 && withdrawn > 0);
+    assert!(sequences.len() > 4000);
+}

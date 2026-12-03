@@ -2,12 +2,13 @@
 use crate::verification::{
     record::{EvidenceSnapshot, LinkedEvidenceSnapshot, RecordError, evidence_code},
     status::{
-        self, Audience, Computed, RegistrySnapshot, Status, StatusComputer, standing_true_records,
+        self, Audience, Computed, ObjectionStanding, RegistrySnapshot, Status, StatusComputer,
+        standing_true_records,
     },
 };
 use crate::{
     canonical::Sha256Digest,
-    domain::{LeadEvent, LeadEventKind},
+    domain::LeadEvent,
     evidence::{Evidence, EvidenceError},
     ids::{ArtifactId, EngagementId, LeadId, VerificationId},
     store::{
@@ -45,6 +46,9 @@ pub struct CoherentRead {
     pub computed: Computed,
     pub standing_true: Vec<StandingRecord>,
     pub events: Vec<LeadEvent>,
+    /// Every objection in the captured history, with its withdrawal and the
+    /// record that resolved it. Present in current and historical reads alike.
+    pub objections: Vec<ObjectionStanding>,
     pub lead_revision: Option<u64>,
     /// The lead's own records on the chain at this snapshot, in sequence
     /// order. An export reads each one again by ID (plan §10.1).
@@ -58,18 +62,11 @@ pub struct CoherentRead {
     pub status_record: Option<(Artifact, VerificationV1)>,
 }
 
-impl CoherentRead {
-    /// Materiality and resolution are not established by an objection event
-    /// alone. Withhold an otherwise undisputed current badge until adjudicated.
-    pub fn has_unassessed_objection(&self) -> bool {
-        self.freshness == Freshness::Current && unassessed_objection(&self.computed, &self.events)
-    }
-}
-
 struct Projection {
     computed: Computed,
     standing_true: Vec<StandingRecord>,
     events: Vec<LeadEvent>,
+    objections: Vec<ObjectionStanding>,
     lead_revision: Option<u64>,
     records: Vec<Artifact>,
     finding: Option<FindingSummary>,
@@ -236,6 +233,7 @@ pub(crate) fn read_with(
         computed: projection.computed,
         standing_true: projection.standing_true,
         events: projection.events,
+        objections: projection.objections,
         lead_revision: projection.lead_revision,
         records: projection.records,
         finding: if freshness == Freshness::Current {
@@ -268,10 +266,15 @@ fn project(
         .into_iter()
         .map(|(record_id, custody)| StandingRecord { record_id, custody })
         .collect();
+    let deciding = computed.deciding_record.as_ref().and_then(|id| {
+        captured
+            .records()
+            .iter()
+            .find(|(_, record)| &record.record_id == id)
+            .map(|(_, record)| (record.sequence, id))
+    });
+    let objections = status::objections(captured.events(), deciding);
     let projected = (|| {
-        if unassessed_objection(&computed, captured.events()) {
-            return None;
-        }
         let status = match computed.status {
             Status::Verified => FindingStatus::Verified,
             Status::Conditional => FindingStatus::Conditional,
@@ -340,6 +343,7 @@ fn project(
         status_record,
         standing_true,
         events: captured.events().to_vec(),
+        objections,
         lead_revision: captured.bindings().last().map(|binding| binding.revision),
         records: captured
             .records()
@@ -378,13 +382,6 @@ fn finding_after_owner_read(
         .peek()
         .is_some()
         .then(|| positive.any(|round| round.after_owner_read))
-}
-
-fn unassessed_objection(computed: &Computed, events: &[LeadEvent]) -> bool {
-    matches!(computed.status, Status::Verified | Status::Conditional)
-        && events
-            .iter()
-            .any(|event| event.kind == LeadEventKind::Objection)
 }
 
 /// Keep only complete captures; never invent history from a mixed collection.

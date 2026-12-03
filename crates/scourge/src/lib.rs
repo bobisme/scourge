@@ -26,6 +26,7 @@ mod demo;
 mod doctor;
 mod engagement_check;
 mod engagement_draft;
+mod finding;
 mod lead;
 mod managed_guide;
 mod read;
@@ -100,6 +101,11 @@ pub enum Command {
     Lead {
         #[command(subcommand)]
         action: Option<LeadCommand>,
+    },
+    /// Object to a finding or withdraw an objection.
+    Finding {
+        #[command(subcommand)]
+        action: Option<finding::FindingCommand>,
     },
     /// Inspect or reconcile one previously accepted run.
     Run {
@@ -204,6 +210,10 @@ impl Command {
                 action: Some(LeadCommand::Duplicate(_)),
             } => "lead duplicate",
             Self::Lead { action: None } => "lead",
+            Self::Finding {
+                action: Some(finding::FindingCommand::Object(_)),
+            } => "finding object",
+            Self::Finding { action: None } => "finding",
             Self::Run {
                 action: Some(run::RunCommand::Show(_)),
             } => "run show",
@@ -461,6 +471,7 @@ fn parse_and_dispatch(
         Command::Version => version_response(),
         Command::Engagement { action: None } => usage_error("Choose an engagement command."),
         Command::Lead { action: None } => usage_error("Choose a lead command."),
+        Command::Finding { action: None } => usage_error("Choose a finding command."),
         Command::Run { action: None } => usage_error("Choose a run command."),
         Command::Show { id: None, .. } => usage_error("Show requires an explicit ID."),
         Command::List(args) if !args.valid_status() => {
@@ -842,6 +853,20 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
                 "lead-deferred",
             ),
             LeadCommand::Duplicate(args) => lead::duplicate(context, &selected, engagement, args),
+        };
+    }
+    if let Command::Finding {
+        action: Some(action),
+    } = &invocation.command
+    {
+        return match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok((name, _)) => match name.parse() {
+                Ok(engagement) => finding::dispatch(context, &selected, engagement, action),
+                Err(_) => workspace_failure(&context, WorkspaceError::InvalidEngagement),
+            },
+            Err(error) => workspace_failure(&context, error),
         };
     }
     if let Command::Engagement {

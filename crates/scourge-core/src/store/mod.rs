@@ -26,8 +26,8 @@ use serde_json::Value;
 use crate::{
     canonical::{self, Sha256Digest},
     domain::{
-        CleanupObjectOutcome, CleanupObjectRole, CleanupOwnership, LeadEvent, LeadRevision, Run,
-        RunCleanup, RunStep, VerificationIndex,
+        CleanupObjectOutcome, CleanupObjectRole, CleanupOwnership, LeadEvent, LeadEventKind,
+        LeadRevision, Run, RunCleanup, RunStep, VerificationIndex,
     },
     engagement::ManifestRevision,
     evidence::{CaptureHandle, Original},
@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("015_recovery_provenance.sql"),
     include_str!("016_pre_dispatch_refusal.sql"),
     include_str!("017_check_cleanup.sql"),
+    include_str!("018_lead_event_history.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -2949,6 +2950,53 @@ fn insert_lead_revision(
 }
 
 fn insert_lead_event(tx: &Transaction<'_>, event: &LeadEvent) -> Result<()> {
+    match &event.kind {
+        // An objection names the chain head it was recorded against. A head
+        // that moved since the caller read it is a revision conflict, so the
+        // objection is never ordered before a record it did not see.
+        LeadEventKind::Objection {
+            chain_sequence,
+            chain_digest,
+        } => {
+            let head: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT e.head_sequence, e.head_digest
+                     FROM leads l JOIN engagements e ON e.id=l.engagement_id WHERE l.id=?",
+                    [event.lead_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (sequence, digest) = head.ok_or(StoreError::SelectorNotFound)?;
+            if unsigned(sequence)? != *chain_sequence
+                || digest.as_deref() != chain_digest.as_ref().map(Sha256Digest::as_str)
+            {
+                return Err(StoreError::RevisionConflict);
+            }
+        }
+        // Only an objector withdraws, and only an objection it has not withdrawn.
+        LeadEventKind::ObjectionWithdrawn => {
+            let mut query =
+                tx.prepare("SELECT kind, actor FROM lead_events WHERE lead_id=? ORDER BY id")?;
+            let mut standing = 0_usize;
+            for row in query.query_map([event.lead_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (kind, actor) = row?;
+                if actor != event.actor.as_str() {
+                    continue;
+                }
+                match json_value::<LeadEventKind>(&kind)? {
+                    LeadEventKind::Objection { .. } => standing += 1,
+                    LeadEventKind::ObjectionWithdrawn => standing = 0,
+                    _ => {}
+                }
+            }
+            if standing == 0 {
+                return Err(StoreError::SelectorNotFound);
+            }
+        }
+        _ => {}
+    }
     tx.execute(
         "INSERT INTO lead_events (lead_id, lead_revision, kind, actor, reason, evidence_refs, recorded_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)",

@@ -810,6 +810,18 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
     let shared = record("V-shared", "shared");
     let isolated = record("V-isolated", "isolated");
 
+    let events = vec![LeadEvent {
+        lead_id: "L-1".parse().unwrap(),
+        lead_revision: 3,
+        kind: LeadEventKind::Objection {
+            chain_sequence: 2,
+            chain_digest: Some(isolated.digest.clone()),
+        },
+        actor: "reviewer".to_owned().try_into().unwrap(),
+        reason: format!("token {BUNDLE_SECRET} reused").try_into().unwrap(),
+        evidence: Vec::new(),
+        recorded_at: "2026-11-24T10:00:00Z".parse().unwrap(),
+    }];
     let read = CoherentRead {
         name: SnapshotName {
             coordination_revision: 4,
@@ -830,15 +842,8 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
             qualified: true,
         },
         standing_true: Vec::new(),
-        events: vec![LeadEvent {
-            lead_id: "L-1".parse().unwrap(),
-            lead_revision: 3,
-            kind: LeadEventKind::Objection,
-            actor: "reviewer".to_owned().try_into().unwrap(),
-            reason: format!("token {BUNDLE_SECRET} reused").try_into().unwrap(),
-            evidence: Vec::new(),
-            recorded_at: "2026-11-24T10:00:00Z".parse().unwrap(),
-        }],
+        objections: scourge_core::verification::status::objections(&events, None),
+        events,
         lead_revision: Some(3),
         records: vec![shared.clone(), isolated.clone()],
         status_record: None,

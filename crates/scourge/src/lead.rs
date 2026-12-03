@@ -1139,7 +1139,7 @@ fn mutation_success(
     response
 }
 
-fn event(
+pub(crate) fn event(
     id: &LeadId,
     revision: u64,
     kind: LeadEventKind,
@@ -1160,7 +1160,7 @@ fn event(
     })
 }
 
-fn actor(explicit: Option<&str>) -> Result<WireText, ErrorCode> {
+pub(crate) fn actor(explicit: Option<&str>) -> Result<WireText, ErrorCode> {
     let value = explicit
         .map(str::to_owned)
         .or_else(|| std::env::var("AGENT").ok())
@@ -1513,7 +1513,7 @@ pub(crate) fn engine_advice(workspace: &BoundWorkspace, observed: &str) -> Advic
     }
 }
 
-fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
+pub(crate) fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {
     crate::name_store_file(
         fail(
             context,
@@ -1535,7 +1535,7 @@ fn binding_message(code: ErrorCode) -> &'static str {
     }
 }
 
-fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
+pub(crate) fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
     context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
 }
 

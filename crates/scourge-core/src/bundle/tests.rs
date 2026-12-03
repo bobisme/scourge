@@ -217,6 +217,18 @@ fn snapshot_name() -> SnapshotName {
 }
 
 fn read(records: Vec<Artifact>, status: Status) -> CoherentRead {
+    let events = vec![LeadEvent {
+        lead_id: "L-1".parse().unwrap(),
+        lead_revision: 3,
+        kind: LeadEventKind::Objection {
+            chain_sequence: 2,
+            chain_digest: Some(Sha256Digest::of(b"head")),
+        },
+        actor: "reviewer".to_owned().try_into().unwrap(),
+        reason: format!("session {SECRET} was reused").try_into().unwrap(),
+        evidence: Vec::new(),
+        recorded_at: "2026-11-24T10:00:00Z".parse().unwrap(),
+    }];
     CoherentRead {
         name: snapshot_name(),
         freshness: Freshness::Current,
@@ -228,15 +240,8 @@ fn read(records: Vec<Artifact>, status: Status) -> CoherentRead {
             qualified: true,
         },
         standing_true: Vec::new(),
-        events: vec![LeadEvent {
-            lead_id: "L-1".parse().unwrap(),
-            lead_revision: 3,
-            kind: LeadEventKind::Objection,
-            actor: "reviewer".to_owned().try_into().unwrap(),
-            reason: format!("session {SECRET} was reused").try_into().unwrap(),
-            evidence: Vec::new(),
-            recorded_at: "2026-11-24T10:00:00Z".parse().unwrap(),
-        }],
+        objections: crate::verification::status::objections(&events, None),
+        events,
         lead_revision: Some(3),
         records,
         status_record: None,

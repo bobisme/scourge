@@ -62,6 +62,7 @@ fn main() {
     doctor::cases(&fixture);
     wal::damaged_sidecars(&fixture);
     bound_process(&fixture);
+    objection_history_stays_in_every_read(&fixture);
     run_recovery_commands(&fixture);
     #[cfg(target_os = "linux")]
     no_native_reads(&fixture);
@@ -1275,4 +1276,107 @@ fn no_native_reads(fixture: &Fixture) {
     assert_eq!(fs::read(shm).unwrap(), shm_before);
     assert_eq!(fs::read(&original).unwrap(), evidence_before);
     wal::concurrent_doctor(fixture, || guarded(binary));
+}
+
+/// `finding object` records an objection bound to the chain head, only the
+/// objector withdraws it, and both stay in the stock show and list reads.
+fn objection_history_stays_in_every_read(fixture: &Fixture) {
+    let stock = |args: &[&str], code: i32| {
+        let output = fixture
+            .stock()
+            .args(["--json", "--engagement", SCOPE, "finding", "object"])
+            .args(args)
+            .output()
+            .unwrap();
+        response(&output, code)
+    };
+    let lead_objections = || {
+        let (_, shown) = fixture.json(&["show", "L-0000"], 0);
+        let (_, listed) = fixture.json(&["list", "leads", "--limit", "1"], 0);
+        assert_eq!(listed["leads"][0]["id"], "L-0000");
+        assert_eq!(
+            shown["lead"]["objections"],
+            listed["leads"][0]["objections"]
+        );
+        shown["lead"]["objections"].clone()
+    };
+    assert!(lead_objections().is_null());
+    // A lead without linked records is not a finding.
+    let (refused, _) = stock(&["L-0001", "--reason", "not a finding"], 3);
+    assert_eq!(refused.error.unwrap().code, ErrorCode::ObjectNotFound);
+    let (refused, _) = stock(&["L-0000", "--withdraw", "--reason", "none yet"], 3);
+    assert_eq!(refused.error.unwrap().code, ErrorCode::ObjectNotFound);
+
+    let (_, head) = fixture.writer.checkpoint(&SCOPE.parse().unwrap()).unwrap();
+    let (objected, json) = stock(
+        &[
+            "finding:L-0000",
+            "--reason",
+            "owner fixture is shared",
+            "--actor",
+            "alice",
+        ],
+        0,
+    );
+    assert_eq!(objected.result.unwrap().as_str(), "finding-objected");
+    assert_eq!(
+        json["objection"],
+        json!({"lead_id": "L-0000", "number": 1, "chain_sequence": head.sequence,
+               "state": "unresolved"})
+    );
+    let next = objected.next[0]
+        .argv
+        .iter()
+        .map(|word| word.as_str())
+        .collect::<Vec<_>>();
+    assert!(next.ends_with(&["show", "finding:L-0000", "--depth", "full"]));
+    assert_eq!(lead_objections(), json!({"recorded": 1, "withdrawals": 0}));
+    // Another actor cannot withdraw alice's objection.
+    let (refused, _) = stock(
+        &[
+            "L-0000",
+            "--withdraw",
+            "--reason",
+            "not mine",
+            "--actor",
+            "bob",
+        ],
+        3,
+    );
+    assert_eq!(refused.error.unwrap().code, ErrorCode::ObjectNotFound);
+    let (withdrawn, json) = stock(
+        &[
+            "L-0000",
+            "--withdraw",
+            "--reason",
+            "fixture is per-principal",
+            "--actor",
+            "alice",
+        ],
+        0,
+    );
+    assert_eq!(
+        withdrawn.result.unwrap().as_str(),
+        "finding-objection-withdrawn"
+    );
+    assert_eq!(json["objection"]["withdrawn"], json!([1]));
+    assert_eq!(lead_objections(), json!({"recorded": 1, "withdrawals": 1}));
+    let text = fixture.read(&["show", "L-0000", "--format", "text"]);
+    assert_redacted(&text);
+    assert!(str::from_utf8(&text.stdout).unwrap().starts_with(
+        "L-0000  lead  rev 1  text withheld  records linked  objections=1 withdrawals=1\n"
+    ));
+    // The stored objection names the exact head it was recorded against.
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    let kind: String = db
+        .query_row(
+            "SELECT kind FROM lead_events WHERE lead_id='L-0000' ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&kind).unwrap(),
+        json!({"objection": {"chain_sequence": head.sequence, "chain_digest": head.record_digest}})
+    );
 }

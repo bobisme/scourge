@@ -18,7 +18,7 @@ use scourge_core::{
     },
     verification::{
         coherent_read::{self, CoherentRead, Freshness, ReadError},
-        status::{Audience, LastOutcome, LeadState, Status},
+        status::{Audience, LastOutcome, LeadState, ObjectionStanding, Status},
     },
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
@@ -417,7 +417,7 @@ pub(crate) fn coherent_badge(
     let store = selected.open_coordination().map_err(|error| error.code())?;
     let coherent =
         read_finding(selected, &store, engagement, lead)?.ok_or(ErrorCode::IntegrityFailure)?;
-    if coherent.freshness != Freshness::Current || coherent.has_unassessed_objection() {
+    if coherent.freshness != Freshness::Current {
         return Err(ErrorCode::IntegrityFailure);
     }
     badge_projection(coherent.finding, &coherent.computed.status, published)
@@ -564,16 +564,16 @@ fn show(
 }
 
 fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
+    // Objections are append-only history: every read that captured them
+    // shows them, whatever the status or freshness (INV-42).
+    if !coherent.objections.is_empty() {
+        response.extensions.insert(
+            "objections".into(),
+            coherent.objections.iter().map(objection_json).collect(),
+        );
+    }
     if coherent.freshness != Freshness::Current {
         return false;
-    }
-    if coherent.has_unassessed_objection() {
-        unavailable(
-            response,
-            "finding-objection-unassessed",
-            "Finding status is withheld while a recorded objection awaits assessment.",
-        );
-        return true;
     }
     let (Some(finding), Some(revision)) = (coherent.finding, coherent.lead_revision) else {
         // A completed verification without a qualifying finding is an
@@ -613,6 +613,21 @@ fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
     true
 }
 
+/// Structural objection metadata. The actor and reason are attributed free
+/// text that can carry target content, so they stay withheld like lead text.
+fn objection_json(standing: &ObjectionStanding) -> Value {
+    json!({
+        "number": standing.number,
+        "state": crate::finding::state(standing.state),
+        "chain_sequence": standing.chain_sequence,
+        "lead_revision": standing.objection.lead_revision,
+        "recorded_at": standing.objection.recorded_at,
+        "resolved_by": standing.resolved_by,
+        "withdrawn_at": standing.withdrawal.as_ref().map(|event| &event.recorded_at),
+        "text_withheld": true,
+    })
+}
+
 fn lead_state(state: LeadState) -> &'static str {
     match state {
         LeadState::Open => "open",
@@ -637,12 +652,20 @@ const PLAN_SUGGESTIONS: usize = 3;
 fn lead_json(lead: &LeadView) -> Value {
     // Lead text, policy and slots can contain arbitrary evidence and secrets.
     // No unstructured content enters this projection at any depth.
-    json!({
+    let mut value = json!({
         "id": lead.id,
         "revision": lead.revision,
         "has_records": lead.has_records,
         "text_withheld": true,
-    })
+    });
+    // An objection and its withdrawal stay visible in every lead read.
+    if lead.objections > 0 {
+        value["objections"] = json!({
+            "recorded": lead.objections,
+            "withdrawals": lead.objection_withdrawals,
+        });
+    }
+    value
 }
 
 fn list(
@@ -835,6 +858,9 @@ pub(crate) fn write_objects(
                     stream,
                 )?;
             }
+            if noun == "lead" {
+                write_objections(item["id"].as_str(), response, format, stream)?;
+            }
             return Ok(true);
         }
     }
@@ -848,6 +874,7 @@ pub(crate) fn write_objects(
             format,
             stream,
         )?;
+        write_objections(Some(finding.id.as_str()), response, format, stream)?;
         return Ok(true);
     }
     if let Some(id) = response
@@ -857,6 +884,7 @@ pub(crate) fn write_objects(
     {
         write_fields(&[id, "finding"], format, stream)?;
         write_lead_status(Some(id), response, format, stream)?;
+        write_objections(Some(id), response, format, stream)?;
         return Ok(true);
     }
     if let Some(run) = &response.run {
@@ -945,6 +973,39 @@ fn write_lead_status(
     )
 }
 
+fn write_objections(
+    id: Option<&str>,
+    response: &ResponseV1,
+    format: Format,
+    stream: &mut impl Write,
+) -> io::Result<()> {
+    let (Some(id), Some(objections)) = (
+        id,
+        response
+            .extensions
+            .get("objections")
+            .and_then(Value::as_array),
+    ) else {
+        return Ok(());
+    };
+    for objection in objections {
+        let number = format!("objection {}", objection["number"]);
+        let after = format!("after seq {}", objection["chain_sequence"]);
+        let mut fields = vec![
+            id,
+            number.as_str(),
+            objection["state"].as_str().unwrap_or("-"),
+            after.as_str(),
+        ];
+        if let Some(record) = objection["resolved_by"].as_str() {
+            fields.extend(["resolved by", record]);
+        }
+        fields.push("text withheld");
+        write_fields(&fields, format, stream)?;
+    }
+    Ok(())
+}
+
 fn write_finding(
     finding: &FindingSummary,
     after_owner_read: Option<bool>,
@@ -1016,6 +1077,13 @@ fn write_object(
             fields.extend([number.as_str(), "text withheld"]);
             if item["has_records"].as_bool() == Some(true) {
                 fields.push("records linked");
+            }
+            if let Some(objections) = item.get("objections") {
+                flags = format!(
+                    "objections={} withdrawals={}",
+                    objections["recorded"], objections["withdrawals"]
+                );
+                fields.push(&flags);
             }
         }
         "run" => {
@@ -1101,6 +1169,7 @@ mod tests {
             },
             standing_true: Vec::new(),
             events: Vec::new(),
+            objections: Vec::new(),
             lead_revision: Some(5),
             records: Vec::new(),
             finding: Some(finding.clone()),
@@ -1187,23 +1256,70 @@ mod tests {
             assert_eq!(String::from_utf8(rendered).unwrap(), expected);
         }
 
-        let mut objected = view(Freshness::Current);
-        objected.events.push(scourge_core::domain::LeadEvent {
+        // A disputed finding keeps its badge and records, and every
+        // objection stays beside it, withdrawn or not, without its free text.
+        let event = |kind, recorded_at: &str| scourge_core::domain::LeadEvent {
             lead_id: "L-1".parse().unwrap(),
             lead_revision: 5,
-            kind: scourge_core::domain::LeadEventKind::Objection,
-            actor: "private-actor".parse().unwrap(),
-            reason: "private-reason".parse().unwrap(),
+            kind,
+            actor: "withheld-actor-text".parse().unwrap(),
+            reason: "withheld-reason-text".parse().unwrap(),
             evidence: Vec::new(),
-            recorded_at: "2026-11-25T07:00:00Z".parse().unwrap(),
-        });
-        let mut withheld = Context::for_command("show").success("shown");
-        assert!(attach_finding(&mut withheld, objected));
-        assert!(withheld.finding.is_none());
-        assert!(withheld.finding_caveats.is_none());
-        let wire = json!(withheld);
-        assert_eq!(wire["advice"][0]["type"], "finding-objection-unassessed");
-        assert!(!wire.to_string().contains("private-"));
+            recorded_at: recorded_at.parse().unwrap(),
+        };
+        let objection = || scourge_core::domain::LeadEventKind::Objection {
+            chain_sequence: 2,
+            chain_digest: Some(Sha256Digest::of(b"second record")),
+        };
+        let mut objected = view(Freshness::Current);
+        objected.computed.status = Status::Disputed;
+        objected.finding.as_mut().unwrap().status = FindingStatus::Disputed;
+        objected.events = vec![
+            event(objection(), "2026-11-25T07:00:00Z"),
+            event(
+                scourge_core::domain::LeadEventKind::ObjectionWithdrawn,
+                "2026-11-25T08:00:00Z",
+            ),
+            event(objection(), "2026-11-25T09:00:00Z"),
+        ];
+        objected.objections = status::objections(&objected.events, None);
+        let mut disputed = Context::for_command("show").success("shown");
+        disputed.extensions.insert("depth".into(), json!("full"));
+        disputed
+            .extensions
+            .insert("finding_id".into(), json!("L-1"));
+        assert!(attach_finding(&mut disputed, objected));
+        assert!(disputed.advice.is_empty() && disputed.blockers.is_empty());
+        let wire = json!(disputed);
+        assert_eq!(wire["finding"]["status"], "disputed");
+        assert_eq!(wire["finding"]["status_record"], "V-1");
+        assert_eq!(
+            wire["objections"],
+            json!([
+                {"number": 1, "state": "withdrawn", "chain_sequence": 2, "lead_revision": 5,
+                 "recorded_at": "2026-11-25T07:00:00Z", "resolved_by": null,
+                 "withdrawn_at": "2026-11-25T08:00:00Z", "text_withheld": true},
+                {"number": 2, "state": "unresolved", "chain_sequence": 2, "lead_revision": 5,
+                 "recorded_at": "2026-11-25T09:00:00Z", "resolved_by": null,
+                 "withdrawn_at": null, "text_withheld": true},
+            ])
+        );
+        assert!(!wire.to_string().contains("withheld-"), "{wire}");
+        let mut rendered = Vec::new();
+        assert!(write_objects(&disputed, Format::Text, &mut rendered).unwrap());
+        let rendered = String::from_utf8(rendered).unwrap();
+        assert!(rendered.starts_with("L-1  finding  disputed  unestablished\n"));
+        assert!(rendered.ends_with(concat!(
+            "L-1  objection 1  withdrawn  after seq 2  text withheld\n",
+            "L-1  objection 2  unresolved  after seq 2  text withheld\n",
+        )));
+        // A historical read withholds the badge but still shows objections.
+        let mut historical = view(Freshness::Historical);
+        historical.events = vec![event(objection(), "2026-11-25T07:00:00Z")];
+        historical.objections = status::objections(&historical.events, None);
+        let mut shown = Context::for_command("show").success("shown");
+        assert!(!attach_finding(&mut shown, historical));
+        assert_eq!(shown.extensions["objections"][0]["state"], "unresolved");
 
         // A completed verification with no finding is a normal lead state.
         let answered = |freshness| {

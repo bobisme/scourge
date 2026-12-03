@@ -547,7 +547,9 @@ Every v1 finding carries `validation: deterministic`. The value `judged` is rese
 
 The required challenge to a runtime finding is the set of executed controls. The template lists the alternative explanations for its class, and each is closed by a control whose result is in the record. An alternative answered only in prose is unresolved. No second agent is needed, and none is simulated by passing a different actor name.
 
-Anyone may record an **objection** against a finding with `scourge finding object ID`. A material objection makes the status `disputed` until it is resolved by a new run or withdrawn with a reason. A disputed finding stays in the report beside its record (§10.3): an objection changes a label and hides nothing (INV-42). A second reader, when one is used, is recorded as an independence dimension and is not a gate.
+Anyone may record an **objection** against a finding with `scourge finding object ID`. A material objection makes the status `disputed` until it is resolved by a new run or withdrawn with a reason. A disputed finding stays in the report beside its record (§10.3): an objection changes a label and hides nothing (INV-42).
+
+An objection is an attributed, append-only lead event that names the engagement chain head it was recorded against; a head that moved before the write is a revision conflict. It is resolved when the record that decides the finding, S or D (§5.1), is later on the chain than that head: a new true record, a false run with S's bindings, or a retest of S. An invalid or errored run never becomes D, so it resolves nothing. Only the objector (the same `actor` attribution) withdraws an objection, with `--withdraw` and a reason, and the withdrawal covers each of that actor's earlier objections. Neither event changes or removes a record, and both stay in the history and in every read. A second reader, when one is used, is recorded as an independence dimension and is not a gate.
 
 ### 5.6 Refutation and other endings
 
@@ -897,7 +899,7 @@ Three calls to the first verdict, two of which change state. `scourge report` co
 | `show ID [--depth title\|summary\|full] [--rederive]` | none | Works for leads, findings, runs, records and instrument flow IDs. |
 | `list [leads\|findings\|runs] [--status S] [--limit N]` | none | Bounded listing. Where the entry screen's omission counts lead (INV-30). |
 | `next` | none | Up to three actions with reasons. Order: unknown effects, owed cleanup, integrity problems, leads ready to verify, leads missing slots, findings awaiting retest or report. |
-| `finding object ID`, `finding refute ID` | local | §5.5, §5.6. Neither removes a verified record from a report. |
+| `finding object ID --reason TEXT [--withdraw] [--actor A]`, `finding refute ID` | local | §5.5, §5.6. Neither removes a verified record from a report. `ID` is `finding:L-…` or `L-…` and must have linked records. `object` returns `finding-objected` with the objection's number and chain head; with `--withdraw` it returns `finding-objection-withdrawn` and withdraws the actor's standing objections, or `OBJECT_NOT_FOUND` if there are none. `show` and `list` carry the objection counts on the lead, and a full-depth finding read lists each objection with its state (`unresolved`, `resolved`, `withdrawn`); actor and reason text stay withheld. |
 | `run show`, `run cancel`, `run reconcile` | `show`: none. `cancel`: requests cancellation. `reconcile`: local recovery metadata only. | §7.5. Never starts a new run and never sends target traffic. |
 | `report [--kind review\|reproduction\|summary]`, `bundle check PATH` | `report` writes a local export. `bundle check` is read-only. Neither sends traffic. | §10. |
 | `handoff` | none | Bounded continuation context: target, findings with strongest caveat, unknown effects, cleanup, next action. Default 16 KiB. |
