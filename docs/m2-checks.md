@@ -52,6 +52,16 @@ authority inside the inspected tree, unsafe or missing credential sources,
 field-named declaration refusals) are process tests in
 `crates/scourge/tests/operator_runtime_process.rs`, which `just check` runs.
 
+`just operator-registry-check TEAPOT INVESTIGATION HALLPASS` (bn-cdn2) is the
+same run with the fixture behind a loopback reverse proxy that serves other
+route names (`/edge/v2/purchases`, `/edge/v2/whoami`) and other body field
+names, and answers 404 on the fixture's own routes. The operator declares
+those routes as registry entries in a file the runtime file names, and the
+engagement names them by registered reference. The script fails unless the
+binding pins the entries' digest, the proxy saw the verifier use only the
+operator routes, and verify returns `verified`. Host lane, outside
+`just check`; the refusal paths are in the same process test file.
+
 ## Crash matrix runner (M2.3)
 
 `just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan

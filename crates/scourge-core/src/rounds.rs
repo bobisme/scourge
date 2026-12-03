@@ -19,8 +19,7 @@ use crate::{
     evidence::{Capture, CaptureHandle, Completion, Evidence, EvidenceError, Finalized},
     ids::{RequestKey, RunId, SessionName, WireText},
     operations::{
-        FieldSpec, IDENTITY_PATH, IDENTITY_SUBJECT_FIELD, REGISTRY_ID, RegisteredOperations,
-        RegistryError,
+        FieldSpec, IDENTITY_SUBJECT_FIELD, REGISTRY_ID, RegisteredOperations, RegistryError,
     },
     preflight::{LiveAdmission, Prepared},
     store::{ExecutionStore, RunRecovery, Store, StoreError},
@@ -2042,8 +2041,8 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
-    let collection = origin.join(operations.collection)?;
-    let identity = origin.join(IDENTITY_PATH)?;
+    let collection = origin.join(&operations.collection)?;
+    let identity = origin.join(&operations.identity_path)?;
     let mut rounds = Vec::new();
     for round in 1..=round_count {
         let primary = plant_canaries(&operations.fields, mint)?;
@@ -2132,14 +2131,14 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
 
             let primary_url = object_url(
                 origin,
-                operations.collection,
+                &operations.collection,
                 primary_id
                     .as_deref()
                     .ok_or(RoundError::ObjectNotEstablished)?,
             )?;
             let control_url = object_url(
                 origin,
-                operations.collection,
+                &operations.collection,
                 control_id
                     .as_deref()
                     .ok_or(RoundError::ObjectNotEstablished)?,
@@ -2369,7 +2368,7 @@ fn cleanup_objects<I: RoundIo>(
         .iter()
         .map(|(object, id)| {
             Ok(RequestAction::cleanup(
-                object_url(origin, operations.collection, id)?,
+                object_url(origin, &operations.collection, id)?,
                 operations.owner_session.clone(),
                 *object,
             ))
@@ -4048,6 +4047,68 @@ mod tests {
         let run = Run::declare(engagement, experiment.freeze().unwrap().1);
         store.seed_historical_run_fixture(&run).unwrap();
         (dir, path, store, run)
+    }
+
+    #[test]
+    fn operator_entries_resolve_a_property_the_compiled_registry_refuses_and_pin_the_digest() {
+        use crate::operator_registry::{OperatorRegistry, Resource, Route};
+        let route = |method: &str, path: &str| Route {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let operator = OperatorRegistry::build(
+            Some("/edge/v2/whoami".to_owned()),
+            [(
+                "purchases".to_owned(),
+                Resource {
+                    fields: [
+                        ("note".to_owned(), "memo".to_owned()),
+                        ("detail".to_owned(), "remarks".to_owned()),
+                    ]
+                    .into(),
+                    read: route("GET", "/edge/v2/purchases/{id}"),
+                    create: route("POST", "/edge/v2/purchases"),
+                    delete: route("DELETE", "/edge/v2/purchases/{id}"),
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        let text = std::str::from_utf8(ENGAGEMENT)
+            .unwrap()
+            .replace("resource.orders", "resource.purchases")
+            .replace("operation.orders.", "operation.purchases.")
+            .replace("selector.orders.", "selector.purchases.");
+        let (manifest, experiment) = fixture_from(text.as_bytes());
+        assert_eq!(
+            RegisteredOperations::resolve(&experiment, &manifest),
+            Err(RegistryError::Unsupported)
+        );
+        let manifest = manifest.with_operator_registry(Some(&operator));
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        assert_eq!(operations.collection, "/edge/v2/purchases");
+        assert_eq!(operations.identity_path, "/edge/v2/whoami");
+        assert_eq!(operations.macro_name.as_str(), "create-purchases");
+        assert_eq!(
+            operations
+                .fields
+                .iter()
+                .map(|field| field.json_name.as_str())
+                .collect::<Vec<_>>(),
+            ["remarks", "memo"]
+        );
+        // The digest every verification record cites covers the entries, and
+        // the execution plan admission froze carries the same one.
+        assert_eq!(
+            operations.registry_digest,
+            crate::operations::Registry::extended(Some(&operator)).digest()
+        );
+        let plan = crate::preflight::registered_execution_plan(&experiment, &manifest, 1).unwrap();
+        assert_eq!(plan.registry_digest, operations.registry_digest);
+        // An admission frozen against other entries no longer matches.
+        let compiled_plan = fixture();
+        let compiled = RegisteredOperations::resolve(&compiled_plan.1, &compiled_plan.0).unwrap();
+        assert_ne!(compiled.registry_digest, operations.registry_digest);
     }
 
     #[test]

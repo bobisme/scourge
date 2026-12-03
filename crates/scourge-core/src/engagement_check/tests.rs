@@ -138,6 +138,7 @@ struct FakeTarget {
     next_id: u64,
     plant: Box<dyn Fn(&str) -> CheckReply>,
     sends: Vec<(Method, String, String, Option<String>)>,
+    identity: &'static str,
 }
 
 impl FakeTarget {
@@ -152,6 +153,7 @@ impl FakeTarget {
                 body: None,
             }),
             sends: Vec::new(),
+            identity: "/app/api/me",
         }
     }
 
@@ -189,7 +191,7 @@ impl CheckIo for FakeTarget {
         ));
         let path = url.strip_prefix(ORIGIN).unwrap();
         match method {
-            Method::Get if path == "/app/api/me" => CheckReply {
+            Method::Get if path == self.identity => CheckReply {
                 effect: Effect::Observed,
                 status: Some(200),
                 body: Some(
@@ -382,7 +384,7 @@ fn development_fixture_check_passes_probing_planting_and_removing_each_once() {
             .iter()
             .enumerate()
             .filter(|(_, (method, url, _, _))| {
-                *method == Method::Post && url.ends_with(property.collection)
+                *method == Method::Post && url.ends_with(&property.collection)
             })
             .collect::<Vec<_>>();
         assert_eq!(plants.len(), 1, "{}", property.stanza);
@@ -390,7 +392,10 @@ fn development_fixture_check_passes_probing_planting_and_removing_each_once() {
         assert_eq!(session, "alice_verify");
         let body: Value = serde_json::from_str(body.as_deref().unwrap()).unwrap();
         for field in &property.fields {
-            assert!(crate::rounds::Canary::parse(body[field.json_name].as_str().unwrap()).is_ok());
+            assert!(
+                crate::rounds::Canary::parse(body[field.json_name.as_str()].as_str().unwrap())
+                    .is_ok()
+            );
         }
         let outcome = report
             .properties
@@ -1007,4 +1012,145 @@ fn sigkill_between_plant_and_remove_leaves_a_named_obligation_that_blocks_close(
         store.close_engagement(&scope.engagement, &BTreeSet::new()),
         Err(StoreError::Conflict)
     ));
+}
+
+// -- Operator-declared registry entries (bn-cdn2) ----------------------------
+
+/// The development fixture's orders, served by an external target under other
+/// route names: `purchases` at `/edge/v2/purchases`, identity at
+/// `/edge/v2/whoami`, canaries in `memo` and `remarks`.
+fn purchases_declaration() -> String {
+    let declaration = ENGAGEMENT
+        .replace("resource.orders", "resource.purchases")
+        .replace("operation.orders.", "operation.purchases.")
+        .replace("selector.orders.note", "selector.purchases.note")
+        .replace("selector.orders.detail", "selector.purchases.detail")
+        .replace(
+            "selector.orders.response.id",
+            "selector.purchases.response.id",
+        );
+    assert_ne!(declaration, ENGAGEMENT);
+    declaration
+}
+
+fn operator_entries() -> crate::operator_registry::OperatorRegistry {
+    use crate::operator_registry::{OperatorRegistry, Resource, Route};
+    let route = |method: &str, path: &str| Route {
+        method: method.to_owned(),
+        path: path.to_owned(),
+    };
+    OperatorRegistry::build(
+        Some("/edge/v2/whoami".to_owned()),
+        [(
+            "purchases".to_owned(),
+            Resource {
+                fields: [
+                    ("note".to_owned(), "memo".to_owned()),
+                    ("detail".to_owned(), "remarks".to_owned()),
+                ]
+                .into(),
+                read: route("GET", "/edge/v2/purchases/{id}"),
+                create: route("POST", "/edge/v2/purchases"),
+                delete: route("DELETE", "/edge/v2/purchases/{id}"),
+            },
+        )]
+        .into(),
+    )
+    .unwrap()
+}
+
+fn operator_plan(
+    manifest: &ManifestRevision,
+    entries: Option<&crate::operator_registry::OperatorRegistry>,
+) -> CheckPlan {
+    CheckPlan::with_registry(
+        entries,
+        manifest.settings(),
+        manifest.principals(),
+        manifest.properties(),
+        Some(&"alice".parse().unwrap()),
+    )
+}
+
+#[test]
+fn an_operator_entry_makes_an_unregistered_property_plannable_and_pins_its_digest() {
+    let manifest = manifest(&purchases_declaration());
+    let compiled = plan(&manifest);
+    assert_eq!(
+        reasons(&compiled.unusable),
+        [(
+            "property.orders",
+            Unusable::UnregisteredResource,
+            ErrorCode::CapabilityUnavailable
+        )]
+    );
+    assert!(compiled.to_json().get("registry_digest").is_none());
+
+    let entries = operator_entries();
+    let extended = operator_plan(&manifest, Some(&entries));
+    assert!(extended.unusable.is_empty(), "{:?}", extended.unusable);
+    assert_eq!(extended.properties.len(), 12);
+    let purchases = extended
+        .properties
+        .iter()
+        .find(|property| property.property.as_str() == "orders")
+        .unwrap();
+    assert_eq!(purchases.collection, "/edge/v2/purchases");
+    assert_eq!(
+        purchases
+            .fields
+            .iter()
+            .map(|field| field.json_name.as_str())
+            .collect::<Vec<_>>(),
+        ["remarks", "memo"]
+    );
+    assert_ne!(
+        extended.to_json()["registry_digest"],
+        json!(crate::operations::Registry::compiled().digest())
+    );
+    assert_eq!(
+        extended.to_json()["registry_digest"],
+        json!(crate::operations::Registry::extended(Some(&entries)).digest())
+    );
+    // The compiled stanzas are unaffected by the extension.
+    assert!(
+        extended
+            .properties
+            .iter()
+            .any(|property| property.collection == "/app/api/invoices")
+    );
+}
+
+#[test]
+fn the_live_check_sends_to_the_operator_routes() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = operator_entries();
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = FakeTarget::new(harness.path.clone());
+    target.identity = "/edge/v2/whoami";
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    assert!(report.unusable.is_empty(), "{:?}", report.unusable);
+    assert_eq!(target.count(Method::Get, "/edge/v2/whoami"), 2);
+    assert_eq!(target.count(Method::Get, "/app/api/me"), 0);
+    assert_eq!(target.count(Method::Post, "/edge/v2/purchases"), 1);
+    assert_eq!(target.count(Method::Post, "/app/api/orders"), 0);
+    let plant = target
+        .sends
+        .iter()
+        .find(|(method, url, _, _)| *method == Method::Post && url.ends_with("/edge/v2/purchases"))
+        .unwrap();
+    let body: Value = serde_json::from_str(plant.3.as_deref().unwrap()).unwrap();
+    assert!(
+        body["memo"].is_string() && body["remarks"].is_string(),
+        "{body}"
+    );
+    assert!(body.get("note").is_none());
+    assert!(
+        target
+            .sends
+            .iter()
+            .any(|(method, url, _, _)| *method == Method::Delete
+                && url.starts_with(&format!("{ORIGIN}/edge/v2/purchases/")))
+    );
 }

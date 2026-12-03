@@ -126,6 +126,7 @@ fn runtime(root: &Path, manifest: &ManifestRevision) -> VerifierRuntimeAuthority
         // them.
         custody: Custody::Shared,
         target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+        registry: None,
         principal_slots: [(
             "owner".parse().unwrap(),
             TrustedPrincipalSlot {
@@ -421,6 +422,28 @@ fn the_worker_cannot_amend_the_engagement_or_admit_policy() {
     assert_refused(
         &world,
         &["init", fresh.to_str().unwrap()],
+        ErrorCode::AuthorityRequired,
+        "worker-engagement-amendment",
+    );
+    assert!(!fresh.exists());
+    // A forwarded init cannot carry operator runtime entries (bn-cdn2): the
+    // runtime file, and the registry it declares, are operator authority.
+    let entries = world.root.join("entries-runtime.toml");
+    fs::write(
+        &entries,
+        "[registry.resources.gadgets]\nfields = { note = \"memo\" }\n",
+    )
+    .unwrap();
+    assert_refused(
+        &world,
+        &[
+            "init",
+            fresh.to_str().unwrap(),
+            "--engagement",
+            admitting.to_str().unwrap(),
+            "--runtime",
+            entries.to_str().unwrap(),
+        ],
         ErrorCode::AuthorityRequired,
         "worker-engagement-amendment",
     );

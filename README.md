@@ -81,9 +81,10 @@ The demo owns its fixture and engine. For a target you run yourself, the
 operator binds it with `scourge init --runtime`. Scourge then builds the same
 verifier runtime the demo builds: a Teapot project for the verifier, the
 engine with your pass, verifier sessions and an Investigation evidence root.
-The operations registry in this build is the development fixture's, so the
-target must implement those routes; `just operator-runtime-check` runs this
-whole flow against the fixture started as an ordinary process.
+The operations registry in this build is the development fixture's. A target
+with other routes declares its own entries in the runtime file (see "Declare
+the target's routes" below); `just operator-runtime-check` runs this whole
+flow against the fixture started as an ordinary process.
 
 The operator does these host steps. Scourge never does them:
 
@@ -139,6 +140,51 @@ input. It never prints a credential and never puts one in an argv. The init
 response's `host_steps` holds the command that stops the engine. Run it when
 the engagement ends. A restarted engine is a new instance, and verify refuses
 it. Bind a new workspace after a restart.
+
+#### Declare the target's routes
+
+The compiled registry resolves the engagement's references (`resource.orders`,
+`operation.orders.read`, `selector.orders.note`) to the fixture's routes. For a
+target that serves other routes, the operator adds entries in a `[registry]`
+table of the runtime file, or in a file the table names. Both must sit outside
+the workspace. An entry `purchases` registers `resource.purchases`,
+`operation.purchases.read|create|delete`, `selector.purchases.response.id` and
+`selector.purchases.<field>`. The engagement refers to them by those names, as
+it does for the compiled ones, and `engagement draft` produces the same names
+from a capture of the routes.
+
+```toml
+[registry]
+file = "/home/me/scourge-op/registry.toml"   # or put the tables below inline, as [registry.resources.purchases]
+
+# registry.toml
+[identity]                                    # optional: the GET identity probe route
+path = "/edge/v2/whoami"
+
+[resources.purchases]
+fields = { note = "memo", detail = "remarks" } # selector name = JSON body field that carries its canary
+read   = { method = "GET",    path = "/edge/v2/purchases/{id}" }
+create = { method = "POST",   path = "/edge/v2/purchases" }
+delete = { method = "DELETE", path = "/edge/v2/purchases/{id}" }
+```
+
+The entries extend the compiled registry and never replace one (a name the
+compiled registry has is `SLOT_CONFLICT`). `create` is a `POST` to the
+collection path, `read` and `delete` use the collection path followed by
+`/{id}`, `read` must be `GET` (any other method is `METHOD_REFUSED`, INV-37),
+and one to four selectors name the body fields that carry canaries. Init
+validates the entries and checks that every property and identity probe the
+engagement declares resolves in the registry it will pin, before it creates or
+sends anything. A refusal names the field, for example
+`registry.resources.purchases.read.method` or
+`engagement.property.purchases.resource`. The binding pins the entries with
+their digest (`verifier_runtime.registry.digest` in the init response); the
+digest changes the registry digest the verifier freezes into the execution
+plan and every run step, so a run admitted against other entries is refused.
+Entries cannot come from the inspected tree, from a lead, from the engagement
+declaration or from a worker's forwarded command.
+`just operator-registry-check` runs the fixture behind a loopback proxy that
+serves other route names and binds it this way.
 
 ## Planned stack
 

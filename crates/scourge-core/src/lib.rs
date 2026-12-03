@@ -15,6 +15,7 @@ pub mod hallpass;
 pub mod ids;
 mod json_input;
 mod operations;
+pub mod operator_registry;
 pub mod planning;
 pub mod policy;
 pub mod preflight;

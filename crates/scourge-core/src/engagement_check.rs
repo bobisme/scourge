@@ -24,7 +24,7 @@ use crate::{
     domain::{CleanupObjectOutcome, CleanupOwnership, Run},
     engagement::{EngagementSettings, Label, ManifestRevision, Principal, Property},
     ids::{SessionName, WireText},
-    operations::{self, CheckResource, FieldSpec, IDENTITY_OPERATION, IDENTITY_PATH, PropertyGap},
+    operations::{self, CheckResource, FieldSpec, IDENTITY_OPERATION, PropertyGap, Registry},
     request::Invocation,
     rounds::{
         CanaryMint, OsEntropy, RequestAction, RoundError, TargetOrigin, combine_effect,
@@ -165,7 +165,7 @@ pub struct PlannedProperty {
     pub plant: String,
     pub remove: String,
     session: SessionName,
-    collection: &'static str,
+    collection: String,
     fields: Vec<FieldSpec>,
 }
 
@@ -177,6 +177,9 @@ pub struct CheckPlan {
     /// Stanzas named before any traffic. They are not probed or planted.
     pub unusable: Vec<StanzaFinding>,
     required_enforcement: crate::engagement::RequiredEnforcement,
+    identity_path: String,
+    /// Set only when operator entries extend the compiled registry.
+    registry_digest: Option<Sha256Digest>,
 }
 
 /// An authenticated Teapot send reserves request, login and retry; the
@@ -193,6 +196,19 @@ impl CheckPlan {
         properties: &BTreeMap<Label, Property>,
         owner: Option<&Label>,
     ) -> Self {
+        Self::with_registry(None, settings, principals, properties, owner)
+    }
+
+    /// As [`CheckPlan::new`], against the compiled registry extended by the
+    /// operator entries the verifier runtime binding pins.
+    pub fn with_registry(
+        operator: Option<&crate::operator_registry::OperatorRegistry>,
+        settings: &EngagementSettings,
+        principals: &BTreeMap<Label, Principal>,
+        properties: &BTreeMap<Label, Property>,
+        owner: Option<&Label>,
+    ) -> Self {
+        let registry = Registry::extended(operator);
         let mut unusable = Vec::new();
         let mut probes = Vec::new();
         let mut sessions = BTreeMap::new();
@@ -229,7 +245,7 @@ impl CheckPlan {
         let mut planned = Vec::new();
         for (label, property) in properties {
             let stanza = format!("property.{}", label.as_str());
-            match operations::classify_property(property) {
+            match registry.classify_property(property) {
                 Err(gaps) => unusable.extend(
                     gaps.into_iter()
                         .map(|gap| StanzaFinding::static_gap(&stanza, Unusable::from_gap(gap))),
@@ -267,6 +283,8 @@ impl CheckPlan {
             properties: planned,
             unusable,
             required_enforcement: settings.required_enforcement,
+            identity_path: registry.identity_path().to_owned(),
+            registry_digest: operator.map(|_| registry.digest()),
         }
     }
 
@@ -337,7 +355,7 @@ impl CheckPlan {
                     .map(|probe| format!("reads the identity of {}", probe.principal.as_str())),
             )
             .collect::<Vec<_>>();
-        json!({
+        let mut plan = json!({
             "target_traffic": self.sends() > 0,
             "effects": self.effects(),
             "summary": summary,
@@ -345,7 +363,11 @@ impl CheckPlan {
             "sends": self.sends(),
             "compiled_required_requests": self.sends() * REQUESTS_PER_SEND,
             "unusable": self.unusable,
-        })
+        });
+        if let (Some(digest), Some(object)) = (&self.registry_digest, plan.as_object_mut()) {
+            object.insert("registry_digest".to_owned(), json!(digest));
+        }
+        plan
     }
 
     fn sessions(&self) -> Vec<SessionName> {
@@ -619,7 +641,7 @@ where
     let mut unusable = plan.unusable.clone();
     let mut probes = Vec::new();
     let mut subjects: BTreeMap<String, String> = BTreeMap::new();
-    let identity = origin.join(IDENTITY_PATH);
+    let identity = origin.join(&plan.identity_path);
     for probe in &plan.probes {
         let reply = match &identity {
             Ok(url) => io.send(&RequestAction::send(
@@ -665,7 +687,7 @@ where
     let mut properties = Vec::new();
     for property in &plan.properties {
         let action = origin
-            .join(property.collection)
+            .join(&property.collection)
             .and_then(|url| {
                 let canaries = plant_canaries(&property.fields, &mut mint)?;
                 RequestAction::plant(url, property.session.clone(), &canaries)
@@ -709,7 +731,7 @@ where
         };
         match (ownership, id) {
             (CleanupOwnership::Established, Some(id)) => {
-                let remove = object_url(origin, property.collection, &id)
+                let remove = object_url(origin, &property.collection, &id)
                     .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
                     .map_err(|_: RoundError| ());
                 // The named object is in flight before its remove is sent.

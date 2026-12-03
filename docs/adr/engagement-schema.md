@@ -76,6 +76,22 @@ Hallpass integration (§7.1, INV-45). The identity probe names a registered
 operation, not a response shape, so its subject selector resolves in the
 registry too.
 
+## Operator registry entries
+
+The compiled registry resolves the fixture's references only. An operator
+binding an external target extends it with entries declared in the operator
+runtime file (`[registry]`, inline or a file outside the inspected tree; see
+README, "Declare the target's routes"). The declaration grammar does not
+change: an entry `NAME` registers `resource.NAME`, `operation.NAME.read`,
+`operation.NAME.create`, `operation.NAME.delete`,
+`selector.NAME.response.id` and `selector.NAME.<field>`, and a property names
+them like any other reference. The entry's methods, paths and body fields stay
+in the binding, never in the declaration, so the declaration remains inert
+(INV-36). `scourge init --runtime` refuses a declaration whose references the
+extended registry does not resolve, naming the stanza. An entry cannot replace
+a compiled resource, a read must be `GET`, and the binding pins the entries
+with a digest that the frozen execution plan and every run step carry.
+
 ## Evidence and revisit trigger
 
 `just schema-check` validates the example against the schema, checks that

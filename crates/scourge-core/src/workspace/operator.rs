@@ -25,6 +25,7 @@ use super::FieldRefusal;
 use crate::{
     engagement::{EngagementDraft, Label},
     ids::SessionName,
+    operator_registry::{self as registry, OperatorRegistry},
     rounds::TargetOrigin,
     wire::{Custody, EnvironmentKind, ErrorCode},
 };
@@ -46,6 +47,28 @@ struct RawRuntime {
     executables: RawExecutables,
     #[serde(default)]
     credentials: BTreeMap<String, RawCredential>,
+    #[serde(default)]
+    registry: Option<RawRegistry>,
+}
+
+/// Operator entries that extend the compiled operation registry (plan 6.2).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRegistry {
+    /// An absolute path, outside the inspected tree, of a file holding the
+    /// `identity` and `resources` tables instead of this table holding them.
+    #[serde(default)]
+    file: Option<PathBuf>,
+    #[serde(default)]
+    identity: Option<RawIdentity>,
+    #[serde(default)]
+    resources: BTreeMap<String, registry::Resource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentity {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +128,8 @@ pub struct OperatorRuntime {
     /// Every Teapot session the verifier may use: each principal's
     /// verifier session and the anonymous session.
     pub verifier_sessions: Vec<SessionName>,
+    /// Validated operator registry entries, pinned with their digest.
+    pub registry: Option<OperatorRegistry>,
 }
 
 /// A refused runtime binding: the error code and the field that caused it.
@@ -138,6 +163,16 @@ const FIELDS: &[&str] = &[
     "credentials",
     "cookie",
     "source",
+    "registry",
+    "file",
+    "identity",
+    "path",
+    "resources",
+    "fields",
+    "read",
+    "create",
+    "delete",
+    "method",
 ];
 
 fn field_path(path: &serde_path_to_error::Path) -> String {
@@ -154,7 +189,7 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
                     });
                     entry = false;
                 } else if FIELDS.contains(&key.as_str()) {
-                    entry = key == "credentials";
+                    entry = matches!(key.as_str(), "credentials" | "resources" | "fields");
                     parts.push(key.clone());
                 } else {
                     parts.push("*".to_owned());
@@ -375,6 +410,12 @@ pub fn load_runtime(
     let host = origin_host(&origin)
         .ok_or_else(|| refuse(ErrorCode::SchemaInvalid, "origin", "names no host"))?;
 
+    let registry = match raw.registry {
+        None => None,
+        Some(declared) => Some(load_registry(declared, root)?),
+    };
+    check_declared_operations(draft, registry.as_ref())?;
+
     let settings = draft.settings();
     if settings.required_custody != Custody::Shared {
         return Err(RuntimeRefusal {
@@ -527,7 +568,127 @@ pub fn load_runtime(
         investigation,
         credentials,
         verifier_sessions,
+        registry,
     })
+}
+
+/// The operator's registry entries, inline or from the file the table names
+/// (outside the inspected tree), validated and pinned with their digest.
+fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry, RuntimeRefusal> {
+    let (identity, resources) = match declared.file {
+        None => (declared.identity, declared.resources),
+        Some(path) => {
+            if declared.identity.is_some() || !declared.resources.is_empty() {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "registry.file",
+                    "cannot be combined with inline registry entries",
+                ));
+            }
+            let file = existing(
+                &path,
+                root,
+                "registry.file",
+                ErrorCode::DependencyUnavailable,
+            )?;
+            let (_, bytes) = read_bounded(&file, RUNTIME_LIMIT).map_err(|_| {
+                refuse(
+                    ErrorCode::DependencyUnavailable,
+                    "registry.file",
+                    "cannot be read as a regular file of at most 64 KiB",
+                )
+            })?;
+            let malformed = || {
+                refuse(
+                    ErrorCode::SchemaInvalid,
+                    "registry.file",
+                    "malformed document",
+                )
+            };
+            let text = std::str::from_utf8(&bytes).map_err(|_| malformed())?;
+            let document = toml::de::Deserializer::parse(text).map_err(|_| malformed())?;
+            let body: RawRegistryFile =
+                serde_path_to_error::deserialize(document).map_err(|error| {
+                    refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("registry.{}", field_path(error.path())),
+                        "invalid, missing or unknown field",
+                    )
+                })?;
+            (body.identity, body.resources)
+        }
+    };
+    OperatorRegistry::build(identity.map(|identity| identity.path), resources).map_err(|entry| {
+        refuse(
+            entry.code,
+            format!("registry.{}", entry.field),
+            entry.problem,
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRegistryFile {
+    #[serde(default)]
+    identity: Option<RawIdentity>,
+    #[serde(default)]
+    resources: BTreeMap<String, registry::Resource>,
+}
+
+/// Every operation, resource and selector reference the engagement names must
+/// resolve in the registry this binding will pin: refused here, before any
+/// traffic, naming the stanza (plan 6.2, INV-36).
+fn check_declared_operations(
+    draft: &EngagementDraft,
+    operator: Option<&OperatorRegistry>,
+) -> Result<(), RuntimeRefusal> {
+    use crate::operations::{PropertyGap, Registry, registered_identity_probe};
+    let registry = Registry::extended(operator);
+    let unregistered = |field: String, problem: &str| RuntimeRefusal {
+        code: ErrorCode::CapabilityUnavailable,
+        refusal: FieldRefusal {
+            source: "engagement",
+            field,
+            problem: problem.to_owned(),
+        },
+    };
+    for (label, principal) in draft.principals() {
+        if !registered_identity_probe(&principal.identity_probe) {
+            return Err(unregistered(
+                format!("engagement.principal.{}.identity_probe", label.as_str()),
+                "names an identity operation or selector the registry does not register",
+            ));
+        }
+    }
+    for (label, property) in draft.properties() {
+        let Err(gaps) = registry.classify_property(property) else {
+            continue;
+        };
+        let (suffix, problem) = match gaps.first() {
+            Some(PropertyGap::UnregisteredResource) => (
+                "resource",
+                "names a resource the registry does not register",
+            ),
+            Some(PropertyGap::NoCanaryField | PropertyGap::UnregisteredField) => (
+                "plant.fields",
+                "names plant fields other than the registered canary fields",
+            ),
+            Some(PropertyGap::NoRemoveRoute) => (
+                "remove",
+                "is not the registered removal operation of the resource",
+            ),
+            _ => (
+                "read",
+                "names a read or plant operation or selector the registry does not register for the resource",
+            ),
+        };
+        return Err(unregistered(
+            format!("engagement.property.{}.{suffix}", label.as_str()),
+            problem,
+        ));
+    }
+    Ok(())
 }
 
 /// The home must be absolute, outside the tree, and absent or an empty

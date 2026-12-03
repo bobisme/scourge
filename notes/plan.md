@@ -603,6 +603,22 @@ defence-in-depth safe-method rule: any future template that permits a
 lead-supplied read selector must resolve to GET or HEAD, otherwise the run is
 `METHOD_REFUSED` before traffic (INV-36, INV-37; F-38, F-39).
 
+**The registry is compiled, and an operator may extend it.** The compiled
+registry is the development fixture's. An operator binding an external target
+declares further entries (resource, `read`/`create`/`delete` routes with
+method and path template, and the body field that carries each canary
+selector) in the `[registry]` table of the operator runtime file, or a file it
+names, outside the inspected tree. Init validates them strictly, refuses an
+entry that replaces a compiled one (`SLOT_CONFLICT`) or a read that resolves
+to a non-safe method (`METHOD_REFUSED`), checks that every declared property
+and identity probe resolves, and pins the entries with their digest in the
+binding. Engagement declarations still name entries by registered reference.
+The registry digest, compiled alone or extended, is part of the frozen
+execution plan and of every run step's request intent; admission refuses a run
+whose digest no longer matches. Entries never come from the inspected tree, a
+lead, an engagement declaration or a broker-forwarded worker command (INV-21,
+INV-36).
+
 Packs are compiled data and typed code. There is no pack loader, expression language or plugin interface until a second independently written pack shows what the extension points are.
 
 ### 6.3 Controls have a purpose
@@ -904,7 +920,7 @@ Three calls to the first verdict, two of which change state. `scourge report` co
 | `run show`, `run cancel`, `run reconcile` | `show`: none. `cancel`: requests cancellation. `reconcile`: local recovery metadata only. | §7.5. Never starts a new run and never sends target traffic. |
 | `report [--kind review\|reproduction\|summary]`, `bundle check PATH` | `report` writes a local export. `bundle check` is read-only. Neither sends traffic. | §10. |
 | `handoff` | none | Bounded continuation context: target, findings with strongest caveat, unknown effects, cleanup, next action. Default 16 KiB. |
-| `init PATH --engagement FILE [--runtime FILE] [--managed-guide]` | local. With `--runtime`: stages pinned executables in the operator's runtime home, provisions the verifier's Teapot project and evidence root there and starts its engine. No target traffic. | Operator command. Without `--runtime` the workspace has no verifier runtime. The runtime file (`scourge.operator-runtime.v1`) names the target origin, the environment kind, a new or empty home, the Hallpass pass, the pinned Teapot and Investigation executables, an optional owner principal, and one credential source per Teapot session. Every path is outside the inspected tree (INV-21). Each principal needs a `verifier_session`, and each verifier session needs a credential source. A source must be owner-only, is read once and reaches Teapot on standard input only (INV-23). The binding is the demo's runtime: shared custody, `separate_principals_unconfined`. A refused declaration or runtime file names the field in `field_errors` and in the error message, and nothing is created. The response's `host_steps` carries the engine's stop command. Scourge never starts the target, approves the pass, logs in accounts or stops the engine (INV-43). A restarted engine needs a new binding. |
+| `init PATH --engagement FILE [--runtime FILE] [--managed-guide]` | local. With `--runtime`: stages pinned executables in the operator's runtime home, provisions the verifier's Teapot project and evidence root there and starts its engine. No target traffic. | Operator command. Without `--runtime` the workspace has no verifier runtime. The runtime file (`scourge.operator-runtime.v1`) names the target origin, the environment kind, a new or empty home, the Hallpass pass, the pinned Teapot and Investigation executables, an optional owner principal, and one credential source per Teapot session, and optionally a `[registry]` of operator-declared operation entries (§6.2; inline or a file outside the tree, validated and digest-pinned into the binding). Every path is outside the inspected tree (INV-21). Each principal needs a `verifier_session`, and each verifier session needs a credential source. A source must be owner-only, is read once and reaches Teapot on standard input only (INV-23). The binding is the demo's runtime: shared custody, `separate_principals_unconfined`. A refused declaration or runtime file names the field in `field_errors` and in the error message, and nothing is created. The response's `host_steps` carries the engine's stop command. Scourge never starts the target, approves the pass, logs in accounts or stops the engine (INV-43). A restarted engine needs a new binding. |
 | `demo`, `doctor`, `schema`, `guide TOPIC` | local or none | Tutorial on the development fixture, diagnostics from recorded results. Active native diagnostics declare their effects. |
 | `engagement check`, `engagement draft` | `check`: target effects as printed. `draft`: none. | For the operator, §4.6. Not on the agent's path. |
 | `engagement stop [--wait SECS]` | local stop; requests cancellation. Sends no target traffic. | For the operator, §7.1. Refuses every new run with `AUTHORITY_REQUIRED` from its commit on, flags each unfinished run for cancellation, cancels it as `run cancel` does and reports the termination observed. Not on the agent's path. |

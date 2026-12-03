@@ -11,11 +11,25 @@ the operator runtime file. Scourge then binds, and `lead add`, `verify
 --plan` and `verify` run against the bound runtime. No `scourge demo` is
 involved. Exits nonzero unless verify reaches a verdict on the known
 cross-user order read.
+
+With --routed (bn-cdn2) the target is the same fixture behind a loopback
+reverse proxy that serves different route names and body field names:
+
+    /edge/v2/whoami          -> /app/api/me
+    /edge/v2/purchases[/ID]  -> /app/api/orders[/ID]
+    body memo, remarks       -> note, detail
+
+The operator declares those routes as registry entries in a file the runtime
+file names (outside the workspace); the engagement names them by registered
+reference (`resource.purchases`). The proxy answers 404 on the fixture's own
+route names, so the run only succeeds through the operator-declared entries.
 """
 
 import argparse
 import datetime as dt
 import hashlib
+import http.client
+import http.server
 import json
 import os
 import re
@@ -24,7 +38,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -94,6 +110,74 @@ def start_fixture(binary, operator):
     fail("the fixture did not report its listener")
 
 
+ROUTES = {"/edge/v2/whoami": "/app/api/me", "/edge/v2/purchases": "/app/api/orders"}
+BODY_FIELDS = {"memo": "note", "remarks": "detail"}
+REGISTRY_ENTRIES = """\
+[identity]
+path = "/edge/v2/whoami"
+
+[resources.purchases]
+fields = { note = "memo", detail = "remarks" }
+read = { method = "GET", path = "/edge/v2/purchases/{id}" }
+create = { method = "POST", path = "/edge/v2/purchases" }
+delete = { method = "DELETE", path = "/edge/v2/purchases/{id}" }
+"""
+
+
+def upstream_path(path):
+    """Map an edge route to the fixture's route, or None when it is not served."""
+    if path in ROUTES:
+        return ROUTES[path]
+    collection, _, item = path.rpartition("/")
+    if collection == "/edge/v2/purchases" and item and "/" not in item:
+        return f"{ROUTES[collection]}/{item}"
+    return None
+
+
+def start_proxy(upstream_port):
+    """A loopback reverse proxy that serves the fixture under other routes."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def handle_any(self):
+            target = upstream_path(self.path)
+            seen.append((self.command, self.path, 404 if target is None else None))
+            if target is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            if body and self.headers.get("Content-Type", "").startswith("application/json"):
+                fields = json.loads(body)
+                body = json.dumps({BODY_FIELDS.get(k, k): v for k, v in fields.items()}).encode()
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() in ("cookie", "content-type", "accept")}
+            connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
+            connection.request(self.command, target, body=body, headers=headers)
+            reply = connection.getresponse()
+            payload = reply.read()
+            self.send_response(reply.status)
+            for name in ("Content-Type", "Cache-Control", "ETag", "Vary", "Set-Cookie"):
+                for value in reply.headers.get_all(name) or []:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            connection.close()
+
+        do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_HEAD = handle_any
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
 def write_pass(path, port):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
@@ -138,6 +222,9 @@ def main():
     parser.add_argument("--teapot", type=Path, required=True)
     parser.add_argument("--investigation", type=Path, required=True)
     parser.add_argument("--hallpass", type=Path, required=True)
+    parser.add_argument("--routed", action="store_true",
+                        help="serve the fixture behind a proxy with other route names and bind "
+                             "it with operator-declared registry entries")
     args = parser.parse_args()
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
     hallpass = args.hallpass.resolve()
@@ -149,15 +236,41 @@ def main():
     operator, workspace = base / "operator", base / "workspace"
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)
-    fixture, engine_stop = None, None
+    fixture, engine_stop, proxy, seen = None, None, None, []
     try:
-        fixture, origin, port = start_fixture(fixture_bin, operator)
-        print(f"fixture: external process pid {fixture.pid} at {origin}")
+        fixture, fixture_origin, fixture_port = start_fixture(fixture_bin, operator)
+        print(f"fixture: external process pid {fixture.pid} at {fixture_origin}")
+        origin, port = fixture_origin, fixture_port
+        engagement, property_name = ENGAGEMENT, "orders"
+        if args.routed:
+            proxy, seen = start_proxy(fixture_port)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: serving the fixture under /edge/v2 at {origin}")
+            try:
+                urllib.request.urlopen(f"{origin}/app/api/orders", timeout=10)
+                fail("the proxy served the fixture's own route name")
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    fail(f"the proxy answered {error.code} for the fixture's route name")
+            print("proxy: /app/api/orders -> 404 (the fixture's own routes are not served)")
+            text = ENGAGEMENT.read_text()
+            for old, new in (("resource.orders", "resource.purchases"),
+                             ("operation.orders.", "operation.purchases."),
+                             ("selector.orders.", "selector.purchases."),
+                             ("[property.orders]", "[property.purchases]")):
+                text = text.replace(old, new)
+            engagement = operator / "engagement.toml"
+            engagement.write_text(text)
+            property_name = "purchases"
+            registry_file = operator / "registry.toml"
+            registry_file.write_text(REGISTRY_ENTRIES)
+            registry_file.chmod(0o600)
 
         credentials = {}
         for session, password in ACCOUNTS.items():
             source = operator / "creds" / session
-            source.write_text(login(origin, session.replace("_", "-"), password) + "\n")
+            source.write_text(login(fixture_origin, session.replace("_", "-"), password) + "\n")
             source.chmod(0o600)
             credentials[session] = source
 
@@ -187,15 +300,22 @@ def main():
         for session, source in credentials.items():
             lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
                       f'source = "{source}"']
+        if args.routed:
+            lines += ["", "[registry]", f'file = "{registry_file}"']
         runtime.write_text("\n".join(lines) + "\n")
         runtime.chmod(0o600)
 
-        _, bound = scourge(scourge_bin, "init", workspace, "--engagement", ENGAGEMENT,
+        _, bound = scourge(scourge_bin, "init", workspace, "--engagement", engagement,
                            "--runtime", runtime)
         engine_stop = bound["host_steps"][0]["argv"]
         if f'sha256:{bound["verifier_runtime"]["pass_sha256"]}' != pass_digest:
             fail("scourge bound a pass digest other than the one Hallpass checked")
         show("scourge init --runtime", bound)
+        if args.routed:
+            pinned = (bound["verifier_runtime"].get("registry") or {})
+            if pinned.get("resources") != ["purchases"] or not pinned.get("digest"):
+                fail(f"the binding did not pin the operator registry: {pinned}")
+            print(f"binding pins operator registry {pinned['digest']}")
         text = json.dumps(bound)
         for source in credentials.values():
             if source.read_text().strip() in text:
@@ -207,7 +327,7 @@ def main():
 
         _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add",
                           "bob reads alice's order", "--class", "web-authz/private-object-read",
-                          "--property", "orders", "--slot", "other=bob")
+                          "--property", property_name, "--slot", "other=bob")
         lead_id = lead["lead"]["id"]
         show("lead add", lead)
         _, plan = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id, "--plan")
@@ -221,12 +341,24 @@ def main():
             fail(f"verify reached no verdict (exit {code})")
         if (verdict["run"]["oracle_result"], finding.get("status")) != ("true", "verified"):
             fail("verify did not confirm the known cross-user order read")
+        if args.routed:
+            hits = {(method, path.rsplit("/", 1)[0] if path.count("/") > 3 else path)
+                    for method, path, refused in seen if refused is None}
+            print("proxy served (method, route):", sorted(hits))
+            needed = {("GET", "/edge/v2/whoami"), ("POST", "/edge/v2/purchases"),
+                      ("GET", "/edge/v2/purchases"), ("DELETE", "/edge/v2/purchases")}
+            if not needed <= hits:
+                fail(f"the verifier did not use the operator routes: missing {needed - hits}")
+            if any(not path.startswith("/edge/v2/") for _, path, _ in seen[1:]):
+                fail("traffic reached a route outside the operator-declared layout")
         print(f"operator-runtime-check: OK: {lead_id} {finding.get('status')} "
               f"(oracle {verdict['run']['oracle_result']}, custody {finding.get('custody')}, "
               f"target_isolation {finding.get('target_isolation')})")
     finally:
         if engine_stop:
             subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
+        if proxy is not None:
+            proxy.shutdown()
         if fixture is not None and fixture.poll() is None:
             os.killpg(fixture.pid, signal.SIGINT)
             try:

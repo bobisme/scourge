@@ -285,6 +285,7 @@ impl Fixture {
             environment_kind: crate::wire::EnvironmentKind::Simulated,
             custody: Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,
+            registry: None,
             principal_slots: BTreeMap::new(),
             hallpass: None,
         }

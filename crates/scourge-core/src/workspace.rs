@@ -204,6 +204,11 @@ pub struct VerifierRuntimeAuthority {
     /// run (plan §7.1, INV-45). Absent in a runtime bound without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hallpass: Option<HallpassAuthority>,
+    /// Operator-declared operation registry entries pinned with their
+    /// digest. They extend the compiled registry; they come only from the
+    /// operator runtime file, never from the inspected tree (INV-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::operator_registry::OperatorRegistry>,
 }
 
 /// An operator-admitted Hallpass executable and the digest it must keep.
@@ -345,6 +350,13 @@ fn retry_manifest_check(
 
 fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
     let artifact = &binding.manifest.artifact;
+    if binding
+        .registry
+        .as_ref()
+        .is_some_and(|registry| !registry.intact())
+    {
+        return false;
+    }
     let paths = [
         &binding.pass.path,
         &binding.investigation.executable,
@@ -2291,6 +2303,7 @@ pub(crate) mod runtime_authority_tests {
             environment_kind: crate::wire::EnvironmentKind::Simulated,
             custody: crate::wire::Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,
+            registry: None,
             principal_slots: BTreeMap::new(),
             hallpass: None,
         }
@@ -2507,6 +2520,63 @@ pub(crate) mod runtime_authority_tests {
             bound.resolve_verifier_runtime("one"),
             Err(RuntimeAuthorityError::Conflict)
         ));
+    }
+
+    #[test]
+    fn a_pinned_operator_registry_that_no_longer_matches_its_digest_is_a_conflict() {
+        use crate::operator_registry::{OperatorRegistry, Resource, Route};
+        let route = |method: &str, path: &str| Route {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let entries = OperatorRegistry::build(
+            None,
+            [(
+                "purchases".to_owned(),
+                Resource {
+                    fields: [("note".to_owned(), "memo".to_owned())].into(),
+                    read: route("GET", "/edge/purchases/{id}"),
+                    create: route("POST", "/edge/purchases"),
+                    delete: route("DELETE", "/edge/purchases/{id}"),
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = (temp.path().join("root"), temp.path().join("state"));
+        fs::create_dir(&state).unwrap();
+        let mut bound_runtime = runtime();
+        bound_runtime.registry = Some(entries.clone());
+        let authority = Authority {
+            verifier_runtime: [("one".into(), bound_runtime.clone())].into(),
+            ..Authority::default()
+        };
+        let mut bound = init(&root, &state, "one", DECLARATION, authority).unwrap();
+        assert_eq!(
+            bound.resolve_verifier_runtime("one").unwrap().registry,
+            Some(entries)
+        );
+        // Entries edited after the digest was pinned, or no longer valid.
+        for edit in [
+            (|registry: &mut OperatorRegistry| {
+                registry.resources.get_mut("purchases").unwrap().create.path = "/edge/other".into();
+            }) as fn(&mut OperatorRegistry),
+            |registry| {
+                registry.resources.get_mut("purchases").unwrap().read.method = "POST".into();
+            },
+        ] {
+            let mut tampered = bound_runtime.clone();
+            edit(tampered.registry.as_mut().unwrap());
+            bound
+                .authority
+                .verifier_runtime
+                .insert("one".into(), tampered);
+            assert!(matches!(
+                bound.resolve_verifier_runtime("one"),
+                Err(RuntimeAuthorityError::Conflict)
+            ));
+        }
     }
 
     #[test]

@@ -52,7 +52,8 @@ pub fn execute(
             .ok()
             .and_then(|runtime| runtime.principal_slots.get(&owner))
             .map(|slot| &slot.principal);
-        let plan = CheckPlan::new(
+        let plan = CheckPlan::with_registry(
+            runtime.ok().and_then(|runtime| runtime.registry.as_ref()),
             draft.settings(),
             draft.principals(),
             draft.properties(),
@@ -118,7 +119,8 @@ pub fn execute(
             );
         }
     };
-    let plan = CheckPlan::new(
+    let plan = CheckPlan::with_registry(
+        runtime.registry.as_ref(),
         manifest.settings(),
         manifest.principals(),
         manifest.properties(),

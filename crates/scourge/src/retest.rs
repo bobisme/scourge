@@ -529,6 +529,7 @@ exit 99
                 environment_kind: EnvironmentKind::Simulated,
                 custody: Custody::Shared,
                 target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+                registry: None,
                 principal_slots: Default::default(),
                 hallpass: None,
             };

@@ -434,3 +434,303 @@ fn runtime_file_shape_is_refused_by_field() {
     assert_eq!(value["field_errors"][0]["field"], "home");
     assert!(!op.workspace.join("scourge.toml").exists());
 }
+
+// -- Operator-declared registry entries (bn-cdn2) ----------------------------
+
+const GADGETS: &str = r#"
+[registry.resources.gadgets]
+fields = { note = "memo" }
+read = { method = "GET", path = "/edge/gadgets/{id}" }
+create = { method = "POST", path = "/edge/gadgets" }
+delete = { method = "DELETE", path = "/edge/gadgets/{id}" }
+"#;
+
+/// The example engagement with one more property that names the operator's
+/// `gadgets` entry by registered reference.
+fn gadgets_declaration() -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8(EXAMPLE.to_vec()).unwrap(),
+        r#"[property.gadgets]
+resource = "resource.gadgets"
+read = "operation.gadgets.read"
+plant = { operation = "operation.gadgets.create", id_from = "selector.gadgets.response.id", fields = ["selector.gadgets.note"] }
+remove = "operation.gadgets.delete"
+readers = "owner"
+policy = "Gadget owners may read their gadgets."
+"#
+    )
+}
+
+impl Operator {
+    /// Run init and check a refusal whose first field error has the given
+    /// source, code, exit and field; nothing may have been created.
+    fn refused_at(&self, source: &str, exit: i32, code: &str, field: &str) -> Value {
+        let out = self.init(&self.runtime);
+        let value = response(&out, exit);
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert_eq!(value["error"]["commit_status"], "not_committed");
+        assert_eq!(value["field_errors"][0]["source"], source, "{value}");
+        assert_eq!(value["field_errors"][0]["field"], field, "{value}");
+        assert!(!self.workspace.join("scourge.toml").exists());
+        assert!(!self.operator.join("home").exists());
+        value
+    }
+}
+
+#[test]
+fn valid_registry_entries_are_accepted_before_any_executable_is_touched() {
+    // The stand-in executables are unpinned, so a run that gets past the
+    // registry and the engagement's references stops at the pin check. That
+    // is the first step that would stage or run anything.
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    op.write_runtime(&format!("{}{GADGETS}", op.runtime_text()));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+
+    // The same entries from a file the runtime names, outside the tree.
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    let file = op.operator.join("registry.toml");
+    fs::write(&file, GADGETS.replace("[registry.", "[")).unwrap();
+    op.write_runtime(&format!(
+        "{}\n[registry]\nfile = \"{}\"\n",
+        op.runtime_text(),
+        file.display()
+    ));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+}
+
+#[test]
+fn registry_entries_inside_the_inspected_tree_are_refused() {
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    fs::create_dir_all(&op.workspace).unwrap();
+    let planted = op.workspace.join("registry.toml");
+    fs::write(&planted, GADGETS.replace("[registry.", "[")).unwrap();
+    op.write_runtime(&format!(
+        "{}\n[registry]\nfile = \"{}\"\n",
+        op.runtime_text(),
+        planted.display()
+    ));
+    let value = op.refused(&op.runtime, 8, "AUTHORITY_REQUIRED", "registry.file");
+    assert!(
+        value["field_errors"][0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("inspected tree")
+    );
+
+    // A link outside the tree that resolves into it.
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    fs::create_dir_all(&op.workspace).unwrap();
+    let planted = op.workspace.join("registry.toml");
+    fs::write(&planted, GADGETS.replace("[registry.", "[")).unwrap();
+    let link = op.operator.join("registry.toml");
+    symlink(&planted, &link).unwrap();
+    op.write_runtime(&format!(
+        "{}\n[registry]\nfile = \"{}\"\n",
+        op.runtime_text(),
+        link.display()
+    ));
+    op.refused(&op.runtime, 8, "AUTHORITY_REQUIRED", "registry.file");
+
+    // The engagement declaration is not a channel for entries either.
+    let op = Operator::new();
+    fs::write(
+        &op.declaration,
+        format!("{}{GADGETS}", gadgets_declaration()),
+    )
+    .unwrap();
+    let out = op.init(&op.runtime);
+    let value = response(&out, 2);
+    assert_eq!(value["error"]["code"], "SCHEMA_INVALID");
+    assert_eq!(value["field_errors"][0]["source"], "engagement");
+    // An unknown table is masked, never echoed or registered.
+    assert_eq!(value["field_errors"][0]["field"], "*", "{value}");
+    assert!(!op.operator.join("home").exists());
+}
+
+#[test]
+fn malformed_registry_entries_are_refused_by_field_before_any_traffic() {
+    let cases: [(&str, String, i32, &str, &str); 9] = [
+        (
+            "unknown key",
+            GADGETS.replace("fields = ", "playpen = 1\nfields = "),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.*",
+        ),
+        (
+            "method type",
+            GADGETS.replace("method = \"GET\"", "method = 3"),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.method",
+        ),
+        (
+            "missing route",
+            GADGETS.replace(
+                "delete = { method = \"DELETE\", path = \"/edge/gadgets/{id}\" }\n",
+                "",
+            ),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets",
+        ),
+        (
+            "item path",
+            GADGETS.replace(
+                "read = { method = \"GET\", path = \"/edge/gadgets/{id}\" }",
+                "read = { method = \"GET\", path = \"/edge/other/{id}\" }",
+            ),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.path",
+        ),
+        (
+            "create method",
+            GADGETS.replace("method = \"POST\"", "method = \"PUT\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.method",
+        ),
+        (
+            "body field",
+            GADGETS.replace("note = \"memo\"", "note = \"two words\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.fields.note",
+        ),
+        (
+            "traversal",
+            GADGETS.replace("path = \"/edge/gadgets\"", "path = \"/edge/../gadgets\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.path",
+        ),
+        (
+            "compiled name",
+            GADGETS.replace("gadgets", "orders"),
+            2,
+            "SLOT_CONFLICT",
+            "registry.resources.orders",
+        ),
+        (
+            "identity path",
+            format!("{GADGETS}\n[registry.identity]\npath = \"whoami\"\n"),
+            2,
+            "SCHEMA_INVALID",
+            "registry.identity.path",
+        ),
+    ];
+    for (name, entries, exit, code, field) in cases {
+        let op = Operator::new();
+        fs::write(&op.declaration, gadgets_declaration()).unwrap();
+        op.write_runtime(&format!("{}{entries}", op.runtime_text()));
+        let value = op.refused(&op.runtime, exit, code, field);
+        let _ = (name, value);
+    }
+}
+
+#[test]
+fn a_read_that_resolves_to_a_non_safe_method_is_method_refused_before_traffic() {
+    for method in ["POST", "DELETE", "PUT"] {
+        let op = Operator::new();
+        fs::write(&op.declaration, gadgets_declaration()).unwrap();
+        op.write_runtime(&format!(
+            "{}{}",
+            op.runtime_text(),
+            GADGETS.replacen("method = \"GET\"", &format!("method = \"{method}\""), 1)
+        ));
+        let value = op.refused(
+            &op.runtime,
+            8,
+            "METHOD_REFUSED",
+            "registry.resources.gadgets.read.method",
+        );
+        assert!(
+            value["field_errors"][0]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("safe"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_engagement_naming_an_unregistered_operation_is_refused_with_its_field() {
+    // `gadgets` is named but no entry registers it.
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    let value = op.refused_at(
+        "engagement",
+        5,
+        "CAPABILITY_UNAVAILABLE",
+        "engagement.property.gadgets.resource",
+    );
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("engagement.property.gadgets.resource")
+    );
+
+    // The entry registers the resource but the engagement names another
+    // operation and another selector.
+    for (from, to, field) in [
+        (
+            "read = \"operation.gadgets.read\"",
+            "read = \"operation.gadgets.list\"",
+            "engagement.property.gadgets.read",
+        ),
+        (
+            "remove = \"operation.gadgets.delete\"",
+            "remove = \"operation.gadgets.archive\"",
+            "engagement.property.gadgets.remove",
+        ),
+        (
+            "fields = [\"selector.gadgets.note\"]",
+            "fields = [\"selector.gadgets.title\"]",
+            "engagement.property.gadgets.plant.fields",
+        ),
+    ] {
+        let op = Operator::new();
+        let declaration = gadgets_declaration().replace(from, to);
+        assert_ne!(declaration, gadgets_declaration());
+        fs::write(&op.declaration, declaration).unwrap();
+        op.write_runtime(&format!("{}{GADGETS}", op.runtime_text()));
+        op.refused_at("engagement", 5, "CAPABILITY_UNAVAILABLE", field);
+    }
+
+    // An identity probe the registry does not register.
+    let op = Operator::new();
+    fs::write(
+        &op.declaration,
+        String::from_utf8(EXAMPLE.to_vec()).unwrap().replacen(
+            "operation.identity.probe",
+            "operation.identity.whoami",
+            1,
+        ),
+    )
+    .unwrap();
+    op.refused_at(
+        "engagement",
+        5,
+        "CAPABILITY_UNAVAILABLE",
+        "engagement.principal.alice.identity_probe",
+    );
+}

@@ -672,6 +672,52 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_over_another_route_layout_resolves_with_operator_entries_only() {
+        use crate::operations::Registry;
+        use crate::operator_registry::{OperatorRegistry, Resource, Route};
+        let route = |method: &str, path: &str| Route {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let operator = OperatorRegistry::build(
+            None,
+            [(
+                "purchases".to_owned(),
+                Resource {
+                    fields: [
+                        ("memo".to_owned(), "memo".to_owned()),
+                        ("remarks".to_owned(), "remarks".to_owned()),
+                    ]
+                    .into(),
+                    read: route("GET", "/edge/v2/purchases/{id}"),
+                    create: route("POST", "/edge/v2/purchases"),
+                    delete: route("DELETE", "/edge/v2/purchases/{id}"),
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        let base = EngagementDraft::parse_toml(BASE).unwrap();
+        let mut inventory = Inventory::default();
+        inventory.add("POST", "/edge/v2/purchases", ["memo", "remarks"]);
+        inventory.add("GET", "/edge/v2/purchases/{id}", []);
+        inventory.add("DELETE", "/edge/v2/purchases/{id}", []);
+        let drafted = draft(&base, &inventory);
+        let parsed = EngagementDraft::parse_toml(drafted.toml.as_bytes()).unwrap();
+        let property = &parsed.properties()[&"purchases".parse().unwrap()];
+        assert_eq!(property.resource.as_str(), "resource.purchases");
+        assert_eq!(
+            Registry::compiled()
+                .classify_property(property)
+                .unwrap_err(),
+            [crate::operations::PropertyGap::UnregisteredResource]
+        );
+        let extended = Registry::extended(Some(&operator));
+        let resolved = extended.classify_property(property).unwrap();
+        assert_eq!(resolved.collection, "/edge/v2/purchases");
+    }
+
+    #[test]
     fn setting_the_version_and_rules_makes_the_draft_valid() {
         let base = EngagementDraft::parse_toml(BASE).unwrap();
         let draft = draft(&base, &fixture_inventory());

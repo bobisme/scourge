@@ -1002,6 +1002,7 @@ pub(crate) fn bound_runtime(
         environment_kind,
         custody: Custody::Shared,
         target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+        registry: None,
         principal_slots: owner
             .map(|slot| ("owner".parse().expect("owner slot"), slot))
             .into_iter()
@@ -1158,6 +1159,7 @@ mod tests {
             environment_kind: EnvironmentKind::Simulated,
             custody: Custody::Shared,
             target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+            registry: None,
             principal_slots: Default::default(),
             hallpass: None,
         };

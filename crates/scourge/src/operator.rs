@@ -157,6 +157,17 @@ pub(crate) fn init(
             );
         }
     };
+    let operator_macros: Vec<(String, String)> = runtime
+        .registry
+        .iter()
+        .flat_map(|registry| &registry.resources)
+        .map(|(name, resource)| {
+            (
+                scourge_core::operator_registry::operator_macro(name),
+                resource.create.path.clone(),
+            )
+        })
+        .collect();
     if instrument
         .provision(
             &runtime.host,
@@ -168,6 +179,7 @@ pub(crate) fn init(
                     credential.secret.expose(),
                 )
             }),
+            &operator_macros,
         )
         .is_err()
     {
@@ -195,7 +207,7 @@ pub(crate) fn init(
         principal,
         provenance: PROVENANCE.parse().expect("provenance text"),
     });
-    let bound = demo::bound_runtime(
+    let mut bound = demo::bound_runtime(
         retained,
         investigation,
         &instrument,
@@ -206,6 +218,7 @@ pub(crate) fn init(
         runtime.environment,
         owner,
     );
+    bound.registry = runtime.registry.clone();
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| error.code())
         .and_then(|adapter| {
@@ -284,6 +297,11 @@ fn success(
                 .map(|session| session.as_str())
                 .collect::<Vec<_>>(),
             "owner": runtime.owner.as_ref().map(|owner| owner.as_str()),
+            "registry": runtime.registry.as_ref().map(|registry| json!({
+                "digest": registry.digest.as_str(),
+                "resources": registry.resources.keys().collect::<Vec<_>>(),
+                "identity_path": registry.identity_path,
+            })),
         }),
     );
     // Scourge started the engine and never stops it on its own: the

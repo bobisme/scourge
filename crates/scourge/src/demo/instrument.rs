@@ -210,6 +210,7 @@ requests = 2000
                 .into_iter()
                 .zip(cookies)
                 .map(|(name, cookie)| (name, "scourge_session", cookie.as_str())),
+            &[],
         )?;
         Ok(Sha256Digest::of(pass.as_bytes()))
     }
@@ -224,6 +225,7 @@ requests = 2000
         host: &str,
         origin: &str,
         sessions: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+        operator_macros: &[(String, String)],
     ) -> io::Result<()> {
         process::native(&mut self.command(&["projects", "init"]), None)?;
         process::native(&mut self.command(&["scope", "add", host]), None)?;
@@ -248,7 +250,7 @@ requests = 2000
             &mut self.command(&["sessions", "create", "scourge_anonymous"]),
             None,
         )?;
-        self.install_macros(origin)
+        self.install_macros(origin, operator_macros)
     }
 
     pub(super) fn capture_identities(&self, target: SocketAddr) -> io::Result<Vec<IdentityFlow>> {
@@ -340,7 +342,9 @@ requests = 2000
         })
     }
 
-    fn install_macros(&self, origin: &str) -> io::Result<()> {
+    /// `operator_macros` are `(macro name, collection path)` pairs for the
+    /// operator's registry entries; the compiled fixture macros always install.
+    fn install_macros(&self, origin: &str, operator_macros: &[(String, String)]) -> io::Result<()> {
         let directory = self.paths.project.join(".teapot/macros");
         fs::create_dir_all(&directory)?;
         for (name, route) in [
@@ -361,6 +365,12 @@ requests = 2000
                 "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"POST\"\nurl = \"{origin}/app/api/{route}\"\n"
             );
             fs::write(directory.join(format!("create-{name}.toml")), body)?;
+        }
+        for (name, collection) in operator_macros {
+            let body = format!(
+                "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"POST\"\nurl = \"{origin}{collection}\"\n"
+            );
+            fs::write(directory.join(format!("{name}.toml")), body)?;
         }
         Ok(())
     }

@@ -241,7 +241,8 @@ pub fn verification_claim(
         &binding.manifest.canonical_bytes,
         &binding.manifest.digest,
     )
-    .map_err(|_| ErrorCode::IntegrityFailure)?;
+    .map_err(|_| ErrorCode::IntegrityFailure)?
+    .with_operator_registry(binding.registry.as_ref());
     let claim = Claim {
         class,
         engagement: EngagementPin {

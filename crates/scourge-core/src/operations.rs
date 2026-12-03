@@ -10,7 +10,8 @@ use crate::{
     canonical::{self, Sha256Digest},
     engagement::{ManifestRevision, Property},
     ids::{SessionName, WireText},
-    template::{BoundPrincipal, FrozenExperiment},
+    operator_registry::OperatorRegistry,
+    template::{BoundPrincipal, FrozenExperiment, Method},
 };
 
 pub(crate) const REGISTRY_ID: &str = "scourge.fixture-operations.v1";
@@ -21,42 +22,43 @@ pub(crate) const IDENTITY_SELECTOR: &str = "selector.identity.subject";
 pub(crate) const IDENTITY_SUBJECT_FIELD: &str = "id";
 pub(crate) const OBJECT_ID_FIELD: &str = "id";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FieldSpec {
-    pub selector: &'static str,
-    pub json_name: &'static str,
+    pub selector: String,
+    pub json_name: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One registered resource: the compiled fixture's, or an operator entry's
+/// (plan 6.2). The executor derives every request from these strings alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ResourceSpec {
+    resource: String,
+    read: String,
+    plant: String,
+    remove: String,
+    id_from: String,
+    fields: Vec<FieldSpec>,
+    collection: String,
+    macro_name: String,
+}
+
+struct StaticSpec {
     resource: &'static str,
     read: &'static str,
     plant: &'static str,
     remove: &'static str,
     id_from: &'static str,
-    fields: &'static [FieldSpec],
+    fields: &'static [(&'static str, &'static str)],
     collection: &'static str,
     macro_name: &'static str,
 }
 
-const NOTE: &[FieldSpec] = &[FieldSpec {
-    selector: "note",
-    json_name: "note",
-}];
-const NOTE_DETAIL: &[FieldSpec] = &[
-    FieldSpec {
-        selector: "note",
-        json_name: "note",
-    },
-    FieldSpec {
-        selector: "detail",
-        json_name: "detail",
-    },
-];
+const NOTE: &[(&str, &str)] = &[("note", "note")];
+const NOTE_DETAIL: &[(&str, &str)] = &[("note", "note"), ("detail", "detail")];
 
 macro_rules! resource {
     ($name:literal, $path:literal, $macro:literal, $fields:expr) => {
-        ResourceSpec {
+        StaticSpec {
             resource: concat!("resource.", $name),
             read: concat!("operation.", $name, ".read"),
             plant: concat!("operation.", $name, ".create"),
@@ -69,7 +71,7 @@ macro_rules! resource {
     };
 }
 
-const RESOURCES: &[ResourceSpec] = &[
+const RESOURCES: &[StaticSpec] = &[
     resource!("orders", "orders", "create-order", NOTE_DETAIL),
     resource!("invoices", "invoices", "create-invoice", NOTE),
     resource!("tenant-notes", "tenant-notes", "create-tenant-note", NOTE),
@@ -200,7 +202,9 @@ pub(crate) struct RegisteredOperations {
     pub owner_session: SessionName,
     pub other_session: SessionName,
     pub anonymous_session: SessionName,
-    pub collection: &'static str,
+    pub collection: String,
+    /// The identity probe route (`GET`).
+    pub identity_path: String,
     /// Passive Teapot dry-run probe only. Execution never replays this mutable macro.
     pub macro_name: WireText,
     pub fields: Vec<FieldSpec>,
@@ -216,6 +220,182 @@ pub(crate) enum RegistryError {
     Session,
 }
 
+/// The trusted registry an engagement resolves against: the compiled
+/// development-fixture entries, extended by the operator entries pinned in
+/// the verifier runtime binding. It is built only from the compiled table and
+/// an [`OperatorRegistry`] read from operator authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Registry {
+    specs: Vec<ResourceSpec>,
+    identity_path: String,
+    operator: Option<Sha256Digest>,
+}
+
+/// Whether the compiled registry already registers `resource.<name>`.
+pub(crate) fn compiled_resource(name: &str) -> bool {
+    let reference = format!("resource.{name}");
+    RESOURCES.iter().any(|spec| spec.resource == reference)
+}
+
+impl Registry {
+    #[cfg(test)]
+    pub fn compiled() -> Self {
+        Self::extended(None)
+    }
+
+    /// The registry of a retained manifest: compiled, plus the operator
+    /// entries the binding attached to it.
+    pub fn of(manifest: &ManifestRevision) -> Self {
+        Self::extended(manifest.operator_registry())
+    }
+
+    pub fn extended(operator: Option<&OperatorRegistry>) -> Self {
+        let mut specs: Vec<ResourceSpec> = RESOURCES
+            .iter()
+            .map(|spec| ResourceSpec {
+                resource: spec.resource.to_owned(),
+                read: spec.read.to_owned(),
+                plant: spec.plant.to_owned(),
+                remove: spec.remove.to_owned(),
+                id_from: spec.id_from.to_owned(),
+                fields: spec
+                    .fields
+                    .iter()
+                    .map(|(selector, json_name)| FieldSpec {
+                        selector: (*selector).to_owned(),
+                        json_name: (*json_name).to_owned(),
+                    })
+                    .collect(),
+                collection: spec.collection.to_owned(),
+                macro_name: spec.macro_name.to_owned(),
+            })
+            .collect();
+        let mut identity_path = IDENTITY_PATH.to_owned();
+        if let Some(operator) = operator {
+            if let Some(path) = &operator.identity_path {
+                identity_path.clone_from(path);
+            }
+            for (name, entry) in &operator.resources {
+                specs.push(ResourceSpec {
+                    resource: format!("resource.{name}"),
+                    read: format!("operation.{name}.read"),
+                    plant: format!("operation.{name}.create"),
+                    remove: format!("operation.{name}.delete"),
+                    id_from: format!("selector.{name}.response.id"),
+                    fields: entry
+                        .fields
+                        .iter()
+                        .map(|(selector, json_name)| FieldSpec {
+                            selector: selector.clone(),
+                            json_name: json_name.clone(),
+                        })
+                        .collect(),
+                    collection: entry.create.path.clone(),
+                    macro_name: operator_macro(name),
+                });
+            }
+        }
+        Self {
+            specs,
+            identity_path,
+            operator: operator.map(|operator| operator.digest.clone()),
+        }
+    }
+
+    pub fn identity_path(&self) -> &str {
+        &self.identity_path
+    }
+
+    fn spec(&self, resource: &str) -> Option<&ResourceSpec> {
+        self.specs.iter().find(|spec| spec.resource == resource)
+    }
+
+    /// The method an operation reference resolves to, for the INV-37 guard.
+    /// The shape of the registry fixes it: reads are `GET`, creates `POST`
+    /// and deletes `DELETE`; operator entries are validated to say the same.
+    pub fn method_of(&self, operation: &str) -> Option<Method> {
+        self.specs.iter().find_map(|spec| {
+            if spec.read == operation {
+                Some(Method::Get)
+            } else if spec.plant == operation {
+                Some(Method::Post)
+            } else if spec.remove == operation {
+                Some(Method::Delete)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The pinned identity of this registry. Compiled-only registries keep
+    /// the digest they always had; an extension folds in the operator
+    /// entries' own digest.
+    pub fn digest(&self) -> Sha256Digest {
+        let compiled = compiled_digest();
+        match &self.operator {
+            None => compiled,
+            Some(operator) => Sha256Digest::of(
+                format!(
+                    "{}\noperator-registry={}",
+                    compiled.as_str(),
+                    operator.as_str()
+                )
+                .as_bytes(),
+            ),
+        }
+    }
+
+    /// Classify one property against this registry without sending anything.
+    /// Returns the resource shape only when there is no gap.
+    pub fn classify_property(
+        &self,
+        property: &Property,
+    ) -> Result<CheckResource, Vec<PropertyGap>> {
+        let Some(spec) = self.spec(property.resource.as_str()) else {
+            return Err(vec![PropertyGap::UnregisteredResource]);
+        };
+        let expected = expected_fields(spec);
+        let mut gaps = Vec::new();
+        let canary_fields = property
+            .plant
+            .fields
+            .iter()
+            .filter(|field| expected.iter().any(|expected| expected == field.as_str()))
+            .count();
+        if canary_fields == 0 {
+            gaps.push(PropertyGap::NoCanaryField);
+        } else if !plant_fields_registered(property, &expected) {
+            gaps.push(PropertyGap::UnregisteredField);
+        }
+        if property.remove.as_str() != spec.remove {
+            gaps.push(PropertyGap::NoRemoveRoute);
+        }
+        if property.read.as_str() != spec.read
+            || property.plant.operation.as_str() != spec.plant
+            || property.plant.id_from.as_str() != spec.id_from
+        {
+            gaps.push(PropertyGap::UnregisteredOperation);
+        }
+        debug_assert_eq!(gaps.is_empty(), validate_property(property, spec).is_ok());
+        if gaps.is_empty() {
+            Ok(CheckResource {
+                collection: spec.collection.clone(),
+                fields: spec.fields.clone(),
+            })
+        } else {
+            Err(gaps)
+        }
+    }
+}
+
+impl crate::template::OperationMethods for Registry {
+    fn method(&self, operation: &crate::engagement::OperationRef) -> Option<Method> {
+        self.method_of(operation.as_str())
+    }
+}
+
+pub(crate) use crate::operator_registry::operator_macro;
+
 impl RegisteredOperations {
     pub fn resolve(
         experiment: &FrozenExperiment,
@@ -226,6 +406,7 @@ impl RegisteredOperations {
         {
             return Err(RegistryError::EngagementMismatch);
         }
+        let registry = Registry::of(manifest);
         let binding = experiment
             .property
             .as_ref()
@@ -240,32 +421,32 @@ impl RegisteredOperations {
         {
             return Err(RegistryError::EngagementMismatch);
         }
-        let spec = RESOURCES
-            .iter()
-            .find(|spec| spec.resource == property.resource.as_str())
+        let spec = registry
+            .spec(property.resource.as_str())
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
-        validate_slot(experiment, "read", spec.read)?;
-        validate_slot(experiment, "plant", spec.plant)?;
-        validate_slot(experiment, "remove", spec.remove)?;
+        validate_slot(experiment, "read", &spec.read)?;
+        validate_slot(experiment, "plant", &spec.plant)?;
+        validate_slot(experiment, "remove", &spec.remove)?;
         let owner = principal(experiment, "owner")?;
         let other = principal(experiment, "other")?;
         validate_probe(owner)?;
         validate_probe(other)?;
 
         Ok(Self {
-            registry_digest: registry_digest(),
+            registry_digest: registry.digest(),
             owner_session: instrument_session(session(owner))?,
             other_session: instrument_session(session(other))?,
             anonymous_session: ANONYMOUS_SESSION
                 .parse()
                 .map_err(|_| RegistryError::Session)?,
-            collection: spec.collection,
+            collection: spec.collection.clone(),
+            identity_path: registry.identity_path.clone(),
             macro_name: spec
                 .macro_name
                 .parse()
                 .map_err(|_| RegistryError::Unsupported)?,
-            fields: spec.fields.to_vec(),
+            fields: spec.fields.clone(),
         })
     }
 
@@ -298,13 +479,13 @@ impl RegisteredOperations {
     }
 }
 
-/// What the compiled registry is missing for one declared property, as
+/// What the registry is missing for one declared property, as
 /// `engagement check` names it. Every gap is one the verifier's own
 /// [`RegisteredOperations::resolve`] would refuse, so a property with no gap
 /// resolves for a template and a property with any gap cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PropertyGap {
-    /// No compiled resource has this reference.
+    /// No registered resource has this reference.
     UnregisteredResource,
     /// No declared plant field is a registered free-text field, so a plant
     /// cannot carry a canary.
@@ -322,50 +503,14 @@ pub(crate) enum PropertyGap {
 /// plant-and-remove probe of `engagement check`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckResource {
-    pub collection: &'static str,
+    pub collection: String,
     pub fields: Vec<FieldSpec>,
 }
 
-/// Classify one property against the compiled registry without sending
-/// anything. Returns the resource shape only when there is no gap.
+/// Classify one property against the compiled registry only.
+#[cfg(test)]
 pub(crate) fn classify_property(property: &Property) -> Result<CheckResource, Vec<PropertyGap>> {
-    let Some(spec) = RESOURCES
-        .iter()
-        .find(|spec| spec.resource == property.resource.as_str())
-    else {
-        return Err(vec![PropertyGap::UnregisteredResource]);
-    };
-    let expected = expected_fields(spec);
-    let mut gaps = Vec::new();
-    let canary_fields = property
-        .plant
-        .fields
-        .iter()
-        .filter(|field| expected.iter().any(|expected| expected == field.as_str()))
-        .count();
-    if canary_fields == 0 {
-        gaps.push(PropertyGap::NoCanaryField);
-    } else if !plant_fields_registered(property, &expected) {
-        gaps.push(PropertyGap::UnregisteredField);
-    }
-    if property.remove.as_str() != spec.remove {
-        gaps.push(PropertyGap::NoRemoveRoute);
-    }
-    if property.read.as_str() != spec.read
-        || property.plant.operation.as_str() != spec.plant
-        || property.plant.id_from.as_str() != spec.id_from
-    {
-        gaps.push(PropertyGap::UnregisteredOperation);
-    }
-    debug_assert_eq!(gaps.is_empty(), validate_property(property, spec).is_ok());
-    if gaps.is_empty() {
-        Ok(CheckResource {
-            collection: spec.collection,
-            fields: spec.fields.to_vec(),
-        })
-    } else {
-        Err(gaps)
-    }
+    Registry::compiled().classify_property(property)
 }
 
 /// Whether a principal's identity probe names the compiled identity probe.
@@ -379,7 +524,7 @@ fn expected_fields(spec: &ResourceSpec) -> Vec<String> {
         .map(|field| {
             format!(
                 "selector.{}.{}",
-                resource_suffix(spec.resource),
+                resource_suffix(&spec.resource),
                 field.selector
             )
         })
@@ -403,17 +548,7 @@ fn plant_fields_registered(property: &Property, expected: &[String]) -> bool {
 }
 
 fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), RegistryError> {
-    let expected_fields = spec
-        .fields
-        .iter()
-        .map(|field| {
-            format!(
-                "selector.{}.{}",
-                resource_suffix(spec.resource),
-                field.selector
-            )
-        })
-        .collect::<Vec<_>>();
+    let expected_fields = expected_fields(spec);
     if property.read.as_str() != spec.read
         || property.plant.operation.as_str() != spec.plant
         || property.remove.as_str() != spec.remove
@@ -429,16 +564,16 @@ fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), Reg
 /// resource and selector references.
 #[cfg(test)]
 pub(crate) fn registered_property(property: &Property) -> bool {
-    RESOURCES
-        .iter()
-        .find(|spec| spec.resource == property.resource.as_str())
+    let registry = Registry::compiled();
+    registry
+        .spec(property.resource.as_str())
         .is_some_and(|spec| validate_property(property, spec).is_ok())
 }
 
 fn resource_suffix(resource: &str) -> &str {
     resource
         .strip_prefix("resource.")
-        .expect("compiled resource has a prefix")
+        .expect("registered resource has a prefix")
 }
 
 fn validate_slot(
@@ -494,14 +629,14 @@ pub(crate) fn instrument_session(reference: &str) -> Result<SessionName, Registr
     native.parse().map_err(|_| RegistryError::Session)
 }
 
-fn registry_digest() -> Sha256Digest {
+fn compiled_digest() -> Sha256Digest {
     let declarations = RESOURCES
         .iter()
         .map(|spec| {
             let fields = spec
                 .fields
                 .iter()
-                .map(|field| format!("{}={}", field.selector, field.json_name))
+                .map(|(selector, json_name)| format!("{selector}={json_name}"))
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
@@ -524,4 +659,86 @@ fn registry_digest() -> Sha256Digest {
         )
         .as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engagement::OperationRef,
+        operator_registry::{Resource, Route},
+        template::{ResolveError, guard_lead_read},
+        wire::ErrorCode,
+    };
+
+    fn route(method: &str, path: &str) -> Route {
+        Route {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn operator() -> OperatorRegistry {
+        OperatorRegistry::build(
+            Some("/edge/v2/whoami".to_owned()),
+            [(
+                "purchases".to_owned(),
+                Resource {
+                    fields: [("note".to_owned(), "memo".to_owned())].into(),
+                    read: route("GET", "/edge/v2/purchases/{id}"),
+                    create: route("POST", "/edge/v2/purchases"),
+                    delete: route("DELETE", "/edge/v2/purchases/{id}"),
+                },
+            )]
+            .into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_compiled_digest_is_unchanged_and_an_extension_changes_it() {
+        let compiled = Registry::compiled();
+        assert_eq!(compiled.digest(), compiled_digest());
+        let extended = Registry::extended(Some(&operator()));
+        assert_ne!(extended.digest(), compiled.digest());
+        assert_eq!(extended.identity_path(), "/edge/v2/whoami");
+        assert_eq!(compiled.identity_path(), IDENTITY_PATH);
+        // A changed entry is a changed registry.
+        let mut other = operator();
+        other
+            .resources
+            .get_mut("purchases")
+            .unwrap()
+            .fields
+            .insert("note".into(), "text".into());
+        let other = OperatorRegistry::build(other.identity_path, other.resources).unwrap();
+        assert_ne!(Registry::extended(Some(&other)).digest(), extended.digest());
+    }
+
+    #[test]
+    fn a_read_selector_resolves_to_a_safe_method_in_the_extended_registry() {
+        let registry = Registry::extended(Some(&operator()));
+        let reference = |text: &str| text.parse::<OperationRef>().unwrap();
+        assert!(guard_lead_read(&reference("operation.purchases.read"), &registry).is_ok());
+        assert!(guard_lead_read(&reference("operation.orders.read"), &registry).is_ok());
+        // A create, a delete and an unregistered operation are refused, and
+        // the compiled registry does not know the operator's operations.
+        for refused in [
+            "operation.purchases.create",
+            "operation.purchases.delete",
+            "operation.orders.create",
+            "operation.purchases.list",
+        ] {
+            let error = guard_lead_read(&reference(refused), &registry).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::MethodRefused, "{refused}");
+            assert!(matches!(error, ResolveError::MethodRefused { .. }));
+        }
+        assert!(
+            guard_lead_read(
+                &reference("operation.purchases.read"),
+                &Registry::compiled()
+            )
+            .is_err()
+        );
+    }
 }

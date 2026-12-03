@@ -377,6 +377,11 @@ pub struct ManifestRevision {
     content: ManifestContent,
     bytes: Vec<u8>,
     digest: Sha256Digest,
+    /// Operator entries the verifier runtime binding adds to the compiled
+    /// operation registry. Never part of the canonical manifest bytes or the
+    /// digest: it is attached only from the operator binding, never parsed
+    /// from a declaration.
+    registry: Option<std::sync::Arc<crate::operator_registry::OperatorRegistry>>,
 }
 
 impl ManifestRevision {
@@ -404,7 +409,23 @@ impl ManifestRevision {
             content,
             bytes,
             digest,
+            registry: None,
         })
+    }
+
+    /// This revision with the operator registry entries its verifier runtime
+    /// binding pins. Only operator-bound code paths call this.
+    #[must_use]
+    pub fn with_operator_registry(
+        mut self,
+        registry: Option<&crate::operator_registry::OperatorRegistry>,
+    ) -> Self {
+        self.registry = registry.cloned().map(std::sync::Arc::new);
+        self
+    }
+
+    pub(crate) fn operator_registry(&self) -> Option<&crate::operator_registry::OperatorRegistry> {
+        self.registry.as_deref()
     }
 
     /// Read retained bytes with the trusted digest, then check all local invariants.
@@ -430,6 +451,7 @@ impl ManifestRevision {
             content,
             bytes: bytes.to_vec(),
             digest: expected.clone(),
+            registry: None,
         })
     }
 

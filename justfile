@@ -116,6 +116,15 @@ operator-runtime-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/operator-runtime-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
+# The same run with the fixture behind a loopback proxy that serves other
+# route names, bound with operator-declared registry entries (bn-cdn2): the
+# verifier reaches `verified` only through entries the operator wrote in a
+# file outside the workspace. Same executables and loopback as above.
+[positional-arguments]
+operator-registry-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/operator-runtime-check.py --routed --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored
 
