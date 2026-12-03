@@ -999,6 +999,49 @@ pub fn prepare<S: PreflightServices>(
     prepare_declared(store, locks, declared, || Ok((services, request.pass)))
 }
 
+/// The `target_isolation` one run records (plan §3.4, INV-38, INV-49).
+///
+/// The operator's runtime binding admits the strongest value the boundary
+/// supports. The frozen experiment says which accounts the verifier logs in
+/// as. A principal without a `verifier_session` sends under the session the
+/// worker explores with, so the run records `shared_principals`: the worker
+/// held that account and could change its state before the run (F-40).
+/// `separate_principals` needs isolated custody as well as private verifier
+/// accounts for every role; shared custody with private accounts is only
+/// `separate_principals_unconfined`. `clean_instance` rests on a reset, not
+/// on the accounts, and also needs isolated custody.
+pub fn run_target_isolation(
+    custody: Custody,
+    admitted: TargetIsolation,
+    experiment: &FrozenExperiment,
+) -> TargetIsolation {
+    if custody == Custody::Isolated && admitted == TargetIsolation::CleanInstance {
+        return TargetIsolation::CleanInstance;
+    }
+    let exploration: BTreeSet<_> = experiment
+        .principals
+        .values()
+        .map(|principal| &principal.session)
+        .collect();
+    let mut verifier = BTreeSet::new();
+    let own_accounts = !experiment.principals.is_empty()
+        && experiment.principals.values().all(|principal| {
+            principal
+                .verifier_session
+                .as_ref()
+                .is_some_and(|session| !exploration.contains(session) && verifier.insert(session))
+        });
+    match (own_accounts, custody, admitted) {
+        (false, _, _) | (_, _, TargetIsolation::SharedPrincipals) => {
+            TargetIsolation::SharedPrincipals
+        }
+        (true, Custody::Isolated, TargetIsolation::SeparatePrincipals) => {
+            TargetIsolation::SeparatePrincipals
+        }
+        (true, _, _) => TargetIsolation::SeparatePrincipalsUnconfined,
+    }
+}
+
 fn lock_inputs(
     experiment: &FrozenExperiment,
     engagement: &ManifestRevision,

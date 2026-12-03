@@ -81,6 +81,17 @@ point.
 | Shared custody, distinct accounts (`shared_unconfined`) | `separate_principals_unconfined` | The accounts differ, and the same-user worker can access the verifier project. |
 | Shared accounts (`isolated_shared` or shared custody with the same accounts) | `shared_principals` | The worker can change account-level state before the run. |
 
+Each run records its own value. The operator binding admits the strongest
+value the configuration supports, and the run may record less: a principal
+role with no `verifier_session` sends under the session the worker explores
+with, so the run records `shared_principals`. The same holds when a verifier
+session is another role's exploration session or two roles share one
+verifier session. `separate_principals` also needs isolated custody; shared
+custody with private accounts records `separate_principals_unconfined`. The
+finding badge shows the tier and any value weaker than `separate_principals`,
+for example `Verified by controlled execution · isolated custody · shared
+principals`, and the bundle states the limit of each value.
+
 Scored evaluations and the red-team track require isolated custody with
 `separate_principals` or `clean_instance`. Cross-account target state,
 such as a tenant-wide sharing default, remains a limit even with separate

@@ -21,8 +21,9 @@ use scourge_core::{
         status::{Audience, LastOutcome, LeadState, ObjectionStanding, Status},
     },
     wire::{
-        AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
+        AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Custody, Effect, ErrorCode,
         FindingCaveats, FindingStatus, FindingSummary, OracleResult, ResponseV1, RunState,
+        TargetIsolation,
     },
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError, WorkspaceError},
 };
@@ -1040,13 +1041,42 @@ fn write_objections(
     Ok(())
 }
 
+/// The custody badge (plan §3.4): the tier, and the target isolation unless
+/// the verifier used private accounts behind the worker boundary. A verified
+/// finding leads with how it was verified.
+pub(crate) fn custody_badge(
+    status: FindingStatus,
+    custody: Custody,
+    isolation: TargetIsolation,
+) -> String {
+    let mut badge = match custody {
+        Custody::Shared => "shared custody",
+        Custody::Isolated => "isolated custody",
+    }
+    .to_owned();
+    if status == FindingStatus::Verified {
+        badge.insert_str(0, "Verified by controlled execution · ");
+    }
+    if let Some(isolation) = match isolation {
+        TargetIsolation::SeparatePrincipals => None,
+        TargetIsolation::CleanInstance => Some("clean instance"),
+        TargetIsolation::SeparatePrincipalsUnconfined => Some("separate principals unconfined"),
+        TargetIsolation::SharedPrincipals => Some("shared principals"),
+    } {
+        badge.push_str(" · ");
+        badge.push_str(isolation);
+    }
+    badge
+}
+
 fn write_finding(
-    finding: &FindingSummary,
+    summary: &FindingSummary,
     after_owner_read: Option<bool>,
     format: Format,
     stream: &mut impl Write,
 ) -> io::Result<()> {
-    let finding = json!(finding);
+    let badge = custody_badge(summary.status, summary.custody, summary.target_isolation);
+    let finding = json!(summary);
     let field = |name| finding[name].as_str().unwrap_or("-");
     let id = field("id");
     // An unavailable archived oracle can carry arbitrary wire text.
@@ -1056,6 +1086,7 @@ fn write_finding(
         format,
         stream,
     )?;
+    write_fields(&[id, "badge", badge.as_str()], format, stream)?;
     for (label, value) in [
         ("profile", field("profile")),
         ("oracle", oracle.as_str()),
@@ -1164,6 +1195,77 @@ mod tests {
     use scourge_core::verification::{coherent_read::SnapshotName, status};
     use scourge_core::{canonical::Sha256Digest, wire};
 
+    /// F-40 and plan §3.4: the badge carries the tier and every target
+    /// isolation weaker than private verifier accounts behind the boundary.
+    #[test]
+    fn badge_shows_custody_tier_and_target_isolation() {
+        use FindingStatus::{NeedsReview, Verified};
+        for (status, custody, isolation, expected) in [
+            (
+                Verified,
+                Custody::Isolated,
+                TargetIsolation::SeparatePrincipals,
+                "Verified by controlled execution · isolated custody",
+            ),
+            (
+                Verified,
+                Custody::Isolated,
+                TargetIsolation::SharedPrincipals,
+                "Verified by controlled execution · isolated custody · shared principals",
+            ),
+            (
+                Verified,
+                Custody::Shared,
+                TargetIsolation::SharedPrincipals,
+                "Verified by controlled execution · shared custody · shared principals",
+            ),
+            (
+                Verified,
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+                "Verified by controlled execution · shared custody · separate principals unconfined",
+            ),
+            (
+                Verified,
+                Custody::Isolated,
+                TargetIsolation::CleanInstance,
+                "Verified by controlled execution · isolated custody · clean instance",
+            ),
+            (
+                NeedsReview,
+                Custody::Shared,
+                TargetIsolation::SharedPrincipals,
+                "shared custody · shared principals",
+            ),
+        ] {
+            assert_eq!(custody_badge(status, custody, isolation), expected);
+        }
+
+        let finding: FindingSummary = serde_json::from_value(json!({
+            "id": "L-1",
+            "status": "verified",
+            "applicability": "as_observed",
+            "profile": "runtime-controlled.v1",
+            "oracle": "web.private-object-read.v1",
+            "validation": "deterministic",
+            "exposure": "cross_principal",
+            "custody": "isolated",
+            "target_isolation": "shared_principals",
+            "enforcement": "unenforced",
+            "policy_source": "engagement",
+            "status_record": "V-1",
+            "deciding_record": "V-1",
+        }))
+        .unwrap();
+        let mut rendered = Vec::new();
+        write_finding(&finding, None, Format::Text, &mut rendered).unwrap();
+        let rendered = String::from_utf8(rendered).unwrap();
+        assert!(rendered.contains(
+            "L-1  badge  Verified by controlled execution · isolated custody · shared principals\n"
+        ));
+        assert!(rendered.contains("L-1  target isolation  shared_principals\n"));
+    }
+
     #[test]
     fn full_finding_uses_frozen_json_and_human_fields() {
         let expected = json!({
@@ -1232,6 +1334,7 @@ mod tests {
         assert!(write_objects(&envelope, Format::Text, &mut rendered).unwrap());
         let badge = concat!(
             "L-1  finding  verified  unestablished\n",
+            "L-1  badge  Verified by controlled execution · shared custody\n",
             "L-1  profile  runtime-controlled.v1\n",
             "L-1  oracle  web.private-object-read.v1\n",
             "L-1  validation  deterministic\n",
@@ -1277,6 +1380,7 @@ mod tests {
         let escaped_badge = badge
             .replace("L-1  after owner read  true\n", "")
             .replacen("verified", "needs_review", 1)
+            .replace("Verified by controlled execution · ", "")
             .replace(
                 "web.private-object-read.v1",
                 r"archived\u{1b}[2J\nname.v\u{9b}1\u{202e}",

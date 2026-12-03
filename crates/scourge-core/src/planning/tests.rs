@@ -188,6 +188,41 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
     );
 }
 
+/// F-40: the plan shows the target isolation the run will record. Without a
+/// verifier session the verifier logs in with the worker's accounts, and the
+/// binding's `separate_principals_unconfined` does not carry over.
+#[test]
+fn plan_without_verifier_sessions_shows_shared_principals() {
+    let mut input = lead();
+    input.slots.insert("owner".parse().unwrap(), json!("alice"));
+    input.slots.insert("other".parse().unwrap(), json!("bob"));
+    let separate = workspace_for(runtime_for(DECLARATION), DECLARATION);
+    let execution = project(&separate, &input, &[]).unwrap().execution.unwrap();
+    assert_eq!(
+        execution.target_isolation,
+        Some(TargetIsolation::SeparatePrincipalsUnconfined)
+    );
+
+    let shared = std::str::from_utf8(DECLARATION)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("verifier_session"))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let workspace = workspace_for(runtime_for(shared.as_bytes()), shared.as_bytes());
+    let execution = project(&workspace, &input, &[]).unwrap().execution.unwrap();
+    assert!(
+        execution
+            .configured_sessions
+            .values()
+            .all(|source| *source == ConfiguredSession::Exploration)
+    );
+    assert_eq!(
+        execution.target_isolation,
+        Some(TargetIsolation::SharedPrincipals)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn bound_plan_reports_native_and_compiled_budgets_from_passive_argv() {

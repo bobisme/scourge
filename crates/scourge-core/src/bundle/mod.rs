@@ -43,7 +43,9 @@ use crate::{
         coherent_read::{CoherentRead, Freshness, SnapshotName},
         status::{self, Audience, Computed},
     },
-    wire::{self, Artifact, Custody, ErrorCode, PolicySource, VerificationV1, Window},
+    wire::{
+        self, Artifact, Custody, ErrorCode, PolicySource, TargetIsolation, VerificationV1, Window,
+    },
 };
 
 use manifest::{
@@ -70,6 +72,15 @@ const SHARED_LIMIT: &str = "shared custody: the agent and the verifier shared a 
     forger (plan §3.4, §9.3)";
 const ISOLATED_LIMIT: &str = "isolated custody: the stores, instrument project and verifier \
     were outside the agent's boundary for this run (plan §3.4)";
+const SHARED_PRINCIPALS_LIMIT: &str = "shared principals: the verifier used accounts the agent \
+    also held, so account-level target state changed before the run, such as a sharing setting, \
+    is not prevented (plan §3.4, F-40)";
+const UNCONFINED_PRINCIPALS_LIMIT: &str = "separate principals unconfined: the verifier used its own \
+    accounts, and the agent could have used their sessions or read their flows (plan §3.4)";
+const CLEAN_INSTANCE_LIMIT: &str = "clean instance: the target was reset before the run by a route \
+    outside the agent's boundary (plan §3.4)";
+const SEPARATE_PRINCIPALS_LIMIT: &str = "separate principals: target state that reaches across \
+    accounts, such as a tenant-wide sharing default, remains outside the boundary (plan §3.4)";
 const INVALIDATED_BY: [&str; 4] = [
     "an admitted policy rule that allows the access the record observed",
     "a re-evaluation of the retained originals that disagrees with the record",
@@ -83,6 +94,16 @@ const INSTRUCTIONS: [&str; 5] = [
     "An obligation listed under omissions cannot be re-checked from this bundle; that is not an integrity failure.",
     "Re-evaluate a record only with a locally installed oracle of the recorded id, version and digest.",
 ];
+
+/// The stated limit of a record's target isolation (plan §3.4).
+fn isolation_limit(isolation: TargetIsolation) -> &'static str {
+    match isolation {
+        TargetIsolation::SeparatePrincipals => SEPARATE_PRINCIPALS_LIMIT,
+        TargetIsolation::CleanInstance => CLEAN_INSTANCE_LIMIT,
+        TargetIsolation::SeparatePrincipalsUnconfined => UNCONFINED_PRINCIPALS_LIMIT,
+        TargetIsolation::SharedPrincipals => SHARED_PRINCIPALS_LIMIT,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -731,6 +752,7 @@ fn finding_sections(
                         Custody::Isolated => ISOLATED_LIMIT,
                     }
                     .into(),
+                    isolation_limit(record.target_isolation).into(),
                 ],
             })
             .collect(),

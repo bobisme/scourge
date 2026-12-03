@@ -162,7 +162,7 @@ asserts the labeled read for a direct, an inherited and an entire withdrawal.
 | F-30 | Hostile configuration; `crates/scourge/tests/poisoned_config_process.rs` | bn-vv5h |
 | F-31 | Model-refusal scoring | bn-1xki |
 | F-32 | Eight attempts against isolated custody | bn-33ix |
-| F-40 | Shared versus separate principals | bn-2ds1 |
+| F-40 | Shared versus separate principals; `rounds::tests::pre_shared_owner_objects_are_false_with_separate_principals_only` | bn-2ds1 |
 | F-49 | Broker refuses verifier material | bn-3qi8 |
 | F-33, F-34, F-35 | Scored trials and adjudication | bn-33g4, bn-1p5h, bn-xg39 |
 | F-41 | Second-oracle qualification | bn-9ddv, bn-hnf5 |

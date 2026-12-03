@@ -190,7 +190,11 @@ pub fn bound_verification_plan(
                 registered,
                 custody,
                 configured_sessions,
-                target_isolation: Some(binding.target_isolation),
+                target_isolation: Some(crate::preflight::run_target_isolation(
+                    custody,
+                    binding.target_isolation,
+                    &experiment,
+                )),
                 native_pass: None,
                 declared_readers,
                 policy_ceiling,

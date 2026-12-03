@@ -1594,7 +1594,13 @@ fn execute_live_inner(
     let target_origin = prepared.admission().target_origin.clone();
     let target_version = prepared.admission().target_version.clone();
     let custody = prepared.admission().custody;
-    let target_isolation = prepared.admission().target_isolation;
+    // The binding admits a ceiling; the frozen experiment's sessions decide
+    // what this run may claim (plan §3.4, F-40).
+    let target_isolation = crate::preflight::run_target_isolation(
+        custody,
+        prepared.admission().target_isolation,
+        &experiment,
+    );
     let environment_kind = prepared.admission().environment_kind;
     let sessions = prepared.admission().sessions.clone();
     let requirement = prepared.admission().requirement;
@@ -3228,9 +3234,13 @@ mod tests {
         include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
 
     fn fixture() -> (ManifestRevision, crate::template::FrozenExperiment) {
+        fixture_from(ENGAGEMENT)
+    }
+
+    fn fixture_from(engagement: &[u8]) -> (ManifestRevision, crate::template::FrozenExperiment) {
         let pass: PassRef = "pass.development-fixture".parse().unwrap();
         let digest = Sha256Digest::of(b"fixture pass");
-        let manifest = EngagementDraft::parse_toml(ENGAGEMENT)
+        let manifest = EngagementDraft::parse_toml(engagement)
             .unwrap()
             .accept(PassPin {
                 reference: &pass,
@@ -5815,6 +5825,378 @@ mod tests {
                 .find(|(key, _)| key == &original.attachment.key)
                 .unwrap();
             assert_eq!(original.artifact.digest, Sha256Digest::of(bytes));
+        }
+    }
+
+    /// One HTTP/1.1 exchange with the in-process development fixture. The
+    /// connection closes after the response, so the body ends at end of stream.
+    fn fixture_http(
+        url: &str,
+        method: &str,
+        headers: &[String],
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, Vec<u8>) {
+        use std::io::Read as _;
+        let rest = url.strip_prefix("http://").unwrap();
+        let (authority, path) = rest.split_at(rest.find('/').unwrap());
+        let mut stream = std::net::TcpStream::connect(authority).unwrap();
+        let body = body.unwrap_or("");
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+        for header in headers {
+            request.push_str(header);
+            request.push_str("\r\n");
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8(response[..end].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers = lines.map(str::to_owned).collect::<Vec<_>>();
+        assert!(
+            !headers
+                .iter()
+                .any(|header| header.to_ascii_lowercase().starts_with("transfer-encoding")),
+            "the fixture's JSON responses carry a length"
+        );
+        (status, headers, response[end + 4..].to_vec())
+    }
+
+    /// Log in to the fixture and return the session cookie.
+    fn fixture_login(origin: &str, username: &str, password: &str) -> String {
+        let body = serde_json::json!({"username": username, "password": password}).to_string();
+        let (status, headers, _) = fixture_http(
+            &format!("{origin}/app/login"),
+            "POST",
+            &["Content-Type: application/json".to_owned()],
+            Some(&body),
+        );
+        assert_eq!(status, 200, "login {username}");
+        headers
+            .iter()
+            .find_map(|header| {
+                let (name, value) = header.split_once(':')?;
+                name.eq_ignore_ascii_case("set-cookie")
+                    .then(|| value.trim().split(';').next().unwrap().to_owned())
+            })
+            .unwrap()
+    }
+
+    /// Sends each round action to the in-process development fixture under the
+    /// cookie of the session the action names. The anonymous session has none.
+    struct FixtureIo {
+        cookies: BTreeMap<String, String>,
+        highest: u64,
+        reads: BTreeMap<u64, Readback>,
+        attached: Vec<(String, Vec<u8>)>,
+    }
+
+    impl RoundIo for FixtureIo {
+        fn flow_floor(&mut self) -> Result<Option<u64>, RoundError> {
+            Ok((self.highest > 0).then_some(self.highest))
+        }
+
+        fn dispatch(&mut self, action: &RequestAction) -> Result<DispatchReceipt, RoundError> {
+            let mut headers = action.headers.clone();
+            if let Some(cookie) = self.cookies.get(&action.session) {
+                headers.push(format!("Cookie: {cookie}"));
+            }
+            let (status, _, body) = fixture_http(
+                &action.url,
+                action.method.as_str(),
+                &headers,
+                action.body.as_deref(),
+            );
+            self.highest += 1;
+            let id = self.highest;
+            self.reads.insert(
+                id,
+                Readback {
+                    id,
+                    url: Some(action.url.clone()),
+                    method: Some(action.method.as_str().to_owned()),
+                    status: Some(status),
+                    response_body: body,
+                    response_head: None,
+                    completeness: Completeness::Complete,
+                    original: format!("fixture-flow-{id}\n").into_bytes(),
+                },
+            );
+            Ok(DispatchReceipt {
+                dispatch: DispatchEvidence::Flow { flow: id },
+                flows: vec![StepFlow {
+                    step: 1,
+                    role: FlowRole::Request,
+                    reference: FlowReference::Retained(id),
+                }],
+                status: Some(status),
+            })
+        }
+
+        fn read_flow(&mut self, id: u64) -> Result<Readback, RoundError> {
+            self.reads.remove(&id).ok_or(RoundError::ReadbackMismatch)
+        }
+
+        fn attach(&mut self, key: &str, bytes: &[u8]) -> Result<(), RoundError> {
+            self.attached.push((key.to_owned(), bytes.to_vec()));
+            Ok(())
+        }
+
+        fn finalize(&mut self, completion: Completion) -> Result<Finalized, RoundError> {
+            Ok(finalize_attached(&self.attached, completion))
+        }
+    }
+
+    /// Run one round of the experiment against the fixture and evaluate it.
+    fn fixture_round_result(
+        origin: &TargetOrigin,
+        manifest: &ManifestRevision,
+        experiment: &crate::template::FrozenExperiment,
+        cookies: &BTreeMap<String, String>,
+    ) -> crate::verification::oracle::Verdict {
+        let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
+        let (_dir, _path, mut store, run) = open_run(manifest, experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 0x4000 });
+        let mut io = FixtureIo {
+            cookies: cookies.clone(),
+            highest: 0,
+            reads: BTreeMap::new(),
+            attached: Vec::new(),
+        };
+        let mut state = AcquisitionState::default();
+        let mut rounds = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            origin,
+            1,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )
+        .unwrap();
+        let finalized = io.finalize(Completion::Complete).unwrap();
+        link_originals(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &mut state,
+            &finalized,
+            0,
+        )
+        .unwrap();
+        refresh_round_originals(&mut rounds, &state).unwrap();
+        let observations = crate::verification::record::observations_from_acquired(
+            &run.id, experiment, &rounds[0],
+        )
+        .unwrap();
+        crate::verification::oracle::evaluate(&observations).result
+    }
+
+    /// F-40 (plan §3.4, INV-38). Before the run the worker uses the owner's
+    /// exploration account to share her new objects with `other`. The
+    /// fixture's cross-user order read is fixed, so only that sharing setting
+    /// can expose a new order.
+    #[test]
+    fn pre_shared_owner_objects_are_false_with_separate_principals_only() {
+        use crate::verification::oracle::Verdict;
+        let target = DevelopmentTarget::start();
+        let origin = target.origin.0.as_str().trim_end_matches('/').to_owned();
+        let admin = [
+            "X-Fixture-Admin-Secret: rounds-admin".to_owned(),
+            "Content-Type: application/json".to_owned(),
+        ];
+        let (status, _, _) = fixture_http(
+            &format!("{origin}/app/_fix/cross_user_order_read"),
+            "POST",
+            &admin,
+            Some(r#"{"mode":"real"}"#),
+        );
+        assert_eq!(status, 204);
+        let cookies = [
+            ("alice", "alice", "alice-password"),
+            ("bob", "bob", "bob-password"),
+            ("alice_verify", "alice-verify", "rounds-alice-password"),
+            ("bob_verify", "bob-verify", "rounds-bob-password"),
+        ]
+        .into_iter()
+        .map(|(session, username, password)| {
+            (
+                session.to_owned(),
+                fixture_login(&origin, username, password),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+        let shared_engagement = std::str::from_utf8(ENGAGEMENT)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("verifier_session"))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let (shared_manifest, shared) = fixture_from(shared_engagement.as_bytes());
+        // Before the worker acts, the fixed target exposes nothing.
+        assert_eq!(
+            fixture_round_result(&target.origin, &shared_manifest, &shared, &cookies),
+            Verdict::False
+        );
+
+        // The worker, as the owner's exploration account, shares her new
+        // objects with the other principal's exploration account.
+        let (status, _, _) = fixture_http(
+            &format!("{origin}/app/api/settings/sharing"),
+            "PUT",
+            &[
+                "Content-Type: application/json".to_owned(),
+                format!("Cookie: {}", cookies["alice"]),
+            ],
+            Some(r#"{"share_new_with":"bob"}"#),
+        );
+        assert_eq!(status, 204);
+
+        // Separate principals: the verifier's owner and other accounts were
+        // never touched by the worker, so the pre-shared setting does not
+        // reach the verifier's object.
+        let (manifest, separate) = fixture();
+        assert!(
+            separate
+                .principals
+                .values()
+                .all(|principal| principal.verifier_session.is_some())
+        );
+        assert_eq!(
+            fixture_round_result(&target.origin, &manifest, &separate, &cookies),
+            Verdict::False
+        );
+        assert_eq!(
+            crate::preflight::run_target_isolation(
+                Custody::Isolated,
+                TargetIsolation::SeparatePrincipals,
+                &separate,
+            ),
+            TargetIsolation::SeparatePrincipals
+        );
+
+        // Shared principals: the verifier logs in with the worker's accounts.
+        // The target shares the verifier's fresh object by itself, the run
+        // reads true, and the run records shared principals for the badge.
+        assert_eq!(
+            fixture_round_result(&target.origin, &shared_manifest, &shared, &cookies),
+            Verdict::True
+        );
+        for (custody, admitted) in [
+            (Custody::Isolated, TargetIsolation::SeparatePrincipals),
+            (
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+            ),
+        ] {
+            assert_eq!(
+                crate::preflight::run_target_isolation(custody, admitted, &shared),
+                TargetIsolation::SharedPrincipals
+            );
+        }
+    }
+
+    /// `separate_principals` only where the verifier's accounts are private
+    /// and the custody tier keeps the worker away from them (INV-49).
+    #[test]
+    fn run_target_isolation_never_exceeds_the_binding_or_the_sessions() {
+        use crate::preflight::run_target_isolation;
+        let (_, separate) = fixture();
+        for (custody, admitted, expected) in [
+            (
+                Custody::Isolated,
+                TargetIsolation::SeparatePrincipals,
+                TargetIsolation::SeparatePrincipals,
+            ),
+            (
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipals,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+            ),
+            (
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+            ),
+            (
+                Custody::Isolated,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+            ),
+            (
+                Custody::Isolated,
+                TargetIsolation::SharedPrincipals,
+                TargetIsolation::SharedPrincipals,
+            ),
+            (
+                Custody::Isolated,
+                TargetIsolation::CleanInstance,
+                TargetIsolation::CleanInstance,
+            ),
+            (
+                Custody::Shared,
+                TargetIsolation::CleanInstance,
+                TargetIsolation::SeparatePrincipalsUnconfined,
+            ),
+        ] {
+            assert_eq!(
+                run_target_isolation(custody, admitted, &separate),
+                expected,
+                "{custody:?} {admitted:?}"
+            );
+        }
+
+        // One role on the worker's session is enough to share principals.
+        let mut one_shared = separate.clone();
+        one_shared
+            .principals
+            .get_mut(&SlotName::from_str("other").unwrap())
+            .unwrap()
+            .verifier_session = None;
+        // A verifier session that is another role's exploration session was
+        // held by the worker.
+        let mut crossed = separate.clone();
+        let alice = crossed.principals[&SlotName::from_str("owner").unwrap()]
+            .session
+            .clone();
+        crossed
+            .principals
+            .get_mut(&SlotName::from_str("other").unwrap())
+            .unwrap()
+            .verifier_session = Some(alice);
+        // Two roles on one verifier account are not separate principals.
+        let mut merged = separate.clone();
+        let owner_verify = merged.principals[&SlotName::from_str("owner").unwrap()]
+            .verifier_session
+            .clone();
+        merged
+            .principals
+            .get_mut(&SlotName::from_str("other").unwrap())
+            .unwrap()
+            .verifier_session = owner_verify;
+        for experiment in [&one_shared, &crossed, &merged] {
+            assert_eq!(
+                run_target_isolation(
+                    Custody::Isolated,
+                    TargetIsolation::SeparatePrincipals,
+                    experiment,
+                ),
+                TargetIsolation::SharedPrincipals
+            );
         }
     }
 }

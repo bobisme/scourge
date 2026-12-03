@@ -1266,7 +1266,7 @@ fn schema(_: JsonError) -> RecordError {
     RecordError::Schema
 }
 
-fn observations_from_acquired(
+pub(crate) fn observations_from_acquired(
     run: &RunId,
     experiment: &FrozenExperiment,
     round: &AcquiredRound,

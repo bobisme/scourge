@@ -107,7 +107,7 @@ Per-record sections carry `record_id`.
 | 3 | `target` | Target identity and strength, environment kind, observation window. |
 | 4 | `principals` | Each principal role with its instrument session names (credential references, never values), each record's policy rule, and the policy source. |
 | 5 | `experiment` | The experiment artifact, run ID, slots (digests, never values) and every flow and identity probe with its original, completeness and decoder. |
-| 6 | `custody` | Custody tier as acquired, `qualifies_for_audience`, target isolation, enforcement, accounting and edit-surface evidence, and the tier's stated limits. |
+| 6 | `custody` | Custody tier as acquired, `qualifies_for_audience`, target isolation, enforcement, accounting and edit-surface evidence, and the stated limits of the tier and of the target isolation. |
 | 7 | `oracle` | Result and reproduction, per-round result, exposure and reason codes, and the known misses. |
 | 8 | `challenges` | Every attributed lead event (objections included), per-record effects and cleanup outcome, and what would invalidate the finding. |
 

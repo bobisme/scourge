@@ -384,6 +384,12 @@ fn every_promised_file_resolves_and_tiers_survive_for_a_third_party() {
             (section.custody, section.qualifies_for_audience),
             (tier, qualifies)
         );
+        // The record's target isolation travels unchanged, with its limit
+        // beside the tier's (plan §3.4, F-40).
+        assert_eq!(record.target_isolation, TargetIsolation::SharedPrincipals);
+        assert_eq!(section.target_isolation, record.target_isolation);
+        assert_eq!(section.limits.len(), 2);
+        assert!(section.limits[1].starts_with("shared principals: "));
     }
     assert_eq!(manifest.audience, manifest::Audience::ThirdParty);
     assert_eq!(
