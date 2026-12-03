@@ -45,8 +45,12 @@ pub struct ReadStore {
 impl ReadStore {
     /// Open an existing operator-selected database without creating or migrating it.
     /// The Unix VFS may take WAL locks but may not create or write shared
-    /// memory. If recovery is required, an authorized writer must do it.
+    /// memory. A store that a crash left needing SQLite's own recovery (a lone
+    /// `-wal`, an `-shm` of invalid size, a hot rollback journal) is recovered
+    /// first, by [`recover_files`], under the exclusive initialization lock
+    /// every reader and writer takes; no reader sees it half recovered.
     pub fn open(path: &Path) -> Result<Self> {
+        recover_files(path)?;
         let _opening =
             initialization_lock(path, rustix::fs::FlockOperation::NonBlockingLockShared)?;
         let db = OnceCell::new();
@@ -135,6 +139,7 @@ impl ReadStore {
     pub fn snapshot<T>(&self, inspect: impl FnOnce(Snapshot<'_>) -> Result<T>) -> Result<T> {
         let deadline = Instant::now() + BUSY_TIMEOUT;
         loop {
+            recover_files(&self.path)?;
             let opening = initialization_lock(
                 &self.path,
                 rustix::fs::FlockOperation::NonBlockingLockShared,
@@ -199,6 +204,124 @@ impl ReadStore {
             }
         }
     }
+}
+
+/// Whether the main file's header says rollback journal mode (file format
+/// versions 1 and 1) rather than WAL (2 and 2). Reads through the retained
+/// descriptor, so no lock this process holds is dropped.
+fn rollback_mode(path: &Path) -> Result<bool> {
+    with_main_file(path, |file| {
+        let mut format = [0_u8; 2];
+        file.read_exact_at(&mut format, 18)
+            .map_err(|_| StoreError::Schema)?;
+        Ok(format == [1, 1])
+    })
+}
+
+/// Whether the index in the `-shm` file was ever initialized. A file of the
+/// right size that is still zero (a crash after SQLite extended it) cannot be
+/// read by a client that may not write shared memory. The first word of the
+/// index header is its version and the `isInit` flag is the byte at offset 12.
+fn shm_initialized(path: &Path) -> Result<bool> {
+    let (shm_path, _) = sidecar(path, "-shm")?;
+    with_main_file(&shm_path, |file| {
+        let mut flag = [0_u8; 1];
+        file.read_exact_at(&mut flag, 12)
+            .map_err(|_| refuse(path, "its -shm file could not be read"))?;
+        Ok(flag[0] != 0)
+    })
+}
+
+/// Whether the file family is one a crash left for SQLite to recover: the
+/// `-wal` without its `-shm`, an `-shm` of invalid size beside a `-wal`, a
+/// rollback journal with content (hot, unless its transaction finished), or a
+/// `-wal` beside a main file in rollback mode (the leftover of a switch to WAL
+/// that was rolled back, or never finished).
+fn needs_recovery(path: &Path) -> Result<bool> {
+    const SHM_PAGE: u64 = 32 * 1024;
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(false);
+    }
+    let (_, wal) = sidecar(path, "-wal")?;
+    let (_, shm) = sidecar(path, "-shm")?;
+    let (_, journal) = sidecar(path, "-journal")?;
+    if journal.is_some_and(|journal| journal.len() != 0) {
+        return Ok(true);
+    }
+    match (wal, shm) {
+        (Some(_), None) => Ok(true),
+        (Some(_), Some(shm)) if shm.len() < SHM_PAGE || !shm.len().is_multiple_of(SHM_PAGE) => {
+            Ok(true)
+        }
+        (Some(_), Some(_)) => Ok(rollback_mode(path)? || !shm_initialized(path)?),
+        _ => Ok(false),
+    }
+}
+
+/// Let SQLite recover a store a crash interrupted, before any read. The
+/// recovery is SQLite's own (replay the log, rebuild the index, roll back a
+/// hot journal) on a writable connection that never creates the file, taken
+/// under the exclusive initialization lock, so a concurrent Scourge reader or
+/// writer waits until the files are whole. Only a file that starts with the
+/// SQLite header is opened. A rolled-back switch to WAL can leave a log of
+/// just its header beside a rollback-mode file; it holds no commit, SQLite
+/// would not read it, and it is removed with its index.
+fn recover_files(path: &Path) -> Result<()> {
+    if !needs_recovery(path)? {
+        return Ok(());
+    }
+    let _exclusive =
+        initialization_lock(path, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    // Another process may have recovered while this one waited.
+    if !needs_recovery(path)? {
+        return Ok(());
+    }
+    let not_sqlite = || refuse(path, "it does not start with a SQLite header");
+    let mut header = [0_u8; 16];
+    with_main_file(path, |file| {
+        file.read_exact_at(&mut header, 0).map_err(|_| not_sqlite())
+    })?;
+    if &header != b"SQLite format 3\0" {
+        return Err(not_sqlite());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    // The last connection to close checkpoints the log and removes both
+    // sidecars; a reader then reads the main file alone (`Family::Checkpointed`)
+    // and the next writer recreates them. A log with no frame is no state a
+    // read-only client can open.
+    drop(db);
+    let (wal_path, wal) = sidecar(path, "-wal")?;
+    if let Some(wal) = wal
+        && rollback_mode(path)?
+    {
+        if wal.len() > 32 {
+            return Err(refuse(
+                path,
+                "it is in rollback journal mode but has a write-ahead log with content",
+            ));
+        }
+        let (shm_path, _) = sidecar(path, "-shm")?;
+        for stale in [wal_path, shm_path] {
+            match fs::remove_file(stale) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(refuse(
+                        path,
+                        "its stale write-ahead log could not be removed",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn connect(path: &Path, mode: &str) -> Result<Connection> {

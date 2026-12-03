@@ -4807,3 +4807,248 @@ fn broken_chain_or_missing_original_stays_an_integrity_failure() {
         RebuildError::Chain(ChainFault::Gap { sequence: 2 })
     ));
 }
+
+// bn-158d: stores a crash left for SQLite to recover open without any
+// operator step, for every command class.
+
+fn lead_with(text: &str) -> LeadRevision {
+    LeadRevision {
+        lead_id: LeadId::generate(),
+        revision: 1,
+        text: text.parse().unwrap(),
+        class: None,
+        property: None,
+        slots: Default::default(),
+        proposed_policy: None,
+        origin: crate::domain::LeadOrigin::Local,
+        source_ref: None,
+        endpoint: None,
+        flow_ids: Vec::new(),
+        producer_confidence: None,
+    }
+}
+
+fn family_name(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+fn copy_family(from: &std::path::Path, to: &std::path::Path, suffixes: &[&str]) {
+    for suffix in suffixes {
+        std::fs::copy(family_name(from, suffix), family_name(to, suffix)).unwrap();
+    }
+}
+
+fn workspace_of(path: &std::path::Path) -> String {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.query_row("SELECT workspace_id FROM store_workspace", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// What a crash while a writer was open leaves: the main file and the log
+/// with a second lead only in the log. `keep` names the sidecars that
+/// survive. Returns the image path and the workspace id.
+fn wal_crash_image(
+    dir: &TempDir,
+    keep: &[&str],
+    shm_len: Option<u64>,
+) -> (std::path::PathBuf, String) {
+    let (_bound, path) = sidecar_workspace(dir);
+    let workspace = workspace_of(&path);
+    let mut live = Store::open(&path).unwrap();
+    live.db
+        .execute_batch("PRAGMA wal_autocheckpoint=0")
+        .unwrap();
+    live.append_lead_revision(&"one".parse().unwrap(), &lead_with("only in the WAL"))
+        .unwrap();
+    let image = dir.path().join("image");
+    std::fs::create_dir(&image).unwrap();
+    let image = image.join("state.sqlite3");
+    std::fs::copy(&path, &image).unwrap();
+    copy_family(&path, &image, keep);
+    if let Some(len) = shm_len {
+        let shm = std::fs::OpenOptions::new()
+            .write(true)
+            .open(family_name(&image, "-shm"))
+            .unwrap();
+        shm.set_len(len).unwrap();
+    }
+    drop(live);
+    (image, workspace)
+}
+
+/// A new store whose first writer was stopped switching it to WAL: staged in
+/// rollback mode, with a hot journal. `header_switched` also leaves the WAL
+/// bytes in the main file header, as when the switch had written them.
+fn hot_journal_image(dir: &TempDir, header_switched: bool) -> (std::path::PathBuf, String) {
+    let (_bound, path) = sidecar_workspace(dir);
+    let workspace = workspace_of(&path);
+    Store::open(&path).unwrap().checkpoint_new_file().unwrap();
+    assert_eq!(sidecars(&path), [false, false]);
+    let image = dir.path().join("image");
+    std::fs::create_dir(&image).unwrap();
+    let image = image.join("state.sqlite3");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA cache_size=3; BEGIN; CREATE TABLE junk (x BLOB);")
+        .unwrap();
+    for _ in 0..200 {
+        raw.execute("INSERT INTO junk VALUES (zeroblob(3000))", [])
+            .unwrap();
+    }
+    raw.execute_batch("UPDATE store_revision SET revision = revision")
+        .unwrap();
+    std::fs::copy(&path, &image).unwrap();
+    copy_family(&path, &image, &["-journal"]);
+    assert!(family_name(&image, "-journal").metadata().unwrap().len() > 0);
+    raw.execute_batch("ROLLBACK").unwrap();
+    if header_switched {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap();
+        file.write_all_at(&[2, 2], 18).unwrap();
+    }
+    (image, workspace)
+}
+
+/// Copy the image for each command class, open it that way, and require the
+/// acknowledged leads (and a following commit) to be there.
+fn opens_for_every_command_class(image: &std::path::Path, workspace: &str, leads: u64) {
+    let suffixes: Vec<&str> = ["-wal", "-shm", "-journal"]
+        .into_iter()
+        .filter(|suffix| family_name(image, suffix).exists())
+        .collect();
+    let engagement: EngagementId = "one".parse().unwrap();
+    for class in ["read", "entry", "write"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        std::fs::copy(image, &path).unwrap();
+        copy_family(image, &path, &suffixes);
+        match class {
+            "read" => {
+                let seen = read::ReadStore::open(&path)
+                    .unwrap()
+                    .snapshot(|snapshot| {
+                        Ok(snapshot.scope(engagement.clone())?.leads(10, 0)?.len())
+                    })
+                    .unwrap();
+                assert_eq!(seen as u64, leads, "{class}");
+            }
+            "entry" => {
+                let seen = read::ReadStore::open(&path)
+                    .unwrap()
+                    .snapshot(|snapshot| snapshot.scope(engagement.clone())?.entry_status())
+                    .unwrap();
+                assert_eq!(seen.leads, leads, "{class}");
+            }
+            _ => {
+                let mut writer = Store::open_workspace(&path, workspace).unwrap();
+                writer
+                    .append_lead_revision(&engagement, &lead_with("after the crash"))
+                    .unwrap();
+                drop(writer);
+                let seen = read::ReadStore::open(&path)
+                    .unwrap()
+                    .snapshot(|snapshot| {
+                        Ok(snapshot.scope(engagement.clone())?.leads(10, 0)?.len())
+                    })
+                    .unwrap();
+                assert_eq!(seen as u64, leads + 1, "{class}");
+            }
+        }
+        // A rollback journal is gone and the store has the WAL a writer sets.
+        assert!(!family_name(&path, "-journal").exists(), "{class}");
+    }
+}
+
+#[test]
+fn a_lone_wal_recovers_on_open_for_read_entry_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, workspace) = wal_crash_image(&dir, &["-wal"], None);
+    assert_eq!(sidecars(&image), [true, false]);
+    opens_for_every_command_class(&image, &workspace, 2);
+}
+
+#[test]
+fn an_shm_of_invalid_size_recovers_on_open_for_read_entry_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, workspace) = wal_crash_image(&dir, &["-wal", "-shm"], Some(100));
+    opens_for_every_command_class(&image, &workspace, 2);
+}
+
+#[test]
+fn a_hot_rollback_journal_recovers_on_open_for_read_entry_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, workspace) = hot_journal_image(&dir, false);
+    opens_for_every_command_class(&image, &workspace, 1);
+}
+
+#[test]
+fn a_new_store_stopped_in_the_wal_switch_recovers_on_open_for_read_entry_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, workspace) = hot_journal_image(&dir, true);
+    opens_for_every_command_class(&image, &workspace, 1);
+}
+
+#[test]
+fn a_rolled_back_wal_switch_leaves_no_log_that_blocks_reads() {
+    // The switch created its log (a header of 32 bytes) and its index before
+    // the stop; the journal rolls the file back to rollback mode.
+    for shm_len in [None, Some(0), Some(32 * 1024)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (image, workspace) = hot_journal_image(&dir, true);
+        let sample = dir.path().join("sample.sqlite3");
+        let live = Connection::open(&sample).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let log = std::fs::read(family_name(&sample, "-wal")).unwrap();
+        std::fs::write(family_name(&image, "-wal"), &log[..32]).unwrap();
+        if let Some(len) = shm_len {
+            std::fs::write(family_name(&image, "-shm"), vec![0; len as usize]).unwrap();
+        }
+        drop(live);
+        opens_for_every_command_class(&image, &workspace, 1);
+    }
+}
+
+#[test]
+fn recovery_leaves_a_file_without_the_sqlite_header_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    std::fs::write(&path, b"not a database at all").unwrap();
+    std::fs::write(family_name(&path, "-wal"), b"stray").unwrap();
+    assert!(read::ReadStore::open(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a database at all");
+    assert_eq!(std::fs::read(family_name(&path, "-wal")).unwrap(), b"stray");
+}
+
+#[test]
+fn a_wal_switch_stopped_after_its_header_recovers_on_open_for_read_entry_and_write() {
+    // The store is in WAL mode, its log holds only a header, and the index is
+    // missing, empty or still zero: the stop came while SQLite created them.
+    for shm_len in [None, Some(0), Some(32 * 1024)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_bound, path) = sidecar_workspace(&dir);
+        let workspace = workspace_of(&path);
+        let sample = dir.path().join("sample.sqlite3");
+        let live = Connection::open(&sample).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let log = std::fs::read(family_name(&sample, "-wal")).unwrap();
+        let image = dir.path().join("image");
+        std::fs::create_dir(&image).unwrap();
+        let image = image.join("state.sqlite3");
+        std::fs::copy(&path, &image).unwrap();
+        assert_eq!(std::fs::read(&image).unwrap()[18..20], [2, 2]);
+        std::fs::write(family_name(&image, "-wal"), &log[..32]).unwrap();
+        if let Some(len) = shm_len {
+            std::fs::write(family_name(&image, "-shm"), vec![0; len as usize]).unwrap();
+        }
+        drop(live);
+        opens_for_every_command_class(&image, &workspace, 1);
+    }
+}

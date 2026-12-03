@@ -692,12 +692,6 @@ def binding_problems(base, run, acked_steps):
     return []
 
 
-# The store refuses an image it cannot open read-only: a lone log, or a hot
-# rollback journal. Those refusals are classified, not excused: the image must
-# then pass every check after SQLite recovers it once.
-GUARD = re.compile(r"-shm|-wal|Could not open local coordination metadata")
-
-
 def restart(binary, base, acked_steps):
     """Restart scourge from the materialized image. Returns problems."""
     problems = []
@@ -720,21 +714,11 @@ def restart(binary, base, acked_steps):
     return problems
 
 
-def operator_recovery(base):
-    """The recovery the store's refusal names: open the store once with SQLite."""
-    db = sqlite3.connect(base / "ws/.scourge/state.sqlite3")
-    try:
-        db.execute("SELECT count(*) FROM sqlite_schema").fetchall()
-    finally:
-        db.close()
-
-
 def check_image(binary, base, run, acked, image):
-    """Materialize `image`, check it, restart scourge from it.
+    """Materialize `image`, check it, restart scourge from it. Returns problems.
 
-    Returns (problems, note). The note is "operator-recovery" when the store
-    refused the image as it stood and every check, including a fresh commit,
-    passed once SQLite had recovered the store.
+    A refusal on restart is a problem like any other: the next scourge command
+    must recover a crash image itself (bn-158d), with no operator step.
     """
     materialize(base, image)
     acked_steps = {a["step"] for a in acked}
@@ -742,22 +726,8 @@ def check_image(binary, base, run, acked, image):
     problems = store_problems(base, run["audit"], acked_leads, "init" in acked_steps)
     problems += binding_problems(base, run, acked_steps)
     if problems:
-        return problems, None
-    problems = restart(binary, base, acked_steps)
-    if not problems:
-        return [], None
-    if not all(GUARD.search(p) for p in problems):
-        return problems, None
-    # The store refused with a named, recoverable condition. Recover as it says
-    # and require everything acknowledged to be there and the restart to work.
-    operator_recovery(base)
-    again = store_problems(base, run["audit"], acked_leads, "init" in acked_steps)
-    again += binding_problems(base, run, acked_steps)
-    again += restart(binary, base, acked_steps)
-    reason = re.search(r"'message': '([^']*)'", problems[0])
-    text = reason.group(1) if reason else problems[0]
-    text = re.sub(r"The coordination store \S+ cannot be used safely: ", "", text)
-    return again, (text.split(";")[0] if not again else None)
+        return problems
+    return restart(binary, base, acked_steps)
 
 
 def read_audit_safe(base):
@@ -812,12 +782,9 @@ def sweep(binary, base, run, out, variants=("loss", "kill")):
             if key in seen:
                 seen[key]["cuts"].append(index)
                 continue
-            problems, note = check_image(binary, base, run, acked, image)
+            problems = check_image(binary, base, run, acked, image)
             seen[key] = {"cuts": [index], "problems": problems}
             results["images"] += 1
-            if note:
-                recovered = results.setdefault("operator_recovery", {})
-                recovered.setdefault(variant, {}).setdefault(note, []).append(index)
             if problems:
                 results["failures"] += 1
                 failures.append(write_failure(out, run, ops, index, variant, acked, image, problems))
@@ -904,10 +871,9 @@ def main():
             if not base.parent.name.startswith("scourge-storage-"):
                 raise HarnessError("the archive names an unexpected base directory")
             base.parent.mkdir(parents=True, exist_ok=True)
-            (problems, note), acked = replay(binary, base, run, args.cut, args.variant)
+            problems, acked = replay(binary, base, run, args.cut, args.variant)
             print(json.dumps({"schema": SCHEMA, "replay": True, "cut": args.cut,
-                              "variant": args.variant, "problems": problems,
-                              "note": note}))
+                              "variant": args.variant, "problems": problems}))
             return 1 if problems else 0
         run = record(binary, Path(args.driver), base, args.profile)
         out.mkdir(parents=True, exist_ok=True)

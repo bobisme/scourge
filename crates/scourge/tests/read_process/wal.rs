@@ -53,7 +53,22 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
     let shm = path.with_file_name("state.sqlite3-shm");
     let wal_copy = path.with_file_name("wal-saved");
     let shm_copy = path.with_file_name("shm-saved");
-    let baseline = snapshot_family(&path);
+    let mut baseline = snapshot_family(&path);
+    let wal_orig = path.with_file_name("wal-original");
+    let shm_orig = path.with_file_name("shm-original");
+    fs::copy(&wal, &wal_orig).unwrap();
+    fs::copy(&shm, &shm_orig).unwrap();
+    // SQLite's own recovery changes the family (it checkpoints and removes the
+    // sidecars as the last connection closes), so put the saved one back.
+    let restore = |baseline: &mut [FileSnapshot; 3]| {
+        for (name, saved) in [(&wal, &wal_orig), (&shm, &shm_orig)] {
+            if name.exists() {
+                fs::remove_file(name).unwrap();
+            }
+            fs::copy(saved, name).unwrap();
+        }
+        *baseline = snapshot_family(&path);
+    };
     let assert_integrity = || {
         let (view, _) = response(&read(), 6);
         assert_eq!(view.error.unwrap().code, ErrorCode::IntegrityFailure);
@@ -79,6 +94,13 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
             // is the whole store, and a reader creates no sidecar.
             assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
             assert!(!wal.exists() && !shm.exists());
+        } else if remove_shm {
+            // A lone log is a close or crash SQLite can still recover: the
+            // next command does it itself, with no operator step (bn-158d).
+            assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
+            fs::remove_file(&shm_copy).unwrap();
+            restore(&mut baseline);
+            continue;
         } else {
             assert_named();
         }
@@ -93,6 +115,13 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
         assert_eq!(snapshot_family(&path), baseline);
     }
 
+    // An index that is too short to be one is rebuilt from the log the same way.
+    fs::remove_file(&shm).unwrap();
+    fs::write(&shm, b"truncated-shm!").unwrap();
+    fs::set_permissions(&shm, fs::metadata(&shm_orig).unwrap().permissions()).unwrap();
+    assert_eq!(response(&read(), 0).1["leads"][0]["id"], "L-first");
+    restore(&mut baseline);
+
     for (failed, backup, bad_bytes) in [
         (&wal, &wal_copy, &baseline[1].2[..8]),
         (
@@ -100,7 +129,6 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
             &wal_copy,
             b"truncated but foreign SQL header; no SQLite magic".as_slice(),
         ),
-        (&shm, &shm_copy, b"truncated-shm!".as_slice()),
     ] {
         fs::rename(failed, backup).unwrap();
         fs::write(failed, bad_bytes).unwrap();

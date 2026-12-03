@@ -234,22 +234,42 @@ edited once, by hand, to confirm it: with the directory flush removed from
 `synchronous=NORMAL` in place of `FULL` it reported 3, each with an
 acknowledged lead missing from its recovered store.
 
-**Recorded result** (unmodified product, one run): 1473 operations, 2946 cuts,
-549 distinct images, 0 failures; each of the three mutants fails. Acknowledged
+**Recorded result** (bn-158d, one run): 1699 operations, 3398 cuts, 549
+distinct images under the default profile and 541 under `--profile strict`,
+0 failures in each and no refused image; each of the three mutants fails.
+With `recover_files` disabled the same lane reports 57 failing images.
+(Before bn-158d: 1473 operations, 2946 cuts, 549 images, 0 failures, with 57
+images refused until an operator step.) Acknowledged
 commits, revisions, audit events and bindings were intact in every image.
 
-**Restart refusals.** Some images are refused when `scourge` first opens them:
-36 `kill` and 21 `loss` images in that run. In each, the store's read-only
-guard refuses and SQLite has not yet recovered the files: the `-shm` file has
-an invalid size or is missing while the `-wal` remains (SQLite creates and
-extends it after the log), or a rollback journal is hot (the first writer
-switches a new store from the rollback journal to WAL, and a stop inside that
-switch leaves one). The harness opens the store once with SQLite, as the
-`-shm` refusal tells the operator to do, and then requires all of the checks
-above and a new commit to pass. They did, so no acknowledged data was lost, but
-these images do not restart without that step. Two of the refusals say only
-"Could not open local coordination metadata." and the `-shm` size refusal
-names no recovery. The product is unchanged and this is left open.
+**Restart recovery (bn-158d).** A crash can leave the store's files for
+SQLite to recover: the `-shm` file with an invalid size or missing while the
+`-wal` remains (SQLite creates and extends it after the log), or a hot rollback
+journal (the first writer switches a new store from the rollback journal to
+WAL, and a stop inside that switch leaves one). In the first recorded run 36
+`kill` and 21 `loss` images were refused by the read-only guard until an
+operator opened the store with SQLite. Now every `scourge` command recovers
+them itself: `ReadStore::open` and each snapshot call `recover_files`
+(`crates/scourge-core/src/store/read.rs`), which takes the exclusive
+initialization lock every reader and writer takes, re-checks, and lets SQLite
+recover on a writable connection that never creates the file and only for a
+file with the SQLite header. Triggers: a lone `-wal`; an `-shm` of invalid
+size or still zero beside a `-wal`; a rollback journal with content; a `-wal`
+beside a main file in rollback mode (a rolled-back switch leaves one of header
+size, which holds no commit and is removed with its index once SQLite has
+recovered). A concurrent reader or writer waits for the lock
+and never sees a half-recovered store. Every writer opens through the same
+read step, so reads, entry commands and writes all recover. The first-writer
+switch to WAL is not made atomic; a stop inside it leaves a hot journal that
+the next command rolls back, and the next writer switches again. The lane
+counts a refused image as a failure and no longer has an operator-recovery
+step. Fast tests: `a_lone_wal_recovers_on_open_for_read_entry_and_write`,
+`an_shm_of_invalid_size_recovers_on_open_for_read_entry_and_write`,
+`a_hot_rollback_journal_recovers_on_open_for_read_entry_and_write`,
+`a_new_store_stopped_in_the_wal_switch_recovers_on_open_for_read_entry_and_write`
+and `recovery_leaves_a_file_without_the_sqlite_header_alone` in
+`crates/scourge-core/src/store/tests.rs`. A lone `-shm` without its `-wal`
+is still refused (restore the log from a backup).
 
 ## Engagement close and prior objects (M2.3.5)
 
