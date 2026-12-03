@@ -141,6 +141,8 @@ _demo-process-check teapot investigation:
 operator-runtime-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/operator-runtime-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --no-exploration --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --same-subject --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
 # The same run with the fixture behind a loopback proxy that serves other
 # route names, bound with operator-declared registry entries (bn-cdn2): the

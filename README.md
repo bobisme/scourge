@@ -97,7 +97,8 @@ The operator does these host steps. Scourge never does them:
 3. Log in each account the engagement names. Save each session cookie value
    in its own file, mode `0600`, outside the workspace. Every principal needs
    a `verifier_session` with its own account; exploration sessions are
-   optional.
+   optional. Verify observes and sends under the verifier sessions only, so
+   a binding with no credential for an exploration session verifies.
 4. Write the runtime file outside the workspace:
 
 ```toml
@@ -144,6 +145,14 @@ refused with the field named (`credentials.alice_verify.header`): `Host`,
 `Content-Length`, `Content-Type`, `Content-Encoding`, `Cookie`, `Set-Cookie`,
 `Expect` and the hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`,
 `Trailer`, `Transfer-Encoding`, `Upgrade`, `Proxy-*`).
+
+When `verify` ends `invalid`, the response and `show` of the run or record
+name the oracle's own reason codes (`SAME_SUBJECT`, `OBSERVER_INVALID`,
+`CANARY_NOT_SPECIFIC`, `OWNER_VIEW_LOST`, `SESSION_DRIFT`,
+`EVIDENCE_INCOMPLETE`): `verification.reason_codes` in `verify`,
+`oracle_reasons` in `show` of a run, `record.reason_codes` in `show` of a
+record, and `oracle reason  CODE` lines in text. The error code stays the
+frozen one.
 
 Then bind and work as in the demo:
 

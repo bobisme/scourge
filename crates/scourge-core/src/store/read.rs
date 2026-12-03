@@ -901,6 +901,9 @@ pub struct RecordView {
     pub oracle_version: Option<String>,
     pub oracle_digest: Option<Sha256Digest>,
     pub limitations: Option<Vec<String>>,
+    /// The oracle's reason codes across the record's rounds, in order and
+    /// without repeats. `None` for an index-only record.
+    pub reason_codes: Option<Vec<String>>,
 }
 
 pub struct FlowView {
@@ -1471,6 +1474,7 @@ impl Scope<'_> {
             // evidence for accepting a smaller applicable subset.
             return Err(StoreError::Integrity);
         }
+        let reason_codes = distinct_reason_codes(&record);
         Ok(RecordView {
             id: id.clone(),
             sequence,
@@ -1486,7 +1490,27 @@ impl Scope<'_> {
                     .map(|limitation| (*limitation).to_owned())
                     .collect(),
             ),
+            reason_codes: Some(reason_codes),
         })
+    }
+
+    /// The oracle's reason codes for the run's published record, when the
+    /// record's authenticated bytes are retained locally.
+    pub fn run_reason_codes(&self, run: &RunId) -> Result<Option<Vec<String>>> {
+        let record: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record_id FROM verifications WHERE engagement_id=? AND run_id=?
+                 ORDER BY sequence LIMIT 1",
+                params![self.engagement.as_str(), run.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let id: VerificationId = record.parse().map_err(|_| StoreError::Decode)?;
+        Ok(self.record(&id)?.reason_codes)
     }
 
     /// Return only a locally recorded flow reference. In particular, its
@@ -1524,6 +1548,16 @@ fn lead_row(row: &Row<'_>) -> rusqlite::Result<LeadRow> {
     ))
 }
 
+fn distinct_reason_codes(record: &crate::wire::VerificationV1) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    for code in record.rounds.iter().flat_map(|round| &round.reason_codes) {
+        if !codes.iter().any(|seen| seen == code.as_str()) {
+            codes.push(code.as_str().to_owned());
+        }
+    }
+    codes
+}
+
 fn index_record(
     id: &VerificationId,
     sequence: u64,
@@ -1541,6 +1575,7 @@ fn index_record(
         oracle_version: None,
         oracle_digest: None,
         limitations: None,
+        reason_codes: None,
     }
 }
 

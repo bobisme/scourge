@@ -498,6 +498,30 @@ def show(label, response):
     print(json.dumps(keep, indent=1, sort_keys=True))
 
 
+def check_invalid_reasons(binary, workspace, lead_id, verdict, code):
+    """An invalid verify names the oracle's reason in JSON and text, in verify and show."""
+    run_id = verdict["run"]["id"]
+    if verdict["run"]["oracle_result"] != "invalid" or verdict["error"]["code"] != \
+            "IDENTITY_UNESTABLISHED" or verdict["verification"]["reason_codes"] != [code]:
+        fail(f"verify did not report an invalid result with {code}: {json.dumps(verdict)[:600]}")
+    env = dict(os.environ)
+    env["XDG_STATE_HOME"] = str(STATE[0])
+    base = [str(binary), "--workspace", str(workspace)]
+    texts = {
+        "verify": subprocess.run(base + ["--format", "text", "verify", lead_id], env=env,
+                                 capture_output=True, text=True, timeout=600, check=False),
+        "show": subprocess.run(base + ["--format", "text", "show", run_id], env=env,
+                               capture_output=True, text=True, timeout=60, check=False),
+    }
+    for name, result in texts.items():
+        if f"oracle reason  {code}" not in result.stdout + result.stderr:
+            fail(f"{name} text names no oracle reason {code}: {result.stdout!r} {result.stderr!r}")
+    _, shown = scourge(binary, "--workspace", workspace, "show", run_id)
+    if shown.get("oracle_reasons") != [code]:
+        fail(f"show of the run names no oracle reason {code}: {json.dumps(shown)[:600]}")
+    print(f"invalid result names {code} in verify and show, JSON and text")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scourge", type=Path, required=True)
@@ -514,6 +538,13 @@ def main():
     parser.add_argument("--put-routes", action="store_true",
                         help="a proxy with PUT creates, a bare-string id, a Location key and an "
                              "alternate read route")
+    parser.add_argument("--no-exploration", action="store_true",
+                        help="bind with verifier sessions only: no exploration credentials, as "
+                             "the README documents them as optional (bn-1hx0)")
+    parser.add_argument("--same-subject", action="store_true",
+                        help="bind both verifier sessions to alice's account: verify must be "
+                             "`invalid` and name the oracle's SAME_SUBJECT reason in JSON and "
+                             "text, in verify and in show (bn-1hx0)")
     args = parser.parse_args()
     variant = ("header" if args.header_api else "put" if args.put_routes
                else "routed" if args.routed else "classic")
@@ -610,8 +641,14 @@ def main():
 
         credentials = {}
         for session, password in ACCOUNTS.items():
+            if args.no_exploration and not session.endswith("_verify"):
+                continue
             source = operator / "creds" / session
-            source.write_text(login(fixture_origin, session.replace("_", "-"), password) + "\n")
+            user = "alice-verify" if args.same_subject and session == "bob_verify" \
+                else session.replace("_", "-")
+            password = ACCOUNTS["alice_verify"] if args.same_subject and session == "bob_verify" \
+                else password
+            source.write_text(login(fixture_origin, user, password) + "\n")
             source.chmod(0o600)
             credentials[session] = source
         secrets = [source.read_text().strip() for source in credentials.values()]
@@ -693,6 +730,11 @@ def main():
             code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
                                     expect_ok=False)
             show("verify", verdict)
+            if args.same_subject:
+                check_invalid_reasons(scourge_bin, workspace, lead_id, verdict, "SAME_SUBJECT")
+                scan_for_secrets(secrets, [workspace, base / "state"])
+                print("operator-runtime-check: OK (same-subject): invalid result names SAME_SUBJECT")
+                return
             finding = verdict.get("finding") or {}
             if code != 0 or verdict.get("result") not in ("verified", "true", "false", "invalid") \
                     or (verdict.get("run") or {}).get("oracle_result") not in ("true", "false"):

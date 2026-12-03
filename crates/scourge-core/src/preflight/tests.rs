@@ -2335,12 +2335,12 @@ fn stable_pass_and_global_resource_keys_cover_revision_and_project_changes() {
     assert!(
         first_keys
             .iter()
-            .any(|key| key == "session:project.teapot.development:alice")
+            .any(|key| key == "session:project.teapot.development:alice_verify")
     );
     assert!(
         other_keys
             .iter()
-            .any(|key| key == "session:project.teapot.other:alice")
+            .any(|key| key == "session:project.teapot.other:alice_verify")
     );
 
     let held = fixture.locks.acquire(&first_keys).unwrap();
@@ -2429,6 +2429,35 @@ fn durable_claims_are_atomic_and_release_only_after_resolved_terminal_state() {
         .borrow_mut()
         .claim_conflicts(&contender.id, &blocked)
         .unwrap();
+}
+
+/// bn-1hx0: the gate observes and locks the sessions the verifier sends
+/// under. A principal's exploration session is optional and never read.
+#[test]
+fn lock_inputs_name_verifier_sessions_and_not_exploration_sessions() {
+    let fixture = Fixture::new();
+    let experiment = Templates::resolve(&fixture.claim, &fixture.engagement)
+        .unwrap()
+        .ready()
+        .unwrap();
+    let (sessions, keys) = lock_inputs(&experiment, &fixture.engagement).unwrap();
+    let names: Vec<&str> = sessions.iter().map(SessionName::as_str).collect();
+    for principal in experiment.principals.values() {
+        let verifier = principal
+            .verifier_session
+            .as_ref()
+            .expect("fixture accounts");
+        let native = instrument_session(verifier.as_str()).unwrap();
+        assert!(names.contains(&native.as_str()), "{names:?}");
+        let exploration = instrument_session(principal.session.as_str()).unwrap();
+        assert!(!names.contains(&exploration.as_str()), "{names:?}");
+        assert!(
+            !keys
+                .iter()
+                .any(|key| key.ends_with(&format!(":{}", exploration.as_str()))),
+            "{keys:?}"
+        );
+    }
 }
 
 #[test]

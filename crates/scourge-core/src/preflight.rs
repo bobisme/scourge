@@ -1127,14 +1127,15 @@ fn lock_inputs(
 ) -> Result<(Vec<SessionName>, BTreeSet<String>), PreflightError> {
     let project = engagement.settings().instrument.project.as_str();
     let mut sessions: BTreeSet<SessionName> = BTreeSet::new();
+    // Only the sessions the verifier sends under are observed and locked. A
+    // principal with a verifier session never uses its exploration session,
+    // which lives in the worker's project and is optional (bn-1hx0).
     for principal in experiment.principals.values() {
-        sessions.insert(
-            instrument_session(principal.session.as_str()).map_err(registry_preflight_error)?,
-        );
-        if let Some(session) = &principal.verifier_session {
-            sessions
-                .insert(instrument_session(session.as_str()).map_err(registry_preflight_error)?);
-        }
+        let session = principal
+            .verifier_session
+            .as_ref()
+            .unwrap_or(&principal.session);
+        sessions.insert(instrument_session(session.as_str()).map_err(registry_preflight_error)?);
     }
     sessions.insert(
         ANONYMOUS_SESSION

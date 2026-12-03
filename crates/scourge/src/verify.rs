@@ -616,6 +616,7 @@ pub(crate) fn live(
                 } else {
                     reason
                         .and_then(|reason| reason.enforcement_message())
+                        .or_else(|| reason.map(edit_surface_message))
                         .unwrap_or("Verification preflight was refused.")
                 },
                 None,
@@ -778,6 +779,17 @@ pub(crate) fn live(
     });
     if let Some(source) = status_source(badge.as_ref()) {
         verification["status_source"] = json!(source);
+    }
+    // An invalid result names the oracle's own reason codes, which the error
+    // code alone (EVIDENCE_INCOMPLETE) does not tell apart (bn-1hx0).
+    let mut reasons: Vec<&str> = Vec::new();
+    for code in record.rounds.iter().flat_map(|round| &round.reason_codes) {
+        if !reasons.contains(&code.as_str()) {
+            reasons.push(code.as_str());
+        }
+    }
+    if record.result == scourge_core::wire::OracleResult::Invalid && !reasons.is_empty() {
+        verification["reason_codes"] = json!(reasons);
     }
     response.finding = badge;
     response.finding_caveats = after_owner_read
@@ -1325,5 +1337,32 @@ mod tests {
         assert!(before.run.is_none());
         assert!(before.next.is_empty());
         assert!(!before.extensions.contains_key("recovery"));
+    }
+}
+
+/// Name the edit-surface fact behind an `INSTRUMENT_EDITS_ACTIVE` refusal
+/// instead of leaving it bare (bn-1hx0).
+fn edit_surface_message(reason: scourge_core::teapot::GateRefusalReason) -> &'static str {
+    use scourge_core::teapot::GateRefusalReason as Reason;
+    match reason {
+        Reason::EditSurfaceUnestablished => {
+            "Verification preflight was refused (edit_surface_unestablished): Teapot's edit surface or a verifier session could not be read. Check that every verifier_session in the runtime file has a credential source and was provisioned, then bind a new workspace."
+        }
+        Reason::ActiveRule => {
+            "Verification preflight was refused (active_rule): a Teapot rule could alter flows. Disable the rules in the verifier's project."
+        }
+        Reason::ActiveIntercept => {
+            "Verification preflight was refused (active_intercept): Teapot's intercept is on. Turn it off in the verifier's project."
+        }
+        Reason::ActiveScriptHook => {
+            "Verification preflight was refused (active_script_hook): a Teapot script hook is active. Disable the hooks in the verifier's project."
+        }
+        Reason::SessionBehavior => {
+            "Verification preflight was refused (session_behavior): a verifier session has relogin or CSRF behavior. Remove it from the session."
+        }
+        Reason::EditableConfiguration => {
+            "Verification preflight was refused (editable_configuration): the Teapot configuration is unclassified or editable. Reset it to the recognized settings."
+        }
+        _ => "Verification preflight was refused.",
     }
 }

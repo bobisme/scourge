@@ -1281,6 +1281,20 @@ fn write_human(
                 writeln!(stderr, "engagement  {engagement:?}")?;
             }
         }
+        if let Some(codes) = response
+            .extensions
+            .get("verification")
+            .and_then(|verification| verification.get("reason_codes"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for code in codes.iter().filter_map(serde_json::Value::as_str) {
+                if format == Format::Pretty {
+                    writeln!(stderr, "        oracle reason  {code}")?;
+                } else {
+                    writeln!(stderr, "oracle reason  {code}")?;
+                }
+            }
+        }
         write_recovery(response, format, stderr)?;
         write_next(response, stderr)?;
     } else if let Some(draft) = response

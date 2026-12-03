@@ -548,6 +548,16 @@ fn show(
                     .extensions
                     .insert("experiment_digest".into(), json!(details.experiment_digest));
             }
+            // An invalid result names the oracle's own reasons (bn-1hx0).
+            if response.run.as_ref().and_then(|run| run.oracle_result)
+                == Some(OracleResult::Invalid)
+                && let Some(codes) = scope.run_reason_codes(&id)?
+                && !codes.is_empty()
+            {
+                response
+                    .extensions
+                    .insert("oracle_reasons".into(), json!(codes));
+            }
         }
         ObjectId::Record(id) => {
             let record = scope.record(&id)?;
@@ -580,6 +590,9 @@ fn show(
                     details["oracle_guide"] =
                         json!(scourge_core::verification::registry::ORACLE_GUIDE_PATH);
                 }
+            }
+            if let Some(codes) = record.reason_codes.filter(|codes| !codes.is_empty()) {
+                details["reason_codes"] = json!(codes);
             }
             response.extensions.insert("record".into(), details);
         }
@@ -889,6 +902,19 @@ pub(crate) fn write_objects(
                         stream,
                     )?;
                 }
+                for code in item
+                    .get("reason_codes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    write_fields(
+                        &[item["id"].as_str().unwrap_or("-"), "oracle reason", code],
+                        format,
+                        stream,
+                    )?;
+                }
                 if let Some(misses) = item.get("known_misses").and_then(Value::as_array) {
                     for miss in misses.iter().filter_map(Value::as_str) {
                         write_fields(
@@ -957,6 +983,16 @@ pub(crate) fn write_objects(
             format,
             stream,
         )?;
+        for code in response
+            .extensions
+            .get("oracle_reasons")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            write_fields(&[id, "oracle reason", code], format, stream)?;
+        }
         if full {
             write_detail(
                 Some(id),

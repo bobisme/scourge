@@ -74,6 +74,7 @@ fn main() {
     qualified::passive_reads_stay_local();
     staged_record_integrity();
     staged_record_oracle_provenance();
+    invalid_results_name_the_oracles_reason_codes();
     mutable_legacy_markers_do_not_hide_current_candidate_corruption();
 }
 
@@ -658,7 +659,7 @@ fn views_and_blockers(fixture: &Fixture) {
     let record_text = fixture.read(&["show", "V-local", "--format", "text"]);
     assert_eq!(
         record_text.stdout,
-        b"V-local  record  seq 1  R-local  L-0000\n"
+        b"V-local  record  seq 1  R-local  L-0000\nV-local  oracle reason  EVIDENCE_INCOMPLETE\n"
     );
     let record_title = fixture.read(&["show", "V-local", "--depth", "title", "--format", "text"]);
     assert_eq!(record_title.stdout, b"V-local  record\n");
@@ -683,7 +684,7 @@ fn views_and_blockers(fixture: &Fixture) {
     assert_eq!(
         full,
         format!(
-            "V-local  record  seq 1  R-local  L-0000\nV-local  record digest  {}\nV-local  oracle guide  docs/oracles/web.private-object-read.v1.md\n{misses}",
+            "V-local  record  seq 1  R-local  L-0000\nV-local  record digest  {}\nV-local  oracle guide  docs/oracles/web.private-object-read.v1.md\nV-local  oracle reason  EVIDENCE_INCOMPLETE\n{misses}",
             json["record"]["record_digest"].as_str().unwrap()
         )
     );
@@ -995,6 +996,85 @@ fn staged_record_oracle_provenance() {
             "{case}: valid outer digest and coordination references cannot authenticate inner oracle provenance: {json}"
         );
         assert!(json["record"].is_null(), "{case}");
+    }
+}
+
+/// bn-1hx0: an invalid result's own reason codes reach `show` of the record
+/// and of the run, in JSON and in text. Each code is a separate seeded record.
+fn invalid_results_name_the_oracles_reason_codes() {
+    for codes in [
+        &["SAME_SUBJECT"][..],
+        &["OBSERVER_INVALID"],
+        &["CANARY_NOT_SPECIFIC"],
+        &["OWNER_VIEW_LOST"],
+        &["SESSION_DRIFT"],
+        &["EVIDENCE_INCOMPLETE"],
+        &["OBSERVER_INVALID", "SESSION_DRIFT"],
+    ] {
+        let fixture = Fixture::seed();
+        let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+        let bytes: Vec<u8> = connection
+            .query_row(
+                "SELECT record_bytes FROM publication_candidates WHERE intent_id='P-local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut record = canonical::parse(&bytes).unwrap();
+        record["rounds"][0]["reason_codes"] = json!(codes);
+        let bytes = canonical::to_vec(&record).unwrap();
+        let digest = Sha256Digest::of(&bytes);
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TRIGGER publication_candidate_no_update;
+                 DROP TRIGGER publication_intent_transition;
+                 DROP TRIGGER verification_no_update;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE publication_candidates SET record_bytes=?1 WHERE intent_id='P-local'",
+                [&bytes],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE publication_intents SET record_digest=?1 WHERE id='P-local'",
+                [digest.as_str()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE verifications SET record_digest=?1 WHERE record_id='V-local'",
+                [digest.as_str()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE engagements SET head_digest=?1 WHERE id=?2",
+                (digest.as_str(), SCOPE),
+            )
+            .unwrap();
+        drop(connection);
+
+        let (_, record_json) = fixture.json(&["show", "V-local"], 0);
+        assert_eq!(record_json["record"]["reason_codes"], json!(codes));
+        let (run, run_json) = fixture.json(&["show", "R-local"], 0);
+        assert_eq!(run.run.unwrap().oracle_result, Some(OracleResult::Invalid));
+        assert_eq!(run_json["oracle_reasons"], json!(codes));
+        for (format, subject) in [("--format=text", "V-local"), ("--format=text", "R-local")] {
+            let output = fixture.read(&["show", subject, format]);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            for code in codes {
+                assert!(
+                    text.lines()
+                        .any(|line| line.contains("oracle reason") && line.contains(code)),
+                    "{subject} text names {code}: {text}"
+                );
+            }
+        }
     }
 }
 
