@@ -5,6 +5,7 @@ use std::{
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -3165,6 +3166,168 @@ fn authenticated_partial_cleanup_flow_reconciles_unknown_atomically_and_replays(
     let replay = store.reconcile_run(&scope, &run.id).unwrap();
     assert!(!replay.committed);
     assert_eq!(replay.effects, Effect::Unknown);
+}
+
+/// bn-1pn9: a reconciler queued behind a slow one (Investigation reads take
+/// seconds; a loaded host can deschedule it) waits for its turn and then
+/// replays, instead of mistaking the other reconciler for a live execution
+/// writer and failing `CONFLICTING_RUN` after the writer deadline.
+#[test]
+fn queued_reconcile_outlasts_a_slow_reconciler_and_then_replays() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "slow-reconciler",
+    );
+    persist_partial_cleanup_flow(&mut store, &run.id);
+
+    // Stand in for a slow first reconciler: its turn, then the lease.
+    let locks = store.execution_locks().unwrap();
+    let turn = locks.await_reconcile_turn(&run.id).unwrap();
+    let lease = locks.acquire_recovery(&run.id).unwrap();
+
+    let (ready, waiting) = mpsc::channel();
+    let path = dir.path().join("state.sqlite3");
+    let queued_scope = scope.clone();
+    let queued_run = run.id.clone();
+    let queued = thread::spawn(move || {
+        let mut store = Store::open(path).unwrap();
+        ready.send(()).unwrap();
+        store.reconcile_run(&queued_scope, &queued_run)
+    });
+    waiting.recv().unwrap();
+    // Not a wait for a condition: the slow reconciler deliberately holds its
+    // turn past the execution-writer deadline. Before bn-1pn9 the queued
+    // reconciler returned Conflict here; now it cannot finish while the turn
+    // is held, however long that is.
+    thread::sleep(BUSY_TIMEOUT * 2);
+    assert!(!queued.is_finished());
+    drop(lease);
+    drop(turn);
+
+    let queued = queued.join().unwrap().unwrap();
+    assert!(queued.committed);
+    assert_eq!(queued.effects, Effect::Unknown);
+    let replay = store.reconcile_run(&scope, &run.id).unwrap();
+    assert!(!replay.committed);
+    assert_eq!(replay.revision, queued.revision);
+    assert_eq!(replay.acceptance.run, queued.acceptance.run);
+}
+
+/// bn-1pn9: cancel takes the same reconciliation turn as reconcile. A cancel
+/// queued behind a slow reconciler waits for it instead of mistaking it for a
+/// live verifier (`Running`) or, from reconcile's side, `CONFLICTING_RUN`.
+#[test]
+fn queued_cancel_outlasts_a_slow_reconciler_and_then_replays() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "slow-reconciler-cancel",
+    );
+    persist_partial_cleanup_flow(&mut store, &run.id);
+
+    let locks = store.execution_locks().unwrap();
+    let turn = locks.await_reconcile_turn(&run.id).unwrap();
+    let lease = locks.acquire_recovery(&run.id).unwrap();
+
+    let (ready, waiting) = mpsc::channel();
+    let path = dir.path().join("state.sqlite3");
+    let queued_scope = scope.clone();
+    let queued_run = run.id.clone();
+    let queued = thread::spawn(move || {
+        let mut store = Store::open(path).unwrap();
+        ready.send(()).unwrap();
+        store.cancel_run(&queued_scope, &queued_run, Duration::ZERO)
+    });
+    waiting.recv().unwrap();
+    // A deliberate hold past the writer deadline, as in the reconcile case:
+    // the queued cancel cannot finish while the turn is held.
+    thread::sleep(BUSY_TIMEOUT * 2);
+    assert!(!queued.is_finished());
+    drop(lease);
+    drop(turn);
+
+    let cancelled = queued.join().unwrap().unwrap();
+    assert!(cancelled.newly_requested);
+    assert_ne!(cancelled.termination, JobTermination::Running);
+    let reconciled = cancelled.reconciliation.unwrap();
+    assert!(reconciled.committed);
+    assert_eq!(reconciled.effects, Effect::Unknown);
+    let replay = store.reconcile_run(&scope, &run.id).unwrap();
+    assert!(!replay.committed);
+    assert_eq!(replay.revision, reconciled.revision);
+}
+
+/// bn-1pn9: `run cancel` and `run reconcile` racing on one run both succeed;
+/// exactly one commits the reconciliation and the other replays it.
+#[test]
+fn concurrent_cancel_and_reconcile_commit_once_and_replay() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "cancel-reconcile-race",
+    );
+    persist_partial_cleanup_flow(&mut store, &run.id);
+    drop(store);
+
+    let path = dir.path().join("state.sqlite3");
+    let barrier = Arc::new(Barrier::new(3));
+    let cancel = {
+        let mut store = Store::open(&path).unwrap();
+        let (scope, run, barrier) = (scope.clone(), run.id.clone(), Arc::clone(&barrier));
+        thread::spawn(move || {
+            barrier.wait();
+            store.cancel_run(&scope, &run, Duration::ZERO)
+        })
+    };
+    let reconcile = {
+        let mut store = Store::open(&path).unwrap();
+        let (scope, run, barrier) = (scope.clone(), run.id.clone(), Arc::clone(&barrier));
+        thread::spawn(move || {
+            barrier.wait();
+            store.reconcile_run(&scope, &run)
+        })
+    };
+    barrier.wait();
+    let cancelled = cancel.join().unwrap().unwrap();
+    let reconciled = reconcile.join().unwrap().unwrap();
+
+    assert_ne!(cancelled.termination, JobTermination::Running);
+    let by_cancel = cancelled.reconciliation.unwrap();
+    assert_eq!(
+        usize::from(by_cancel.committed) + usize::from(reconciled.committed),
+        1
+    );
+    assert_eq!(by_cancel.effects, Effect::Unknown);
+    assert_eq!(reconciled.effects, Effect::Unknown);
+    let store = Store::open(&path).unwrap();
+    let reconciles: i64 = store
+        .db
+        .query_row(
+            "SELECT count(*) FROM audit_events WHERE subject=?1 AND operation=?2",
+            params![run.id.as_str(), RUN_RECONCILE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reconciles, 1);
 }
 
 #[test]

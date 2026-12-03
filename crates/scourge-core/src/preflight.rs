@@ -101,6 +101,14 @@ impl RunLocks {
     }
 
     fn acquire(&self, keys: &BTreeSet<String>) -> Result<RunLease, LockError> {
+        self.lock(keys, rfs::FlockOperation::NonBlockingLockExclusive)
+    }
+
+    fn lock(
+        &self,
+        keys: &BTreeSet<String>,
+        operation: rfs::FlockOperation,
+    ) -> Result<RunLease, LockError> {
         let mut files = Vec::with_capacity(keys.len());
         for key in keys {
             let name = format!("lock-{}", Sha256Digest::of(key.as_bytes()).as_str());
@@ -114,11 +122,16 @@ impl RunLocks {
                 .map_err(|_| LockError::Unsafe)?,
             );
             private_file(&file)?;
-            match rfs::flock(&file, rfs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => files.push(file),
-                Err(rustix::io::Errno::WOULDBLOCK) => return Err(LockError::Busy),
-                Err(_) => return Err(LockError::Unsafe),
+            loop {
+                match rfs::flock(&file, operation) {
+                    Ok(()) => break,
+                    // A signal interrupted a blocking wait; nothing was taken.
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(rustix::io::Errno::WOULDBLOCK) => return Err(LockError::Busy),
+                    Err(_) => return Err(LockError::Unsafe),
+                }
             }
+            files.push(file);
         }
         Ok(RunLease { files })
     }
@@ -128,6 +141,24 @@ impl RunLocks {
     /// acquire it from the durable run selector without reopening adapters.
     pub(crate) fn acquire_recovery(&self, run: &crate::ids::RunId) -> Result<RunLease, LockError> {
         self.acquire(&BTreeSet::from([format!("recovery-run:{}", run.as_str())]))
+    }
+
+    /// Wait, without a deadline, for this run's reconciliation turn.
+    ///
+    /// Concurrent reconcilers of one run queue here before they contend for
+    /// the execution lease, so a slow or descheduled reconciler can never
+    /// make the next one mistake it for a live execution writer. Only
+    /// reconciliation takes this key and its holder never waits unboundedly
+    /// for anything else, so the queue always drains; process death releases
+    /// the kernel lock. Take it before [`Self::acquire_recovery`].
+    pub(crate) fn await_reconcile_turn(
+        &self,
+        run: &crate::ids::RunId,
+    ) -> Result<RunLease, LockError> {
+        self.lock(
+            &BTreeSet::from([format!("reconcile-run:{}", run.as_str())]),
+            rfs::FlockOperation::LockExclusive,
+        )
     }
 }
 

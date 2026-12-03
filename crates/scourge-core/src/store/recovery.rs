@@ -394,8 +394,10 @@ impl Store {
         run: &RunId,
         authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunReconciliation> {
+        let _turn = self.await_reconcile_turn(run)?;
         // A live execution writer holds this lease across every adapter call.
-        // Recovery never waits and guesses: a live owner is a typed conflict,
+        // Recovery never waits on it unboundedly and never guesses: a live
+        // owner past BUSY_TIMEOUT is a typed conflict (`CONFLICTING_RUN`),
         // while process death releases the kernel lease before this proceeds.
         let _lease = self
             .await_execution_lease(run, BUSY_TIMEOUT)?
@@ -403,8 +405,29 @@ impl Store {
         self.reconcile_leased(scope, run, authority)
     }
 
+    /// Every entry that reaches [`Self::reconcile_leased`] (reconcile and
+    /// cancel) takes this run's reconciliation turn first, then the
+    /// execution lease, and drops them in reverse order (locals drop in
+    /// reverse declaration order).
+    ///
+    /// Concurrent reconciliation of one run is serialized, not refused: a
+    /// later reconciler or canceller waits for the earlier one to finish and
+    /// then replays its committed result (`committed: false`), so two
+    /// operators running `scourge run reconcile` or `run cancel` together
+    /// both succeed and leave one `run.reconcile` record. Only a live
+    /// execution writer, which never takes the turn, can still make the
+    /// bounded lease wait end in `CONFLICTING_RUN`. A turn holder's waits are
+    /// all bounded (`BUSY_TIMEOUT`, or a cancel's caller-supplied `wait`), so
+    /// the queue drains.
+    fn await_reconcile_turn(&self, run: &RunId) -> Result<crate::preflight::RunLease> {
+        self.execution_locks()?
+            .await_reconcile_turn(run)
+            .map_err(|_| StoreError::ConnectionSettings)
+    }
+
     /// Wait up to `wait` for the run's execution lease. `None` means a live
-    /// execution writer still held it when the wait ended.
+    /// execution writer still held it when the wait ended. Callers hold the
+    /// reconciliation turn ([`Self::await_reconcile_turn`]).
     fn await_execution_lease(
         &self,
         run: &RunId,
@@ -478,7 +501,10 @@ impl Store {
         wait: Duration,
         authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunCancellation> {
+        // The durable fence comes first so a live verifier stops at its next
+        // step boundary even while this cancel queues behind a reconciler.
         let newly_requested = self.request_cancel(scope, run)?;
+        let _turn = self.await_reconcile_turn(run)?;
         let Some(_lease) = self.await_execution_lease(run, wait)? else {
             return Ok(RunCancellation {
                 newly_requested,
