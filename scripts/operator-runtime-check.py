@@ -188,6 +188,13 @@ def start_fixture(binary, operator):
 
 
 ROUTES = {"/edge/v2/whoami": "/app/api/me", "/edge/v2/purchases": "/app/api/orders"}
+# With --retest-alt the entry also declares the fixture's second read route.
+ALT_LOOKUP = "/edge/v2/purchase-lookup"
+ALT_REGISTRY = """
+[resources.purchases.alt_reads.lookup]
+method = "GET"
+path = "/edge/v2/purchase-lookup/{id}"
+"""
 BODY_FIELDS = {"memo": "note", "remarks": "detail"}
 REGISTRY_ENTRIES = """\
 [identity]
@@ -208,6 +215,8 @@ def upstream_path(path):
     collection, _, item = path.rpartition("/")
     if collection == "/edge/v2/purchases" and item and "/" not in item:
         return f"{ROUTES[collection]}/{item}"
+    if collection == ALT_LOOKUP and item and "/" not in item:
+        return f"/app/api/order-lookup/{item}"
     return None
 
 
@@ -845,6 +854,40 @@ def check_invalid_reasons(binary, workspace, lead_id, verdict, code):
     print(f"invalid result names {code} in verify and show, JSON and text")
 
 
+def retest_alternate_route(binary, workspace, fixture_origin, secret, lead_id, seen):
+    """bn-14qa: a retest of an operator binding reads through each declared
+    alt_read. A fix that closes only the primary route stays `still_violated`;
+    a full fix is `no_violation_within_tested_scope`."""
+    finding = f"finding:{lead_id}"
+
+    def set_mode(mode):
+        request = urllib.request.Request(
+            f"{fixture_origin}/app/_fix/cross_user_order_read",
+            data=json.dumps({"mode": mode}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-Fixture-Admin-Secret": secret})
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            if reply.status != 204:
+                fail(f"setting the fix mode to {mode} answered {reply.status}")
+
+    for mode, want in (("partial_route", "still_violated"),
+                       ("real", "no_violation_within_tested_scope")):
+        set_mode(mode)
+        mark = len(seen)
+        _, response = scourge(binary, "--workspace", workspace, "retest", finding,
+                              "--mode", "sequential")
+        got = response["retest"]["property_result"]
+        lookups = [path for _, path, _ in seen[mark:] if path.startswith(ALT_LOOKUP + "/")]
+        primary = [path for method, path, _ in seen[mark:]
+                   if method == "GET" and path.startswith("/edge/v2/purchases/")]
+        print(f"retest {mode}: property_result={got}, {len(primary)} primary and "
+              f"{len(lookups)} alternate-route reads")
+        if got != want:
+            fail(f"retest after a {mode} fix stored {got}, expected {want}")
+        if not lookups or not primary:
+            fail(f"retest after a {mode} fix did not read through both routes "
+                 f"(primary {len(primary)}, alternate {len(lookups)})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scourge", type=Path, required=True)
@@ -868,6 +911,10 @@ def main():
                         help="bind both verifier sessions to alice's account: verify must be "
                              "`invalid` and name the oracle's SAME_SUBJECT reason in JSON and "
                              "text, in verify and in show (bn-1hx0)")
+    parser.add_argument("--retest-alt", action="store_true",
+                        help="the --routed target, with the entry declaring the fixture's second "
+                             "read route as an alt_read: after verify, retest a fix that closes "
+                             "only the primary route (still_violated) and a full fix (bn-14qa)")
     parser.add_argument("--round2", action="store_true",
                         help="a proxy that needs identity templates, slash keys, three credentials "
                              "per session, per-principal write routes and a shared create "
@@ -877,6 +924,8 @@ def main():
                              "can cite is refused before any run or request, and a run of the "
                              "maximum records every round (bn-4khu)")
     args = parser.parse_args()
+    if args.retest_alt:
+        args.routed = True
     variant = ("round2" if args.round2 else "header" if args.header_api or args.record_cap
                else "put" if args.put_routes
                else "routed" if args.routed else "classic")
@@ -927,7 +976,7 @@ def main():
                       ["other=bob"])]
             pinned_resources = ["purchases"]
             registry_file = operator / "registry.toml"
-            registry_file.write_text(REGISTRY_ENTRIES)
+            registry_file.write_text(REGISTRY_ENTRIES + (ALT_REGISTRY if args.retest_alt else ""))
         elif variant == "header":
             proxy, seen, violations = start_header_proxy(fixture_port)
             port = proxy.server_address[1]
@@ -1129,6 +1178,9 @@ def main():
             verified.append((lead_id, claim_class, finding, verdict))
         lead_id, _, finding, verdict = verified[0]
 
+        if args.retest_alt:
+            retest_alternate_route(scourge_bin, workspace, fixture_origin,
+                                   (operator / "admin-secret").read_text().strip(), lead_id, seen)
         if variant == "routed":
             hits = {(method, path.rsplit("/", 1)[0] if path.count("/") > 3 else path)
                     for method, path, refused in seen if refused is None}

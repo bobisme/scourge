@@ -2066,12 +2066,8 @@ fn round_specs(
             });
         }
     }
-    let routes = std::iter::once(operations.read_path.clone()).chain(
-        operations
-            .alternates
-            .iter()
-            .map(|alternate| format!("{alternate}/{}", operator_registry::KEY)),
-    );
+    let routes =
+        std::iter::once(operations.read_path.clone()).chain(operations.alternates.iter().cloned());
     for route in routes {
         for _ in 0..retest.rounds_per_route {
             specs.push(RoundSpec {
@@ -4209,6 +4205,12 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         assert!(run(4, None).fit(0, max).is_none());
         // The fit follows the limit it is given, not a constant of its own.
         assert!(run(4, None).fit(0, 4).is_some());
+        // Operator alternates count as routes: two alternates still fit one
+        // round each, three alternates leave no fit before any traffic.
+        assert_eq!(run(2, None).fit(2, max).unwrap().total_rounds(2), Some(3));
+        assert!(run(1, None).fit(3, max).is_none());
+        // A paired baseline leaves no room beside three routes.
+        assert!(run(2, Some(2)).fit(2, max).is_none());
     }
 
     fn record_limit(oracle_id: &str) -> RecordRoundLimit {
@@ -7244,7 +7246,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         per_route: u64,
     ) -> (Vec<crate::wire::Round>, Vec<bool>) {
         let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
-        assert_eq!(operations.alternates, ["/app/api/order-lookup"]);
+        assert_eq!(operations.alternates, ["/app/api/order-lookup/{id}"]);
         let (_dir, _path, mut store, run) = open_run(manifest, experiment);
         let retest = RetestRun {
             mode: RetestMode::Sequential,

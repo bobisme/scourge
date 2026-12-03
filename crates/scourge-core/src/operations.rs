@@ -95,6 +95,22 @@ struct StaticSpec {
     macro_name: &'static str,
 }
 
+/// The item read templates a retest reads through besides `read_path`: the
+/// resource's other declared read routes (the compiled fixture's second route,
+/// or an operator entry's `alt_reads`, plus the plain item read when the
+/// property itself reads an alternate). Each is a full path template.
+fn retest_alternates(spec: &ResourceSpec, read_path: &str) -> Vec<String> {
+    let mut routes: Vec<String> = Vec::new();
+    for route in
+        std::iter::once(spec.shape.item.as_str()).chain(spec.alternates.iter().map(String::as_str))
+    {
+        if route != read_path && !routes.iter().any(|seen| seen == route) {
+            routes.push(route.to_owned());
+        }
+    }
+    routes
+}
+
 /// The compiled fixture's second read routes, by resource reference.
 const ALTERNATES: &[(&str, &str)] = &[
     ("resource.orders", "/app/api/order-lookup"),
@@ -466,7 +482,10 @@ impl Registry {
                     }),
                 ),
                 alt_reads: Vec::new(),
-                alternates: compiled_alternates(spec.resource),
+                alternates: compiled_alternates(spec.resource)
+                    .into_iter()
+                    .map(|path| format!("{path}/{}", crate::operator_registry::KEY))
+                    .collect(),
                 alt_writes: Vec::new(),
             })
             .collect();
@@ -515,8 +534,12 @@ impl Registry {
                             (format!("operation.{name}.write.{alt}"), write.clone())
                         })
                         .collect(),
+                    alternates: shape
+                        .alt_reads
+                        .iter()
+                        .map(|(_, path)| path.clone())
+                        .collect(),
                     shape,
-                    alternates: Vec::new(),
                 });
             }
         }
@@ -701,6 +724,11 @@ impl RegisteredOperations {
         validate_probe(owner)?;
         validate_probe(other)?;
 
+        let read_path = spec
+            .read_path(property.read.as_str())
+            .ok_or(RegistryError::Unsupported)?
+            .to_owned();
+        let alternates = retest_alternates(spec, &read_path);
         Ok(Self {
             recipe,
             registry_digest: registry.digest(),
@@ -712,11 +740,8 @@ impl RegisteredOperations {
                 .map_err(|_| RegistryError::Session)?,
             collection: spec.collection.clone(),
             shape,
-            read_path: spec
-                .read_path(property.read.as_str())
-                .ok_or(RegistryError::Unsupported)?
-                .to_owned(),
-            alternates: spec.alternates.clone(),
+            read_path,
+            alternates,
             identity_path: registry.identity_path.clone(),
             macro_name: spec
                 .macro_name
@@ -1042,6 +1067,48 @@ mod tests {
                 &Registry::compiled()
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn an_operator_entrys_alt_reads_are_the_retests_alternate_routes() {
+        let decl: crate::operator_registry::ResourceDecl = toml::from_str(
+            r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/edge/v2/purchases/{id}" }
+create = { method = "POST", path = "/edge/v2/purchases" }
+delete = { method = "DELETE", path = "/edge/v2/purchases/{id}" }
+
+[alt_reads.export]
+method = "GET"
+path = "/edge/v2/purchases/{id}/export.json"
+"#,
+        )
+        .unwrap();
+        let operator =
+            OperatorRegistry::from_decls(None, [("purchases".to_owned(), decl)].into()).unwrap();
+        let registry = Registry::extended(Some(&operator));
+        let spec = registry
+            .specs
+            .iter()
+            .find(|spec| spec.resource == "resource.purchases")
+            .unwrap();
+        let item = "/edge/v2/purchases/{id}";
+        let export = "/edge/v2/purchases/{id}/export.json";
+        // A property that reads the item also reads through the alternate.
+        assert_eq!(retest_alternates(spec, item), [export]);
+        // A property bound to the alternate reads the item as its alternate.
+        assert_eq!(retest_alternates(spec, export), [item]);
+        // The compiled orders resource keeps its one second route, now as a
+        // full template.
+        let orders = registry
+            .specs
+            .iter()
+            .find(|spec| spec.resource == "resource.orders")
+            .unwrap();
+        assert_eq!(
+            retest_alternates(orders, "/app/api/orders/{id}"),
+            ["/app/api/order-lookup/{id}"]
         );
     }
 }
