@@ -1431,6 +1431,37 @@ fn pending_cleanup() -> RunCleanup {
     }
 }
 
+#[test]
+fn a_verify_cleanup_obligation_is_listed_and_blocks_close_until_accepted_by_name() {
+    let (_dir, mut store) = open();
+    let (run, _) = declared_run(&mut store);
+    store.record_cleanup(&run.id, &pending_cleanup()).unwrap();
+    let name = format!("{}/round.1.primary", run.id.as_str());
+    let obligations = store.run_obligations(&run.id).unwrap();
+    assert_eq!(
+        obligations
+            .iter()
+            .map(CleanupObligation::name)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&name)
+    );
+    let engagement = run.engagement.clone();
+    assert_eq!(
+        store
+            .close_engagement(&engagement, &BTreeSet::new())
+            .unwrap(),
+        EngagementClose::Refused {
+            unresolved: obligations.clone()
+        }
+    );
+    assert!(matches!(
+        store
+            .close_engagement(&engagement, &BTreeSet::from([name]))
+            .unwrap(),
+        EngagementClose::Closed { accepted, .. } if accepted == obligations
+    ));
+}
+
 fn metadata_candidate(
     store: &Store,
     run: &Run,
@@ -2719,6 +2750,7 @@ fn exact_table_and_column_whitelist() {
     let (_dir, store) = open();
     let expected = [
         ("audit_events", "revision operation subject recorded_at"),
+        ("engagement_closures", "engagement_id accepted"),
         (
             "engagement_revisions",
             "engagement_id revision manifest_artifact_id manifest_digest pass_digest",
@@ -2751,6 +2783,10 @@ fn exact_table_and_column_whitelist() {
         (
             "request_keys",
             "key engagement_id binding command input input_digest run_id receipt_revision lead_id lead_revision engagement_revision",
+        ),
+        (
+            "run_check_cleanup",
+            "run_id property object_id ownership outcome",
         ),
         (
             "run_cleanup",

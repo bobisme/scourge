@@ -281,6 +281,26 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
             "new_runs": 0,
         }),
     );
+    // Every object the run may own, named as engagement close accepts it.
+    response.extensions.insert(
+        "cleanup".into(),
+        Value::Array(
+            recovery
+                .cleanup
+                .iter()
+                .map(|obligation| {
+                    json!({
+                        "name": obligation.name(),
+                        "object": obligation.object,
+                        "object_id": obligation.object_id,
+                        "ownership": obligation.ownership,
+                        "outcome": obligation.outcome,
+                        "unresolved": obligation.unresolved(),
+                    })
+                })
+                .collect(),
+        ),
+    );
     response.extensions.insert(
         "steps".into(),
         Value::Array(
@@ -420,6 +440,7 @@ mod tests {
                 operation: "request.accept".parse().unwrap(),
                 recorded_at: Timestamp::now_utc(),
             }],
+            cleanup: Vec::new(),
         }
     }
 
@@ -443,6 +464,32 @@ mod tests {
         let bytes = scourge_core::wire::to_vec(&response).unwrap();
         let decoded: ResponseV1 = scourge_core::wire::from_slice(&bytes).unwrap();
         assert_eq!(decoded.request_key.unwrap().as_str(), "rk_recovery");
+    }
+
+    #[test]
+    fn run_show_lists_each_cleanup_obligation_by_the_name_close_accepts() {
+        let mut recovery = recovery(Effect::Unknown);
+        recovery
+            .cleanup
+            .push(scourge_core::store::CleanupObligation {
+                run_id: recovery.acceptance.run.id.clone(),
+                object: "property.orders".to_owned(),
+                object_id: Some("o-1".to_owned()),
+                ownership: scourge_core::domain::CleanupOwnership::Established,
+                outcome: scourge_core::domain::CleanupObjectOutcome::InFlight,
+            });
+        let response = show_response(&Context::for_command("run show"), &recovery);
+        assert_eq!(
+            response.extensions["cleanup"],
+            json!([{
+                "name": "R-recovery/property.orders",
+                "object": "property.orders",
+                "object_id": "o-1",
+                "ownership": "established",
+                "outcome": "in_flight",
+                "unresolved": true,
+            }])
+        );
     }
 
     #[test]

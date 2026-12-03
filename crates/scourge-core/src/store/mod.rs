@@ -4,8 +4,10 @@
 
 pub mod checks;
 pub mod entry;
+mod obligations;
 pub mod read;
 mod recovery;
+pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose};
 pub use recovery::RunReconciliation;
 
 use std::{
@@ -59,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("014_run_recovery.sql"),
     include_str!("015_recovery_provenance.sql"),
     include_str!("016_pre_dispatch_refusal.sql"),
+    include_str!("017_check_cleanup.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -1079,26 +1082,22 @@ impl Store {
             RunState::Declared,
             RunState::Running,
             Effect::Unknown,
-            Cleanup::NotRequired,
+            Some(Cleanup::NotRequired),
             "engagement_check.start",
         )
     }
 
-    /// Finalize a started `engagement check` run with the effects and cleanup
-    /// its sends established. A check records no verifier steps, oracle
-    /// result or reproduction.
-    pub fn settle_engagement_check(
-        &mut self,
-        run: &RunId,
-        effects: Effect,
-        cleanup: Cleanup,
-    ) -> Result<u64> {
+    /// Finalize a started `engagement check` run with the effects its sends
+    /// established. Its cleanup is the summary of the per-object obligations
+    /// it recorded through [`Store::record_check_cleanup`]. A check records no
+    /// verifier steps, oracle result or reproduction.
+    pub fn settle_engagement_check(&mut self, run: &RunId, effects: Effect) -> Result<u64> {
         self.transition_engagement_check(
             run,
             RunState::Running,
             RunState::Finalized,
             effects,
-            cleanup,
+            None,
             "engagement_check.settle",
         )
     }
@@ -1109,7 +1108,7 @@ impl Store {
         from: RunState,
         to: RunState,
         effects: Effect,
-        cleanup: Cleanup,
+        cleanup: Option<Cleanup>,
         operation: &str,
     ) -> Result<u64> {
         let tx = self
@@ -1131,6 +1130,10 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
+        let cleanup = match cleanup {
+            Some(cleanup) => cleanup,
+            None => obligations::durable_check_summary(&tx, run)?,
+        };
         one(tx.execute(
             "UPDATE runs SET state=?2, effects=?3, cleanup=?4 WHERE id=?1",
             params![run.as_str(), tag(to)?, tag(effects)?, tag(cleanup)?],

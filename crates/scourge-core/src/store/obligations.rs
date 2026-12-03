@@ -1,0 +1,405 @@
+//! Durable cleanup obligations across verify rounds and `engagement check`
+//! plants, and the engagement close that waits for them (INV-19, INV-40).
+//!
+//! Verify records its objects in `run_cleanup`, bound to its frozen rounds
+//! and steps. A check records each plant in `run_check_cleanup` with the same
+//! ownership and outcome vocabulary. Recovery and close read both through
+//! [`CleanupObligation`], so neither needs to know which command planted.
+
+use std::collections::BTreeSet;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+
+use super::{
+    ENGAGEMENT_CHECK_COMMAND, Result, Store, StoreError, advance, cleanup_objects, exists, json,
+    load_run, one, tag, tag_value,
+};
+use crate::{
+    domain::{CleanupObjectOutcome, CleanupOwnership},
+    engagement::Label,
+    ids::{EngagementId, RunId},
+    wire::{Cleanup, RunState},
+};
+
+/// `run_cleanup` (verify's objects) exists from this schema version.
+const RUN_CLEANUP_SCHEMA_VERSION: usize = 11;
+/// `run_check_cleanup` and `engagement_closures` exist from this version.
+pub(super) const SCHEMA_VERSION: usize = 17;
+
+/// One `engagement check` plant's cleanup obligation. It is recorded before
+/// the plant is sent, names the object once the plant's own response
+/// establishes creation, and is `in_flight` before the remove is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckCleanup {
+    pub property: Label,
+    /// Present only when the plant's response established creation.
+    pub object_id: Option<String>,
+    pub ownership: CleanupOwnership,
+    pub outcome: CleanupObjectOutcome,
+}
+
+impl CheckCleanup {
+    /// The pre-plant intent: the plant may create an object this run owns.
+    pub fn intent(property: Label) -> Self {
+        Self {
+            property,
+            object_id: None,
+            ownership: CleanupOwnership::Pending,
+            outcome: CleanupObjectOutcome::Owed,
+        }
+    }
+
+    fn coherent(&self) -> bool {
+        use CleanupObjectOutcome as Outcome;
+        use CleanupOwnership as Ownership;
+        let object_id = match (&self.object_id, self.ownership) {
+            (Some(id), Ownership::Established) => valid_object_id(id),
+            (None, Ownership::Established) | (Some(_), _) => false,
+            (None, _) => true,
+        };
+        object_id
+            && match self.ownership {
+                Ownership::Pending | Ownership::Unknown => self.outcome == Outcome::Owed,
+                Ownership::NotCreated => self.outcome == Outcome::NotRequired,
+                Ownership::Established => self.outcome != Outcome::NotRequired,
+            }
+    }
+
+    fn follows(&self, before: &Self) -> bool {
+        use CleanupObjectOutcome as Outcome;
+        use CleanupOwnership as Ownership;
+        let object_id = before.object_id.is_none() || before.object_id == self.object_id;
+        let ownership = before.ownership == self.ownership
+            || (before.ownership == Ownership::Pending
+                && matches!(
+                    self.ownership,
+                    Ownership::Established | Ownership::NotCreated | Ownership::Unknown
+                ));
+        let outcome = before.outcome == self.outcome
+            || matches!(
+                (before.outcome, self.outcome),
+                (Outcome::Owed, Outcome::InFlight | Outcome::NotRequired)
+                    | (
+                        Outcome::InFlight,
+                        Outcome::Complete | Outcome::Failed | Outcome::Unknown
+                    )
+            );
+        object_id && ownership && outcome
+    }
+}
+
+fn valid_object_id(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// One object a run may own, from either command, as recovery and engagement
+/// close name it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CleanupObligation {
+    pub run_id: RunId,
+    /// `property.LABEL` for an `engagement check` plant, or
+    /// `round.N.primary` / `round.N.control` for a verify round.
+    pub object: String,
+    /// Present only when the plant's own response established creation.
+    pub object_id: Option<String>,
+    pub ownership: CleanupOwnership,
+    pub outcome: CleanupObjectOutcome,
+}
+
+impl CleanupObligation {
+    /// The name an operator accepts at engagement close: `RUN/OBJECT`.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.run_id.as_str(), self.object)
+    }
+
+    /// The object may remain, or whether it does is unknown: it was never
+    /// removed, its removal failed, or the removal's effect is unknown.
+    pub fn unresolved(&self) -> bool {
+        matches!(
+            self.outcome,
+            CleanupObjectOutcome::Owed
+                | CleanupObjectOutcome::InFlight
+                | CleanupObjectOutcome::Failed
+                | CleanupObjectOutcome::Unknown
+        )
+    }
+}
+
+/// The result of an engagement close attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngagementClose {
+    /// Closed. `accepted` lists the unresolved obligations the operator
+    /// accepted by name; every other obligation was resolved.
+    Closed {
+        revision: u64,
+        accepted: Vec<CleanupObligation>,
+    },
+    /// Not closed: these unresolved obligations were not accepted by name.
+    Refused { unresolved: Vec<CleanupObligation> },
+}
+
+impl Store {
+    /// Record one `engagement check` plant's cleanup obligation, and the
+    /// run's cleanup summary with it, before the send it precedes. Only a
+    /// running check may record, and only monotonically.
+    pub fn record_check_cleanup(&mut self, run: &RunId, cleanup: &CheckCleanup) -> Result<Cleanup> {
+        if !cleanup.coherent() {
+            return Err(StoreError::Conflict);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
+            params![run.as_str(), ENGAGEMENT_CHECK_COMMAND],
+        )? || load_run(&tx, run)?.state != RunState::Running
+        {
+            return Err(StoreError::Conflict);
+        }
+        let stored = check_cleanup_object(&tx, run, &cleanup.property)?;
+        let values = params![
+            run.as_str(),
+            cleanup.property.as_str(),
+            cleanup.object_id.as_deref(),
+            tag(cleanup.ownership)?,
+            tag(cleanup.outcome)?,
+        ];
+        match stored {
+            None if *cleanup == CheckCleanup::intent(cleanup.property.clone()) => {
+                one(tx.execute(
+                    "INSERT INTO run_check_cleanup (run_id, property, object_id, ownership, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    values,
+                )?)?;
+            }
+            Some(stored) if cleanup.follows(&stored) => {
+                one(tx.execute(
+                    "UPDATE run_check_cleanup SET object_id=?3, ownership=?4, outcome=?5
+                     WHERE run_id=?1 AND property=?2",
+                    values,
+                )?)?;
+            }
+            _ => return Err(StoreError::Conflict),
+        }
+        let summary = check_cleanup_summary(&check_cleanup_objects(&tx, run)?);
+        one(tx.execute(
+            "UPDATE runs SET cleanup=?1 WHERE id=?2",
+            params![tag(summary)?, run.as_str()],
+        )?)?;
+        advance(&tx, "run.cleanup.check", run.as_str())?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    /// Every cleanup obligation a run recorded, verify's and the check's.
+    pub fn run_obligations(&self, run: &RunId) -> Result<Vec<CleanupObligation>> {
+        run_obligations(&self.db, run, SCHEMA_VERSION)
+    }
+
+    /// Every cleanup obligation recorded by the engagement's runs.
+    pub fn engagement_obligations(
+        &self,
+        engagement: &EngagementId,
+    ) -> Result<Vec<CleanupObligation>> {
+        engagement_obligations(&self.db, engagement)
+    }
+
+    /// Whether the engagement was closed.
+    pub fn engagement_closed(&self, engagement: &EngagementId) -> Result<bool> {
+        exists(
+            &self.db,
+            "SELECT 1 FROM engagement_closures WHERE engagement_id=?1",
+            [engagement.as_str()],
+        )
+    }
+
+    /// Close the engagement unless a cleanup obligation is unresolved and
+    /// the operator did not accept it by its [`CleanupObligation::name`]
+    /// (INV-19). A name that matches no unresolved obligation is refused as
+    /// not found, so a stale or mistyped acceptance never closes anything.
+    ///
+    /// This is the minimum close bn-wmd8 needs: unknown run effects and the
+    /// operator surface are added by bn-18gy (F-27).
+    pub fn close_engagement(
+        &mut self,
+        engagement: &EngagementId,
+        accepted: &BTreeSet<String>,
+    ) -> Result<EngagementClose> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM engagements WHERE id=?1",
+            [engagement.as_str()],
+        )? {
+            return Err(StoreError::SelectorNotFound);
+        }
+        if exists(
+            &tx,
+            "SELECT 1 FROM engagement_closures WHERE engagement_id=?1",
+            [engagement.as_str()],
+        )? {
+            return Err(StoreError::Conflict);
+        }
+        let unresolved = engagement_obligations(&tx, engagement)?
+            .into_iter()
+            .filter(CleanupObligation::unresolved)
+            .collect::<Vec<_>>();
+        let names = unresolved
+            .iter()
+            .map(CleanupObligation::name)
+            .collect::<BTreeSet<_>>();
+        if !accepted.is_subset(&names) {
+            return Err(StoreError::SelectorNotFound);
+        }
+        let (accepted, refused): (Vec<_>, Vec<_>) = unresolved
+            .into_iter()
+            .partition(|obligation| accepted.contains(&obligation.name()));
+        if !refused.is_empty() {
+            return Ok(EngagementClose::Refused {
+                unresolved: refused,
+            });
+        }
+        let names = accepted
+            .iter()
+            .map(CleanupObligation::name)
+            .collect::<Vec<_>>();
+        one(tx.execute(
+            "INSERT INTO engagement_closures (engagement_id, accepted) VALUES (?1, ?2)",
+            params![engagement.as_str(), json(&names)?],
+        )?)?;
+        let revision = advance(&tx, "engagement.close", engagement.as_str())?;
+        tx.commit()?;
+        Ok(EngagementClose::Closed { revision, accepted })
+    }
+}
+
+/// The check's run cleanup summary over its durable obligations: an owed or
+/// unresolved object is `unknown`; a failed removal is `failed`, or
+/// `partial` beside a completed one.
+fn check_cleanup_summary(objects: &[CheckCleanup]) -> Cleanup {
+    let (mut complete, mut failed, mut unknown) = (0, 0, 0);
+    for object in objects {
+        match object.outcome {
+            CleanupObjectOutcome::NotRequired => {}
+            CleanupObjectOutcome::Complete => complete += 1,
+            CleanupObjectOutcome::Failed => failed += 1,
+            CleanupObjectOutcome::Owed
+            | CleanupObjectOutcome::InFlight
+            | CleanupObjectOutcome::Unknown => unknown += 1,
+        }
+    }
+    match (complete, failed, unknown) {
+        (_, _, 1..) => Cleanup::Unknown,
+        (0, 0, 0) => Cleanup::NotRequired,
+        (_, 0, 0) => Cleanup::Complete,
+        (0, _, 0) => Cleanup::Failed,
+        _ => Cleanup::Partial,
+    }
+}
+
+/// The durable check summary a settling check must record.
+pub(super) fn durable_check_summary(db: &Connection, run: &RunId) -> Result<Cleanup> {
+    Ok(check_cleanup_summary(&check_cleanup_objects(db, run)?))
+}
+
+type CheckRow = (String, Option<String>, String, String);
+
+fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+fn decode_check(row: CheckRow) -> Result<CheckCleanup> {
+    let decoded = CheckCleanup {
+        property: row.0.parse().map_err(|_| StoreError::Decode)?,
+        object_id: row.1,
+        ownership: tag_value(&row.2)?,
+        outcome: tag_value(&row.3)?,
+    };
+    if !decoded.coherent() {
+        return Err(StoreError::Decode);
+    }
+    Ok(decoded)
+}
+
+fn check_cleanup_object(
+    db: &Connection,
+    run: &RunId,
+    property: &Label,
+) -> Result<Option<CheckCleanup>> {
+    db.query_row(
+        "SELECT property, object_id, ownership, outcome FROM run_check_cleanup
+         WHERE run_id=?1 AND property=?2",
+        params![run.as_str(), property.as_str()],
+        check_row,
+    )
+    .optional()?
+    .map(decode_check)
+    .transpose()
+}
+
+fn check_cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<CheckCleanup>> {
+    let mut query = db.prepare(
+        "SELECT property, object_id, ownership, outcome FROM run_check_cleanup
+         WHERE run_id=?1 ORDER BY property",
+    )?;
+    query
+        .query_map([run.as_str()], check_row)?
+        .map(|row| decode_check(row?))
+        .collect()
+}
+
+/// A run's obligations in a store at `schema_version`: verify's rounds in
+/// order, then the check's plants by property.
+pub(super) fn run_obligations(
+    db: &Connection,
+    run: &RunId,
+    schema_version: usize,
+) -> Result<Vec<CleanupObligation>> {
+    let mut obligations = Vec::new();
+    if schema_version >= RUN_CLEANUP_SCHEMA_VERSION {
+        for object in cleanup_objects(db, run)? {
+            obligations.push(CleanupObligation {
+                run_id: run.clone(),
+                object: format!("round.{}.{}", object.round, tag(object.object)?),
+                object_id: object.object_id.map(|id| id.as_str().to_owned()),
+                ownership: object.ownership,
+                outcome: object.outcome,
+            });
+        }
+    }
+    if schema_version >= SCHEMA_VERSION {
+        for object in check_cleanup_objects(db, run)? {
+            obligations.push(CleanupObligation {
+                run_id: run.clone(),
+                object: format!("property.{}", object.property.as_str()),
+                object_id: object.object_id,
+                ownership: object.ownership,
+                outcome: object.outcome,
+            });
+        }
+    }
+    Ok(obligations)
+}
+
+fn engagement_obligations(
+    db: &Connection,
+    engagement: &EngagementId,
+) -> Result<Vec<CleanupObligation>> {
+    let mut query = db.prepare("SELECT id FROM runs WHERE engagement_id=?1 ORDER BY id")?;
+    let runs = query
+        .query_map([engagement.as_str()], |row| row.get::<_, String>(0))?
+        .map(|id| id?.parse::<RunId>().map_err(|_| StoreError::Decode))
+        .collect::<Result<Vec<_>>>()?;
+    let mut obligations = Vec::new();
+    for run in &runs {
+        obligations.extend(run_obligations(db, run, SCHEMA_VERSION)?);
+    }
+    Ok(obligations)
+}

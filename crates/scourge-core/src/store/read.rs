@@ -527,6 +527,9 @@ pub struct RunRecovery {
     pub store_revision: u64,
     /// Run-subject audit events in revision order.
     pub audit: Vec<RunAuditEvent>,
+    /// Every object the run may own, verify's and `engagement check`'s,
+    /// with its ownership and cleanup outcome (INV-19).
+    pub cleanup: Vec<super::CleanupObligation>,
 }
 
 impl RunRecovery {
@@ -652,6 +655,7 @@ impl<'a> Snapshot<'a> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let cleanup = super::obligations::run_obligations(self.db, run_id, self.schema_version)?;
         Ok(RunRecovery {
             acceptance,
             input,
@@ -661,6 +665,7 @@ impl<'a> Snapshot<'a> {
             run_revision,
             store_revision,
             audit,
+            cleanup,
         })
     }
 

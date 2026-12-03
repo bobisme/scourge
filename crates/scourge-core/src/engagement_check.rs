@@ -7,9 +7,12 @@
 //! then sends: each principal's identity probe once, and each usable
 //! property's plant and remove once. A removal is sent only for an object
 //! whose creation the plant's own response established, by the same rule the
-//! verifier's cleanup uses (INV-40). Request shapes, Teapot dispatch, flow
-//! readback, canary minting and the creation and removal rules are the
-//! verifier's own (`rounds`), never a second implementation.
+//! verifier's cleanup uses (INV-40). Each plant's cleanup obligation is
+//! durable before the plant is sent, and names the object in flight before
+//! its remove is sent, so a killed check leaves the objects it may own on
+//! record for recovery and engagement close (INV-19). Request shapes, Teapot
+//! dispatch, flow readback, canary minting and the creation and removal rules
+//! are the verifier's own (`rounds`), never a second implementation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +31,7 @@ use crate::{
         identity_subject, object_url, plant_canaries, plant_ownership, plant_response_id,
         removal_outcome, teapot_dispatch, teapot_read,
     },
-    store::{ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
+    store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
     teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
     template::Method,
     wire::{ActionEffect, Cleanup, Completeness, Effect, ErrorCode},
@@ -668,6 +671,12 @@ where
                 RequestAction::plant(url, property.session.clone(), &canaries)
             })
             .ok();
+        // INV-19: the plant's obligation is durable before the plant can
+        // create anything, so a check killed during the send still lists it.
+        let mut obligation = CheckCleanup::intent(property.property.clone());
+        store
+            .record_check_cleanup(&acceptance.run.id, &obligation)
+            .map_err(|error| record_failure(error, effects))?;
         let reply = match &action {
             Some(action) => io.send(action),
             None => CheckReply {
@@ -682,6 +691,14 @@ where
             reply.status,
             reply.body.as_deref().and_then(plant_response_id),
         );
+        obligation.ownership = ownership;
+        obligation.object_id = id.clone();
+        if ownership == CleanupOwnership::NotCreated {
+            obligation.outcome = CleanupObjectOutcome::NotRequired;
+        }
+        store
+            .record_check_cleanup(&acceptance.run.id, &obligation)
+            .map_err(|error| record_failure(error, effects))?;
         let mut outcome = PropertyOutcome {
             stanza: property.stanza.clone(),
             plant_effect: reply.effect,
@@ -695,6 +712,11 @@ where
                 let remove = object_url(origin, property.collection, &id)
                     .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
                     .map_err(|_: RoundError| ());
+                // The named object is in flight before its remove is sent.
+                obligation.outcome = CleanupObjectOutcome::InFlight;
+                store
+                    .record_check_cleanup(&acceptance.run.id, &obligation)
+                    .map_err(|error| record_failure(error, effects))?;
                 let reply = match &remove {
                     Ok(action) => io.send(action),
                     Err(()) => CheckReply {
@@ -704,10 +726,15 @@ where
                     },
                 };
                 effects = merge(effects, reply.effect);
+                obligation.outcome =
+                    removal_outcome(reply.effect, reply.status, reply.body.is_some());
+                store
+                    .record_check_cleanup(&acceptance.run.id, &obligation)
+                    .map_err(|error| record_failure(error, effects))?;
                 outcome.remove = Some(RemoveOutcome {
                     effect: reply.effect,
                     status: reply.status,
-                    outcome: removal_outcome(reply.effect, reply.status, reply.body.is_some()),
+                    outcome: obligation.outcome,
                 });
             }
             (ownership, _) => unusable.push(StanzaFinding::new(
@@ -723,9 +750,8 @@ where
         properties.push(outcome);
     }
 
-    let cleanup = cleanup_summary(&properties);
     store
-        .settle_engagement_check(&acceptance.run.id, effects, cleanup)
+        .settle_engagement_check(&acceptance.run.id, effects)
         .map_err(|error| record_failure(error, effects))?;
     let run = store
         .recover_run(&acceptance.run.id)
@@ -736,7 +762,7 @@ where
         properties,
         unusable,
         effects,
-        cleanup,
+        cleanup: run.cleanup,
         run,
     })
 }
@@ -746,36 +772,6 @@ fn merge(current: Effect, next: Effect) -> Effect {
         (Effect::Unknown, _) | (_, Effect::Unknown) => Effect::Unknown,
         (Effect::Observed, _) | (_, Effect::Observed) => Effect::Observed,
         _ => Effect::None,
-    }
-}
-
-/// The run's cleanup: owed objects (creation unknown) and unresolved
-/// removals are `unknown`; a failed removal is `failed`, or `partial` beside
-/// a completed one.
-fn cleanup_summary(properties: &[PropertyOutcome]) -> Cleanup {
-    let mut complete = 0;
-    let mut failed = 0;
-    let mut unknown = 0;
-    for property in properties {
-        match (property.ownership, &property.remove) {
-            (CleanupOwnership::Unknown | CleanupOwnership::Pending, _) => unknown += 1,
-            (CleanupOwnership::NotCreated, _) => {}
-            (CleanupOwnership::Established, Some(remove)) => match remove.outcome {
-                CleanupObjectOutcome::Complete | CleanupObjectOutcome::NotRequired => {
-                    complete += 1;
-                }
-                CleanupObjectOutcome::Failed => failed += 1,
-                _ => unknown += 1,
-            },
-            (CleanupOwnership::Established, None) => unknown += 1,
-        }
-    }
-    match (complete, failed, unknown) {
-        (_, _, 1..) => Cleanup::Unknown,
-        (0, 0, 0) => Cleanup::NotRequired,
-        (_, 0, 0) => Cleanup::Complete,
-        (0, _, 0) => Cleanup::Failed,
-        _ => Cleanup::Partial,
     }
 }
 

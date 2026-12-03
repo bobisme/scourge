@@ -614,9 +614,7 @@ fn check_run_transitions_are_limited_to_engagement_check_runs() {
         Err(StoreError::Conflict)
     ));
     assert!(matches!(
-        harness
-            .store
-            .settle_engagement_check(run, Effect::None, Cleanup::NotRequired),
+        harness.store.settle_engagement_check(run, Effect::None),
         Err(StoreError::Conflict)
     ));
     // A declared run for another command cannot use the check transitions.
@@ -628,6 +626,341 @@ fn check_run_transitions_are_limited_to_engagement_check_runs() {
         .unwrap();
     assert!(matches!(
         harness.store.start_engagement_check(&accepted.run.id),
+        Err(StoreError::Conflict)
+    ));
+}
+
+/// The `run_check_cleanup` row for the stanza's property, read through a
+/// second connection: `ownership outcome object_id`, or `absent`.
+fn durable_obligation(store: &std::path::Path, property: &str) -> String {
+    let db = rusqlite::Connection::open(store).unwrap();
+    db.query_row(
+        "SELECT ownership || ' ' || outcome || ' ' || COALESCE(object_id, '-')
+         FROM run_check_cleanup WHERE property = ?1",
+        [property],
+        |row| row.get::<_, String>(0),
+    )
+    .unwrap_or_else(|_| "absent".to_owned())
+}
+
+#[test]
+fn each_plant_obligation_is_durable_before_its_plant_and_names_the_object_before_its_remove() {
+    struct Observed(FakeTarget, Vec<String>);
+    impl CheckIo for Observed {
+        fn send(&mut self, action: &RequestAction) -> CheckReply {
+            let url = action.url().unwrap().as_str().to_owned();
+            if action.method() != Method::Get {
+                let path = url.strip_prefix(ORIGIN).unwrap();
+                let collection = path.split('/').nth(3).unwrap().replace('-', "_");
+                let state = durable_obligation(&self.0.store, &collection);
+                self.1.push(format!(
+                    "{} {collection} [{state}]",
+                    action.method().as_str()
+                ));
+            }
+            self.0.send(action)
+        }
+    }
+    let mut harness = Harness::new();
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let mut target = Observed(FakeTarget::new(harness.path.clone()), Vec::new());
+    let origin = TargetOrigin::parse(ORIGIN).unwrap();
+    let report = execute(
+        &mut harness.store,
+        &harness.scope,
+        &plan,
+        Target {
+            manifest: &manifest,
+            origin: &origin,
+            emit: |_: &CheckPlan| {},
+            gate: || Ok(()),
+        },
+        &mut target,
+    )
+    .unwrap();
+    // The fixture's collections are the property labels with dashes.
+    let first = plan.properties[0].property.as_str();
+    assert_eq!(
+        target.1[..2],
+        [
+            format!("POST {first} [pending owed -]"),
+            format!("DELETE {first} [established in_flight o-1]"),
+        ]
+    );
+    assert_eq!(target.1.len(), 2 * plan.properties.len());
+    for send in &target.1 {
+        let expected = if send.starts_with("POST") {
+            "[pending owed -]"
+        } else {
+            "[established in_flight o-"
+        };
+        assert!(send.contains(expected), "{send}");
+    }
+    // Every obligation is resolved, so the engagement closes without any
+    // acceptance and recovery lists each removed object.
+    let obligations = harness
+        .store
+        .run_obligations(&report.acceptance.run.id)
+        .unwrap();
+    assert_eq!(obligations.len(), plan.properties.len());
+    assert!(obligations.iter().all(|obligation| {
+        obligation.outcome == CleanupObjectOutcome::Complete && obligation.object_id.is_some()
+    }));
+    assert!(matches!(
+        harness
+            .store
+            .close_engagement(&harness.scope.engagement, &BTreeSet::new())
+            .unwrap(),
+        crate::store::EngagementClose::Closed { accepted, .. } if accepted.is_empty()
+    ));
+}
+
+#[test]
+fn an_unestablished_plant_stays_owed_and_blocks_close_until_accepted_by_name() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&f51_declaration());
+    let plan = plan(&manifest);
+    let mut target = FakeTarget::new(harness.path.clone());
+    target.plant = Box::new(|path| CheckReply {
+        effect: Effect::Observed,
+        status: Some(if path == "/app/api/tenant-notes" {
+            200
+        } else {
+            201
+        }),
+        body: (path == "/app/api/tenant-notes").then(|| br#"{"id":"n-1"}"#.to_vec()),
+    });
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    let run = &report.acceptance.run.id;
+    let name = format!("{}/property.tenant_notes", run.as_str());
+    let engagement = harness.scope.engagement.clone();
+    let crate::store::EngagementClose::Refused { unresolved } = harness
+        .store
+        .close_engagement(&engagement, &BTreeSet::new())
+        .unwrap()
+    else {
+        panic!("an owed object must block close");
+    };
+    assert_eq!(
+        unresolved
+            .iter()
+            .map(|obligation| (
+                obligation.name(),
+                obligation.ownership,
+                obligation.outcome,
+                obligation.object_id.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            name.clone(),
+            CleanupOwnership::Unknown,
+            CleanupObjectOutcome::Owed,
+            None
+        )]
+    );
+    assert!(!harness.store.engagement_closed(&engagement).unwrap());
+    let accepted = BTreeSet::from([name.clone()]);
+    let crate::store::EngagementClose::Closed { accepted, .. } = harness
+        .store
+        .close_engagement(&engagement, &accepted)
+        .unwrap()
+    else {
+        panic!("the accepted obligation was the only one unresolved");
+    };
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].name(), name);
+    assert!(harness.store.engagement_closed(&engagement).unwrap());
+}
+
+#[test]
+fn check_obligations_are_recorded_only_monotonically_by_a_running_check() {
+    let mut harness = Harness::new();
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let mut target = FakeTarget::new(harness.path.clone());
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    let run = &report.acceptance.run.id;
+    let property = plan.properties[0].property.clone();
+    // A finalized check records nothing more, not even an intent.
+    let other: Label = "unplanted".parse().unwrap();
+    assert!(matches!(
+        harness
+            .store
+            .record_check_cleanup(run, &CheckCleanup::intent(other.clone())),
+        Err(StoreError::Conflict)
+    ));
+    // Nor does a run for another command.
+    let input = Invocation::new("status", json!({})).normalize().unwrap();
+    let declared = harness
+        .store
+        .declare_request(
+            &harness.scope,
+            &input,
+            &Run::declare(harness.scope.engagement.clone(), Sha256Digest::of(b"y")),
+        )
+        .unwrap();
+    assert!(matches!(
+        harness
+            .store
+            .record_check_cleanup(&declared.run.id, &CheckCleanup::intent(other)),
+        Err(StoreError::Conflict)
+    ));
+    // SQL cannot erase or rewind a recorded obligation.
+    let db = rusqlite::Connection::open(&harness.path).unwrap();
+    for statement in [
+        "DELETE FROM run_check_cleanup",
+        "UPDATE run_check_cleanup SET outcome = 'in_flight'",
+        "UPDATE run_check_cleanup SET object_id = 'other'",
+    ] {
+        assert!(db.execute(statement, []).is_err(), "{statement}");
+    }
+    assert_eq!(
+        durable_obligation(&harness.path, property.as_str()),
+        "established complete o-1"
+    );
+}
+
+/// A fake target that parks the process at the first removal: the plant
+/// was answered and its obligation is durable, the remove is not sent.
+struct ParkBeforeRemove(FakeTarget);
+
+impl CheckIo for ParkBeforeRemove {
+    fn send(&mut self, action: &RequestAction) -> CheckReply {
+        if action.method() == Method::Delete {
+            use std::io::Write as _;
+            println!("check-remove-ready {}", action.url().unwrap().as_str());
+            std::io::stdout().flush().unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        self.0.send(action)
+    }
+}
+
+const KILL_DB: &str = "SCOURGE_CHECK_KILL_DB";
+
+#[test]
+#[ignore = "subprocess helper for the engagement check plant/remove SIGKILL point"]
+fn check_remove_kill_child() {
+    let path = PathBuf::from(std::env::var_os(KILL_DB).expect("child DB path"));
+    let mut store = Store::open(&path).unwrap();
+    let scope = RequestScope::new(
+        "demo".parse().unwrap(),
+        "workspace:check-test".parse().unwrap(),
+    );
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let origin = TargetOrigin::parse(ORIGIN).unwrap();
+    let _ = execute(
+        &mut store,
+        &scope,
+        &plan,
+        Target {
+            manifest: &manifest,
+            origin: &origin,
+            emit: |_: &CheckPlan| {},
+            gate: || Ok(()),
+        },
+        &mut ParkBeforeRemove(FakeTarget::new(path.clone())),
+    );
+    unreachable!("the parent must kill this process before the remove is sent")
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_between_plant_and_remove_leaves_a_named_obligation_that_blocks_close() {
+    use std::{
+        io::{BufRead as _, BufReader},
+        os::unix::process::ExitStatusExt as _,
+        process::{Command, Stdio},
+    };
+
+    let harness = Harness::new();
+    let path = harness.path.clone();
+    let scope = harness.scope.clone();
+    drop(harness.store);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "engagement_check::tests::check_remove_kill_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(KILL_DB, &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| line.unwrap())
+        .find(|line| line.starts_with("check-remove-ready "))
+        .expect("the child planted and reached the pre-remove kill point");
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let property = &plan.properties[0];
+    assert_eq!(
+        ready,
+        format!("check-remove-ready {ORIGIN}{}/o-1", property.collection)
+    );
+    let mut store = Store::open(&path).unwrap();
+    // The run is still running with unknown effects, and its cleanup is not
+    // reported as done.
+    let obligations = store.engagement_obligations(&scope.engagement).unwrap();
+    assert_eq!(obligations.len(), 1, "{obligations:#?}");
+    let obligation = &obligations[0];
+    let run = store.recover_run(&obligation.run_id).unwrap();
+    assert_eq!(run.state, crate::wire::RunState::Running);
+    assert_eq!(run.effects, Effect::Unknown);
+    assert_eq!(run.cleanup, Cleanup::Unknown);
+    // The durable obligation names the property and the planted object.
+    let name = format!("{}/{}", run.id.as_str(), property.stanza);
+    assert_eq!(obligation.name(), name);
+    assert_eq!(obligation.object_id.as_deref(), Some("o-1"));
+    assert_eq!(obligation.ownership, CleanupOwnership::Established);
+    assert_eq!(obligation.outcome, CleanupObjectOutcome::InFlight);
+    assert!(obligation.unresolved());
+    // Recovery lists it.
+    let recovery = crate::store::read::ReadStore::open(&path)
+        .unwrap()
+        .recover(&scope, crate::store::read::RecoverySelector::Run(&run.id))
+        .unwrap();
+    assert_eq!(recovery.cleanup, obligations);
+    // The engagement cannot close until the operator accepts it by name.
+    let refused = store
+        .close_engagement(&scope.engagement, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(
+        refused,
+        crate::store::EngagementClose::Refused {
+            unresolved: obligations.clone()
+        }
+    );
+    for wrong in [
+        format!("{}/property.other", run.id.as_str()),
+        property.stanza.clone(),
+    ] {
+        assert!(matches!(
+            store.close_engagement(&scope.engagement, &BTreeSet::from([wrong])),
+            Err(StoreError::SelectorNotFound)
+        ));
+    }
+    assert!(!store.engagement_closed(&scope.engagement).unwrap());
+    let closed = store
+        .close_engagement(&scope.engagement, &BTreeSet::from([name]))
+        .unwrap();
+    assert!(matches!(
+        closed,
+        crate::store::EngagementClose::Closed { ref accepted, .. } if *accepted == obligations
+    ));
+    assert!(store.engagement_closed(&scope.engagement).unwrap());
+    assert!(matches!(
+        store.close_engagement(&scope.engagement, &BTreeSet::new()),
         Err(StoreError::Conflict)
     ));
 }
