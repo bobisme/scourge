@@ -18,7 +18,44 @@ use crate::{
     wire::{Effect, RunFlag, RunState},
 };
 use rusqlite::OptionalExtension;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+const RUN_CANCEL: &str = "run.cancel";
+
+/// What `run cancel` observed about a run's work after requesting its
+/// cancellation. Only an observation yields `Stopped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobTermination {
+    /// No verifier holds the run, and the instrument answered every step the
+    /// run started.
+    Stopped,
+    /// A live verifier still held the run when the wait ended.
+    Running,
+    /// No verifier holds the run, but at least one started step has no
+    /// recorded instrument outcome: its send may still be in flight, and
+    /// nothing here can observe it.
+    Unknown,
+}
+
+/// The outcome of one `run cancel`: request, observation, reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCancellation {
+    /// This call set the durable cancellation request; false when an
+    /// earlier request or a finalized run made it unnecessary.
+    pub newly_requested: bool,
+    pub termination: JobTermination,
+    /// Started steps with no recorded instrument outcome.
+    pub unobserved_steps: Vec<u64>,
+    /// Present once the run's execution lease was held; absent while a
+    /// verifier still runs.
+    pub reconciliation: Option<RunReconciliation>,
+    /// The run as stored when this call returned.
+    pub run: crate::domain::Run,
+}
 
 /// Result of reconciling one service-issued recovery identity. `committed`
 /// describes the local recovery metadata write; the acceptance itself was
@@ -142,20 +179,147 @@ impl Store {
         // A live execution writer holds this lease across every adapter call.
         // Recovery never waits and guesses: a live owner is a typed conflict,
         // while process death releases the kernel lease before this proceeds.
-        let until = Instant::now() + BUSY_TIMEOUT;
+        let _lease = self
+            .await_execution_lease(run, BUSY_TIMEOUT)?
+            .ok_or(StoreError::Conflict)?;
+        self.reconcile_leased(scope, run, authority)
+    }
+
+    /// Wait up to `wait` for the run's execution lease. `None` means a live
+    /// execution writer still held it when the wait ended.
+    fn await_execution_lease(
+        &self,
+        run: &RunId,
+        wait: Duration,
+    ) -> Result<Option<crate::preflight::RunLease>> {
+        let until = Instant::now() + wait;
         let locks = self.execution_locks()?;
-        let _lease = loop {
+        loop {
             match locks.acquire_recovery(run) {
-                Ok(lease) => break lease,
+                Ok(lease) => return Ok(Some(lease)),
                 Err(crate::preflight::LockError::Busy) if Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(crate::preflight::LockError::Busy) => return Err(StoreError::Conflict),
+                Err(crate::preflight::LockError::Busy) => return Ok(None),
                 Err(crate::preflight::LockError::Unsafe) => {
                     return Err(StoreError::ConnectionSettings);
                 }
             }
+        }
+    }
+
+    /// Request cancellation of one accepted run, observe whether its work
+    /// stopped, then reconcile what remains (plan §7.7). This sends no
+    /// target traffic and never creates or retries a run.
+    ///
+    /// The request is durable: the `cancel_requested` flag fences every new
+    /// step intent, so a live verifier stops at its next step boundary.
+    /// Termination is observed, never assumed. It is
+    /// [`JobTermination::Stopped`] only when no verifier holds the run's
+    /// execution lease and every step intent has the instrument's recorded
+    /// outcome. A step intent without an outcome means a send whose
+    /// instrument-side state nothing here can observe, so termination is
+    /// [`JobTermination::Unknown`] and effects stay unknown.
+    pub fn cancel_run(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        wait: Duration,
+    ) -> Result<RunCancellation> {
+        self.cancel_run_inner(scope, run, wait, None)
+    }
+
+    /// [`Self::cancel_run`] whose reconciliation may use qualified
+    /// Investigation authority, as [`Self::reconcile_run_with_evidence`].
+    pub fn cancel_run_with_evidence(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        wait: Duration,
+        evidence: &Evidence,
+        teapot: &Teapot,
+    ) -> Result<RunCancellation> {
+        self.cancel_run_inner(scope, run, wait, Some((evidence, teapot)))
+    }
+
+    fn cancel_run_inner(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        wait: Duration,
+        authority: Option<(&Evidence, &Teapot)>,
+    ) -> Result<RunCancellation> {
+        let newly_requested = self.request_cancel(scope, run)?;
+        let Some(_lease) = self.await_execution_lease(run, wait)? else {
+            return Ok(RunCancellation {
+                newly_requested,
+                termination: JobTermination::Running,
+                unobserved_steps: Vec::new(),
+                reconciliation: None,
+                run: exact_recovery_acceptance(&self.db, Some(scope), run)?
+                    .acceptance
+                    .run,
+            });
         };
+        // No verifier can write to this run while the lease is held, and the
+        // fence refuses any later step intent. What is durable now is final.
+        let mut unobserved_steps = exact_recovery_acceptance(&self.db, Some(scope), run)?
+            .acceptance
+            .run
+            .steps
+            .iter()
+            .filter(|step| step.effects.is_none())
+            .map(|step| step.number)
+            .collect::<Vec<_>>();
+        let reconciliation = self.reconcile_leased(scope, run, authority)?;
+        // Only an authenticated refusal recorded before dispatch can settle
+        // such a step: it establishes that nothing was sent.
+        unobserved_steps.retain(|number| {
+            reconciliation
+                .acceptance
+                .run
+                .steps
+                .iter()
+                .find(|step| step.number == *number)
+                .is_none_or(|step| matches!(step.effects, None | Some(Effect::Unknown)))
+        });
+        let termination = if unobserved_steps.is_empty() {
+            JobTermination::Stopped
+        } else {
+            JobTermination::Unknown
+        };
+        Ok(RunCancellation {
+            newly_requested,
+            termination,
+            unobserved_steps,
+            run: reconciliation.acceptance.run.clone(),
+            reconciliation: Some(reconciliation),
+        })
+    }
+
+    /// Durably flag the run for cancellation. A finalized run has nothing
+    /// left to start and keeps its flags.
+    pub(super) fn request_cancel(&mut self, scope: &RequestScope, run: &RunId) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exact = exact_recovery_acceptance(&tx, Some(scope), run)?;
+        let current = &exact.acceptance.run;
+        if current.state == RunState::Finalized || current.flags.contains(&RunFlag::CancelRequested)
+        {
+            return Ok(false);
+        }
+        super::mark_cancel_requested(&tx, run)?;
+        commit(tx, RUN_CANCEL, run.as_str())?;
+        Ok(true)
+    }
+
+    fn reconcile_leased(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        authority: Option<(&Evidence, &Teapot)>,
+    ) -> Result<RunReconciliation> {
         // Investigation can take seconds. Authenticate while the kernel
         // recovery lease excludes product writers, but before opening the
         // SQLite write transaction. The transaction reloads the exact row.

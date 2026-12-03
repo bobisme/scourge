@@ -12,6 +12,12 @@
 //! that label to the file named by [`RECORD`], syncs it, and sends itself
 //! `SIGKILL`: no destructor, buffered write or lock release in user space
 //! runs, exactly as when an operator or the kernel kills the verifier.
+//!
+//! A pause is not a §7.5 row. It holds the process still at a named step
+//! boundary so a runner can act on a verifier that is provably alive there,
+//! such as `scourge run cancel` (M2.3.4). Selection and the record are the
+//! same; the process then sends itself `SIGSTOP` and continues only when the
+//! runner sends `SIGCONT`.
 
 use std::{fs::OpenOptions, io::Write};
 
@@ -44,15 +50,44 @@ pub const POINTS: [&str; 9] = [
     REPORT_RENDER_FAILED,
 ];
 
+/// The verifier is about to write a new step intent: the previous step's
+/// outcome is durable and no store transaction is open.
+pub const CANCEL_WINDOW: &str = "cancel-window";
+
+/// Pauses, which `scripts/cancel-check.py` drives. Not crash-matrix rows.
+pub const PAUSES: [&str; 1] = [CANCEL_WINDOW];
+
 /// Kill this process at `point` reached at `site` if the runner selected it.
 pub fn reach(point: &'static str, site: &str) {
     assert!(POINTS.contains(&point), "unregistered fault point {point}");
-    let Some(selected) = std::env::var_os(SELECT) else {
+    if !selected_and_recorded(point, site) {
         return;
+    }
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::abort();
+}
+
+/// Stop this process at `point` reached at `site` if the runner selected it,
+/// and continue once the runner sends `SIGCONT`.
+pub fn pause(point: &'static str, site: &str) {
+    assert!(PAUSES.contains(&point), "unregistered pause point {point}");
+    if !selected_and_recorded(point, site) {
+        return;
+    }
+    if rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP)
+        .is_err()
+    {
+        std::process::abort();
+    }
+}
+
+fn selected_and_recorded(point: &'static str, site: &str) -> bool {
+    let Some(selected) = std::env::var_os(SELECT) else {
+        return false;
     };
     let label = format!("{point}@{site}");
     if selected != label.as_str() {
-        return;
+        return false;
     }
     if let Some(path) = std::env::var_os(RECORD) {
         let written = OpenOptions::new()
@@ -69,6 +104,5 @@ pub fn reach(point: &'static str, site: &str) {
             std::process::abort();
         }
     }
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
-    std::process::abort();
+    true
 }

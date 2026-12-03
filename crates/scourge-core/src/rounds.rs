@@ -2532,8 +2532,13 @@ fn execute_step<I: RoundIo>(
         effects: None,
         flows: Vec::new(),
     };
+    // A pause for `scourge run cancel` (M2.3.4): earlier step outcomes are
+    // durable and no store transaction is open.
+    #[cfg(feature = "fault-injection")]
+    crate::fault::pause(crate::fault::CANCEL_WINDOW, step.step.as_str());
     // The durable recovery boundary. No call below this line may reach the
-    // target until this transaction commits.
+    // target until this transaction commits. A requested cancellation
+    // refuses a new step intent here.
     store.record_step(run, &step)?;
     state.steps.insert(number, step.clone());
     let accepted = store.recover_run(run)?;

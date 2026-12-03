@@ -1,7 +1,10 @@
 //! Read-only run inspection and lost-response reconciliation from durable
 //! local state plus qualified retained evidence, with a conservative fallback.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 use clap::{Args, Subcommand};
 use scourge_core::{
@@ -10,7 +13,7 @@ use scourge_core::{
     ids::{EngagementId, RequestKey, RunId, WireText},
     response::Context,
     store::{
-        RunReconciliation, StoreError,
+        JobTermination, RunCancellation, RunReconciliation, StoreError,
         read::{RecoverySelector, RunRecovery},
     },
     teapot::Teapot,
@@ -34,6 +37,19 @@ pub enum RunCommand {
         /// The original service-issued run ID.
         #[arg(value_name = "RUN")]
         run: RunId,
+    },
+    /// Request cancellation of a run, observe whether its work stopped, then
+    /// reconcile it.
+    #[command(
+        after_help = "The request stops the run before its next step. Stopped is reported only when no verifier holds the run and the instrument answered every step it started; otherwise the job state is reported unknown or running and the run stays blocked. Killing a verifier does not show that the instrument's work stopped. This sends no target traffic and never creates or retries a run."
+    )]
+    Cancel {
+        /// The original service-issued run ID.
+        #[arg(value_name = "RUN")]
+        run: RunId,
+        /// Seconds to wait for a live verifier to stop, 0 to 600.
+        #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(0..=600))]
+        wait: u64,
     },
 }
 
@@ -90,6 +106,40 @@ pub(crate) fn dispatch(
             match store.recover(&scope, selector) {
                 Ok(recovery) => show_response(&context, &recovery),
                 Err(error) => store_failure(&context, error, None),
+            }
+        }
+        RunCommand::Cancel { run, wait } => {
+            let prior = match workspace.open_coordination().and_then(|store| {
+                store
+                    .recover(&scope, RecoverySelector::Run(run))
+                    .map_err(WorkspaceError::from)
+            }) {
+                Ok(recovery) => recovery,
+                Err(error) => return workspace_failure(&context, error),
+            };
+            let mut store = match workspace.open_coordination_writer() {
+                Ok(store) => store,
+                Err(error) => return writer_open_failure(&context, error, &prior),
+            };
+            let wait = Duration::from_secs(*wait);
+            let cancelled = workspace
+                .resolve_verifier_runtime(engagement.as_str())
+                .ok()
+                .and_then(|runtime| {
+                    let qualified = workspace.open_verifier_evidence(&engagement).ok()?;
+                    let teapot = Teapot::from_runtime(runtime).ok()?;
+                    Some(store.cancel_run_with_evidence(
+                        &scope,
+                        run,
+                        wait,
+                        qualified.evidence(),
+                        &teapot,
+                    ))
+                })
+                .unwrap_or_else(|| store.cancel_run(&scope, run, wait));
+            match cancelled {
+                Ok(cancelled) => cancel_response(&context, cancelled, &prior),
+                Err(error) => store_failure(&context, error, Some(&prior)),
             }
         }
         RunCommand::Reconcile { run } => {
@@ -203,6 +253,57 @@ fn reconcile_response(context: &Context, reconciled: RunReconciliation) -> Respo
         }),
     );
     response.next.push(show_action(context, &run.id));
+    response
+}
+
+fn cancel_response(
+    context: &Context,
+    cancelled: RunCancellation,
+    prior: &RunRecovery,
+) -> ResponseV1 {
+    let detail = json!({
+        "requested": true,
+        "newly_requested": cancelled.newly_requested,
+        "termination": cancelled.termination,
+        "unobserved_steps": cancelled.unobserved_steps,
+        // Teapot sends of a run are synchronous and the pinned Teapot offers
+        // no per-send cancellation, so no instrument job is recorded for a
+        // run and none is stopped by name (docs/teapot-contracts.md).
+        "instrument_jobs": [],
+        "target_requests": 0,
+        "new_runs": 0,
+    });
+    let Some(reconciled) = cancelled.reconciliation else {
+        // A live verifier still holds the run. The request is durable and
+        // stops the run before its next step; nothing was observed to stop.
+        let run = &cancelled.run;
+        let mut response = context.failure(
+            ErrorCode::ConflictingRun,
+            "Cancellation is requested, but a live verifier still held the run when the wait ended; its work was not observed to stop.",
+            CommitStatus::Committed,
+            prior.established_effects(),
+        );
+        response.request_key = Some(run.request_key.clone());
+        response.run = Some(run_summary(run));
+        response.extensions.insert("cancellation".into(), detail);
+        response.next.push(context.action(
+            ActionEffect::None,
+            [text("run"), text("cancel"), text(run.id.as_str())],
+        ));
+        response.next.push(show_action(context, &run.id));
+        return response;
+    };
+    let mut response = reconcile_response(context, reconciled);
+    if cancelled.termination == JobTermination::Unknown {
+        if let Some(error) = response.error.as_mut() {
+            error.message = text(
+                "Cancellation is requested and no verifier holds the run, but a started step has no recorded instrument outcome: whether the instrument's work stopped is unknown. Effects stay unknown and the run stays blocked.",
+            );
+        }
+    } else if response.ok {
+        response.result = Some(text("cancelled"));
+    }
+    response.extensions.insert("cancellation".into(), detail);
     response
 }
 
@@ -351,7 +452,7 @@ pub(crate) fn write_human(
 ) -> io::Result<bool> {
     if !matches!(
         response.command.as_ref().map(WireText::as_str),
-        Some("run show" | "run reconcile")
+        Some("run show" | "run reconcile" | "run cancel")
     ) || response.error.is_some()
     {
         return Ok(false);
@@ -374,6 +475,14 @@ pub(crate) fn write_human(
         separator,
         format!("{:?}", response.effects).to_ascii_lowercase()
     )?;
+    if let Some(termination) = response
+        .extensions
+        .get("cancellation")
+        .and_then(|detail| detail.get("termination"))
+        .and_then(Value::as_str)
+    {
+        writeln!(stream, "cancel requested  job={termination}")?;
+    }
     if let Some(recovery) = response.extensions.get("recovery") {
         for (label, field) in [("request", "request_key"), ("capture", "capture_handle")] {
             if let Some(value) = recovery.get(field).and_then(Value::as_str) {
@@ -527,6 +636,79 @@ mod tests {
                 .any(|arg| *arg == "verify" || *arg == "reconcile")
         );
         assert_eq!(response.extensions["reconciliation"]["target_requests"], 0);
+    }
+
+    fn cancellation(
+        termination: JobTermination,
+        effects: Effect,
+        reconciled: bool,
+    ) -> (RunCancellation, RunRecovery) {
+        let prior = recovery(effects);
+        let reconciliation = reconciled.then(|| RunReconciliation {
+            acceptance: prior.acceptance.clone(),
+            capture_handle: prior.capture_handle.clone(),
+            effects,
+            committed: true,
+            revision: 10,
+        });
+        let cancelled = RunCancellation {
+            newly_requested: true,
+            termination,
+            unobserved_steps: if termination == JobTermination::Unknown {
+                vec![1]
+            } else {
+                Vec::new()
+            },
+            reconciliation,
+            run: prior.acceptance.run.clone(),
+        };
+        (cancelled, prior)
+    }
+
+    #[test]
+    fn cancel_reports_stopped_only_from_an_observation() {
+        let context = Context::for_command("run cancel");
+        let (stopped, prior) = cancellation(JobTermination::Stopped, Effect::Observed, true);
+        let response = cancel_response(&context, stopped, &prior);
+        assert!(response.ok);
+        assert_eq!(response.result.as_ref().unwrap().as_str(), "cancelled");
+        assert_eq!(
+            response.extensions["cancellation"]["termination"],
+            "stopped"
+        );
+        assert_eq!(response.extensions["reconciliation"]["effects"], "observed");
+
+        let (unknown, prior) = cancellation(JobTermination::Unknown, Effect::Unknown, true);
+        let response = cancel_response(&context, unknown, &prior);
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::EffectUnknown);
+        assert!(error.message.as_str().contains("unknown"));
+        assert_eq!(
+            response.extensions["cancellation"]["termination"],
+            "unknown"
+        );
+        assert_eq!(
+            response.extensions["cancellation"]["unobserved_steps"],
+            json!([1])
+        );
+        assert_eq!(response.effects, Effect::Unknown);
+
+        let (running, prior) = cancellation(JobTermination::Running, Effect::Unknown, false);
+        let response = cancel_response(&context, running, &prior);
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::ConflictingRun);
+        assert_eq!(error.commit_status, CommitStatus::Committed);
+        assert_eq!(
+            response.extensions["cancellation"]["termination"],
+            "running"
+        );
+        assert!(response.extensions.get("reconciliation").is_none());
+        let argv = response.next[0]
+            .argv
+            .iter()
+            .map(WireText::as_str)
+            .collect::<Vec<_>>();
+        assert!(argv.ends_with(&["run", "cancel", "R-recovery"]));
     }
 
     #[test]

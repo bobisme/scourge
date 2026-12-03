@@ -67,6 +67,28 @@ that `run reconcile` finalizes the run with effects unknown and cleanup still
 owed, sends nothing and is idempotent. Querying the instrument's job and
 finalizing the interrupted capture are left to bn-2kqf.
 
+## Cancel
+
+`scourge run cancel RUN` (bn-20fg, plan §7.7) requests cancellation, observes
+termination, then reconciles. The request is the durable `cancel_requested`
+flag, which fences every new step intent. The job is reported `stopped` only
+when no verifier holds the run and the instrument answered every step the run
+started. A started step with no recorded outcome makes the job state
+`unknown`: effects stay unknown and the run stays blocked. A verifier that
+still holds the run after `--wait` is `running`, and nothing is reconciled.
+
+`just cancel-check TEAPOT INVESTIGATION` runs the qualification lane with the
+crash matrix's pins, instrumented build and fixture. The
+`cancel-window@round.1.P` pause stops a live verifier with `SIGSTOP` before its
+plant step. Cancel then waits, the verifier is continued and refused its next
+step, and cancel reports `stopped` with the effects reconciled. In the
+killed-CLI case the verifier dies at `verifier-killed-mid-run@round.1.P`; the
+run's effects are unknown, cancel reports `unknown` for the plant step, and
+repeated cancel, reconcile and a new verify leave the run blocked. The
+runner prints one line per case and one `scourge.cancel-check.v1` summary.
+Teapot sends are synchronous with no per-send cancellation in the pinned
+Teapot, so no instrument job is stopped by name.
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |

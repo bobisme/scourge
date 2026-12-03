@@ -23,6 +23,9 @@ build = importlib.util.module_from_spec(BUILD_SPEC)
 sys.modules[BUILD_SPEC.name] = build
 BUILD_SPEC.loader.exec_module(build)
 FAULT = (ROOT / "crates/scourge-core/src/fault.rs").read_text()
+CANCEL_SPEC = importlib.util.spec_from_file_location("cancel_check", ROOT / "scripts/cancel-check.py")
+cancel = importlib.util.module_from_spec(CANCEL_SPEC)
+CANCEL_SPEC.loader.exec_module(cancel)
 
 
 def results(outcome="passed", **overrides):
@@ -36,6 +39,15 @@ class Rows(unittest.TestCase):
         points = [constants[name] for name in re.findall(r"[A-Z_]+", listed)]
         self.assertEqual([row.id for row in matrix.ROWS], points)
         self.assertEqual(len(points), 9)
+
+    def test_the_cancel_check_names_registered_points(self):
+        constants = dict(re.findall(r'pub const ([A-Z_]+): &str = "([a-z-]+)";', FAULT))
+        listed = re.search(r"pub const PAUSES: \[&str; 1\] = \[(.*?)\];", FAULT, re.S)[1]
+        self.assertEqual([constants[name] for name in re.findall(r"[A-Z_]+", listed)],
+                         [cancel.PAUSE])
+        self.assertIn(cancel.KILL, [row.id for row in matrix.ROWS])
+        self.assertEqual([name for name, _ in cancel.CASES],
+                         ["cancelled-at-step-boundary", "killed-cli"])
 
     def test_each_unimplemented_row_names_its_sibling(self):
         for row in matrix.ROWS:
@@ -163,7 +175,7 @@ class Inertness(unittest.TestCase):
         for source in (ROOT / "crates").rglob("*.rs"):
             lines = source.read_text().splitlines()
             for index, line in enumerate(lines):
-                if "fault::reach(" in line and source.name != "fault.rs":
+                if ("fault::reach(" in line or "fault::pause(" in line) and source.name != "fault.rs":
                     self.assertEqual(lines[index - 1].strip(),
                                      '#[cfg(feature = "fault-injection")]', f"{source}:{index + 1}")
         lib = (ROOT / "crates/scourge-core/src/lib.rs").read_text()

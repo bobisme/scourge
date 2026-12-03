@@ -2323,6 +2323,149 @@ fn retained_dispatch_failure_does_not_resolve_a_step_with_other_flows() {
     assert!(store.conflicts_held(&run.id).unwrap());
 }
 
+fn observed_flow_outcome(step: &mut RunStep) {
+    step.instrument_reference = Some("flow:41".parse().unwrap());
+    step.effects = Some(Effect::Observed);
+    step.flows.push(Flow {
+        step: "probe.request".parse().unwrap(),
+        flow_id: Some(41),
+        original: None,
+        completeness: Completeness::Complete,
+        decoder: None,
+    });
+}
+
+#[test]
+fn cancel_request_fences_new_step_intents_but_records_started_outcomes() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "fence");
+    let mut started = recovery_step(&Sha256Digest::of(b"started before the request"));
+    store.record_step(&run.id, &started).unwrap();
+
+    assert!(store.request_cancel(&scope, &run.id).unwrap());
+    assert!(
+        !store.request_cancel(&scope, &run.id).unwrap(),
+        "one durable request"
+    );
+    assert!(
+        store
+            .recover_run(&run.id)
+            .unwrap()
+            .flags
+            .contains(&RunFlag::CancelRequested)
+    );
+
+    // The instrument's answer to the started step is still recorded.
+    observed_flow_outcome(&mut started);
+    store.record_step(&run.id, &started).unwrap();
+    // No new step may start: the verifier stops at its next boundary.
+    let mut next = recovery_step(&Sha256Digest::of(b"after the request"));
+    next.number = 2;
+    next.step = "probe.next".parse().unwrap();
+    let refused = store.record_step(&run.id, &next).unwrap_err();
+    assert!(
+        matches!(refused, StoreError::CancelRequested),
+        "{refused:?}"
+    );
+    assert_eq!(refused.error_code(), ErrorCode::ConflictingRun);
+    assert_eq!(store.recover_run(&run.id).unwrap().steps, [started]);
+}
+
+#[test]
+fn cancel_of_a_stopped_verifier_whose_steps_were_answered_observes_stopped_and_reconciles() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "stop");
+    let mut step = recovery_step(&Sha256Digest::of(b"answered"));
+    store.record_step(&run.id, &step).unwrap();
+    observed_flow_outcome(&mut step);
+    store.record_step(&run.id, &step).unwrap();
+
+    let cancelled = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert!(cancelled.newly_requested);
+    assert_eq!(cancelled.termination, JobTermination::Stopped);
+    assert!(cancelled.unobserved_steps.is_empty());
+    let reconciled = cancelled.reconciliation.unwrap();
+    assert_eq!(reconciled.effects, Effect::Observed);
+    assert_eq!(reconciled.acceptance.run.state, RunState::Finalized);
+    assert!(cancelled.run.flags.contains(&RunFlag::CancelRequested));
+    assert!(
+        !store.conflicts_held(&run.id).unwrap(),
+        "a resolved run releases its claims"
+    );
+
+    let again = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert!(
+        !again.newly_requested,
+        "a finalized run takes no new request"
+    );
+    assert_eq!(again.termination, JobTermination::Stopped);
+    assert!(!again.reconciliation.unwrap().committed, "idempotent");
+}
+
+#[test]
+fn cancel_after_a_killed_verifier_never_reports_stopped_and_keeps_the_run_blocked() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "killed");
+    // The verifier persisted the intent and died before the outcome.
+    store
+        .record_step(&run.id, &recovery_step(&Sha256Digest::of(b"in flight")))
+        .unwrap();
+
+    let cancelled = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert_eq!(cancelled.termination, JobTermination::Unknown);
+    assert_eq!(cancelled.unobserved_steps, [1]);
+    let reconciled = cancelled.reconciliation.unwrap();
+    assert_eq!(reconciled.effects, Effect::Unknown);
+    assert_eq!(reconciled.acceptance.run.effects, Effect::Unknown);
+    assert!(
+        store.conflicts_held(&run.id).unwrap(),
+        "the run stays blocked"
+    );
+    let again = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert_eq!(
+        again.termination,
+        JobTermination::Unknown,
+        "never upgraded by repetition"
+    );
+}
+
+#[test]
+fn cancel_while_a_verifier_holds_the_run_reports_running_and_reconciles_nothing() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "live");
+    let mut step = recovery_step(&Sha256Digest::of(b"answered"));
+    store.record_step(&run.id, &step).unwrap();
+    observed_flow_outcome(&mut step);
+    store.record_step(&run.id, &step).unwrap();
+    let live = store.acquire_execution_lease(&run.id).unwrap();
+
+    let cancelled = store
+        .cancel_run(&scope, &run.id, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(cancelled.termination, JobTermination::Running);
+    assert!(cancelled.reconciliation.is_none());
+    assert_eq!(cancelled.run.state, RunState::Declared);
+    assert!(cancelled.run.flags.contains(&RunFlag::CancelRequested));
+
+    drop(live);
+    let after = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert!(!after.newly_requested);
+    assert_eq!(after.termination, JobTermination::Stopped);
+    assert_eq!(after.reconciliation.unwrap().effects, Effect::Observed);
+}
+
 fn refusal_lookup_bytes(reference: &str, engine: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "lookup": {

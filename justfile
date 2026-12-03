@@ -140,6 +140,14 @@ m1-qualification-check oracle_teapot recovery_teapot investigation:
 crash-matrix teapot hallpass investigation:
     python3 -B scripts/crash-matrix.py --teapot "$1" --hallpass "$2" --investigation "$3"
 
+# Qualify `scourge run cancel` (M2.3.4) on the development fixture with the
+# same instrumented build: a cancelled live run is observed stopped and
+# reconciled, and a killed CLI leaves effects unknown. Not part of `check`.
+# See docs/m2-checks.md.
+[positional-arguments]
+cancel-check teapot investigation:
+    python3 -B scripts/cancel-check.py --teapot "$1" --investigation "$2"
+
 # Exercise the dry harness and live-hook preflight without a model.
 eval-check:
     evals/scripts/selftest.sh

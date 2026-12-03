@@ -232,6 +232,9 @@ impl Command {
             Self::Run {
                 action: Some(run::RunCommand::Reconcile { .. }),
             } => "run reconcile",
+            Self::Run {
+                action: Some(run::RunCommand::Cancel { .. }),
+            } => "run cancel",
             Self::Run { action: None } => "run",
             Self::Verify(_) => "verify",
             Self::Retest(_) => "retest",

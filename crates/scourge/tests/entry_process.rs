@@ -345,6 +345,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("ROUNDS") => vec!["2".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
+            Some("SECS") => vec!["0".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs an explicit safe seed"),
             None => vec![word.clone()],
         };

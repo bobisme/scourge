@@ -8,7 +8,7 @@ mod obligations;
 pub mod read;
 mod recovery;
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose};
-pub use recovery::RunReconciliation;
+pub use recovery::{JobTermination, RunCancellation, RunReconciliation};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -133,6 +133,8 @@ pub enum StoreError {
     Schema,
     #[error("coordination metadata conflicts with the stored state")]
     Conflict,
+    #[error("cancellation of this run was requested; no new step may start")]
+    CancelRequested,
     #[error("the publication checkpoint moved before the record could be linked")]
     HeadMoved,
     #[error("coordination metadata is locked by another writer")]
@@ -200,7 +202,9 @@ impl StoreError {
             Self::IdempotencyKeyReused => ErrorCode::IdempotencyKeyReused,
             Self::RevisionConflict => ErrorCode::RevisionConflict,
             Self::VerifyBudgetRefused => ErrorCode::BudgetRefused,
-            Self::Conflict | Self::HeadMoved | Self::Busy => ErrorCode::ConflictingRun,
+            Self::Conflict | Self::CancelRequested | Self::HeadMoved | Self::Busy => {
+                ErrorCode::ConflictingRun
+            }
             Self::Database(_)
             | Self::Encoding(_)
             | Self::Decode
@@ -1510,8 +1514,15 @@ impl Store {
             if reconciled_run(tx, run)? {
                 return Err(StoreError::Conflict);
             }
-            if !may_start && stored_step(tx, run, step.number)?.is_none() {
+            let started = stored_step(tx, run, step.number)?.is_some();
+            if !may_start && !started {
                 return Err(StoreError::Conflict);
+            }
+            // A requested cancellation fences every new step intent. The
+            // outcome of a step that already started is still recorded, so
+            // nothing the instrument answered is lost (plan §7.7).
+            if !started && cancel_requested(tx, run)? {
+                return Err(StoreError::CancelRequested);
             }
             if keyed_run_without_conflicts(tx, run)? && !install_legacy_start_barrier(tx, run)? {
                 return Err(StoreError::Conflict);
@@ -3416,6 +3427,15 @@ fn validate_run_update(tx: &Transaction<'_>, update: &Run) -> Result<bool> {
         return Err(StoreError::Conflict);
     }
     Ok(true)
+}
+
+fn cancel_requested(db: &Connection, run: &RunId) -> Result<bool> {
+    exists(
+        db,
+        "SELECT 1 FROM runs, json_each(runs.flags)
+         WHERE runs.id=? AND json_each.value='cancel_requested'",
+        [run.as_str()],
+    )
 }
 
 fn mark_cancel_requested(tx: &Transaction<'_>, run: &RunId) -> Result<()> {
