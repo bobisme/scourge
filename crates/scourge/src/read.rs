@@ -18,7 +18,7 @@ use scourge_core::{
     },
     verification::{
         coherent_read::{self, CoherentRead, Freshness, ReadError},
-        status::{Audience, LastOutcome, LeadState, ObjectionStanding, Status},
+        status::{Audience, LastOutcome, LeadState, ObjectionStanding, Status, refutation},
     },
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Custody, Effect, ErrorCode,
@@ -507,7 +507,12 @@ fn show(
             if lead.has_records {
                 finding_lead = Some(id);
             } else {
-                if block.is_some() {
+                if refutation(&scope.lead_detail(&id)?.events).is_some() {
+                    response.extensions.insert(
+                        "lead_status".into(),
+                        json!({"status": "refuted", "state": "refuted", "verified": false}),
+                    );
+                } else if block.is_some() {
                     response.extensions.insert(
                         "lead_status".into(),
                         json!({
@@ -609,6 +614,14 @@ fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
     let (Some(finding), Some(revision)) = (coherent.finding, coherent.lead_revision) else {
         // A completed verification without a qualifying finding is an
         // answer: the observation stays a lead with its last outcome.
+        if coherent.computed.status == Status::Refuted {
+            // A lead with no true record, refuted on admitted policy (§5.6).
+            response.extensions.insert(
+                "lead_status".into(),
+                json!({"status": "refuted", "state": "refuted", "verified": false}),
+            );
+            return true;
+        }
         let Status::Lead { state, last } = coherent.computed.status else {
             return false;
         };

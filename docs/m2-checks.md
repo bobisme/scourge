@@ -289,10 +289,9 @@ asserts the labeled read for a direct, an inherited and an entire withdrawal.
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
 | F-23, F-24, F-43 | Fix applicability, report | bn-3jst, bn-1vw |
 | F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw |
-| F-25 | Refutation trio | bn-2qeo |
 | F-26 | Real-backend enforcement | bn-3hvt |
 | F-27 | Live cleanup, prior objects | bn-18gy |
-| F-29 | Objection retention, inert evidence | bn-2qeo, bn-22ck |
+| F-29 | Inert evidence (objection retention is `f29_refuting_a_verified_finding_that_cites_a_target_response_is_an_objection`) | bn-22ck |
 | F-30 | Hostile configuration; `crates/scourge/tests/poisoned_config_process.rs` | bn-vv5h |
 | F-31 | Model-refusal scoring | bn-1xki |
 | F-32 | Eight attempts against isolated custody | bn-33ix |

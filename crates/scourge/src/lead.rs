@@ -1645,7 +1645,7 @@ pub(crate) fn engine_advice(workspace: &BoundWorkspace, observed: &str) -> Advic
 /// for the worker, the store refuses in the writing transaction a disposition
 /// of a lead with verification records, or a change to what they bind
 /// (INV-39).
-fn lead_writer(
+pub(crate) fn lead_writer(
     workspace: &BoundWorkspace,
 ) -> Result<scourge_core::store::Store, scourge_core::workspace::WorkspaceError> {
     let mut store = workspace.open_coordination_writer()?;

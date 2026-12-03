@@ -102,8 +102,14 @@ pass through unchanged.
 All other commands are worker commands and run unchanged. These are
 `status`, `next`, `list`, `show` of leads, findings, runs and records, `run show`,
 `run reconcile`, `doctor`, `lead add`, `lead set`, dispositions of leads
-with no records, `finding object`, `verify` and `retest --plan`. An objection
-stays open to the worker, because it removes no record (INV-42). `run show`
+with no records, `finding object`, `finding refute`, `verify` and
+`retest --plan`. An objection stays open to the worker, because it removes no
+record (INV-42). So does `finding refute`: on a lead with a true record, or
+one whose records cannot be read, it records only an objection and says it is
+not a refutation. On a lead with no true record it refutes only on the
+operator's admitted policy for the same basis, and the worker cannot admit
+policy (INV-39). A lead with a linked false record is still refused to the
+worker as `worker-recorded-lead`. `run show`
 and `show R-…` keep step flow IDs and request digests. These are references,
 not flow contents. The worker cannot open the verifier's project. A verifier
 flow is absent from `lead add --flow` for two reasons. The lookup filters on

@@ -343,6 +343,8 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("LEAD") => vec!["L-00000".into(), "L-absent".into()],
             Some("FINDING") => vec!["finding:L-00000".into(), "L-absent".into()],
             Some("ROUNDS") => vec!["2".into()],
+            Some("N") => vec!["1".into()],
+            Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
             Some("SECS") => vec!["0".into()],

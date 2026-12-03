@@ -296,6 +296,8 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("NAME=VALUE") => vec!["owner=alice".into()],
             Some("ACTOR") => vec!["catalog-agent".into()],
             Some("ROUNDS") => vec!["2".into()],
+            Some("N") => vec!["1".into()],
+            Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
             Some("SECS") => vec!["1".into()],

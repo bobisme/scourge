@@ -121,7 +121,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LeadCommand>,
     },
-    /// Object to a finding or withdraw an objection.
+    /// Object to a finding, withdraw an objection, or refute a lead.
     Finding {
         #[command(subcommand)]
         action: Option<finding::FindingCommand>,
@@ -255,6 +255,9 @@ impl Command {
             Self::Finding {
                 action: Some(finding::FindingCommand::Object(_)),
             } => "finding object",
+            Self::Finding {
+                action: Some(finding::FindingCommand::Refute(_)),
+            } => "finding refute",
             Self::Finding { action: None } => "finding",
             Self::Run {
                 action: Some(run::RunCommand::Show(_)),

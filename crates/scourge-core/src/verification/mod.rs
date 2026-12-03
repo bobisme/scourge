@@ -19,6 +19,7 @@ pub mod decode;
 pub mod observations;
 pub mod oracle;
 pub mod record;
+pub mod refutation;
 pub mod registry;
 pub mod scope;
 pub mod state_change;

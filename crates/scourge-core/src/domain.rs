@@ -85,7 +85,26 @@ pub enum LeadEventKind {
         lead_id: LeadId,
     },
     Deferred,
-    Refuted,
+    /// A refutation of a lead with no true record (§5.6, INV-10). It names
+    /// the exact proposition, the contradicted premise and the admitted
+    /// policy of the engagement revision that is the contrary evidence for
+    /// the same basis. Only a refutation judged `Refuted` is ever written.
+    Refuted {
+        proposition: WireText,
+        premise: WireText,
+        /// What supporting evidence the actor looked at.
+        examined: WireText,
+        property: WireText,
+        /// The principal who owns the resource, and the non-owner (absent
+        /// for an unauthenticated claim).
+        owner: WireText,
+        actor: Option<WireText>,
+        /// The engagement revision the claim is about, and the one whose
+        /// admitted policy is the evidence. They are equal.
+        claim_revision: u64,
+        policy_revision: u64,
+        policy_digest: Sha256Digest,
+    },
     Blocked {
         code: WireText,
     },

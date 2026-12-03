@@ -9,7 +9,7 @@ use scourge_core::{
     ids::{EngagementId, LeadId, WireText},
     response::Context,
     store::{StoreError, read::Scope},
-    verification::status::{LeadState, ObjectionState, lead_state, objections},
+    verification::status::{LeadState, ObjectionState, lead_state, objections, refutation},
     wire::{
         Action, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, ResponseV1,
     },
@@ -120,6 +120,10 @@ fn suggestions(
     let mut findings = Vec::new();
     for view in scope.leads(u32::MAX, 0)? {
         if view.has_records {
+            // A lead with no true record that was refuted waits on nobody.
+            if refutation(&scope.lead_detail(&view.id)?.events).is_some() {
+                continue;
+            }
             // Disputed findings come first within their category.
             let disputed = view.objections > 0
                 && objections(&scope.lead_detail(&view.id)?.events, None)
@@ -137,7 +141,7 @@ fn suggestions(
         }
         let detail = scope.lead_detail(&view.id)?;
         // A withdrawn, duplicate, deferred or blocked lead waits on nobody.
-        if lead_state(&detail.events) != LeadState::Open {
+        if lead_state(&detail.events) != LeadState::Open || refutation(&detail.events).is_some() {
             continue;
         }
         // A class with no compiled template has no action: it stays a lead.

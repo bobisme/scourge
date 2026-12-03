@@ -47,6 +47,27 @@ pub fn lead_state(events: &[crate::domain::LeadEvent]) -> LeadState {
         .unwrap_or(LeadState::Open)
 }
 
+/// The refutation that currently ends a lead with no true record: the latest
+/// event that sets, disposes of or refutes it is a refutation (§5.6). A later
+/// revision of the lead, or any later disposition, replaces it.
+pub fn refutation(events: &[crate::domain::LeadEvent]) -> Option<&crate::domain::LeadEvent> {
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event.kind,
+                LeadEventKind::Withdrawn
+                    | LeadEventKind::Duplicate { .. }
+                    | LeadEventKind::Deferred
+                    | LeadEventKind::Blocked { .. }
+                    | LeadEventKind::Set { .. }
+                    | LeadEventKind::Refuted { .. }
+            )
+        })
+        .filter(|event| matches!(event.kind, LeadEventKind::Refuted { .. }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastOutcome {
     None,
@@ -348,7 +369,7 @@ impl StatusComputer {
                 own.applicability = Applicability::Unestablished;
                 return (own, policy_source);
             }
-            if facts.refutation {
+            if facts.refutation || refutation(snapshot.events()).is_some() {
                 return without_record(Status::Refuted);
             }
             let state = lead_state(snapshot.events());

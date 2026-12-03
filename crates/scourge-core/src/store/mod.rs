@@ -3110,7 +3110,7 @@ fn insert_lead_event(tx: &Transaction<'_>, event: &LeadEvent, guard: bool) -> Re
         LeadEventKind::Withdrawn
         | LeadEventKind::Duplicate { .. }
         | LeadEventKind::Deferred
-        | LeadEventKind::Refuted
+        | LeadEventKind::Refuted { .. }
         | LeadEventKind::Blocked { .. } => true,
         LeadEventKind::Objection { .. } | LeadEventKind::ObjectionWithdrawn => false,
     };
