@@ -25,6 +25,42 @@ and "Remaining gate" in [m1-checks.md](m1-checks.md). The plan's package table
 M1.10 (bn-14c) and M1.11 (bn-3bh) run beside M2 and must close before M2.10
 starts.
 
+## Crash matrix runner (M2.3)
+
+`just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan
+§7.5 table on the development fixture (`scourge demo`) through the public
+CLI. It is a qualification lane, outside `just check`. Before any row it
+admits private copies of the pinned instruments (the oracle Teapot of
+`fixtures/contracts/manifest.json`, the M0.6 Investigation, and the Hallpass
+pin of the tamper matrix), builds `scourge` with the test-only
+`fault-injection` feature in `target/crash-matrix`, and fails if the release
+binary contains a fault hook. Fault points are in
+`crates/scourge-core/src/fault.rs`, one per row; the runner selects one with
+`SCOURGE_FAULT_POINT=POINT@SITE`, and the process records it and kills itself
+with `SIGKILL` there. No workspace member enables the feature;
+`scripts/test-crash-matrix.py`, which `just check` runs, checks that and the
+runner's row accounting.
+
+The runner prints one line per row and one `scourge.crash-matrix.v1` summary
+line. It passes only when all nine rows pass. A row with no check yet reports
+`unimplemented` and names its bone; a row left out with
+`python3 -B scripts/crash-matrix.py --row ROW ...` reports `not-run`. Both fail
+the run. Scratch state stays under `/tmp` and is removed unless a row failed.
+
+| Row | Bone |
+| --- | --- |
+| Before the run row; run declared, no step intent; budget draw; step intent persisted, response unavailable | bn-2kqf |
+| Verifier killed mid-run (the harness witness) | bn-1bxq, extended by bn-2kqf |
+| Capture interrupted; evidence stored, acknowledgment lost; record stored, chain head not advanced; report render failed | bn-3rtt |
+
+The verifier-killed row kills `scourge verify` right after Teapot answers the
+first plant, before any of the reply is persisted. It checks that the run is
+listed and recoverable by its request key with effects unknown, that a new
+request for the lead is refused with `CONFLICTING_RUN` before any step, and
+that `run reconcile` finalizes the run with effects unknown and cleanup still
+owed, sends nothing and is idempotent. Querying the instrument's job and
+finalizing the interrupted capture are left to bn-2kqf.
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |

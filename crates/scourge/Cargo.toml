@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Test-only §7.5 fault points for `just crash-matrix`. Never a default.
+fault-injection = ["scourge-core/fault-injection"]
+
 [dependencies]
 axum.workspace = true
 clap = { workspace = true, features = ["derive"] }

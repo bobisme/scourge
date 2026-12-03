@@ -2579,7 +2579,13 @@ fn execute_step<I: RoundIo>(
         }
         let action_start = acquired.len();
         let receipt = match io.dispatch(action) {
-            Ok(receipt) => receipt,
+            Ok(receipt) => {
+                // §7.5 "verifier killed mid-run": the instrument has sent
+                // and answered, and nothing of its reply is persisted yet.
+                #[cfg(feature = "fault-injection")]
+                crate::fault::reach(crate::fault::VERIFIER_KILLED_MID_RUN, step.step.as_str());
+                receipt
+            }
             Err(error) => {
                 if let Some(failure) = io.take_dispatch_failure() {
                     // Keep the step unlinked until Investigation publishes

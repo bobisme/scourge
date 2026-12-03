@@ -7,6 +7,8 @@ pub mod engagement;
 pub mod engagement_check;
 pub mod engagement_draft;
 pub mod evidence;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
 pub mod flock;
 pub mod ids;
 mod json_input;
@@ -26,6 +28,17 @@ pub mod wire;
 pub mod workspace;
 
 pub use declaration::{DeclarationError, DeclarationIssue, is_schema_stanza};
+
+#[cfg(test)]
+mod fault_injection_tests {
+    /// The crash-matrix hooks exist only in the runner's instrumented build.
+    /// This build is the one `cargo test --workspace` makes, so no workspace
+    /// member may turn the feature on through feature unification.
+    #[test]
+    fn ordinary_builds_carry_no_fault_hooks() {
+        assert!(!std::hint::black_box(cfg!(feature = "fault-injection")));
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod execution_effects {

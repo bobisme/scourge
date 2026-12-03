@@ -115,6 +115,14 @@ instrument-contract-check teapot investigation:
 m1-qualification-check oracle_teapot recovery_teapot investigation:
     python3 -B scripts/m1-qualification.py "$1" "$3" --recovery-teapot "$2"
 
+# Run the plan §7.5 crash matrix (M2.3) on the development fixture with an
+# instrumented build in target/crash-matrix, after proving the release binary
+# has no fault hook. Every row must pass: an unimplemented, skipped or failed
+# row fails the run. Not part of `check`. See docs/m2-checks.md.
+[positional-arguments]
+crash-matrix teapot hallpass investigation:
+    python3 -B scripts/crash-matrix.py --teapot "$1" --hallpass "$2" --investigation "$3"
+
 # Exercise the dry harness and live-hook preflight without a model.
 eval-check:
     evals/scripts/selftest.sh
@@ -248,6 +256,7 @@ check:
     just schema-check
     just investigation-conformance-check
     python3 -B scripts/test-m1-gates.py
+    python3 -B scripts/test-crash-matrix.py
     just tamper-check
     just tamper-matrix-check
     python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"

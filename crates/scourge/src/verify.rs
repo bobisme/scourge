@@ -282,6 +282,9 @@ pub fn execute(
         engagement: &manifest,
         manifest_artifact: &runtime.manifest.artifact.reference,
     };
+    // §7.5 "before the run row": nothing durable names this request yet.
+    #[cfg(feature = "fault-injection")]
+    scourge_core::fault::reach(scourge_core::fault::BEFORE_RUN_ROW, "verify");
     let declared = match declare(&mut store, declaration) {
         Ok(value) => value,
         Err(error) => {
@@ -296,6 +299,9 @@ pub fn execute(
     };
     let acceptance = declared.acceptance().clone();
     context.request_key = Some(acceptance.run.request_key.clone());
+    // §7.5 "run declared, no step intent persisted".
+    #[cfg(feature = "fault-injection")]
+    scourge_core::fault::reach(scourge_core::fault::RUN_DECLARED_NO_INTENT, "verify");
 
     // The same operator runtime, Teapot and qualified Evidence instances stay
     // bound through preparation, acquisition and publication.

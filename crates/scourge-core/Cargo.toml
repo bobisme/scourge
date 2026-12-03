@@ -8,6 +8,10 @@ publish = false
 # The hostile-input harness in `fuzz/` inspects captured Teapot replies through
 # the adapter's own decoders. Nothing else enables it, and it adds no I/O.
 hostile-input = []
+# Named §7.5 crash-matrix fault points (`src/fault.rs`). Only the instrumented
+# build of `just crash-matrix` enables it, in its own target directory; no
+# workspace member or default feature does.
+fault-injection = []
 
 [dependencies]
 base64.workspace = true
