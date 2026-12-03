@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::{
     domain::LeadRevision,
     engagement::{AccessAudience, ManifestRevision, RequiredAccounting, RequiredEnforcement},
+    hallpass::Hallpass,
     ids::{EngagementId, WireText},
     json_input::MAX_SAFE_INTEGER,
     policy::{Access, Policy, PolicyContext, PolicyDecision},
@@ -16,7 +17,7 @@ use crate::{
     teapot::{
         EnforcementStatus, Environment, ExecutableKind, MacroDryRun, PreviewPass, SampleFailure,
         Teapot,
-        accounting::{AccountingRefusal, registered_capacity},
+        accounting::{AccountingRefusal, ledger_capacity, registered_capacity},
     },
     template::{
         Claim, ClaimClass, CompiledTemplate, EngagementPin, FrozenExperiment, MissingSlot,
@@ -432,6 +433,19 @@ fn observe_instrument(
                     failure,
                 }),
             };
+            // Admission's pass-wide check: Teapot's counters are one engine's
+            // view, so the Hallpass ledger, which sees every spender of the
+            // pass, decides whether the run fits (plan 7.4, F-44).
+            if let Some(blocker) = ledger_blocker(binding, &execution.registered) {
+                if blocker == ErrorCode::BudgetRefused
+                    && let Some(budget) = execution.native_budget.as_mut()
+                {
+                    budget.compiled_requests_fit = Some(false);
+                }
+                if !blockers.contains(&blocker) {
+                    blockers.push(blocker);
+                }
+            }
             execution.native_pass = Some(pass);
             sampling
         }
@@ -447,6 +461,21 @@ fn observe_instrument(
             })
         }
     }
+}
+
+/// The same ledger decision live admission makes: a run the pass-wide ledger
+/// cannot cover is `BUDGET_REFUSED`, and an unreadable ledger leaves the
+/// accounting unestablished. No Hallpass bound means no ledger to consult.
+fn ledger_blocker(
+    binding: &VerifierRuntimeAuthority,
+    registered: &RegisteredExecutionPlan,
+) -> Option<ErrorCode> {
+    let hallpass = Hallpass::from_runtime(binding)?;
+    let decision = hallpass
+        .requests_remaining(&binding.pass.path)
+        .map_err(|_| AccountingRefusal::PassUnavailable)
+        .and_then(|remaining| ledger_capacity(registered.required_requests, remaining));
+    decision.err().map(AccountingRefusal::code)
 }
 
 fn sample_instrument(

@@ -638,7 +638,11 @@ fn validate_wal_header(store: &Path, path: &Path) -> Result<()> {
 enum Provenance<'a> {
     /// Verify records steps and a capture handle. Untrusted evidence
     /// establishes nothing, so its effects are unknown.
-    Steps { trusted: bool },
+    ///
+    /// `refused` is a durably recorded refusal before the run's first step
+    /// intent (§7.5): nothing could have been sent, so the untrusted
+    /// evidence is simply absent and the effects are what the steps derive.
+    Steps { trusted: bool, refused: bool },
     /// `engagement check` records no steps and no capture handle by
     /// contract. Its effects are the settled `runs.effects`, and only once
     /// the check is finalized and every plant's cleanup obligation reached a
@@ -655,8 +659,8 @@ enum Provenance<'a> {
 fn established_effects(provenance: Provenance<'_>, known: Effect) -> Effect {
     use crate::domain::CleanupObjectOutcome as Outcome;
     match provenance {
-        Provenance::Steps { trusted: true } => known,
-        Provenance::Steps { trusted: false } => Effect::Unknown,
+        Provenance::Steps { trusted: true, .. } | Provenance::Steps { refused: true, .. } => known,
+        Provenance::Steps { trusted: false, .. } => Effect::Unknown,
         Provenance::Check { state, obligations } => {
             let pending = obligations.iter().any(|obligation| {
                 matches!(
@@ -696,6 +700,9 @@ pub struct RunRecovery {
     pub capture_handle: Option<CaptureHandle>,
     /// True only for post-v14 production capture/step provenance.
     pub trusted_evidence: bool,
+    /// A refusal before the first step intent was durably recorded and no
+    /// step exists since: the run provably sent nothing (§7.5).
+    pub refused_before_dispatch: bool,
     /// Latest revision of the run metadata used for a run compare-and-set.
     pub run_revision: u64,
     /// Store revision visible to this read transaction.
@@ -720,9 +727,15 @@ impl RunRecovery {
         } else {
             Provenance::Steps {
                 trusted: self.trusted_evidence,
+                refused: self.refused_before_dispatch,
             }
         };
         established_effects(provenance, self.acceptance.run.known_effects())
+    }
+
+    /// Whether this run's target effects are not established.
+    pub fn unresolved(&self) -> bool {
+        (!self.trusted_evidence && !self.refused_before_dispatch) || self.has_unresolved_dispatch()
     }
 
     /// An intent without a durable outcome leaves dispatch unresolved even
@@ -845,12 +858,17 @@ impl<'a> Snapshot<'a> {
         } else {
             super::recovery::recorded_query(self.db, run_id)?
         };
+        let refused_before_dispatch = acceptance.run.steps.is_empty()
+            && audit
+                .iter()
+                .any(|event| event.operation.as_str() == super::RUN_PREFLIGHT_REFUSAL);
         Ok(RunRecovery {
             acceptance,
             input,
             experiment_artifact_id,
             capture_handle,
             trusted_evidence,
+            refused_before_dispatch,
             run_revision,
             store_revision,
             audit,
@@ -1424,6 +1442,12 @@ impl Scope<'_> {
                         .optional()?
                         .unwrap_or(true)
                 },
+                refused: steps.is_empty()
+                    && exists(
+                        self.db,
+                        "SELECT 1 FROM audit_events WHERE subject=?1 AND operation=?2",
+                        params![view.run.id.as_str(), super::RUN_PREFLIGHT_REFUSAL],
+                    )?,
             }
         };
         view.effects = established_effects(provenance, derive_effects(view.effects, steps));
@@ -1797,11 +1821,23 @@ mod provenance_tests {
         }
         // Verify's rule is unchanged: untrusted evidence establishes nothing.
         assert_eq!(
-            established_effects(Provenance::Steps { trusted: false }, Effect::None),
+            established_effects(
+                Provenance::Steps {
+                    trusted: false,
+                    refused: false
+                },
+                Effect::None
+            ),
             Effect::Unknown
         );
         assert_eq!(
-            established_effects(Provenance::Steps { trusted: true }, Effect::None),
+            established_effects(
+                Provenance::Steps {
+                    trusted: true,
+                    refused: false
+                },
+                Effect::None
+            ),
             Effect::None
         );
     }

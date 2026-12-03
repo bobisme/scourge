@@ -1935,6 +1935,86 @@ fn killed_run_reads_unknown_effects_in_list_and_show_alike() {
         .unwrap();
 }
 
+/// §7.5: a declared run with no step intent reads `unknown` because a crash
+/// could have sent, but a refusal recorded before the first step proves it
+/// did not. List, show, run recovery and status all read `none` then (bn-13a6).
+#[test]
+fn a_run_refused_before_any_step_reads_none_everywhere_and_a_crashed_one_unknown() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let reader = ReadStore::open(&dir.path().join("state.sqlite3")).unwrap();
+    let (refused, _) =
+        accepted_recovery_run_untrusted(&mut store, &scope, &lead, &manifest, &artifact, "refused");
+    let (crashed, _) =
+        accepted_recovery_run_untrusted(&mut store, &scope, &lead, &manifest, &artifact, "crashed");
+    let (started, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "started");
+    let step = RunStep {
+        number: 1,
+        step: "round.1.P".parse().unwrap(),
+        request_digest: Sha256Digest::of(b"plant"),
+        flow_id_floor: Some(30),
+        instrument_reference: None,
+        effects: None,
+        flows: vec![],
+    };
+    store.record_step(&started.id, &step).unwrap();
+
+    let effects_of = |reader: &ReadStore| {
+        reader
+            .snapshot(|snapshot| {
+                let scope = snapshot.scope(scope.engagement.clone())?;
+                let listed = scope.runs(None, 100, 0)?;
+                let of = |id: &RunId| -> Result<Effect> {
+                    let view = listed.iter().find(|view| view.run.id == *id).unwrap();
+                    assert_eq!(scope.run(id)?.view.effects, view.effects);
+                    Ok(view.effects)
+                };
+                let unknown = scope.run_attention()?.unknown_effects;
+                Ok((
+                    of(&refused.id)?,
+                    of(&crashed.id)?,
+                    of(&started.id)?,
+                    unknown,
+                ))
+            })
+            .unwrap()
+    };
+    let (before, ..) = effects_of(&reader);
+    assert_eq!(before, Effect::Unknown, "declared with no refusal recorded");
+
+    store.record_preflight_refusal(&refused.id).unwrap();
+    // Recording again changes nothing.
+    let revision = store.revision().unwrap();
+    store.record_preflight_refusal(&refused.id).unwrap();
+    assert_eq!(store.revision().unwrap(), revision);
+    // A run that already has a step intent cannot be marked refused.
+    assert!(matches!(
+        store.record_preflight_refusal(&started.id),
+        Err(StoreError::Conflict)
+    ));
+
+    let (refused_effects, crashed_effects, started_effects, unknown) = effects_of(&reader);
+    assert_eq!(refused_effects, Effect::None);
+    assert_eq!(crashed_effects, Effect::Unknown);
+    assert_eq!(started_effects, Effect::Unknown);
+    assert!(!unknown.contains(&refused.id));
+    assert!(unknown.contains(&crashed.id) && unknown.contains(&started.id));
+
+    let recovered = reader
+        .recover(&scope, RecoverySelector::Run(&refused.id))
+        .unwrap();
+    assert!(recovered.refused_before_dispatch && !recovered.trusted_evidence);
+    assert_eq!(recovered.established_effects(), Effect::None);
+    assert!(!recovered.unresolved());
+    let crashed = reader
+        .recover(&scope, RecoverySelector::Run(&crashed.id))
+        .unwrap();
+    assert_eq!(crashed.established_effects(), Effect::Unknown);
+    assert!(crashed.unresolved());
+}
+
 #[test]
 fn a_run_with_unknown_effects_blocks_close_until_accepted_by_name() {
     let (_dir, mut store) = open();
@@ -2301,8 +2381,8 @@ fn reconcile_rejects_legacy_refusal_words_and_accepts_observed_flow() {
     let digest = Sha256Digest::of(b"recovery request");
     let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
 
-    let (refused, _, _) =
-        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "refused");
+    let (refused, _) =
+        accepted_recovery_run_untrusted(&mut store, &scope, &lead, &manifest, &artifact, "refused");
     let mut refusal = recovery_step(&digest);
     store.record_step(&refused.id, &refusal).unwrap();
     refusal.instrument_reference = Some("not-sent".parse().unwrap());

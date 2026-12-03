@@ -79,6 +79,8 @@ const MAX_PUBLICATION_INPUT_BYTES: usize = 512 * 1024;
 const MAX_PUBLICATION_INPUTS: usize = 256;
 const RUN_PUBLICATION_SETTLE: &str = "run.publication.settle";
 const RUN_RECONCILE: &str = "run.reconcile";
+/// A refusal recorded before the run's first step intent (plan §7.5).
+pub(crate) const RUN_PREFLIGHT_REFUSAL: &str = "run.preflight_refusal";
 const PUBLICATION_INTENT: &str = "publication.intent";
 const VERIFIED_PUBLICATION_INTENT: &str = "publication.verified.intent";
 const FIXTURE_PUBLICATION_INTENT: &str = "fixture.publication.intent";
@@ -1615,6 +1617,31 @@ impl Store {
         }
         release_conflict_rows(&tx, run)?;
         commit(tx, "run.conflicts.release", run.as_str())?;
+        Ok(())
+    }
+
+    /// Durably record that the verifier refused this run before any step
+    /// intent existed, so nothing was sent (§7.5: intents are written before
+    /// any send, and a refusal recorded before dispatch establishes that
+    /// nothing was sent). Readers then derive effects `none` for the run
+    /// instead of `unknown`. Refused once the run has a step, was reconciled
+    /// or is no longer declared; idempotent otherwise. Release the run's
+    /// conflicts separately.
+    pub fn record_preflight_refusal(&mut self, run: &RunId) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !conflict_owner_unstarted(&tx, run)? {
+            return Err(StoreError::Conflict);
+        }
+        if exists(
+            &tx,
+            "SELECT 1 FROM audit_events WHERE subject=?1 AND operation=?2",
+            params![run.as_str(), RUN_PREFLIGHT_REFUSAL],
+        )? {
+            return Ok(());
+        }
+        commit(tx, RUN_PREFLIGHT_REFUSAL, run.as_str())?;
         Ok(())
     }
 

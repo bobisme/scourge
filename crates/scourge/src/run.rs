@@ -212,7 +212,7 @@ pub(crate) fn show_response(context: &Context, recovery: &RunRecovery) -> Respon
     response.run = Some(run_summary(run));
     response.effects = Effect::None;
     attach_recovery(&mut response, recovery, recovery.established_effects());
-    if !recovery.trusted_evidence || recovery.has_unresolved_dispatch() {
+    if recovery.unresolved() {
         response.blockers.push(ErrorCode::EffectUnknown);
     }
     response
@@ -377,7 +377,7 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
     response.extensions.insert(
         "reconciliation".into(),
         json!({
-            "unresolved": !recovery.trusted_evidence || recovery.has_unresolved_dispatch(),
+            "unresolved": recovery.unresolved(),
             "trusted_evidence": recovery.trusted_evidence,
             "run_revision": recovery.run_revision,
             "store_revision": recovery.store_revision,
@@ -551,6 +551,7 @@ mod tests {
                     .unwrap(),
             ),
             trusted_evidence: true,
+            refused_before_dispatch: false,
             run_revision: 8,
             store_revision: 9,
             recovery_query: None,

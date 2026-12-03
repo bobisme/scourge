@@ -1148,6 +1148,9 @@ fn metadata_verify_over_cap_reopens_its_receipt_without_execution() {
     assert_eq!(refusal.code(), ErrorCode::ConflictingRun);
     assert_eq!(writer.revision().unwrap(), before);
     assert!(!writer.conflicts_held(&extra.id).unwrap());
+    // The conflict refusal leaves a declared run with no step: it can be
+    // recorded as refused before dispatch (plan 7.5, bn-13a6).
+    writer.record_preflight_refusal(&extra.id).unwrap();
 }
 
 #[test]
@@ -2280,6 +2283,14 @@ fn reachable_adapter_refusals_are_table_driven_and_release_unstarted_claims() {
         assert_eq!(error.code(), expected, "{refusal:?}");
         assert_eq!(services.calls.lock().unwrap().as_slice(), calls);
         assert!(!fixture.store.borrow().conflicts_held(&run.id).unwrap());
+        // Every admission refusal leaves a run with no step intent, so the
+        // verifier can record it as a refusal before dispatch and the run
+        // reads effects `none` (plan 7.5, bn-13a6).
+        fixture
+            .store
+            .borrow_mut()
+            .record_preflight_refusal(&run.id)
+            .unwrap_or_else(|error| panic!("{refusal:?}: {error:?}"));
     }
 }
 

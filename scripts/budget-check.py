@@ -22,8 +22,10 @@ its `cancel-window` pause while the script acts on the real instruments.
   units are not charged to the run (F-44). The record's counters are one
   engine's view: Hallpass's ledger holds the outside units, the record does not. The outside spender then drains the pass until
   the ledger cannot cover a run while the verifier's own Teapot still reads
-  plenty left; the next verify is refused BUDGET_REFUSED at admission from
-  Hallpass's pass-wide count, before any send.
+  plenty left; `verify --plan` names BUDGET_REFUSED from the same pass-wide count and
+  the next verify is refused BUDGET_REFUSED at admission, before any send.
+  Every refused verify leaves a run that reads effects `none` in `run show`,
+  `list runs` and `status`, not `unknown` (plan 7.5).
 * exact-accounting: an engagement with `required_accounting = "exact_per_run"`
   binds, `verify --plan` names ACCOUNTING_UNESTABLISHED, and `verify` is
   refused ACCOUNTING_UNESTABLISHED (exit 8) with a message naming exact
@@ -32,7 +34,7 @@ its `cancel-window` pause while the script acts on the real instruments.
 * concurrent-verify: one verifier is held mid-run. A second `verify` of the
   same lead, and one of a lead for another property, are refused
   CONFLICTING_RUN (INV-18) with nothing sent, while Teapot's flows are
-  unchanged. Once the first run finishes, the second verify runs and its
+  unchanged. Each refused run reads effects none. Once the first run finishes, the second verify runs and its
   record starts after the first record finished.
 
 Not part of `just check`. Output is one line per case and one
@@ -234,18 +236,32 @@ class Bound:
         """What a refusal must leave alone: the instruments' flows, ledger and counters."""
         return self.flows(), self.ledger(), self.counters()
 
-    def only_declared(self, known: list[str]) -> list[str]:
+    def only_declared(self, known: list[str], attention: int) -> list[str]:
         """Runs a refusal added: each is declared, has no step and sent nothing.
 
-        A refusal after admission began is committed, so it leaves its run row,
-        declared and empty (plan 7.5: the row is written before any external
-        call). It never has a step, an effect or a held conflict claim."""
+        A refusal after admission began is committed, so it leaves its run row
+        (plan 7.5: the row is written before any external call), declared and
+        empty. The refusal is recorded durably before it is returned, so the
+        run reads effects `none` in `run show`, `list runs` and `status`, not
+        `unknown`, and holds no conflict claim."""
         added = [run["id"] for run in self.runs() if run["id"] not in known]
+        listed = self.ok("list", "runs")["run_effects"]
         for run in added:
             shown = self.ok("run", "show", run)
             require(shown["run"]["state"] == "declared" and shown["steps"] == [],
                     f"refused run {run}: {shown['run']['state']} steps {shown['steps']}")
-        return added
+            require(shown["run_effects"] == "none", f"run show {run}: effects {shown['run_effects']}")
+            require(listed[run] == "none", f"list runs {run}: effects {listed[run]}")
+        # `status` asks for attention only for runs whose effects are unknown
+        # (or owed cleanup): the refusal adds none to what it asked for before.
+        unknown = [run for run, effects in listed.items() if effects == "unknown"]
+        require(not set(added) & set(unknown), f"refused runs read unknown: {unknown}")
+        require(self.attention() == attention,
+                f"status attention {attention} -> {self.attention()} after refused {added}")
+
+    def attention(self) -> int:
+        """Runs `status` asks the operator to look at."""
+        return self.ok("status")["counts"]["attention_runs"]
 
     def record(self, verified: dict) -> dict:
         """The verification record, read from the evidence store by its digest."""
@@ -268,11 +284,12 @@ class Bound:
 def refused(bound: Bound, args: list, code_name: str, snapshot: tuple) -> dict:
     """A refusal: exit 8, the typed code, no step and nothing sent or drawn."""
     known = [run["id"] for run in bound.runs()]
+    attention = bound.attention()
     code, reply = bound.call(*args)
     require(code == 8 and not reply["ok"] and reply["error"]["code"] == code_name,
             f"expected {code_name}: exit {code} {reply.get('error')}")
     require(reply["effects"] == "none", f"effects {reply.get('effects')}")
-    bound.only_declared(known)
+    bound.only_declared(known, attention)
     require(bound.snapshot() == snapshot, "the refusal sent or drew something")
     return reply
 
@@ -368,12 +385,20 @@ def outside_spender(lane: Lane) -> str:
     engine_spent, engine_left = bound.counters()
     require(engine_left >= ONE_ROUND,
             f"the engine's own counters already show the spend: {engine_spent}/{engine_left}")
+    # The plan reads the same pass-wide ledger admission does, so it agrees
+    # with the verify below: BUDGET_REFUSED is a blocker, though Teapot's own
+    # counters say the run fits.
+    plan = bound.ok("verify", lead, "--rounds", "1", "--plan")
+    require("BUDGET_REFUSED" in plan["blockers"], f"plan blockers {plan['blockers']}")
+    require(plan["experiment"]["native_budget"]["compiled_requests_fit"] is False,
+            f"plan budget {plan['experiment']['native_budget']}")
     reply = refused(bound, ["verify", lead, "--rounds", "1"], "BUDGET_REFUSED", bound.snapshot())
     return (f"run alone: pass delta {alone}; with 40 outside requests: record delta {delta} "
             f"(ledger holds {drawn}), charged=null observed_sent=null jobs=[] "
             f"attribution=unestablished; outside spender then drained the ledger to {ledger_left} "
-            f"left while the engine still read {engine_spent}/{engine_left}: next verify "
-            f"BUDGET_REFUSED before any send")
+            f"left while the engine still read {engine_spent}/{engine_left}: verify --plan "
+            f"names BUDGET_REFUSED and the next verify is refused BUDGET_REFUSED before any send, "
+            f"its declared run reading effects none")
 
 
 class Outsider:
@@ -434,7 +459,7 @@ def exact_accounting(lane: Lane) -> str:
                     bound.snapshot())
     require(again["error"]["message"] == message, "a retry changed the refusal")
     return (f"control verifies; required_accounting=exact_per_run: plan blocker and verify "
-            f"ACCOUNTING_UNESTABLISHED (exit 8, a declared run with no step, flows/ledger unchanged, same on retry): "
+            f"ACCOUNTING_UNESTABLISHED (exit 8, a declared run with no step reading effects none, flows/ledger unchanged, same on retry): "
             f"{message}")
 
 
@@ -450,11 +475,12 @@ def concurrent_verify(lane: Lane) -> str:
     flows = bound.flows()
     try:
         for target, label in ((lead, "same lead"), (other, "another property")):
+            attention = bound.attention()
             code, reply = bound.call("verify", target, "--rounds", "1")
             require(code == 4 and reply["error"]["code"] == "CONFLICTING_RUN",
                     f"{label}: exit {code} {reply.get('error')}")
             require(reply["effects"] == "none", f"{label}: effects {reply.get('effects')}")
-            bound.only_declared(first)
+            bound.only_declared(first, attention)
             require(bound.flows() == flows, f"{label}: the refused verify sent something")
             require(cancel.stopped(verifier.pid), "the verifier moved before it was continued")
     finally:

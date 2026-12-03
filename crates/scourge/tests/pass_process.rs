@@ -404,6 +404,21 @@ fn engagement_close_waits_for_unknown_effects_until_accepted_by_name() {
     let lead = world.lead();
     let (_, accepted) = world.json(&["verify", &lead]);
     let unfinished = accepted["run"]["id"].as_str().unwrap().to_owned();
+    // The verify was refused before any step intent and recorded as such
+    // (plan 7.5): the run provably sent nothing and reads effects none. Only
+    // a recorded unknown effect, as an interrupted dispatch leaves, makes it
+    // unknown, so write that one.
+    let (_, shown) = world.json(&["run", "show", &unfinished]);
+    assert_eq!(shown["run_effects"], "none", "{shown:#}");
+    let db = rusqlite::Connection::open(world.workspace.join(".scourge/state.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE runs SET effects='unknown' WHERE id=?1",
+        [&unfinished],
+    )
+    .unwrap();
+    drop(db);
+    let (_, shown) = world.json(&["run", "show", &unfinished]);
+    assert_eq!(shown["run_effects"], "unknown", "{shown:#}");
     let (_, _) = world.json(&["engagement", "stop", "--wait", "0"]);
     let name = format!("{unfinished}/effects");
 

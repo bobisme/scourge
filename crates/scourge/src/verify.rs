@@ -557,6 +557,7 @@ pub(crate) fn live(
     let qualified = match workspace.open_verifier_evidence(&engagement) {
         Ok(value) => value,
         Err(error) => {
+            refuse_unstarted(&mut store, &acceptance);
             let (code, cause) = match &error {
                 VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing) => {
                     (ErrorCode::CapabilityUnavailable, None)
@@ -587,6 +588,7 @@ pub(crate) fn live(
     let teapot = match Teapot::from_runtime(runtime) {
         Ok(value) => value,
         Err(error) => {
+            refuse_unstarted(&mut store, &acceptance);
             return committed_failure(
                 &context,
                 &store,
@@ -601,6 +603,7 @@ pub(crate) fn live(
     let services = match LiveServices::new(&teapot, qualified.evidence(), runtime) {
         Ok(value) => value,
         Err(error) => {
+            refuse_unstarted(&mut store, &acceptance);
             return committed_failure(
                 &context,
                 &store,
@@ -624,6 +627,7 @@ pub(crate) fn live(
     }) {
         Ok(value) => value,
         Err(error) => {
+            refuse_unstarted(&mut store, &acceptance);
             // The gate could not establish the bound engine: it stopped or
             // another engine now answers for the project. A refusal about
             // required enforcement names the missing enforcement instead.
@@ -987,6 +991,15 @@ fn execution_failure(
         "Verification acquisition failed. Inspect the accepted run; do not start a fresh verification.",
         failure.capture_handle.as_ref(),
     )
+}
+
+/// A refusal before the run's first step intent: the run row is committed but
+/// provably sent nothing (§7.5), so record that durably before the refusal is
+/// returned and the run reads effects `none` everywhere instead of `unknown`.
+/// If the record cannot be written the run stays `unknown`, which over-reports
+/// attention but never hides a possible send.
+fn refuse_unstarted(store: &mut Store, acceptance: &RunAcceptance) {
+    let _ = store.record_preflight_refusal(&acceptance.run.id);
 }
 
 fn committed_failure(

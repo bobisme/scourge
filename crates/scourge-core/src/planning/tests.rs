@@ -684,6 +684,100 @@ fn unreachable_engine_is_a_dependency_failure_not_an_enforcement_blocker() {
     assert_eq!(sampling.failure.code, ErrorCode::DependencyUnavailable);
 }
 
+/// Admission refuses on the pass-wide Hallpass ledger, which sees spending the
+/// engine's own counters do not. The plan reads the same ledger, so it blocks
+/// exactly when admission would (bn-13a6).
+#[cfg(target_os = "linux")]
+#[test]
+fn plan_blocks_on_the_pass_wide_ledger_that_admission_reads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut binding = runtime_for(DECLARATION);
+    operator_owner(&mut binding);
+    install_passive_fixture(root.path(), &mut binding);
+    for (file, pointer, value) in [
+        (
+            "pass",
+            "/pass/ceilings",
+            json!([request_counter(Some(1), Some(200))]),
+        ),
+        ("macro", "/run/units_left", json!(200)),
+    ] {
+        let path = root.path().join(file);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        *stored.pointer_mut(pointer).unwrap() = value;
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    let script = b"#!/bin/sh\nexec /bin/cat \"$HOME/ledger\"\n";
+    let executable = root.path().join("hallpass");
+    fs::write(&executable, script).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    binding.hallpass = Some(crate::workspace::HallpassAuthority {
+        executable,
+        sha256: crate::canonical::Sha256Digest::of(script),
+    });
+    let pass_file = binding.pass.path.clone();
+    let workspace = workspace_for(binding, DECLARATION);
+    let ledger = |remaining: Option<u64>| {
+        let counters = remaining.map_or(
+            json!([]),
+            |left| json!([{"name": "requests", "remaining": left, "spent": 0, "total": left}]),
+        );
+        fs::write(
+            root.path().join("ledger"),
+            serde_json::to_vec(&json!({
+                "command": "status", "file": pass_file, "counters": counters,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    // The engine's counters leave room, and so does the ledger.
+    ledger(Some(1000));
+    let ready = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+    assert!(ready.blockers.is_empty(), "{:?}", ready.blockers);
+    let required = ready
+        .execution
+        .as_ref()
+        .unwrap()
+        .registered
+        .required_requests;
+
+    // An outside spender drained the ledger: the engine still says it fits.
+    ledger(Some(required - 1));
+    let drained = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+    assert_eq!(drained.blockers, [ErrorCode::BudgetRefused]);
+    let execution = drained.execution.unwrap();
+    assert_eq!(execution.native_pass.unwrap().requests_left, Some(200));
+    assert_eq!(
+        execution.native_budget.unwrap().compiled_requests_fit,
+        Some(false)
+    );
+
+    // Exactly enough fits; a pass with no request ceiling has no bound.
+    ledger(Some(required));
+    assert!(
+        project(&workspace, &lead(), &[slot("other", "bob")])
+            .unwrap()
+            .blockers
+            .is_empty()
+    );
+    ledger(None);
+    assert!(
+        project(&workspace, &lead(), &[slot("other", "bob")])
+            .unwrap()
+            .blockers
+            .is_empty()
+    );
+
+    // An unreadable ledger leaves the accounting unestablished, as admission does.
+    fs::write(root.path().join("ledger"), b"not json").unwrap();
+    let unreadable = project(&workspace, &lead(), &[slot("other", "bob")]).unwrap();
+    assert_eq!(unreadable.blockers, [ErrorCode::AccountingUnestablished]);
+}
+
 #[cfg(target_os = "linux")]
 fn install_passive_fixture(root: &Path, binding: &mut VerifierRuntimeAuthority) {
     use std::os::unix::fs::symlink;
