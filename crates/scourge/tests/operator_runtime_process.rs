@@ -818,7 +818,12 @@ fn unsafe_or_malformed_credential_headers_are_refused_by_field() {
         ("Bad Name", None, "credentials.alice_verify.header"),
         (
             "Authorization",
-            Some("Digest"),
+            Some("Bad Scheme"),
+            "credentials.alice_verify.scheme",
+        ),
+        (
+            "Authorization",
+            Some("a;b"),
             "credentials.alice_verify.scheme",
         ),
     ] {
@@ -951,6 +956,268 @@ fn the_extended_registry_vocabulary_is_accepted_and_each_refusal_names_its_field
         fs::write(&op.declaration, gadgets_declaration()).unwrap();
         op.write_runtime(&format!("{}{entries}", op.runtime_text()));
         let value = op.refused(&op.runtime, exit, code, field);
+        let _ = (name, value);
+    }
+}
+
+// -- Operator vocabulary round 2 (bn-1oe2) ------------------------------------
+
+/// An entry with every round-2 addition: slash keys with a pattern and an
+/// encoded placeholder, owner and treatment write routes, an alternate write.
+const ROUND_TWO: &str = r#"
+[registry.identity]
+path = "/api/me/"
+subject = "/data/login"
+
+[registry.resources.gadgets]
+fields = { note = "/body/text" }
+read = { method = "GET", path = "/api/{id%}/doc" }
+create = { method = "POST", path = "/api/docs", key = "/name", key_pattern = "docs/{key}", key_slashes = true, extra = { kind = "doc" } }
+delete = { method = "DELETE", path = "/api/{id%}/doc" }
+write = { method = "PUT", path = "/api/containers/attacker/{id}", owner_path = "/api/containers/owner/{id}", fields = { note = "/text" } }
+
+[registry.resources.gadgets.alt_writes.audit]
+method = "PATCH"
+path = "/api/audit/{id}"
+fields = { note = "/text" }
+"#;
+
+fn bound_to_pin_check(entries: &str) {
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    op.write_runtime(&format!("{}{entries}", op.runtime_text()));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+}
+
+#[test]
+fn round_two_credentials_accept_free_schemes_raw_values_and_several_credentials() {
+    // Case-sensitive and lowercase schemes, and a scheme that is not a
+    // known one, reach the pin check.
+    for scheme in ["bearer", "JWT", "ApiKey", "Digest"] {
+        let op = Operator::new();
+        op.write_runtime(&header_runtime(&op, "Authorization", Some(scheme)));
+        op.refused(
+            &op.runtime,
+            7,
+            "DEPENDENCY_UNAVAILABLE",
+            "executables.teapot",
+        );
+    }
+    // A whole value with a space inside is accepted without a scheme, and
+    // refused with one, or with a space at either end.
+    let op = Operator::new();
+    fs::write(op.operator.join("creds/alice_verify"), "Bearer two words\n").unwrap();
+    op.write_runtime(&header_runtime(&op, "Authorization", None));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+    for (text, scheme) in [
+        ("two words\n", Some("Bearer")),
+        (" lead\n", None),
+        ("trail \n", None),
+    ] {
+        let op = Operator::new();
+        fs::write(op.operator.join("creds/alice_verify"), text).unwrap();
+        op.write_runtime(&header_runtime(&op, "Authorization", scheme));
+        op.refused(
+            &op.runtime,
+            2,
+            "SCHEMA_INVALID",
+            "credentials.alice_verify.source",
+        );
+    }
+    // A session may hold a cookie and a header together.
+    let op = Operator::new();
+    let creds = op.operator.join("creds");
+    let also = format!(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\nalso = [{{ header = \"X-Csrf\", source = \"{}\" }}]\n",
+        creds.join("bob_verify").display()
+    );
+    let text = op.runtime_text().replace(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+        &also,
+    );
+    let text = text.replace(
+        &format!("source = \"{}/alice_verify\"\n", creds.display()),
+        "",
+    );
+    // The source line of the table follows the inline array.
+    let text = text.replace(
+        "also = [",
+        &format!("source = \"{}/alice_verify\"\nalso = [", creds.display()),
+    );
+    op.write_runtime(&text);
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+}
+
+#[test]
+fn round_two_credential_refusals_name_the_additional_entry() {
+    for (extra, field) in [
+        (
+            "{ header = \"Host\", source = \"SRC\" }",
+            "credentials.alice_verify.also.[0].header",
+        ),
+        (
+            "{ cookie = \"scourge_session\", source = \"SRC\" }",
+            "credentials.alice_verify.also.[0]",
+        ),
+        (
+            "{ header = \"X-A\", cookie = \"c\", source = \"SRC\" }",
+            "credentials.alice_verify.also.[0]",
+        ),
+        (
+            "{ header = \"X-A\", scheme = \"no way\", source = \"SRC\" }",
+            "credentials.alice_verify.also.[0].scheme",
+        ),
+        (
+            "{ header = \"X-A\", source = \"/nowhere/x\" }",
+            "credentials.alice_verify.also.[0].source",
+        ),
+    ] {
+        let op = Operator::new();
+        let creds = op.operator.join("creds");
+        let extra = extra.replace("SRC", &creds.join("bob_verify").display().to_string());
+        let text = op.runtime_text().replace(
+            "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+            &format!(
+                "[credentials.alice_verify]\ncookie = \"scourge_session\"\nsource = \"{}/alice_verify\"\nalso = [{extra}]\n#",
+                creds.display()
+            ),
+        );
+        op.write_runtime(&text);
+        let code = if field.ends_with("source") {
+            "DEPENDENCY_UNAVAILABLE"
+        } else {
+            "SCHEMA_INVALID"
+        };
+        let exit = if field.ends_with("source") { 7 } else { 2 };
+        op.refused(&op.runtime, exit, code, field);
+    }
+}
+
+#[test]
+fn round_two_registry_vocabulary_is_accepted_and_each_refusal_names_its_field() {
+    bound_to_pin_check(ROUND_TWO);
+    // Two entries share a create collection when their creates differ.
+    let shared = format!(
+        "{ROUND_TWO}\n[registry.resources.widgets]\nfields = {{ note = \"/body/text\" }}\nread = {{ method = \"GET\", path = \"/api/w/{{id}}\" }}\ncreate = {{ method = \"POST\", path = \"/api/docs\", key = \"/name\", key_slashes = true, extra = {{ kind = \"widget\" }} }}\ndelete = {{ method = \"DELETE\", path = \"/api/w/{{id}}\" }}\n"
+    );
+    bound_to_pin_check(&shared);
+
+    let same_create = shared.replace("kind = \"widget\"", "kind = \"doc\"");
+    let cases: Vec<(&str, String, &str, &str)> = vec![
+        (
+            "identical shared create",
+            same_create,
+            "SLOT_CONFLICT",
+            "registry.resources.widgets.create.path",
+        ),
+        (
+            "key pattern without a slot",
+            ROUND_TWO.replace("docs/{key}", "docs/"),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.key_pattern",
+        ),
+        (
+            "key pattern with two slots",
+            ROUND_TWO.replace("docs/{key}", "{key}/{key}"),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.key_pattern",
+        ),
+        (
+            "key slashes on a read",
+            ROUND_TWO.replace(
+                "read = { method = \"GET\", path = \"/api/{id%}/doc\" }",
+                "read = { method = \"GET\", path = \"/api/{id%}/doc\", key_slashes = true }",
+            ),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.key_slashes",
+        ),
+        (
+            "owner path on a create",
+            ROUND_TWO.replace(
+                "key_slashes = true, extra",
+                "key_slashes = true, owner_path = \"/api/x/{id}\", extra",
+            ),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.owner_path",
+        ),
+        (
+            "owner path without a key",
+            ROUND_TWO.replace("/api/containers/owner/{id}", "/api/containers/owner"),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.write.owner_path",
+        ),
+        (
+            "owner path traversal",
+            ROUND_TWO.replace("/api/containers/owner/{id}", "/api/../owner/{id}"),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.write.owner_path",
+        ),
+        (
+            "alt write method",
+            ROUND_TWO.replace("method = \"PATCH\"", "method = \"DELETE\""),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.alt_writes.audit.method",
+        ),
+        (
+            "alt write without canary field",
+            ROUND_TWO.replace(
+                "path = \"/api/audit/{id}\"\nfields = { note = \"/text\" }",
+                "path = \"/api/audit/{id}\"\nfields = {}",
+            ),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.alt_writes.audit.fields",
+        ),
+        (
+            "alt write that repeats the write",
+            ROUND_TWO
+                .replace("method = \"PATCH\"", "method = \"PUT\"")
+                .replace("/api/audit/{id}", "/api/containers/attacker/{id}")
+                .replace(
+                    "path = \"/api/containers/attacker/{id}\"\nfields",
+                    "path = \"/api/containers/attacker/{id}\"\nowner_path = \"/api/containers/owner/{id}\"\nfields",
+                ),
+            "SLOT_CONFLICT",
+            "registry.resources.gadgets.alt_writes.audit.path",
+        ),
+        (
+            "two placeholders",
+            ROUND_TWO.replace("/api/{id%}/doc\" }\ncreate", "/api/{id%}/{id}\" }\ncreate"),
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.path",
+        ),
+        (
+            "identity path with a key",
+            ROUND_TWO.replace("path = \"/api/me/\"", "path = \"/api/{id}/me\""),
+            "SCHEMA_INVALID",
+            "registry.identity.path",
+        ),
+        (
+            "identity path traversal",
+            ROUND_TWO.replace("path = \"/api/me/\"", "path = \"/api/../me\""),
+            "SCHEMA_INVALID",
+            "registry.identity.path",
+        ),
+    ];
+    for (name, entries, code, field) in cases {
+        let op = Operator::new();
+        fs::write(&op.declaration, gadgets_declaration()).unwrap();
+        op.write_runtime(&format!("{}{entries}", op.runtime_text()));
+        let value = op.refused(&op.runtime, 2, code, field);
         let _ = (name, value);
     }
 }

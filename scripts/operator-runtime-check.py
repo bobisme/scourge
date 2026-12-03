@@ -39,6 +39,31 @@ bare JSON string as the id, serves its item only at the suffixed alternate
 route /edge/v3/tickets/{id}.json (the plain item GET is 404) and the property
 reads through it; `parcels` answers 201 with a Location header and no id in the
 body. The object-read verdict is expected `true` for both.
+
+With --round2 (bn-1oe2) the proxy speaks the round-2 operator vocabulary and
+requires each piece, so a broken implementation fails the lane:
+
+  * every request that carries credentials must carry all three of
+    `Authorization: bearer <token>` (a lowercase scheme), a `csrf` cookie, and
+    `X-Org-Key: key <value>` (a raw value with a space), derived from the
+    session's login; anything less is 401. Nothing else authenticates.
+  * identity at /api/v2/me:self/?expand=roles (':' in a segment, a trailing
+    slash and a fixed query), subject at /data/login.
+  * `docs` and `sheets` share the create collection POST /api/v2/items and
+    differ only by the constant `kind`. A doc's key is the hierarchical name
+    `spaces/UID`, used percent-encoded (/api/v2/spaces%2FUID/doc, the proxy
+    404s a raw slash). A sheet's key is `t1/UID`, captured from `teams/t1/UID`
+    by a pattern and used raw (/api/v2/teams/t1/UID/sheet).
+  * a sheet is written through the writer's own container: the owner's control
+    write to /api/v2/boxes/alice-box/sheets/KEY, the treatments to
+    .../boxes/bob-box/...; a write through a container its sender does not own
+    is 404. The `audit` property writes through the alternate write route
+    PATCH /api/v2/audit/KEY.
+  * `broken` returns a key the rule cannot use (`x/../y`): the verify must not
+    verify, no removal is sent, and `run show` and `status` list the object as
+    owed cleanup.
+Three leads reach `verified` (object read of a doc, state change of a sheet
+through its container routes, and through the alternate write route).
 """
 
 import argparse
@@ -256,6 +281,181 @@ read = { method = "GET", path = "/edge/v3/parcels/{id}" }
 create = { method = "PUT", path = "/edge/v3/parcels", key = "location" }
 delete = { method = "DELETE", path = "/edge/v3/parcels/{id}" }
 """
+
+
+# -- bn-1oe2: operator vocabulary round 2 ---------------------------------------
+
+ROUND2_REGISTRY = """\
+[identity]
+path = "/api/v2/me:self/?expand=roles"
+subject = "/data/login"
+
+[resources.docs]
+fields = { note = "/body/text", detail = "/body/more" }
+read = { method = "GET", path = "/api/v2/{id%}/doc" }
+create = { method = "POST", path = "/api/v2/items", key = "/data/name", key_slashes = true, extra = { kind = "doc" } }
+delete = { method = "DELETE", path = "/api/v2/{id%}/doc" }
+
+[resources.sheets]
+fields = { note = "/sheet/title", detail = "/sheet/more" }
+read = { method = "GET", path = "/api/v2/teams/{id}/sheet" }
+create = { method = "POST", path = "/api/v2/items", key = "/data/name", key_pattern = "teams/{key}", key_slashes = true, extra = { kind = "sheet" } }
+delete = { method = "DELETE", path = "/api/v2/teams/{id}/sheet" }
+write = { method = "PUT", path = "/api/v2/boxes/bob-box/sheets/{id}", owner_path = "/api/v2/boxes/alice-box/sheets/{id}", fields = { note = "/edit/title", detail = "/edit/more" } }
+
+[resources.sheets.alt_writes.audit]
+method = "PATCH"
+path = "/api/v2/audit/{id}"
+fields = { note = "/title", detail = "/more" }
+
+[resources.broken]
+fields = { note = "/body/text", detail = "/body/more" }
+read = { method = "GET", path = "/api/v2/broken/{id}" }
+create = { method = "POST", path = "/api/v2/broken", key = "/data/name", key_slashes = true }
+delete = { method = "DELETE", path = "/api/v2/broken/{id}" }
+"""
+
+ROUND2_USERS = ("alice", "bob")
+
+
+def round2_derived(token):
+    """The csrf cookie and the org key the proxy expects for a login token."""
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    return f"csrf-{digest[:24]}", f"key {digest[24:48]}"
+
+
+def start_round2_proxy(upstream_port):
+    """The --round2 target (see the module docstring)."""
+    seen, violations = [], []
+    kinds = {}
+    tokens = {}  # token -> account name, filled by main
+    me = "/api/v2/me:self/?expand=roles"
+    doc_item = re.compile(r"^/api/v2/(spaces%2F[A-Za-z0-9_-]+)/doc$")
+    sheet_item = re.compile(r"^/api/v2/teams/(t1/[A-Za-z0-9_-]+)/sheet$")
+    box_write = re.compile(r"^/api/v2/boxes/(alice|bob)-box/sheets/(t1/[A-Za-z0-9_-]+)$")
+    audit_write = re.compile(r"^/api/v2/audit/(t1/[A-Za-z0-9_-]+)$")
+    broken_item = re.compile(r"^/api/v2/broken/([A-Za-z0-9_-]+)$")
+
+    class Handler(EdgeHandler):
+        def handle_any(self):
+            path = self.path
+            auth = self.headers.get("Authorization")
+            seen.append((self.command, path, auth is not None))
+            headers, who = {}, None
+            if auth is not None:
+                scheme, _, token = auth.partition(" ")
+                csrf, org = round2_derived(token)
+                cookies = {part.split("=", 1)[0].strip(): part.split("=", 1)[1].strip()
+                           for part in (self.headers.get("Cookie") or "").split(";") if "=" in part}
+                if scheme != "bearer" or token not in tokens:
+                    return self.send_reply(401, b'{"error":"bad authorization"}')
+                if cookies.get("csrf") != csrf or self.headers.get("X-Org-Key") != org:
+                    violations.append(f"incomplete credentials on {self.command} {path}")
+                    return self.send_reply(401, b'{"error":"missing credential"}')
+                if "scourge_session" in cookies:
+                    violations.append(f"fixture cookie sent to the edge on {path}")
+                who = tokens[token]
+                headers["Cookie"] = f"scourge_session={token}"
+            if path == me and self.command == "GET":
+                status, payload, kind = upstream(upstream_port, "GET", "/app/api/me", None, headers)
+                if status == 200:
+                    payload = json.dumps({"data": {"login": json.loads(payload)["id"]}}).encode()
+                return self.send_reply(status, payload, kind)
+            if path in ("/api/v2/items", "/api/v2/broken") and self.command == "POST":
+                try:
+                    body = json.loads(self.request_body())
+                    kind_name = body.get("kind") if path.endswith("items") else "broken"
+                    fields = body["body"] if kind_name in ("doc", "broken") else body["sheet"]
+                    pair = (fields.get("text", fields.get("title")),
+                            fields.get("more"))
+                    assert kind_name in ("doc", "sheet", "broken") and all(pair)
+                    assert set(body) == ({"kind", "body"} if kind_name == "doc"
+                                         else {"kind", "sheet"} if kind_name == "sheet"
+                                         else {"body"})
+                except (KeyError, AssertionError, ValueError, AttributeError):
+                    return self.send_reply(422, b'{"error":"bad create"}')
+                kinds[kind_name] = kinds.get(kind_name, 0) + 1
+                headers["Content-Type"] = "application/json"
+                status, payload, kind = upstream(
+                    upstream_port, "POST", "/app/api/orders",
+                    json.dumps({"note": pair[0], "detail": pair[1]}).encode(), headers)
+                if status == 201:
+                    uid = json.loads(payload)["id"]
+                    name = {"doc": f"spaces/{uid}", "sheet": f"teams/t1/{uid}",
+                            "broken": "x/../y"}[kind_name]
+                    payload = json.dumps({"data": {"name": name}}).encode()
+                return self.send_reply(status, payload, kind)
+            def uid_of(key):
+                return key.rsplit("/", 1)[-1].rsplit("%2F", 1)[-1]
+            match = doc_item.match(path) or sheet_item.match(path)
+            if match and self.command in ("GET", "DELETE"):
+                status, payload, kind = upstream(
+                    upstream_port, self.command, f"/app/api/orders/{uid_of(match.group(1))}",
+                    None, headers)
+                return self.send_reply(status, payload, kind)
+            match = box_write.match(path)
+            if match and self.command == "PUT":
+                # alice-box takes only alice's writes; bob-box takes bob's and
+                # the anonymous sender's. Anything else went to the wrong
+                # principal's container.
+                box = match.group(1)
+                right = (who is not None and who.startswith("alice")) if box == "alice" \
+                    else (who is None or who.startswith("bob"))
+                if not right:
+                    violations.append(f"{who or 'anonymous'} wrote through {box}-box")
+                    return self.send_reply(404)
+                try:
+                    edit = json.loads(self.request_body())["edit"]
+                    pair = (edit["title"], edit["more"])
+                except (KeyError, ValueError):
+                    return self.send_reply(422, b'{"error":"bad write"}')
+                headers["Content-Type"] = "application/json"
+                status, payload, kind = upstream(
+                    upstream_port, "PATCH", f"/app/api/orders/{uid_of(match.group(2))}",
+                    json.dumps({"note": pair[0], "detail": pair[1]}).encode(), headers)
+                return self.send_reply(status, payload, kind)
+            match = audit_write.match(path)
+            if match and self.command == "PATCH":
+                try:
+                    edit = json.loads(self.request_body())
+                    pair = (edit["title"], edit["more"])
+                except (KeyError, ValueError):
+                    return self.send_reply(422, b'{"error":"bad write"}')
+                headers["Content-Type"] = "application/json"
+                status, payload, kind = upstream(
+                    upstream_port, "PATCH", f"/app/api/orders/{uid_of(match.group(1))}",
+                    json.dumps({"note": pair[0], "detail": pair[1]}).encode(), headers)
+                return self.send_reply(status, payload, kind)
+            match = broken_item.match(path)
+            if match and self.command in ("GET", "DELETE"):
+                violations.append(f"the verifier used the unusable key route {path}")
+            return self.send_reply(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen, violations, tokens, kinds
+
+
+def round2_engagement():
+    """The example engagement with a property per round-2 lead."""
+    text = ENGAGEMENT.read_text()
+    block = re.search(r"\[property\.orders\]\n(?:.*\n)*?(?=\n\[|\Z)", text).group(0)
+    out = text.replace('allow_effects = ["observe", "plant"]',
+                       'allow_effects = ["observe", "plant", "mutate"]')
+    for label, resource, state_change, write in [
+            ("docs", "docs", False, None), ("sheets", "sheets", True, "write"),
+            ("audit", "sheets", True, "write.audit"), ("broken", "broken", False, None)]:
+        copy = block.replace("[property.orders]", f"[property.{label}]")
+        for old, new in (("resource.orders", f"resource.{resource}"),
+                         ("operation.orders.", f"operation.{resource}."),
+                         ("selector.orders.", f"selector.{resource}.")):
+            copy = copy.replace(old, new)
+        if state_change:
+            copy = copy.replace(f"operation.{resource}.write\"", f"operation.{resource}.{write}\"")
+        else:
+            copy = re.sub(r"^(write|writers) = .*\n", "", copy, flags=re.M)
+        out += "\n" + copy
+    return out
 
 
 def upstream(port, method, path, body=None, headers=None):
@@ -488,6 +688,49 @@ requests = 2000
     path.chmod(0o600)
 
 
+def check_owed_cleanup(scourge_bin, workspace, seen, violations):
+    """A plant whose returned key the rule cannot use: the object may exist, so
+    nothing is removed, and the owed cleanup is visible in `run show` and
+    `status`, never leaked silently."""
+    _, clean_status = scourge(scourge_bin, "--workspace", workspace, "status")
+    _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add",
+                      "bob reads alice's broken object", "--class",
+                      "web-authz/private-object-read", "--property", "broken", "--slot", "other=bob")
+    lead_id = lead["lead"]["id"]
+    before = len(seen)
+    code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
+                            expect_ok=False)
+    show("verify (unusable key)", verdict)
+    if verdict.get("ok") or (verdict.get("finding") or {}).get("status") == "verified":
+        fail("a run whose plant returned an unusable key was not refused")
+    run_id = (verdict.get("run") or {}).get("id") \
+        or find_key(verdict, "run_id") or find_key(verdict, "id_of_run")
+    if not run_id:
+        _, runs = scourge(scourge_bin, "--workspace", workspace, "list", "runs")
+        run_id = runs["runs"][-1]["id"]
+    _, shown = scourge(scourge_bin, "--workspace", workspace, "run", "show", run_id)
+    owed = [item for item in shown.get("cleanup", []) if item.get("unresolved")]
+    print(f"run show {run_id}: cleanup {json.dumps(shown.get('cleanup'))}")
+    if not owed or any(item.get("outcome") != "owed" for item in owed):
+        fail(f"run show lists no owed cleanup for the unusable key: {shown.get('cleanup')}")
+    _, status = scourge(scourge_bin, "--workspace", workspace, "status")
+    mention = json.dumps(status)
+    owes = lambda value: any("Cleanup remains owed" in text for text in value.get("caveats") or [])  # noqa: E731
+    if not owes(status) or not status.get("blockers"):
+        fail(f"status does not show the owed cleanup: {mention[:400]}")
+    if owes(clean_status):
+        fail("status showed owed cleanup before the unusable-key plant")
+    print(f"status shows the owed cleanup: blockers {status['blockers']}, caveat 'Cleanup "
+          f"remains owed'; run show names {[item['name'] for item in owed]}")
+    sent = seen[before:]
+    if any(method == "DELETE" for method, _, _ in sent):
+        fail(f"a removal was sent for an unusable key: {sent}")
+    if not any(method == "POST" and path == "/api/v2/broken" for method, path, _ in sent):
+        fail("the unusable-key plant was never sent")
+    if violations:
+        fail(f"the verifier used a route built from the unusable key: {violations[:3]}")
+
+
 def show(label, response):
     keep = {key: response.get(key) for key in
             ("ok", "command", "result", "effects", "error", "finding", "run", "next")}
@@ -545,8 +788,13 @@ def main():
                         help="bind both verifier sessions to alice's account: verify must be "
                              "`invalid` and name the oracle's SAME_SUBJECT reason in JSON and "
                              "text, in verify and in show (bn-1hx0)")
+    parser.add_argument("--round2", action="store_true",
+                        help="a proxy that needs identity templates, slash keys, three credentials "
+                             "per session, per-principal write routes and a shared create "
+                             "collection (bn-1oe2)")
     args = parser.parse_args()
-    variant = ("header" if args.header_api else "put" if args.put_routes
+    variant = ("round2" if args.round2 else "header" if args.header_api
+               else "put" if args.put_routes
                else "routed" if args.routed else "classic")
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
     hallpass = args.hallpass.resolve()
@@ -636,10 +884,36 @@ def main():
             pinned_resources = ["parcels", "tickets"]
             registry_file = operator / "registry.toml"
             registry_file.write_text(PUT_REGISTRY)
+        elif variant == "round2":
+            proxy, seen, violations, round2_tokens, round2_kinds = start_round2_proxy(fixture_port)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: round-2 vocabulary under /api/v2 at {origin}")
+            for path in ("/app/api/me", "/api/v2/me:self/?expand=roles"):
+                try:
+                    urllib.request.urlopen(f"{origin}{path}", timeout=10)
+                    fail(f"the proxy answered {path} anonymously")
+                except urllib.error.HTTPError as error:
+                    if error.code not in (401, 404):
+                        fail(f"the proxy answered {error.code} for {path}")
+            seen.clear()
+            engagement = operator / "engagement.toml"
+            engagement.write_text(round2_engagement())
+            leads = [
+                ("bob reads alice's doc", "web-authz/private-object-read", "docs", ["other=bob"]),
+                ("bob changes alice's sheet", "web-authz/state-change", "sheets", ["other=bob"]),
+                ("bob changes alice's sheet by audit", "web-authz/state-change", "audit",
+                 ["other=bob"]),
+            ]
+            pinned_resources = ["broken", "docs", "sheets"]
+            registry_file = operator / "registry.toml"
+            registry_file.write_text(ROUND2_REGISTRY)
         if registry_file is not None:
             registry_file.chmod(0o600)
 
         credentials = {}
+        extra_sources = {}
+        extra_secrets = []
         for session, password in ACCOUNTS.items():
             if args.no_exploration and not session.endswith("_verify"):
                 continue
@@ -648,10 +922,22 @@ def main():
                 else session.replace("_", "-")
             password = ACCOUNTS["alice_verify"] if args.same_subject and session == "bob_verify" \
                 else password
-            source.write_text(login(fixture_origin, user, password) + "\n")
+            token = login(fixture_origin, user, password)
+            source.write_text(token + "\n")
             source.chmod(0o600)
             credentials[session] = source
-        secrets = [source.read_text().strip() for source in credentials.values()]
+            if variant == "round2":
+                round2_tokens[token] = session
+                csrf, org = round2_derived(token)
+                parts = {}
+                for suffix, value in (("csrf", csrf), ("org", org)):
+                    part = operator / "creds" / f"{session}.{suffix}"
+                    part.write_text(value + "\n")
+                    part.chmod(0o600)
+                    parts[suffix] = part
+                extra_sources[session] = parts
+                extra_secrets += [csrf, org, org.split(" ", 1)[1]]
+        secrets = [source.read_text().strip() for source in credentials.values()] + extra_secrets
 
         passfile = operator / "pass.toml"
         write_pass(passfile, port)
@@ -677,7 +963,13 @@ def main():
             f'investigation = "{args.investigation.resolve()}"',
         ]
         for session, source in credentials.items():
-            if variant == "header":
+            if variant == "round2":
+                parts = extra_sources[session]
+                lines += ["", f"[credentials.{session}]", 'header = "Authorization"',
+                          'scheme = "bearer"', f'source = "{source}"',
+                          f'also = [{{ cookie = "csrf", source = "{parts["csrf"]}" }}, '
+                          f'{{ header = "X-Org-Key", source = "{parts["org"]}" }}]']
+            elif variant == "header":
                 lines += ["", f"[credentials.{session}]", 'header = "Authorization"',
                           'scheme = "Bearer"', f'source = "{source}"']
             else:
@@ -784,6 +1076,32 @@ def main():
                 fail(f"the verifier did not use the operator routes: missing {needed - routes}")
             if ("GET", "/edge/v3/tickets/{id}") in routes or ("POST", "/edge/v3/tickets") in routes:
                 fail("the verifier used a route the entry did not declare")
+        elif variant == "round2":
+            def normal(path):
+                path = re.sub(r"spaces%2F[A-Za-z0-9_-]+", "spaces%2F{uid}", path)
+                return re.sub(r"/t1/[A-Za-z0-9_-]+", "/t1/{uid}", path)
+            routes = {(method, normal(path)) for method, path, _ in seen}
+            print("proxy served (method, route):", sorted(routes))
+            needed = {
+                ("GET", "/api/v2/me:self/?expand=roles"),
+                ("DELETE", "/api/v2/spaces%2F{uid}/doc"), ("GET", "/api/v2/spaces%2F{uid}/doc"),
+                ("DELETE", "/api/v2/teams/t1/{uid}/sheet"), ("GET", "/api/v2/teams/t1/{uid}/sheet"),
+                ("PUT", "/api/v2/boxes/alice-box/sheets/t1/{uid}"),
+                ("PUT", "/api/v2/boxes/bob-box/sheets/t1/{uid}"),
+                ("PATCH", "/api/v2/audit/t1/{uid}"),
+            }
+            if not needed <= routes:
+                fail(f"the verifier did not use the round-2 routes: missing {sorted(needed - routes)}")
+            if not (any(m == "POST" and p == "/api/v2/items" for m, p, _ in seen)
+                    and round2_kinds.get("doc") and round2_kinds.get("sheet")):
+                fail(f"the shared create collection did not serve both kinds: {round2_kinds}")
+            if violations:
+                fail(f"the proxy saw a broken request shape: {violations[:3]}")
+            anonymous = sum(1 for _, _, has_header in seen if not has_header)
+            if anonymous == 0:
+                fail("expected anonymous traffic too")
+            print(f"proxy: {len(seen)} requests, kinds {round2_kinds}, no shape violations")
+            check_owed_cleanup(scourge_bin, workspace, seen, violations)
         # Teapot's session store and Investigation's retained originals hold
         # the credential by design, under operator authority and outside the
         # workspace: a bundle redacts them on export. Everything Scourge

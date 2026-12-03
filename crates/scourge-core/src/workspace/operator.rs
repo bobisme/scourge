@@ -92,6 +92,22 @@ struct RawCredential {
     #[serde(default)]
     scheme: Option<String>,
     source: PathBuf,
+    /// Further credentials of the same session (a cookie and a header
+    /// together, or several headers).
+    #[serde(default)]
+    also: Vec<RawExtraCredential>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExtraCredential {
+    #[serde(default)]
+    cookie: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    scheme: Option<String>,
+    source: PathBuf,
 }
 
 /// How a session authenticates to the target.
@@ -236,6 +252,7 @@ const FIELDS: &[&str] = &[
     "header",
     "scheme",
     "source",
+    "also",
     "registry",
     "file",
     "identity",
@@ -295,6 +312,72 @@ fn valid_session_label(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// What one credential entry authenticates with: exactly one of a cookie or
+/// a header, a scheme only with a header, an unsafe header refused.
+fn credential_kind(
+    field: &str,
+    cookie: &Option<String>,
+    header: &Option<String>,
+    scheme: &Option<String>,
+) -> Result<CredentialKind, RuntimeRefusal> {
+    match (cookie, header) {
+        (Some(cookie), None) => {
+            if scheme.is_some() {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("{field}.scheme"),
+                    "applies to a header credential only",
+                ));
+            }
+            if !valid_session_label(cookie) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("{field}.cookie"),
+                    "must be a cookie name of letters, digits, '_' or '-'",
+                ));
+            }
+            Ok(CredentialKind::Cookie(cookie.clone()))
+        }
+        (None, Some(header)) => {
+            if !valid_header_name(header) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("{field}.header"),
+                    "must be a header name of letters, digits and '-'",
+                ));
+            }
+            if UNSAFE_HEADERS
+                .iter()
+                .any(|unsafe_name| header.eq_ignore_ascii_case(unsafe_name))
+            {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("{field}.header"),
+                    "is a header the verifier or the transport owns (Host, Content-Length, Content-Type, Cookie, hop-by-hop); a credential cannot be it",
+                ));
+            }
+            if let Some(scheme) = scheme
+                && !valid_scheme(scheme)
+            {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("{field}.scheme"),
+                    "must be a scheme of at most 32 letters, digits and '._~+-'",
+                ));
+            }
+            Ok(CredentialKind::Header {
+                name: header.clone(),
+                scheme: scheme.clone(),
+            })
+        }
+        _ => Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field,
+            "must name exactly one of cookie or header",
+        )),
+    }
 }
 
 /// The directory an inspected tree path names, canonical as far as it
@@ -401,6 +484,19 @@ fn cookie_value(byte: u8) -> bool {
 /// secret stay one token each.
 fn header_value(byte: u8) -> bool {
     (0x21..=0x7e).contains(&byte)
+}
+
+/// A whole header value (no scheme): visible ASCII and inner spaces.
+fn raw_header_value(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+/// An authentication scheme: free text token, case kept as written.
+fn valid_scheme(scheme: &str) -> bool {
+    (1..=32).contains(&scheme.len())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'-'))
 }
 
 fn read_secret(
@@ -641,92 +737,80 @@ pub fn load_runtime(
                 "is not a session the engagement declares",
             ));
         }
-        let kind = match (&credential.cookie, &credential.header) {
-            (Some(cookie), None) => {
-                if credential.scheme.is_some() {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        format!("{field}.scheme"),
-                        "applies to a header credential only",
-                    ));
-                }
-                if !valid_session_label(cookie) {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        format!("{field}.cookie"),
-                        "must be a cookie name of letters, digits, '_' or '-'",
-                    ));
-                }
-                CredentialKind::Cookie(cookie.clone())
-            }
-            (None, Some(header)) => {
-                if !valid_header_name(header) {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        format!("{field}.header"),
-                        "must be a header name of letters, digits and '-'",
-                    ));
-                }
-                if UNSAFE_HEADERS
-                    .iter()
-                    .any(|unsafe_name| header.eq_ignore_ascii_case(unsafe_name))
-                {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        format!("{field}.header"),
-                        "is a header the verifier or the transport owns (Host, Content-Length, Content-Type, Cookie, hop-by-hop); a credential cannot be it",
-                    ));
-                }
-                if let Some(scheme) = &credential.scheme
-                    && !matches!(scheme.as_str(), "Bearer" | "Token" | "Basic")
-                {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        format!("{field}.scheme"),
-                        "must be Bearer, Token or Basic",
-                    ));
-                }
-                CredentialKind::Header {
-                    name: header.clone(),
-                    scheme: credential.scheme.clone(),
-                }
-            }
-            _ => {
+        let parts = std::iter::once((
+            field.clone(),
+            &credential.cookie,
+            &credential.header,
+            &credential.scheme,
+            &credential.source,
+        ))
+        .chain(credential.also.iter().enumerate().map(|(index, extra)| {
+            (
+                format!("{field}.also.[{index}]"),
+                &extra.cookie,
+                &extra.header,
+                &extra.scheme,
+                &extra.source,
+            )
+        }));
+        let mut names = BTreeSet::new();
+        for (field, cookie, header, scheme, source) in parts {
+            let kind = credential_kind(&field, cookie, header, scheme)?;
+            let name = match &kind {
+                CredentialKind::Cookie(name) => format!("cookie:{name}"),
+                CredentialKind::Header { name, .. } => format!("header:{}", name.to_lowercase()),
+            };
+            if !names.insert(name) {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
                     field,
-                    "must name exactly one of cookie or header",
+                    "repeats a cookie or header name the session already sends",
                 ));
             }
-        };
-        let source_field = format!("{field}.source");
-        let source = existing(
-            &credential.source,
-            root,
-            &source_field,
-            ErrorCode::DependencyUnavailable,
-        )?;
-        let secret = match &kind {
-            CredentialKind::Cookie(_) => read_secret(
-                &source,
+            let source_field = format!("{field}.source");
+            let source = existing(
+                source,
+                root,
                 &source_field,
-                cookie_value,
-                "must hold one cookie value on one line",
-            )?,
-            CredentialKind::Header { .. } => read_secret(
-                &source,
-                &source_field,
-                header_value,
-                "must hold one header value of visible characters with no space on one line",
-            )?,
-        };
-        credentials.push(SessionCredential {
-            session: session
-                .parse()
-                .map_err(|_| refuse(ErrorCode::SchemaInvalid, field.clone(), "invalid session"))?,
-            kind,
-            secret,
-        });
+                ErrorCode::DependencyUnavailable,
+            )?;
+            let secret = match &kind {
+                CredentialKind::Cookie(_) => read_secret(
+                    &source,
+                    &source_field,
+                    cookie_value,
+                    "must hold one cookie value on one line",
+                )?,
+                CredentialKind::Header { scheme: None, .. } => read_secret(
+                    &source,
+                    &source_field,
+                    raw_header_value,
+                    "must hold one header value of visible characters on one line, with no space at either end",
+                )?,
+                CredentialKind::Header { .. } => read_secret(
+                    &source,
+                    &source_field,
+                    header_value,
+                    "must hold one header value of visible characters with no space on one line",
+                )?,
+            };
+            if matches!(kind, CredentialKind::Header { scheme: None, .. })
+                && (secret.expose().starts_with(' ') || secret.expose().ends_with(' '))
+            {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    source_field,
+                    "must hold one header value of visible characters on one line, with no space at either end",
+                ));
+            }
+            credentials.push(SessionCredential {
+                session: session.parse().map_err(|_| {
+                    refuse(ErrorCode::SchemaInvalid, field.clone(), "invalid session")
+                })?,
+                kind,
+                secret,
+            });
+        }
     }
     for session in &required {
         if !raw.credentials.contains_key(session.as_str()) {

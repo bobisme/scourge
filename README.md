@@ -124,7 +124,7 @@ source = "/home/me/scourge-op/creds/bob_verify"
 ```
 
 A session that authenticates by a request header instead of a cookie names the
-header, and optionally a scheme (`Bearer`, `Token` or `Basic`), where the
+header, and optionally a scheme (such as `Bearer`, `Token` or `Basic`), where the
 cookie name was. Exactly one of `cookie` and `header` is allowed per session,
 and `scheme` applies to `header` only:
 
@@ -153,6 +153,28 @@ name the oracle's own reason codes (`SAME_SUBJECT`, `OBSERVER_INVALID`,
 `oracle_reasons` in `show` of a run, `record.reason_codes` in `show` of a
 record, and `oracle reason  CODE` lines in text. The error code stays the
 frozen one.
+
+The scheme is free text of letters, digits and `._~+-` (at most 32), kept
+exactly as written, so `bearer`, `JWT` and `ApiKey` all work. With no scheme,
+the source's text is the whole header value and may contain spaces inside it
+(`Bearer abc def`), but not at either end; with a scheme, the secret has no
+space. The header-name refusals below apply either way.
+
+A session may hold several credentials, for an application that wants a cookie
+and a header together, or two headers. The first is the table's own
+`cookie` or `header`; each `also` entry adds one more of either kind (same
+`cookie`, `header`, `scheme` and `source` fields, no nesting). Every
+secret is read from its own source, sent to Teapot (the first on standard
+input, the rest through owner-only files in the runtime home that Scourge
+deletes at once), and redacted wherever a cookie is. A cookie name or header
+name may not repeat within a session.
+
+```toml
+[credentials.alice_verify]
+cookie = "sid"
+source = "/home/me/scourge-op/creds/alice_sid"
+also = [{ header = "X-Csrf-Token", source = "/home/me/scourge-op/creds/alice_csrf" }]
+```
 
 Then bind and work as in the demo:
 
@@ -281,6 +303,56 @@ path   = "/api/projects/{id}/notes.json?format=full"
   route with no `{id}` is sent as written.
 - `identity.subject` is the JSON pointer of the subject in the identity probe
   response; `identity.path` is as before.
+
+Round 2 additions, all optional and all in the digest. An entry without them
+means what it did before.
+
+```toml
+[identity]
+path = "/api/v1/me/"                 # the item-path template grammar, without {id}:
+                                     # trailing slash, ':' in a segment, fixed query
+
+[resources.docs]
+fields = { note = "/body/text" }
+read   = { method = "GET", path = "/api/v1/{id%}/doc" }
+create = { method = "POST", path = "/api/v1/docs", key = "/name", key_pattern = "docs/{key}", key_slashes = true, extra = { kind = "doc" } }
+delete = { method = "DELETE", path = "/api/v1/{id%}/doc" }
+write  = { method = "PUT", path = "/api/v1/containers/attacker/{id}", owner_path = "/api/v1/containers/owner/{id}", body = "json", fields = { note = "/text" } }
+
+[resources.docs.alt_writes.audit]    # operation.docs.write.audit
+method = "PATCH"
+path   = "/api/v1/audit/{id}"
+fields = { note = "/text" }
+```
+
+- Keys with `/`. `create.key_slashes = true` lets the key be several segments
+  (`prefix/uid`), each of letters, digits, `-` and `_`. An empty segment,
+  `.`, `..` and any other character are refused, so a key cannot climb out of
+  its route. `create.key_pattern` captures the key from part of the value the
+  `key` rule found: the text before and after the single `{key}` must match
+  the value exactly (a prefix strip is `"docs/{key}"`; a suffix is
+  `"{key}/meta"`). Without `key_slashes` a key with `/` is unusable.
+- `{id}` puts the key in as it is, so `a/b` is two segments. `{id%}` puts it
+  in percent-encoded (`a%2Fb`), and only where a template says so. A
+  `Location` key is matched against the `read` template and decoded the same
+  way. Both may stand once per path, in place of one `{id}`.
+- Key rules are checked before any traffic. A plant that returns a key the
+  rule cannot use (wrong pattern, a character or segment the rule refuses)
+  establishes no ownership: no removal is sent, the object's cleanup stays
+  `owed`, and `run show` and `status` list it until the operator accepts it.
+- `write.owner_path` is the route of the owner's control write; `write.path`
+  is the route of the treatment writes (the other principal and the anonymous
+  one). Both are item templates, so each can name a different container.
+  Without `owner_path` every write goes to `path`.
+- `alt_writes.<name>` registers `operation.<resource>.write.<name>`: further
+  writes of the same object, each with its own method, `path`, `owner_path`,
+  body and `fields`. A property's `write.operation` may name any of them.
+  Two writes of one resource that say the same thing are `SLOT_CONFLICT`.
+- Operator entries may share a create collection when their create requests
+  differ (different `extra` constants, canary `fields`, `canary_prefix`, body
+  encoding or method), as a collection that serves several kinds does. Two
+  entries whose creates are the same, and any sharing among classic entries,
+  stay `SLOT_CONFLICT` at `create.path`.
 
 A refusal names its field: `registry.resources.notes.create.key` (not a
 pointer), `...alt_reads.export.method` (`METHOD_REFUSED` for an unsafe

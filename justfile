@@ -154,6 +154,7 @@ operator-registry-check teapot investigation hallpass:
     python3 -B scripts/operator-runtime-check.py --routed --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --header-api --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --put-routes --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --round2 --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
 # Retest the development fixture's fix modes (real fix, partial route, one
 # hidden field, broken login, removed endpoint) on the native pins, in

@@ -267,35 +267,86 @@ requests = 2000
             &mut self.command(&["config", "set", "pass.required", "true"]),
             None,
         )?;
+        // A session may hold several credentials: they arrive together, in
+        // order, under one name.
+        let mut grouped: Vec<(&str, Vec<(SessionAuth<'a>, &str)>)> = Vec::new();
         for (name, auth, value) in sessions {
-            match auth {
-                SessionAuth::Cookie(cookie) => {
-                    let cookie = format!("{cookie}=-");
-                    process::native(
-                        &mut self.command(&[
-                            "sessions", "create", name, "--domain", host, "--cookie", &cookie,
-                        ]),
-                        Some(value),
-                    )?;
-                }
-                SessionAuth::Header(header) => {
-                    // Teapot sends a header only to an origin the session
-                    // names; the value is standard input, never an argv.
-                    let header = format!("{header}: -");
-                    process::native(
-                        &mut self.command(&[
-                            "sessions", "create", name, "--origin", origin, "--header", &header,
-                        ]),
-                        Some(value),
-                    )?;
-                }
+            match grouped.last_mut() {
+                Some((last, parts)) if *last == name => parts.push((auth, value)),
+                _ => grouped.push((name, vec![(auth, value)])),
             }
+        }
+        for (name, parts) in &grouped {
+            self.create_session(name, host, origin, parts)?;
         }
         process::native(
             &mut self.command(&["sessions", "create", "scourge_anonymous"]),
             None,
         )?;
         self.install_macros(origin, operator_macros)
+    }
+
+    /// One Teapot session with all its credentials. The first value goes to
+    /// Teapot on standard input; any further value goes through an
+    /// owner-only file in the runtime home that is removed at once. A value
+    /// is never in an argv.
+    fn create_session(
+        &self,
+        name: &str,
+        host: &str,
+        origin: &str,
+        parts: &[(SessionAuth<'_>, &str)],
+    ) -> io::Result<()> {
+        let staging = self.paths.home.join("credential-staging");
+        let result = (|| {
+            let mut args: Vec<String> = ["sessions", "create", name]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if parts
+                .iter()
+                .any(|(auth, _)| matches!(auth, SessionAuth::Cookie(_)))
+            {
+                args.extend(["--domain".to_owned(), host.to_owned()]);
+            }
+            // Teapot sends a header only to an origin the session names.
+            if parts
+                .iter()
+                .any(|(auth, _)| matches!(auth, SessionAuth::Header(_)))
+            {
+                args.extend(["--origin".to_owned(), origin.to_owned()]);
+            }
+            let mut stdin = None;
+            for (index, (auth, value)) in parts.iter().enumerate() {
+                let source = if index == 0 {
+                    stdin = Some(*value);
+                    "-".to_owned()
+                } else {
+                    fs::create_dir_all(&staging)?;
+                    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+                    let file = staging.join(format!("credential-{index}"));
+                    let mut handle = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&file)?;
+                    handle.write_all(value.as_bytes())?;
+                    format!("@{}", file.display())
+                };
+                match auth {
+                    SessionAuth::Cookie(cookie) => {
+                        args.extend(["--cookie".to_owned(), format!("{cookie}={source}")]);
+                    }
+                    SessionAuth::Header(header) => {
+                        args.extend(["--header".to_owned(), format!("{header}: {source}")]);
+                    }
+                }
+            }
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            process::native(&mut self.command(&words), stdin).map(|_| ())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        result
     }
 
     pub(super) fn capture_identities(&self, target: SocketAddr) -> io::Result<Vec<IdentityFlow>> {

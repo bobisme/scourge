@@ -4402,3 +4402,57 @@ fn request_canaries_replay_from_json_nested_pointers_forms_and_prefixes() {
         Some(canary)
     );
 }
+
+#[test]
+fn a_removal_is_named_by_the_key_its_plant_response_gives_so_replay_agrees() {
+    // bn-1oe2: the entry's key (a slug, a nested pointer or a hierarchical
+    // name) is not what an offline replay reads from the response, so the
+    // record names the removed object by the replayed key.
+    let plant = |body: &[u8]| AcquiredFlow {
+        contract: RoundFlow::P,
+        sequence: 1,
+        reference: crate::wire::Flow {
+            step: "P.request".parse().unwrap(),
+            flow_id: None,
+            original: None,
+            completeness: Completeness::Complete,
+            decoder: None,
+        },
+        response_body: body.to_vec(),
+        response_head: None,
+    };
+    let removal_flow = crate::wire::Flow {
+        step: "C.primary.request".parse().unwrap(),
+        flow_id: None,
+        original: None,
+        completeness: Completeness::Complete,
+        decoder: None,
+    };
+    let round = |body: &[u8], key: &str| AcquiredRound {
+        number: 1,
+        primary: Vec::new(),
+        control: Vec::new(),
+        writes: BTreeMap::new(),
+        flows: vec![plant(body)],
+        identities: Vec::new(),
+        cleanup: vec![completed_cleanup(
+            CleanupObjectRole::Primary,
+            key,
+            removal_flow.clone(),
+        )],
+    };
+    for (body, key) in [
+        (
+            br#"{"data":{"name":"docs/p1/uid-9"}}"#.as_slice(),
+            "p1/uid-9",
+        ),
+        (br#"{"data":{"slug":"my-note"}}"#.as_slice(), "my-note"),
+    ] {
+        let detail = cleanup_detail(&round(body, key)).unwrap();
+        let replayed = object_key(body, None).unwrap().unwrap();
+        assert_eq!(detail.removed, vec![replayed]);
+    }
+    // The compiled key is unchanged.
+    let detail = cleanup_detail(&round(br#"{"id":"o-1"}"#, "o-1")).unwrap();
+    assert_eq!(detail.removed[0].as_str(), "o-1");
+}

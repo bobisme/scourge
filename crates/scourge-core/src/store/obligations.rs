@@ -90,10 +90,7 @@ impl CheckCleanup {
 }
 
 fn valid_object_id(id: &str) -> bool {
-    (1..=256).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    crate::operator_registry::valid_key(id, true)
 }
 
 /// One object a run may own, from either command, as recovery and engagement

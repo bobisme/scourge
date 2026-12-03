@@ -10,7 +10,7 @@ use crate::{
     canonical::{self, Sha256Digest},
     engagement::{ManifestRevision, Property},
     ids::{SessionName, WireText},
-    operator_registry::{OperatorRegistry, Shape},
+    operator_registry::{OperatorRegistry, Shape, WriteShape},
     template::{BoundPrincipal, FrozenExperiment, Method},
 };
 
@@ -52,9 +52,20 @@ struct ResourceSpec {
     /// reads through each of them (plan 6.8, F-18). Plant and remove never use
     /// one, and an ordinary verify ignores them.
     alternates: Vec<String>,
+    /// `(operation reference, write)` of each alternate write.
+    alt_writes: Vec<(String, WriteShape)>,
 }
 
 impl ResourceSpec {
+    /// Whether `operation` is this resource's write or one of its alternates.
+    fn write_named(&self, operation: &str) -> bool {
+        self.write.as_deref() == Some(operation)
+            || self
+                .alt_writes
+                .iter()
+                .any(|(reference, _)| reference == operation)
+    }
+
     /// The path template an operation reference names as this resource's
     /// read: the item read, or an alternate read of the same object.
     fn read_path(&self, operation: &str) -> Option<&str> {
@@ -443,6 +454,7 @@ impl Registry {
                 ),
                 alt_reads: Vec::new(),
                 alternates: compiled_alternates(spec.resource),
+                alt_writes: Vec::new(),
             })
             .collect();
         let mut identity_path = IDENTITY_PATH.to_owned();
@@ -482,6 +494,13 @@ impl Registry {
                         .alt_reads
                         .iter()
                         .map(|(alt, path)| (format!("operation.{name}.read.{alt}"), path.clone()))
+                        .collect(),
+                    alt_writes: shape
+                        .alt_writes
+                        .iter()
+                        .map(|(alt, write)| {
+                            (format!("operation.{name}.write.{alt}"), write.clone())
+                        })
                         .collect(),
                     shape,
                     alternates: Vec::new(),
@@ -524,6 +543,12 @@ impl Registry {
                 Some(Method::Get)
             } else if spec.write.as_deref() == Some(operation) {
                 spec.shape.write.as_ref().map(|write| write.method)
+            } else if let Some((_, write)) = spec
+                .alt_writes
+                .iter()
+                .find(|(reference, _)| reference == operation)
+            {
+                Some(write.method)
             } else if spec.plant == operation {
                 Some(Method::Post)
             } else if spec.remove == operation {
@@ -634,6 +659,7 @@ impl RegisteredOperations {
             .spec(property.resource.as_str())
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
+        let mut shape = spec.shape.clone();
         let recipe = Recipe::of(experiment)?;
         validate_slot(experiment, "read", property.read.as_str())?;
         validate_slot(experiment, "plant", &spec.plant)?;
@@ -641,14 +667,21 @@ impl RegisteredOperations {
         if recipe == Recipe::StateChange {
             // FSC-11: only the registered canary-capable fields are written,
             // and they are exactly the fields the plant fills.
-            let write = spec.write.as_deref().ok_or(RegistryError::Unsupported)?;
             let declared = property.write.as_ref().ok_or(RegistryError::Unsupported)?;
-            if declared.operation.as_str() != write
+            if !spec.write_named(declared.operation.as_str())
                 || !fields_registered(&declared.fields, &expected_fields(spec))
             {
                 return Err(RegistryError::Unsupported);
             }
-            validate_slot(experiment, "write", write)?;
+            validate_slot(experiment, "write", declared.operation.as_str())?;
+            // A property that names an alternate write is executed through it.
+            if let Some((_, write)) = spec
+                .alt_writes
+                .iter()
+                .find(|(reference, _)| reference == declared.operation.as_str())
+            {
+                shape.write = Some(write.clone());
+            }
         }
         let owner = principal(experiment, "owner")?;
         let other = principal(experiment, "other")?;
@@ -665,7 +698,7 @@ impl RegisteredOperations {
                 .parse()
                 .map_err(|_| RegistryError::Session)?,
             collection: spec.collection.clone(),
-            shape: spec.shape.clone(),
+            shape,
             read_path: spec
                 .read_path(property.read.as_str())
                 .ok_or(RegistryError::Unsupported)?
@@ -793,8 +826,8 @@ fn write_registered(property: &Property, spec: &ResourceSpec) -> bool {
         return true;
     };
     !spec.shape.lenient
-        || spec.write.is_none()
-        || (spec.write.as_deref() == Some(declared.operation.as_str())
+        || (spec.write.is_none() && spec.alt_writes.is_empty())
+        || (spec.write_named(declared.operation.as_str())
             && fields_registered(&declared.fields, &expected_fields(spec)))
 }
 

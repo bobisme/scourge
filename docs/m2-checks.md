@@ -78,6 +78,18 @@ binding pins the entries' digest, `verify --plan` shows that same digest (and no
 operator routes, and verify returns `verified`. Host lane, outside
 `just check`; the refusal paths are in the same process test file.
 
+`just operator-registry-check` also runs the header-API and PUT-route variants
+(bn-x7ep) and `--round2` (bn-1oe2). The round-2 proxy requires each piece of the
+operator vocabulary: three credentials per session (a lowercase-scheme
+`Authorization` header, a `csrf` cookie and an `X-Org-Key` header whose value has
+a space), an identity route with `:`, a trailing slash and a query, a create
+collection shared by two entries that differ by a constant, a hierarchical key
+used percent-encoded for one entry and captured by pattern for the other,
+per-principal write containers, and an alternate write route. It also plants an
+object whose returned key the rule cannot use and fails unless `run show` and
+`status` list the object as owed cleanup and no removal was sent. The script
+scans for every credential value in Scourge's output and stored files.
+
 ## Crash matrix runner (M2.3)
 
 `just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan

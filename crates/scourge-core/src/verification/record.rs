@@ -1488,7 +1488,26 @@ fn cleanup_detail(round: &AcquiredRound) -> Result<CleanupDetail, RecordError> {
                     .object_id
                     .clone()
                     .ok_or(RecordError::InvalidRecord)?;
-                removed.push(ObjectKey::from(object));
+                // The record names an object by the key the retained plant
+                // response gives (see `object_key`), the same key an offline
+                // replay derives, so a slug, a nested pointer or a
+                // hierarchical key still ties the removal to its plant.
+                let plant = match cleanup.object {
+                    CleanupObjectRole::Primary => RoundFlow::P,
+                    CleanupObjectRole::Control => RoundFlow::P2,
+                };
+                let key = round
+                    .flows
+                    .iter()
+                    .rev()
+                    .find(|flow| flow.contract == plant)
+                    .and_then(|flow| {
+                        object_key(&flow.response_body, flow.response_head.as_deref())
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| ObjectKey::from(object));
+                removed.push(key);
             }
         }
     }

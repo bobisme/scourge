@@ -2744,12 +2744,17 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             acquired.flows.extend(flows);
             let id = object.as_deref().ok_or(RoundError::ObjectNotEstablished)?;
             let url = item_url(origin, &operations.read_path, id)?;
-            let write_path = operations
-                .shape
-                .write
-                .as_ref()
-                .map_or(operations.read_path.as_str(), |write| write.path.as_str());
-            let write_url = item_url(origin, write_path, id)?;
+            // The owner's control write goes to the owner's route, and each
+            // treatment to the route of the principal it speaks for.
+            let route = |owner: bool| {
+                operations
+                    .shape
+                    .write
+                    .as_ref()
+                    .map_or(operations.read_path.as_str(), |write| write.route(owner))
+            };
+            let owner_write_url = item_url(origin, route(true), id)?;
+            let treatment_write_url = item_url(origin, route(false), id)?;
             for (contract, session) in [
                 (RoundFlow::W2, &operations.owner_session),
                 (RoundFlow::R2, &operations.owner_session),
@@ -2762,7 +2767,11 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                     Some(values) => write_action(
                         &operations.fields,
                         &operations.shape,
-                        write_url.clone(),
+                        if session == &operations.owner_session {
+                            owner_write_url.clone()
+                        } else {
+                            treatment_write_url.clone()
+                        },
                         session.clone(),
                         values,
                     )?,
@@ -2920,7 +2929,7 @@ pub(crate) fn plant_ownership(
         Some(id)
             if effect == Effect::Observed
                 && creation_status_accepted(shape, status)
-                && valid_object_id(&id) =>
+                && operator_registry::valid_key(&id, shape.key_slashes) =>
         {
             (CleanupOwnership::Established, Some(id))
         }
@@ -3633,12 +3642,10 @@ pub(crate) fn write_action(
     RequestAction::shaped(write.method, url, session, write.body, &pairs)
 }
 
+/// Whether `id` can stand in an item route at all. Whether an entry's key
+/// rule may name a key with `/` is the shape's to say, where the key is read.
 fn valid_object_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    operator_registry::valid_key(id, true)
 }
 
 fn terminal_flow(flows: &[AcquiredFlow]) -> Option<&AcquiredFlow> {
@@ -3707,7 +3714,7 @@ pub(crate) fn plant_key(
     head: Option<&str>,
 ) -> Option<String> {
     let document = body.and_then(|body| crate::wire::from_slice::<serde_json::Value>(body).ok());
-    operator_registry::extract_key(&shape.key, &shape.item, document.as_ref(), head)
+    operator_registry::extract_key_of(shape, document.as_ref(), head)
 }
 
 /// The object ID a complete plant response body names, read exactly as the
@@ -4048,6 +4055,83 @@ write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { 
         );
     }
 
+    // -- Round 2 keys (bn-1oe2) ----------------------------------------------
+
+    const SLASH_NOTES: &str = r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/api/{id%}/n" }
+create = { method = "POST", path = "/api/p", key = "/name", key_pattern = "projects/{key}", key_slashes = true }
+delete = { method = "DELETE", path = "/api/{id%}/n" }
+"#;
+
+    #[test]
+    fn a_hierarchical_key_is_captured_and_put_in_encoded_where_the_template_says() {
+        let flow = |body: &[u8]| AcquiredFlow {
+            contract: RoundFlow::P,
+            sequence: 1,
+            reference: Flow {
+                step: "P.request".parse().unwrap(),
+                flow_id: None,
+                original: None,
+                completeness: Completeness::Complete,
+                decoder: None,
+            },
+            response_body: body.to_vec(),
+            response_head: None,
+        };
+        let shape = shape_of(SLASH_NOTES);
+        let key = object_id_for(&[flow(br#"{"name":"projects/p1/uid-9"}"#)], &shape).unwrap();
+        assert_eq!(key, "p1/uid-9");
+        let origin = TargetOrigin::parse("http://127.0.0.1:1").unwrap();
+        assert_eq!(
+            item_url(&origin, &shape.item, &key).unwrap().as_str(),
+            "http://127.0.0.1:1/api/p1%2Fuid-9/n"
+        );
+        assert_eq!(
+            item_url(&origin, "/api/{id}/n", &key).unwrap().as_str(),
+            "http://127.0.0.1:1/api/p1/uid-9/n"
+        );
+        // Traversal and empty segments are refused in any template.
+        for bad in ["../x", "a/../b", "a//b", "/a", "a/", "a/./b"] {
+            assert!(item_url(&origin, "/api/{id}/n", bad).is_err(), "{bad}");
+        }
+        // A value the pattern does not match names no key.
+        assert!(object_id_for(&[flow(br#"{"name":"folders/p1"}"#)], &shape).is_err());
+    }
+
+    #[test]
+    fn a_plant_whose_key_the_rule_cannot_use_establishes_no_ownership_and_stays_owed() {
+        // Without key_slashes a key with '/' is unusable: the plant may have
+        // created the object, so nothing is removed and cleanup stays owed
+        // (an Unknown ownership is recorded as owed by plant_object).
+        let flat = shape_of(&SLASH_NOTES.replace("key_slashes = true", "key_slashes = false"));
+        let slash = shape_of(SLASH_NOTES);
+        for (shape, key, expected) in [
+            (&flat, "p1/uid", CleanupOwnership::Unknown),
+            (&flat, "p1", CleanupOwnership::Established),
+            (&slash, "p1/uid", CleanupOwnership::Established),
+            (&slash, "p1//uid", CleanupOwnership::Unknown),
+            (&slash, "p1/../uid", CleanupOwnership::Unknown),
+            (&slash, "p1/uid/", CleanupOwnership::Unknown),
+        ] {
+            let (ownership, id) =
+                plant_ownership(shape, Effect::Observed, Some(201), Some(key.to_owned()));
+            assert_eq!(ownership, expected, "{key}");
+            assert_eq!(id.is_some(), expected == CleanupOwnership::Established);
+        }
+        // No key at all after an observed send: unknown, never "not created".
+        assert_eq!(
+            plant_ownership(&slash, Effect::Observed, Some(201), None).0,
+            CleanupOwnership::Unknown
+        );
+        // The compiled fixture never accepts a key with a slash.
+        let compiled = operator_registry::Shape::compiled("/app/api/orders", None);
+        assert_eq!(
+            plant_ownership(&compiled, Effect::Observed, Some(201), Some("a/b".into())).0,
+            CleanupOwnership::Unknown
+        );
+    }
+
     #[test]
     fn a_retest_is_fitted_to_the_rounds_one_record_can_cite() {
         let run = |per_route, paired: Option<u64>| RetestRun {
@@ -4075,6 +4159,7 @@ write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { 
         assert!(run(3, Some(2)).fit(0).is_none());
         assert!(run(4, None).fit(0).is_none());
     }
+
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::{

@@ -29,9 +29,15 @@ const MAX_PATH: usize = 128;
 const ID_SUFFIX: &str = "/{id}";
 /// The key placeholder of an item path template.
 pub const KEY: &str = "{id}";
+/// The key placeholder that puts the key in percent-encoded.
+pub const KEY_ENCODED: &str = "{id%}";
+/// The slot of a key pattern where the captured key goes.
+pub const PATTERN_SLOT: &str = "{key}";
 const MAX_TEMPLATE: usize = 256;
 const MAX_EXTRA: usize = 8;
 const MAX_ALT_READS: usize = 4;
+const MAX_ALT_WRITES: usize = 4;
+const MAX_KEY: usize = 256;
 const MAX_POINTER_SEGMENTS: usize = 8;
 /// The compiled key and subject location: a top-level `id` member.
 pub const DEFAULT_POINTER: &str = "/id";
@@ -102,7 +108,11 @@ impl Body {
 #[serde(deny_unknown_fields)]
 pub struct Write {
     pub method: String,
+    /// The treatment route: where the other and anonymous principals write.
     pub path: String,
+    /// The route of the owner's control write, when it differs from `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_path: Option<String>,
     #[serde(default)]
     pub body: Body,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -132,6 +142,20 @@ pub struct Extended {
     /// Alternate safe read routes of the same object, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alt_reads: BTreeMap<String, Route>,
+    /// Text around the key inside the value the key rule found, with
+    /// `{key}` standing where the key is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_pattern: Option<String>,
+    /// Whether the key may be several `/`-separated segments.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_slashes: bool,
+    /// Further writes of the same object, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alt_writes: BTreeMap<String, Write>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One declared route as the operator wrote it. Fields beyond `method` and
@@ -150,6 +174,12 @@ pub struct RouteDecl {
     pub key: Option<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub key_pattern: Option<String>,
+    #[serde(default)]
+    pub key_slashes: Option<bool>,
+    #[serde(default)]
+    pub owner_path: Option<String>,
 }
 
 /// One resource as the operator wrote it in the runtime or registry file.
@@ -164,6 +194,8 @@ pub struct ResourceDecl {
     pub write: Option<RouteDecl>,
     #[serde(default)]
     pub alt_reads: BTreeMap<String, RouteDecl>,
+    #[serde(default)]
+    pub alt_writes: BTreeMap<String, RouteDecl>,
     #[serde(default)]
     pub canary_prefix: Option<String>,
 }
@@ -280,21 +312,17 @@ impl OperatorRegistry {
                 .identity_subject
                 .clone()
                 .unwrap_or_else(|| DEFAULT_POINTER.to_owned()),
-            write: ext.and_then(|ext| {
-                ext.write.as_ref().map(|write| WriteShape {
-                    method: if write.method == "PUT" {
-                        Method::Put
-                    } else if write.method == "POST" {
-                        Method::Post
-                    } else {
-                        Method::Patch
-                    },
-                    path: write.path.clone(),
-                    body: write.body,
-                    extra: write.extra.clone().into_iter().collect(),
-                    fields: write.fields.clone(),
+            key_pattern: ext.and_then(|ext| ext.key_pattern.clone()),
+            key_slashes: ext.is_some_and(|ext| ext.key_slashes),
+            write: ext.and_then(|ext| ext.write.as_ref().map(WriteShape::of)),
+            alt_writes: ext
+                .map(|ext| {
+                    ext.alt_writes
+                        .iter()
+                        .map(|(alt, write)| (alt.clone(), WriteShape::of(write)))
+                        .collect()
                 })
-            }),
+                .unwrap_or_default(),
             alt_reads: ext
                 .map(|ext| {
                     ext.alt_reads
@@ -349,12 +377,12 @@ impl OperatorRegistry {
 
     fn check(&self) -> Result<(), EntryRefusal> {
         if let Some(path) = &self.identity_path
-            && !valid_path(path)
+            && !valid_template(path, 0, 0)
         {
             return Err(refuse(
                 ErrorCode::SchemaInvalid,
                 "identity.path",
-                "must be an absolute path of letters, digits and '_.~-' segments",
+                "must be an absolute path of letters, digits and '_.~:-' segments (a trailing slash and a fixed query are allowed), with no {id}",
             ));
         }
         if let Some(subject) = &self.identity_subject
@@ -384,7 +412,7 @@ impl OperatorRegistry {
                 "declares too many resources",
             ));
         }
-        let mut collections = BTreeMap::new();
+        let mut collections: BTreeMap<&str, Vec<(&str, Option<CreateSignature>)>> = BTreeMap::new();
         for (name, resource) in &self.resources {
             let at = |tail: &str| {
                 if tail.is_empty() {
@@ -411,16 +439,30 @@ impl OperatorRegistry {
                 Some(ext) => self.check_extended(resource, ext, &at)?,
                 None => self.check_resource(resource, &at)?,
             }
-            if collections
-                .insert(resource.create.path.as_str(), name)
-                .is_some()
-            {
+            // A collection that serves several kinds is shared by entries of
+            // the extended grammar whose create requests differ. A classic
+            // entry, or a create the same as another's, is a conflict.
+            let signature = self.extended.get(name).map(|ext| CreateSignature {
+                method: &resource.create.method,
+                body: ext.body,
+                extra: &ext.extra,
+                prefix: ext.canary_prefix.as_deref(),
+                fields: &resource.fields,
+            });
+            let sharing = collections
+                .entry(resource.create.path.as_str())
+                .or_default();
+            if sharing.iter().any(|(_, other)| match (other, &signature) {
+                (Some(other), Some(this)) => other == this,
+                _ => true,
+            }) {
                 return Err(refuse(
                     ErrorCode::SlotConflict,
                     at("create.path"),
-                    "is the collection of another operator resource",
+                    "is the collection of another operator resource whose create request is not different",
                 ));
             }
+            sharing.push((name, signature));
         }
         Ok(())
     }
@@ -506,6 +548,15 @@ impl OperatorRegistry {
                 "must be a JSON pointer such as /data/slug (empty for a bare JSON string) or location",
             ));
         }
+        if let Some(pattern) = &ext.key_pattern
+            && !valid_key_pattern(pattern)
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("create.key_pattern"),
+                "must hold {key} once, between at most 64 characters of letters, digits and '_.~:/-'",
+            ));
+        }
         if ext.alt_reads.len() > MAX_ALT_READS {
             return Err(refuse(
                 ErrorCode::SchemaInvalid,
@@ -525,45 +576,36 @@ impl OperatorRegistry {
             template(&route.path, 0, 1, &at(&format!("alt_reads.{alt}.path")))?;
         }
         if let Some(write) = &ext.write {
-            if !matches!(write.method.as_str(), "PUT" | "PATCH" | "POST") {
+            check_write(write, resource, "write", at)?;
+        }
+        if ext.alt_writes.len() > MAX_ALT_WRITES {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("alt_writes"),
+                "declares too many alternate writes",
+            ));
+        }
+        for (alt, write) in &ext.alt_writes {
+            if !valid_name(alt) {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
-                    at("write.method"),
-                    "must be PUT, PATCH or POST",
+                    at("alt_writes.*"),
+                    "is not an alternate write name of lowercase letters, digits and '-'",
                 ));
             }
-            template(&write.path, 1, 1, &at("write.path"))?;
-            if write.fields.is_empty() || write.fields.keys().ne(resource.fields.keys()) {
+            check_write(write, resource, &format!("alt_writes.{alt}"), at)?;
+            if ext.write.as_ref() == Some(write)
+                || ext
+                    .alt_writes
+                    .iter()
+                    .any(|(other, route)| other < alt && route == write)
+            {
                 return Err(refuse(
-                    ErrorCode::SchemaInvalid,
-                    at("write.fields"),
-                    "must name a canary body field for every registered selector",
+                    ErrorCode::SlotConflict,
+                    at(&format!("alt_writes.{alt}.path")),
+                    "is a write the resource already registers",
                 ));
             }
-            let targets: Vec<(&str, String)> = write
-                .fields
-                .iter()
-                .map(|(selector, target)| {
-                    (target.as_str(), at(&format!("write.fields.{selector}")))
-                })
-                .collect();
-            let constants: Vec<(&str, String)> = write
-                .extra
-                .keys()
-                .map(|name| {
-                    (
-                        name.as_str(),
-                        at(&format!("write.extra.{}", shown_field(name))),
-                    )
-                })
-                .collect();
-            check_body_fields(
-                write.body,
-                &targets,
-                &constants,
-                &write.extra,
-                &at("write.extra"),
-            )?;
         }
         Ok(())
     }
@@ -664,6 +706,77 @@ impl OperatorRegistry {
         }
         Ok(())
     }
+}
+
+/// What makes two creates the same request: operator entries may share a
+/// collection only when these differ.
+#[derive(PartialEq, Eq)]
+struct CreateSignature<'a> {
+    method: &'a str,
+    body: Body,
+    extra: &'a BTreeMap<String, String>,
+    prefix: Option<&'a str>,
+    fields: &'a BTreeMap<String, String>,
+}
+
+/// One registered write (the main one or an alternate): its method, its
+/// routes, and its body locations, checked against the resource's selectors.
+fn check_write(
+    write: &Write,
+    resource: &Resource,
+    role: &str,
+    at: &dyn Fn(&str) -> String,
+) -> Result<(), EntryRefusal> {
+    let field = |tail: &str| at(&format!("{role}.{tail}"));
+    if !matches!(write.method.as_str(), "PUT" | "PATCH" | "POST") {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field("method"),
+            "must be PUT, PATCH or POST",
+        ));
+    }
+    template(&write.path, 1, 1, &field("path"))?;
+    if let Some(owner) = &write.owner_path {
+        template(owner, 1, 1, &field("owner_path"))?;
+    }
+    if write.fields.is_empty() || write.fields.keys().ne(resource.fields.keys()) {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field("fields"),
+            "must name a canary body field for every registered selector",
+        ));
+    }
+    let targets: Vec<(&str, String)> = write
+        .fields
+        .iter()
+        .map(|(selector, target)| (target.as_str(), field(&format!("fields.{selector}"))))
+        .collect();
+    let constants: Vec<(&str, String)> = write
+        .extra
+        .keys()
+        .map(|name| {
+            (
+                name.as_str(),
+                field(&format!("extra.{}", shown_field(name))),
+            )
+        })
+        .collect();
+    check_body_fields(
+        write.body,
+        &targets,
+        &constants,
+        &write.extra,
+        &field("extra"),
+    )
+}
+
+/// A key pattern: literal text, `{key}` once.
+fn valid_key_pattern(pattern: &str) -> bool {
+    pattern.matches(PATTERN_SLOT).count() == 1
+        && pattern.len() <= 64 + PATTERN_SLOT.len()
+        && pattern.replace(PATTERN_SLOT, "").bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'~' | b':' | b'/' | b'-')
+        })
 }
 
 /// A safe read route: `GET` only; `HEAD` is safe but never sent, and any
@@ -821,11 +934,11 @@ pub fn valid_template(path: &str, min: usize, max: usize) -> bool {
     if path.len() > MAX_TEMPLATE || !path.starts_with('/') {
         return false;
     }
-    let count = path.matches(KEY).count();
+    let count = path.matches(KEY).count() + path.matches(KEY_ENCODED).count();
     if count < min || count > max {
         return false;
     }
-    let plain = path.replace(KEY, "x");
+    let plain = path.replace(KEY_ENCODED, "x").replace(KEY, "x");
     if plain.contains(['{', '}']) {
         return false;
     }
@@ -854,23 +967,77 @@ pub fn valid_template(path: &str, min: usize, max: usize) -> bool {
         })
 }
 
-/// A route template with the key put in. The key is the plain text the
-/// verifier already checked, so nothing here can change the path's shape.
+/// A route template with the key put in: `{id}` takes the key as it is,
+/// `{id%}` percent-encoded. The key is plain text the verifier already
+/// checked (letters, digits, `-`, `_` and `/` between segments), so nothing
+/// here can change the path's shape beyond adding segments.
 pub fn expand(template: &str, key: &str) -> String {
-    template.replace(KEY, key)
+    template
+        .replace(KEY_ENCODED, &percent(key))
+        .replace(KEY, key)
+}
+
+/// Whether `key` is a usable object key: letters, digits, `-` and `_`, and
+/// with `slashes` several such segments between single `/`. Nothing else
+/// passes, so `.`, `..`, an empty segment and encoded text are all refused.
+pub fn valid_key(key: &str, slashes: bool) -> bool {
+    let segment = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    (1..=MAX_KEY).contains(&key.len())
+        && if slashes {
+            key.split('/').all(segment)
+        } else {
+            segment(key)
+        }
+}
+
+/// The key `value` holds under `pattern`: the text between the pattern's
+/// literal head and tail.
+pub fn key_from_pattern(pattern: &str, value: &str) -> Option<String> {
+    let (head, tail) = pattern.split_once(PATTERN_SLOT)?;
+    let middle = value.strip_prefix(head)?.strip_suffix(tail)?;
+    (!middle.is_empty()).then(|| middle.to_owned())
 }
 
 /// The key a `Location` value names: the part of its path that stands where
-/// `{id}` stands in the item template.
-pub fn key_from_location(location: &str, item: &str) -> Option<String> {
+/// `{id}` (or `{id%}`, decoded) stands in the item template. A key with `/`
+/// is named only when `slashes` allows it.
+pub fn key_from_location(location: &str, item: &str, slashes: bool) -> Option<String> {
     let path = location.split_once("://").map_or(location, |(_, rest)| {
         rest.find('/').map_or("/", |index| &rest[index..])
     });
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let template = item.split('?').next().unwrap_or(item);
-    let (prefix, suffix) = template.split_once(KEY)?;
+    let encoded = template.contains(KEY_ENCODED);
+    let (prefix, suffix) = template.split_once(if encoded { KEY_ENCODED } else { KEY })?;
     let middle = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    (!middle.is_empty() && !middle.contains('/')).then(|| middle.to_owned())
+    let middle = if encoded {
+        percent_decode(middle)?
+    } else {
+        middle.to_owned()
+    };
+    (!middle.is_empty() && (slashes || !middle.contains('/'))).then_some(middle)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let pair = text.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(pair, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The `Location` value of a rendered response head, whatever the header's
@@ -902,10 +1069,43 @@ pub fn extract_key(
     document: Option<&serde_json::Value>,
     head: Option<&str>,
 ) -> Option<String> {
-    if rule == KEY_LOCATION {
-        return key_from_location(location_of(head?)?, item);
+    extract_key_by(rule, item, false, None, document, head)
+}
+
+/// [`extract_key`] under an entry's whole key rule: where the key is, whether
+/// it may hold `/`, and the pattern that captures it from the value found.
+pub fn extract_key_of(
+    shape: &Shape,
+    document: Option<&serde_json::Value>,
+    head: Option<&str>,
+) -> Option<String> {
+    extract_key_by(
+        &shape.key,
+        &shape.item,
+        shape.key_slashes,
+        shape.key_pattern.as_deref(),
+        document,
+        head,
+    )
+}
+
+fn extract_key_by(
+    rule: &str,
+    item: &str,
+    slashes: bool,
+    pattern: Option<&str>,
+    document: Option<&serde_json::Value>,
+    head: Option<&str>,
+) -> Option<String> {
+    let found = if rule == KEY_LOCATION {
+        key_from_location(location_of(head?)?, item, slashes)?
+    } else {
+        key_text(document?.pointer(rule)?)?
+    };
+    match pattern {
+        Some(pattern) => key_from_pattern(pattern, &found),
+        None => Some(found),
     }
-    key_text(document?.pointer(rule)?)
 }
 
 /// The identity subject a probe response names at `pointer`.
@@ -992,6 +1192,12 @@ pub struct Shape {
     pub subject: String,
     pub write: Option<WriteShape>,
     pub alt_reads: Vec<(String, String)>,
+    /// Text around the key in the value the key rule found.
+    pub key_pattern: Option<String>,
+    /// Whether the key may have several `/`-separated segments.
+    pub key_slashes: bool,
+    /// Further writes of the same object, by name.
+    pub alt_writes: Vec<(String, WriteShape)>,
     /// Set for an operator entry: the create response may carry members
     /// besides the key. The compiled fixture's response is exactly `{"id"}`.
     pub lenient: bool,
@@ -1000,11 +1206,40 @@ pub struct Shape {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteShape {
     pub method: Method,
+    /// The treatment route.
     pub path: String,
+    /// The owner's control route, when it differs.
+    pub owner_path: Option<String>,
     pub body: Body,
     pub extra: Vec<(String, String)>,
     /// Selector name to body location.
     pub fields: BTreeMap<String, String>,
+}
+
+impl WriteShape {
+    fn of(write: &Write) -> Self {
+        Self {
+            method: match write.method.as_str() {
+                "PUT" => Method::Put,
+                "POST" => Method::Post,
+                _ => Method::Patch,
+            },
+            path: write.path.clone(),
+            owner_path: write.owner_path.clone(),
+            body: write.body,
+            extra: write.extra.clone().into_iter().collect(),
+            fields: write.fields.clone(),
+        }
+    }
+
+    /// The route of a write sent by `owner` (the owner's control write) or
+    /// by any other principal (a treatment).
+    pub fn route(&self, owner: bool) -> &str {
+        match (&self.owner_path, owner) {
+            (Some(path), true) => path,
+            _ => &self.path,
+        }
+    }
 }
 
 impl Shape {
@@ -1020,9 +1255,13 @@ impl Shape {
             prefix: String::new(),
             key: DEFAULT_POINTER.to_owned(),
             subject: DEFAULT_POINTER.to_owned(),
+            key_pattern: None,
+            key_slashes: false,
+            alt_writes: Vec::new(),
             write: write_fields.map(|fields| WriteShape {
                 method: Method::Patch,
                 path: format!("{collection}{ID_SUFFIX}"),
+                owner_path: None,
                 body: Body::Json,
                 extra: Vec::new(),
                 fields,
@@ -1055,6 +1294,9 @@ fn split_decl(
             (!route.extra.is_empty(), "extra"),
             (route.key.is_some(), "key"),
             (!route.fields.is_empty(), "fields"),
+            (route.key_pattern.is_some(), "key_pattern"),
+            (route.key_slashes.is_some(), "key_slashes"),
+            (route.owner_path.is_some(), "owner_path"),
         ] {
             if present {
                 return Err(refuse(
@@ -1089,36 +1331,57 @@ fn split_decl(
             ));
         }
     };
-    let write = decl
-        .write
-        .map(|write| {
-            if write.key.is_some() {
+    // A write names its own routes and body, never a key rule.
+    let convert_write = |write: RouteDecl, role: &str| -> Result<Write, EntryRefusal> {
+        for (present, field) in [
+            (write.key.is_some(), "key"),
+            (write.key_pattern.is_some(), "key_pattern"),
+            (write.key_slashes.is_some(), "key_slashes"),
+        ] {
+            if present {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
-                    at("write.key"),
+                    at(&format!("{role}.{field}")),
                     "is not accepted on a write; only a create names a key",
                 ));
             }
-            let body = match write.body.as_deref() {
-                None | Some("json") => Body::Json,
-                Some("form") => Body::Form,
-                Some(_) => {
-                    return Err(refuse(
-                        ErrorCode::SchemaInvalid,
-                        at("write.body"),
-                        "must be json or form",
-                    ));
-                }
-            };
-            Ok(Write {
-                method: write.method,
-                path: write.path,
-                body,
-                extra: write.extra,
-                fields: write.fields,
-            })
+        }
+        let body = match write.body.as_deref() {
+            None | Some("json") => Body::Json,
+            Some("form") => Body::Form,
+            Some(_) => {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at(&format!("{role}.body")),
+                    "must be json or form",
+                ));
+            }
+        };
+        Ok(Write {
+            method: write.method,
+            path: write.path,
+            owner_path: write.owner_path,
+            body,
+            extra: write.extra,
+            fields: write.fields,
         })
+    };
+    if decl.create.owner_path.is_some() {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("create.owner_path"),
+            "is not accepted on a create; only a write has an owner route",
+        ));
+    }
+    let write = decl
+        .write
+        .map(|write| convert_write(write, "write"))
         .transpose()?;
+    let mut alt_writes = BTreeMap::new();
+    for (name, route) in decl.alt_writes {
+        let role = format!("alt_writes.{}", shown(&name));
+        alt_writes.insert(name, convert_write(route, &role)?);
+    }
     let alt_reads: BTreeMap<String, Route> = decl
         .alt_reads
         .into_iter()
@@ -1141,6 +1404,9 @@ fn split_decl(
         || decl.canary_prefix.is_some()
         || write.is_some()
         || !alt_reads.is_empty()
+        || !alt_writes.is_empty()
+        || decl.create.key_pattern.is_some()
+        || decl.create.key_slashes.is_some()
         || decl.fields.values().any(|field| field.starts_with('/'));
     let ext = Extended {
         body,
@@ -1149,6 +1415,9 @@ fn split_decl(
         key: decl.create.key,
         write,
         alt_reads,
+        key_pattern: decl.create.key_pattern,
+        key_slashes: decl.create.key_slashes.unwrap_or(false),
+        alt_writes,
     };
     let resource = Resource {
         fields: decl.fields,
@@ -1686,5 +1955,214 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
             ("/a".to_owned(), "2".to_owned()),
         ];
         assert_eq!(encode_body(Body::Json, &clash), None);
+    }
+
+    // -- Round 2 (bn-1oe2) ---------------------------------------------------
+
+    fn doc(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    const ROUND_TWO: &str = r#"
+fields = { note = "/body/text" }
+read   = { method = "GET", path = "/api/{id%}/doc" }
+create = { method = "POST", path = "/api/docs", key = "/name", key_pattern = "docs/{key}", key_slashes = true, extra = { kind = "doc" } }
+delete = { method = "DELETE", path = "/api/{id%}/doc" }
+write  = { method = "PUT", path = "/api/c/attacker/{id}", owner_path = "/api/c/owner/{id}", fields = { note = "/text" } }
+
+[alt_writes.audit]
+method = "PATCH"
+path = "/api/audit/{id}"
+fields = { note = "/text" }
+"#;
+
+    fn registry_of(entries: &[(&str, &str)]) -> Result<OperatorRegistry, EntryRefusal> {
+        OperatorRegistry::from_decls(
+            None,
+            entries
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), decl(text)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn identity_paths_use_the_item_template_grammar() {
+        let with = |path: &str| {
+            OperatorRegistry::from_decls(
+                Some(IdentityDecl {
+                    path: path.to_owned(),
+                    subject: None,
+                }),
+                BTreeMap::new(),
+            )
+        };
+        for ok in [
+            "/api/me/",
+            "/api/v1:me",
+            "/me?expand=roles",
+            "/a/b.json?x=1&y=2",
+        ] {
+            assert!(with(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "me",
+            "/api/../me",
+            "/api//me",
+            "/api/{id}/me",
+            "/me?",
+            "/a b",
+        ] {
+            let refused = with(bad).unwrap_err();
+            assert_eq!(refused.field, "identity.path", "{bad}");
+        }
+        // A classic path and its digest are unchanged by the wider grammar.
+        assert!(with("/app/api/me").is_ok());
+    }
+
+    #[test]
+    fn keys_may_hold_slashes_only_by_segment_and_never_climb() {
+        for key in ["a", "a-b_C9", "p/uid", "a/b/c"] {
+            assert!(valid_key(key, true), "{key}");
+        }
+        assert!(valid_key("plain", false));
+        for key in [
+            "", "/", "a/", "/a", "a//b", "a/./b", "..", "a/../b", "a%2Fb", "a b", "a.b",
+        ] {
+            assert!(!valid_key(key, true), "{key}");
+        }
+        assert!(!valid_key("p/uid", false));
+        assert!(!valid_key(&"a".repeat(257), true));
+    }
+
+    #[test]
+    fn a_key_is_captured_by_pointer_pattern_and_location() {
+        let registry = registry_of(&[("docs", ROUND_TWO)]).unwrap();
+        let shape = registry.shape("docs").unwrap();
+        assert!(shape.key_slashes);
+        let key = |body: &str| extract_key_of(&shape, Some(&doc(body)), None);
+        assert_eq!(
+            key(r#"{"name":"docs/p1/uid-9"}"#).as_deref(),
+            Some("p1/uid-9")
+        );
+        // A value outside the pattern names no key.
+        assert_eq!(key(r#"{"name":"other/p1"}"#), None);
+        assert_eq!(key(r#"{"name":"docs/"}"#), None);
+        assert_eq!(
+            key_from_pattern("{key}/meta", "a/b/meta").as_deref(),
+            Some("a/b")
+        );
+        // Location, with and without an encoded placeholder.
+        assert_eq!(
+            key_from_location("/api/p%2Fu/doc", "/api/{id%}/doc", true).as_deref(),
+            Some("p/u")
+        );
+        assert_eq!(
+            key_from_location("/api/p/u/doc", "/api/{id}/doc", true).as_deref(),
+            Some("p/u")
+        );
+        assert_eq!(
+            key_from_location("/api/p/u/doc", "/api/{id}/doc", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_placeholder_puts_the_key_in_raw_or_percent_encoded_as_the_template_says() {
+        assert_eq!(expand("/a/{id}/doc", "p/u"), "/a/p/u/doc");
+        assert_eq!(expand("/a/{id%}/doc", "p/u"), "/a/p%2Fu/doc");
+        assert_eq!(expand("/a/{id}?k={id%}", "x/y"), "/a/x/y?k=x%2Fy");
+        assert!(valid_template("/a/{id%}", 1, 1));
+        assert!(!valid_template("/a/{id%}/{id}", 1, 1));
+        assert!(!valid_template("/a/{id%", 0, 1));
+    }
+
+    #[test]
+    fn round_two_fields_are_in_the_digest_and_name_their_field_when_refused() {
+        let base = registry_of(&[("docs", ROUND_TWO)]).unwrap();
+        assert!(base.intact());
+        for changed in [
+            ROUND_TWO.replace(
+                "owner_path = \"/api/c/owner/{id}\"",
+                "owner_path = \"/api/c/o2/{id}\"",
+            ),
+            ROUND_TWO.replace("docs/{key}", "doc/{key}"),
+            ROUND_TWO.replace("key_slashes = true, ", ""),
+            ROUND_TWO.replace("/api/audit/{id}", "/api/audit2/{id}"),
+        ] {
+            let other = registry_of(&[("docs", &changed)]).unwrap();
+            assert_ne!(other.digest, base.digest, "{changed}");
+        }
+        let refusals = [
+            (
+                ROUND_TWO.replace("docs/{key}", "docs"),
+                "resources.docs.create.key_pattern",
+            ),
+            (
+                ROUND_TWO.replace("/api/c/owner/{id}", "/api/c/owner"),
+                "resources.docs.write.owner_path",
+            ),
+            (
+                ROUND_TWO.replace("method = \"PATCH\"", "method = \"GET\""),
+                "resources.docs.alt_writes.audit.method",
+            ),
+        ];
+        for (text, field) in refusals {
+            assert_eq!(registry_of(&[("docs", &text)]).unwrap_err().field, field);
+        }
+        // An entry with none of the additions keeps its pre-round-2 digest:
+        // the new fields are skipped when absent.
+        let json = serde_json::to_string(&Extended::default()).unwrap();
+        assert_eq!(json, r#"{"body":"json"}"#);
+    }
+
+    #[test]
+    fn a_collection_is_shared_only_by_operator_entries_whose_creates_differ() {
+        let widget = ROUND_TWO
+            .replace("kind = \"doc\"", "kind = \"widget\"")
+            .replace("/api/{id%}/doc", "/api/w/{id}");
+        assert!(registry_of(&[("docs", ROUND_TWO), ("widgets", &widget)]).is_ok());
+        // The same create is the same request: a conflict.
+        let same = ROUND_TWO.replace("/api/{id%}/doc", "/api/w/{id}");
+        let refused = registry_of(&[("docs", ROUND_TWO), ("widgets", &same)]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SlotConflict);
+        assert_eq!(refused.field, "resources.widgets.create.path");
+        // Classic entries never share a collection.
+        let classic = |item: &str| {
+            format!(
+                "fields = {{ note = \"memo\" }}\nread = {{ method = \"GET\", path = \"/c/{item}/{{id}}\" }}\ncreate = {{ method = \"POST\", path = \"/c/{item}\" }}\ndelete = {{ method = \"DELETE\", path = \"/c/{item}/{{id}}\" }}\n"
+            )
+        };
+        assert!(registry_of(&[("a", &classic("a")), ("b", &classic("b"))]).is_ok());
+        let clash = classic("a");
+        let refused = registry_of(&[("a", &clash), ("b", &clash)]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SlotConflict);
+        // A classic entry and an extended one on one collection conflict.
+        let extended_on_a = ROUND_TWO.replace("/api/docs", "/c/a");
+        let refused = registry_of(&[("a", &clash), ("b", &extended_on_a)]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SlotConflict);
+        // One resource's writes must differ.
+        let twin = ROUND_TWO.replace(
+            "method = \"PATCH\"\npath = \"/api/audit/{id}\"",
+            "method = \"PUT\"\npath = \"/api/c/attacker/{id}\"\nowner_path = \"/api/c/owner/{id}\"",
+        );
+        let refused = registry_of(&[("docs", &twin)]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SlotConflict);
+        assert_eq!(refused.field, "resources.docs.alt_writes.audit.path");
+    }
+
+    #[test]
+    fn the_owner_writes_to_its_own_route_and_a_treatment_to_the_other() {
+        let shape = registry_of(&[("docs", ROUND_TWO)])
+            .unwrap()
+            .shape("docs")
+            .unwrap();
+        let write = shape.write.as_ref().unwrap();
+        assert_eq!(write.route(true), "/api/c/owner/{id}");
+        assert_eq!(write.route(false), "/api/c/attacker/{id}");
+        let (alt, audit) = &shape.alt_writes[0];
+        assert_eq!(alt, "audit");
+        assert_eq!(audit.route(true), "/api/audit/{id}");
+        assert_eq!(audit.route(false), "/api/audit/{id}");
     }
 }
