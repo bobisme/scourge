@@ -250,6 +250,9 @@ fn reconcile_response(context: &Context, reconciled: RunReconciliation) -> Respo
             "effects": reconciled.effects,
             "target_requests": 0,
             "new_runs": 0,
+            // Plan §7.5: the instrument query and capture seal recorded
+            // when this interrupted run was first reconciled, or null.
+            "query": reconciled.query,
         }),
     );
     response.next.push(show_action(context, &run.id));
@@ -380,6 +383,7 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
             "store_revision": recovery.store_revision,
             "target_requests": 0,
             "new_runs": 0,
+            "query": recovery.recovery_query,
         }),
     );
     // Every object the run may own, named as engagement close accepts it.
@@ -416,6 +420,11 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
                         "instrument_reference": step.instrument_reference,
                         "effects": step.effects,
                         "flow_ids": step.flows.iter().map(|flow| flow.flow_id).collect::<Vec<_>>(),
+                        "originals": step
+                            .flows
+                            .iter()
+                            .map(|flow| flow.original.as_ref().map(|original| &original.artifact_id))
+                            .collect::<Vec<_>>(),
                     })
                 })
                 .collect(),
@@ -499,7 +508,7 @@ mod tests {
     use scourge_core::{
         domain::RunStep,
         request::Invocation,
-        store::{RunAcceptance, read::RunAuditEvent},
+        store::{CaptureSeal, RecoveryQuery, RunAcceptance, read::RunAuditEvent},
         wire::{Cleanup, Reproduction, RunFlag, RunState, Timestamp},
     };
 
@@ -544,6 +553,7 @@ mod tests {
             trusted_evidence: true,
             run_revision: 8,
             store_revision: 9,
+            recovery_query: None,
             audit: vec![RunAuditEvent {
                 revision: 3,
                 operation: "request.accept".parse().unwrap(),
@@ -612,6 +622,13 @@ mod tests {
                 effects: Effect::Unknown,
                 committed: true,
                 revision: 10,
+                query: Some(RecoveryQuery {
+                    observed_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+                    units_left: Some(1997),
+                    live_jobs: Some(Vec::new()),
+                    capture: CaptureSeal::Interrupted,
+                    originals_linked: 2,
+                }),
             },
         );
         assert_eq!(
@@ -636,6 +653,16 @@ mod tests {
                 .any(|arg| *arg == "verify" || *arg == "reconcile")
         );
         assert_eq!(response.extensions["reconciliation"]["target_requests"], 0);
+        assert_eq!(
+            response.extensions["reconciliation"]["query"],
+            json!({
+                "observed_at": "2026-12-02T12:00:00Z",
+                "units_left": 1997,
+                "live_jobs": [],
+                "capture": "interrupted",
+                "originals_linked": 2,
+            })
+        );
     }
 
     fn cancellation(
@@ -650,6 +677,7 @@ mod tests {
             effects,
             committed: true,
             revision: 10,
+            query: None,
         });
         let cancelled = RunCancellation {
             newly_requested: true,

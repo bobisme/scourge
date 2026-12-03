@@ -2819,6 +2819,10 @@ fn exact_table_and_column_whitelist() {
             "run_id request_key input_digest capture_handle trusted_evidence",
         ),
         (
+            "run_recovery_queries",
+            "run_id observed_at units_left live_jobs capture originals_linked",
+        ),
+        (
             "run_steps",
             "run_id number step request_digest flow_id_floor instrument_reference effects flow_refs",
         ),

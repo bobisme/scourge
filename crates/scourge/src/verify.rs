@@ -7,7 +7,7 @@ use scourge_core::{
     domain::Run,
     engagement::PassState,
     evidence::CaptureHandle,
-    ids::{EngagementId, LeadId},
+    ids::{EngagementId, LeadId, RequestKey},
     planning::verification_claim,
     preflight::{
         LiveServices, PreflightDeclaration, PreflightPass, RunLocks, declare, prepare_declared,
@@ -19,7 +19,10 @@ use scourge_core::{
     teapot::Teapot,
     template::{SlotName, SlotValue, Templates},
     verification::{VerificationContext, VerificationRecordOptions, evaluate_and_publish},
-    wire::{AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1, RunSummary},
+    wire::{
+        AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1, RunState,
+        RunSummary,
+    },
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError},
 };
 use serde_json::json;
@@ -39,6 +42,11 @@ pub struct VerifyArgs {
     /// Preview a lead-supplied slot as NAME=VALUE.
     #[arg(long = "slot", value_name = "NAME=VALUE", requires = "plan")]
     pub slots: Vec<String>,
+    /// Resubmit the accepted request with this key. A run that never
+    /// persisted a step intent reopens and runs; a started run is returned
+    /// as it stands and nothing is sent again.
+    #[arg(long, value_name = "KEY", conflicts_with = "plan")]
+    pub request_key: Option<RequestKey>,
 }
 
 pub fn execute(
@@ -194,7 +202,12 @@ pub fn execute(
             );
         }
     };
-    let run = Run::declare(engagement.clone(), experiment_digest);
+    let mut run = Run::declare(engagement.clone(), experiment_digest);
+    if let Some(key) = &args.request_key {
+        // A keyed resubmission only ever names an issued key (§7.5 "run
+        // declared, no step intent persisted"); it never mints one.
+        run.request_key = key.clone();
+    }
     let scope = match workspace.request_scope(&engagement) {
         Ok(value) => value,
         Err(error) => {
@@ -282,6 +295,29 @@ pub fn execute(
         engagement: &manifest,
         manifest_artifact: &runtime.manifest.artifact.reference,
     };
+    if let Some(key) = &args.request_key {
+        match store.reopen_request(&scope, key, &input) {
+            Ok(accepted) if has_started(&accepted.run) => {
+                let run = store
+                    .recover_run(&accepted.run.id)
+                    .unwrap_or_else(|_| accepted.run.clone());
+                return started_replay(&context, &run);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return crate::name_store_file(
+                    fail(
+                        &context,
+                        error.error_code(),
+                        CommitStatus::NotCommitted,
+                        Effect::None,
+                        "The request key names no accepted verification with this input here; nothing was created.",
+                    ),
+                    Some(&error),
+                );
+            }
+        }
+    }
     // §7.5 "before the run row": nothing durable names this request yet.
     #[cfg(feature = "fault-injection")]
     scourge_core::fault::reach(scourge_core::fault::BEFORE_RUN_ROW, "verify");
@@ -629,6 +665,49 @@ fn committed_failure(
     response
 }
 
+/// A keyed resubmission of a run that already persisted a step intent gets
+/// the run as it stands. Its effects may be unknown, so nothing is repeated
+/// (INV-14); recovery is `run show` and `run reconcile`.
+/// ADR "Request keys": only a declared run with no step intent may reopen
+/// under its key; any other run has started and is returned as it stands.
+fn has_started(run: &Run) -> bool {
+    run.state != RunState::Declared || !run.steps.is_empty()
+}
+
+/// The keyed resubmission of a started run: its current state, never a
+/// resend (INV-14).
+fn started_replay(context: &Context, run: &Run) -> ResponseV1 {
+    let effects = run.known_effects();
+    let mut response = if effects == Effect::Unknown {
+        context.failure(
+            ErrorCode::EffectUnknown,
+            "This request key names a run that already started; its effects are unknown and nothing was sent again.",
+            CommitStatus::Committed,
+            effects,
+        )
+    } else {
+        let mut response = context.success("replayed");
+        response.effects = effects;
+        response
+    };
+    response.request_key = Some(run.request_key.clone());
+    response.run = Some(run_summary(run));
+    response.extensions.insert(
+        "recovery".into(),
+        json!({
+            "run_id": run.id,
+            "request_key": run.request_key,
+            "target_requests": 0,
+            "new_runs": 0,
+        }),
+    );
+    response.next.push(context.action(
+        ActionEffect::None,
+        [text("run"), text("show"), text(run.id.as_str())],
+    ));
+    response
+}
+
 pub(crate) fn run_summary(run: &Run) -> RunSummary {
     RunSummary {
         cleanup: run.cleanup,
@@ -754,6 +833,57 @@ mod tests {
             capture_handle,
             effects,
         }
+    }
+
+    #[test]
+    fn a_keyed_request_reopens_only_a_run_with_no_step_and_replays_any_other() {
+        use scourge_core::domain::RunStep;
+        let acceptance = accepted();
+        let context = context(&acceptance);
+        let mut run = acceptance.run.clone();
+        assert!(!has_started(&run), "a declared run with no step reopens");
+
+        run.steps.push(RunStep {
+            number: 1,
+            step: "round.1.I1".parse().unwrap(),
+            request_digest: Sha256Digest::of(b"step intent"),
+            flow_id_floor: None,
+            instrument_reference: None,
+            effects: None,
+            flows: Vec::new(),
+        });
+        assert!(has_started(&run), "a step intent means the run started");
+        let unknown = started_replay(&context, &run);
+        let error = unknown.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::EffectUnknown);
+        assert_eq!(error.commit_status, CommitStatus::Committed);
+        assert_eq!(unknown.effects, Effect::Unknown);
+        assert_eq!(unknown.run.as_ref().unwrap().id, run.id);
+        assert_eq!(
+            unknown.extensions["recovery"],
+            json!({
+                "run_id": run.id,
+                "request_key": run.request_key,
+                "target_requests": 0,
+                "new_runs": 0,
+            })
+        );
+        let argv = unknown.next[0]
+            .argv
+            .iter()
+            .map(|word| word.as_str())
+            .collect::<Vec<_>>();
+        assert!(argv.ends_with(&["run", "show", run.id.as_str()]));
+        assert!(!argv.contains(&"verify"));
+
+        let mut finished = acceptance.run.clone();
+        finished.state = RunState::Finalized;
+        finished.flags.push(wire::RunFlag::FailedBeforeStart);
+        assert!(has_started(&finished), "a finalized run never reopens");
+        let replayed = started_replay(&context, &finished);
+        assert!(replayed.error.is_none());
+        assert_eq!(replayed.effects, Effect::None);
+        assert_eq!(replayed.run.as_ref().unwrap().state, RunState::Finalized);
     }
 
     #[test]

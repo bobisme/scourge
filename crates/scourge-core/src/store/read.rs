@@ -34,6 +34,7 @@ use crate::{
 const REQUEST_KEYS_SCHEMA_VERSION: usize = 3;
 const RUN_EXPERIMENT_SCHEMA_VERSION: usize = 9;
 const RUN_RECOVERY_SCHEMA_VERSION: usize = 15;
+const RECOVERY_QUERY_SCHEMA_VERSION: usize = 19;
 
 pub struct ReadStore {
     /// The WAL connection, opened once the store has its sidecars. A store an
@@ -571,6 +572,9 @@ pub struct RunRecovery {
     /// Every object the run may own, verify's and `engagement check`'s,
     /// with its ownership and cleanup outcome (INV-19).
     pub cleanup: Vec<super::CleanupObligation>,
+    /// What `run reconcile` read from the instrument and did with the
+    /// capture when it first reconciled this interrupted run (§7.5).
+    pub recovery_query: Option<super::RecoveryQuery>,
 }
 
 impl RunRecovery {
@@ -703,6 +707,11 @@ impl<'a> Snapshot<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         let cleanup = super::obligations::run_obligations(self.db, run_id, self.schema_version)?;
+        let recovery_query = if self.schema_version < RECOVERY_QUERY_SCHEMA_VERSION {
+            None
+        } else {
+            super::recovery::recorded_query(self.db, run_id)?
+        };
         Ok(RunRecovery {
             acceptance,
             input,
@@ -713,6 +722,7 @@ impl<'a> Snapshot<'a> {
             store_revision,
             audit,
             cleanup,
+            recovery_query,
         })
     }
 

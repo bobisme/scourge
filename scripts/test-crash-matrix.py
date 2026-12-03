@@ -52,7 +52,7 @@ class Rows(unittest.TestCase):
     def test_each_unimplemented_row_names_its_sibling(self):
         for row in matrix.ROWS:
             self.assertIn(row.owner, ("bn-1bxq", "bn-2kqf", "bn-3rtt"))
-            self.assertEqual(row.check is not None, row.owner == "bn-1bxq", row.id)
+            self.assertEqual(row.check is not None, row.owner != "bn-3rtt", row.id)
 
     def test_selection_rejects_unknown_rows(self):
         self.assertEqual(matrix.select(None), list(matrix.ROWS))
@@ -80,7 +80,7 @@ class Accounting(unittest.TestCase):
 
     def test_rows_without_checks_and_unselected_rows_never_pass(self):
         ran = []
-        selected = matrix.select(["verifier-killed-mid-run", "budget-draw"])
+        selected = matrix.select(["verifier-killed-mid-run", "capture-interrupted"])
         outcome = matrix.run_rows(selected, lambda row: ran.append(row.id) or "ok")
         self.assertEqual(ran, ["verifier-killed-mid-run"])
         summary = matrix.account(outcome)

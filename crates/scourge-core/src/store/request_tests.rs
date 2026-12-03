@@ -3956,3 +3956,482 @@ fn read_store_recovery_masks_ambiguous_legacy_request_keys() {
         }
     }
 }
+
+/// Scripted plan §7.5 recovery services: an instrument query, an open or
+/// finalized capture, and a record of every call reconciliation made.
+struct ScriptedRecovery {
+    units_left: Option<u64>,
+    capture: Option<CaptureState>,
+    attach_fails: bool,
+    refusal: Option<(Evidence, Teapot)>,
+    calls: std::cell::RefCell<Vec<String>>,
+}
+
+impl ScriptedRecovery {
+    fn new(units_left: Option<u64>, capture: Option<CaptureState>) -> Self {
+        Self {
+            units_left,
+            capture,
+            attach_fails: false,
+            refusal: None,
+            calls: Default::default(),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+
+    fn state(&self) -> Option<CaptureState> {
+        self.capture.clone().map(|mut state| {
+            for call in self.calls.borrow().iter() {
+                if let Some(key) = call.strip_prefix("attach ") {
+                    let (position, key) = key.split_once(' ').unwrap();
+                    let position = position.parse().unwrap();
+                    state.attachments.push(scripted_attachment(key, position));
+                    state.last_position = Some(position);
+                }
+                if call.starts_with("finalize ") {
+                    state.finalized = Some(scripted_finalized(&state.attachments));
+                }
+            }
+            state
+        })
+    }
+}
+
+impl super::recovery::RecoveryServices for ScriptedRecovery {
+    fn authenticate_refusal(
+        &self,
+        db: &rusqlite::Connection,
+        run: &RunId,
+    ) -> Option<super::recovery::AuthenticatedPreDispatchRefusal> {
+        let (evidence, teapot) = self.refusal.as_ref()?;
+        super::recovery::authenticate_pre_dispatch_refusal(db, evidence, teapot, run)
+            .ok()
+            .flatten()
+    }
+
+    fn query_instrument(&self) -> crate::teapot::InstrumentQuery {
+        self.calls.borrow_mut().push("query".to_owned());
+        crate::teapot::InstrumentQuery {
+            observed_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+            units_left: self.units_left,
+            live_jobs: Some(vec![9]),
+            originals: vec![
+                (crate::teapot::RECOVERY_UNITS_KEY, b"pass show".to_vec()),
+                (crate::teapot::RECOVERY_JOBS_KEY, b"jobs list".to_vec()),
+            ],
+        }
+    }
+
+    fn recover_capture(
+        &self,
+        handle: &crate::evidence::CaptureHandle,
+        _run: &RunId,
+    ) -> Option<CaptureState> {
+        self.state().filter(|state| &state.capture.handle == handle)
+    }
+
+    fn attach(&self, _capture: &Capture, position: u64, key: &str, _bytes: &[u8]) -> bool {
+        if self.attach_fails {
+            return false;
+        }
+        self.calls
+            .borrow_mut()
+            .push(format!("attach {position} {key}"));
+        true
+    }
+
+    fn finalize_interrupted(
+        &self,
+        _capture: &Capture,
+        last_position: Option<u64>,
+        keys: &[&str],
+    ) -> Option<Finalized> {
+        self.calls
+            .borrow_mut()
+            .push(format!("finalize {last_position:?} {}", keys.join(",")));
+        self.state().and_then(|state| state.finalized)
+    }
+
+    fn link_original(
+        &self,
+        _store: &mut Store,
+        _handle: &crate::evidence::CaptureHandle,
+        _run: &RunId,
+        step: u64,
+        flow: u64,
+    ) -> bool {
+        self.calls.borrow_mut().push(format!("link {step} {flow}"));
+        true
+    }
+}
+
+fn scripted_attachment(key: &str, position: u64) -> Attachment {
+    Attachment {
+        key: key.to_owned(),
+        position,
+        digest: Sha256Digest::of(key.as_bytes()),
+        size_bytes: key.len(),
+        request_digest: Sha256Digest::of(format!("request {key}").as_bytes()),
+        accepted_at: "2026-12-02T12:00:00Z".to_owned(),
+    }
+}
+
+fn scripted_finalized(attachments: &[Attachment]) -> Finalized {
+    Finalized {
+        complete: false,
+        original_artifacts: attachments
+            .iter()
+            .map(|attachment| Original {
+                attachment: attachment.clone(),
+                artifact: Artifact {
+                    artifact_id: format!("art_scripted_{}", attachment.position)
+                        .parse()
+                        .unwrap(),
+                    digest: attachment.digest.clone(),
+                },
+            })
+            .collect(),
+        manifest_digest: Sha256Digest::of(b"scripted manifest"),
+        missing_positions: Vec::new(),
+        transaction_id: "scripted transaction".to_owned(),
+    }
+}
+
+fn scripted_capture(
+    handle: &crate::evidence::CaptureHandle,
+    keys: &[&str],
+    finalized: bool,
+) -> CaptureState {
+    let attachments = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| scripted_attachment(key, index as u64 + 1))
+        .collect::<Vec<_>>();
+    CaptureState {
+        capture: Capture {
+            handle: handle.clone(),
+            investigation_run_id: "run_scripted".to_owned(),
+            investigation: InvestigationIdentity {
+                version: "fixture".to_owned(),
+                source_commit: "fixture".to_owned(),
+                binary_sha256: Sha256Digest::of(b"fixture investigation"),
+            },
+        },
+        last_position: (!attachments.is_empty()).then_some(attachments.len() as u64),
+        finalized: finalized.then(|| scripted_finalized(&attachments)),
+        attachments,
+    }
+}
+
+/// An identity step of round 1 whose one flow the instrument retained.
+fn observed_identity_step(flow: crate::rounds::RoundFlow, id: u64) -> RunStep {
+    RunStep {
+        number: flow.step_number(1).unwrap(),
+        step: format!("round.1.{}", flow.as_str()).parse().unwrap(),
+        request_digest: Sha256Digest::of(flow.as_str().as_bytes()),
+        flow_id_floor: Some(id - 1),
+        instrument_reference: Some(format!("flow:{id}").parse().unwrap()),
+        effects: Some(Effect::Observed),
+        flows: vec![Flow {
+            step: format!("{}.request", flow.as_str()).parse().unwrap(),
+            flow_id: Some(id),
+            original: None,
+            completeness: Completeness::Complete,
+            decoder: None,
+        }],
+    }
+}
+
+fn recorded_queries(store: &Store) -> i64 {
+    store
+        .db
+        .query_row("SELECT count(*) FROM run_recovery_queries", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// F-13 and INV-14: the instrument drew budget and the send failed with no
+/// evidence of what happened. Reconciliation records the units the
+/// instrument reports, keeps the effect unknown, repeats nothing, and never
+/// replaces that reading, so a later, higher count is not taken as a refund.
+#[test]
+fn budget_drawn_and_send_failed_keeps_the_charge_and_assumes_no_refund() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "f13");
+    let mut step = recovery_step(&Sha256Digest::of(b"send that drew budget and failed"));
+    store.record_step(&run.id, &step).unwrap();
+    step.effects = Some(Effect::Unknown);
+    store.record_step(&run.id, &step).unwrap();
+    let runs = row_counts(&store).0;
+
+    // Before the send 2000 units were left; the instrument now reports 1900.
+    let drawn = ScriptedRecovery::new(
+        Some(1900),
+        Some(scripted_capture(&handle, &["edit-surface-start"], false)),
+    );
+    let first = store
+        .reconcile_run_with_services(&scope, &run.id, &drawn)
+        .unwrap();
+    assert!(first.committed);
+    assert_eq!(first.effects, Effect::Unknown, "no not-sent is inferred");
+    assert_eq!(first.acceptance.run.steps, [step.clone()]);
+    let query = first.query.clone().unwrap();
+    assert_eq!(query.units_left, Some(1900), "the charge is preserved");
+    assert_eq!(query.live_jobs, Some(vec![9]));
+    assert_eq!(query.capture, super::CaptureSeal::Interrupted);
+    assert_eq!(query.originals_linked, 0);
+    assert_eq!(
+        drawn.calls(),
+        [
+            "query",
+            "attach 2 recovery-pass-show",
+            "attach 3 recovery-jobs-list",
+            "finalize Some(3) edit-surface-start,recovery-pass-show,recovery-jobs-list",
+        ]
+    );
+    assert!(
+        store.conflicts_held(&run.id).unwrap(),
+        "conflicts stay blocked"
+    );
+    assert_eq!(row_counts(&store).0, runs, "nothing was repeated");
+
+    // The instrument later reports the units back. Scourge neither queries
+    // again nor replaces the recorded charge.
+    let refunded = ScriptedRecovery::new(Some(2000), None);
+    let again = store
+        .reconcile_run_with_services(&scope, &run.id, &refunded)
+        .unwrap();
+    assert!(!again.committed);
+    assert_eq!(again.revision, first.revision);
+    assert_eq!(again.query, Some(query.clone()));
+    assert!(refunded.calls().is_empty());
+    let shown = ReadStore::open(&_dir.path().join("state.sqlite3"))
+        .unwrap()
+        .recover(&scope, RecoverySelector::Run(&run.id))
+        .unwrap();
+    assert_eq!(shown.recovery_query, Some(query));
+    for statement in [
+        "UPDATE run_recovery_queries SET units_left=2000",
+        "DELETE FROM run_recovery_queries",
+        "INSERT OR REPLACE INTO run_recovery_queries
+             SELECT run_id, observed_at, 2000, live_jobs, capture, originals_linked
+             FROM run_recovery_queries",
+    ] {
+        assert!(store.db.execute(statement, []).is_err(), "{statement}");
+    }
+}
+
+/// F-13 with not-started evidence: a refusal recorded before dispatch
+/// establishes that nothing was sent, and the units the instrument reports
+/// after that draw stay recorded. Not started is not refunded.
+#[test]
+fn not_started_evidence_settles_the_effect_but_not_the_charge() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "f13-refused",
+    );
+    let mut step = recovery_step(&Sha256Digest::of(b"refused after the draw"));
+    store.record_step(&run.id, &step).unwrap();
+    step.effects = Some(Effect::Unknown);
+    store.record_step(&run.id, &step).unwrap();
+
+    let (teapot, instrument) = refusal_runtime();
+    let (start, start_artifact, start_bytes) =
+        retained_instrument_original("edit-surface-start", 1, &instrument);
+    let (end, end_artifact, end_bytes) =
+        retained_instrument_original("edit-surface-end", 2, &instrument);
+    let refusal = PreDispatchRefusal::authenticated_fixture(
+        &run,
+        &step,
+        &teapot,
+        &instrument,
+        start.artifact.digest.clone(),
+        end.artifact.digest.clone(),
+    );
+    let key = format!("pre-dispatch-refusal-{}", refusal.reference.as_str());
+    let (refusal_original, refusal_artifact, refusal_bytes) =
+        retained_original(&key, 3, refusal.authority_original.clone());
+    ExecutionStore::fixture(&mut store)
+        .record_pre_dispatch_refusal(&run.id, &step, &refusal, &handle, &refusal_original)
+        .unwrap();
+    let capture = CaptureState {
+        capture: scripted_capture(&handle, &[], false).capture,
+        last_position: Some(3),
+        attachments: vec![
+            start.attachment.clone(),
+            end.attachment.clone(),
+            refusal_original.attachment.clone(),
+        ],
+        finalized: Some(Finalized {
+            complete: false,
+            original_artifacts: vec![start, end, refusal_original],
+            manifest_digest: Sha256Digest::of(b"fixture manifest"),
+            missing_positions: Vec::new(),
+            transaction_id: "fixture transaction".to_owned(),
+        }),
+    };
+    let evidence = Evidence::retained_capture_fixture(
+        run.id.clone(),
+        capture.clone(),
+        vec![
+            (start_artifact, start_bytes),
+            (end_artifact, end_bytes),
+            (refusal_artifact, refusal_bytes),
+        ],
+    );
+    let mut services = ScriptedRecovery::new(Some(1900), Some(capture));
+    services.refusal = Some((evidence, teapot));
+
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &run.id, &services)
+        .unwrap();
+    assert_eq!(reconciled.effects, Effect::None, "not started");
+    assert_eq!(
+        reconciled.acceptance.run.steps[0].effects,
+        Some(Effect::None)
+    );
+    let query = reconciled.query.unwrap();
+    assert_eq!(query.units_left, Some(1900), "the charge stays recorded");
+    assert_eq!(query.capture, super::CaptureSeal::Finalized);
+    assert_eq!(
+        services.calls(),
+        ["query"],
+        "a sealed capture is left alone"
+    );
+}
+
+/// Plan §7.5 "finalize with what was captured": reconciliation seals the
+/// killed run's open capture exactly as Investigation accepted it and links
+/// only the originals that capture retained. A finalized run is not queried.
+#[test]
+fn reconcile_seals_an_open_capture_and_links_only_retained_originals() {
+    use crate::rounds::RoundFlow;
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "killed");
+    let first = observed_identity_step(RoundFlow::I1, 41);
+    let second = observed_identity_step(RoundFlow::I2, 42);
+    for step in [&first, &second] {
+        let mut intent = step.clone();
+        intent.instrument_reference = None;
+        intent.effects = None;
+        intent.flows.clear();
+        store.record_step(&run.id, &intent).unwrap();
+        store.record_step(&run.id, step).unwrap();
+    }
+    // The verifier died after attaching I1's original and before I2's.
+    let retained = crate::rounds::flow_original_key(1, first.number, "request", 41);
+    let mut services = ScriptedRecovery::new(
+        None,
+        Some(scripted_capture(
+            &handle,
+            &["edit-surface-start", &retained],
+            false,
+        )),
+    );
+    services.attach_fails = true;
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &run.id, &services)
+        .unwrap();
+    let query = reconciled.query.unwrap();
+    assert_eq!(query.units_left, None, "an unreadable count stays absent");
+    assert_eq!(query.capture, super::CaptureSeal::Interrupted);
+    assert_eq!(query.originals_linked, 1);
+    assert_eq!(
+        services.calls(),
+        [
+            "query".to_owned(),
+            format!("finalize Some(2) edit-surface-start,{retained}"),
+            format!("link {} 41", first.number),
+        ]
+    );
+
+    // A capture Investigation cannot read stays open and is recorded so.
+    let (unread, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "unread");
+    let mut step = recovery_step(&Sha256Digest::of(b"unread capture"));
+    store.record_step(&unread.id, &step).unwrap();
+    step.effects = Some(Effect::Unknown);
+    store.record_step(&unread.id, &step).unwrap();
+    let services = ScriptedRecovery::new(Some(7), None);
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &unread.id, &services)
+        .unwrap();
+    let query = reconciled.query.unwrap();
+    assert_eq!(query.capture, super::CaptureSeal::Open);
+    assert_eq!(query.units_left, Some(7));
+
+    // A run that finished normally is never queried or recorded.
+    let queries = recorded_queries(&store);
+    let (finished, receipt, finished_handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "finished");
+    let mut done = finished.clone();
+    done.state = RunState::Finalized;
+    done.flags.push(RunFlag::FailedBeforeStart);
+    store.record_run(&done, Some(receipt)).unwrap();
+    let services = ScriptedRecovery::new(
+        Some(1),
+        Some(scripted_capture(&finished_handle, &[], false)),
+    );
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &finished.id, &services)
+        .unwrap();
+    assert_eq!(reconciled.query, None);
+    assert!(services.calls().is_empty());
+    assert_eq!(recorded_queries(&store), queries);
+}
+
+/// A cancel-triggered reconcile is plan §7.5's recovery too: it queries the
+/// job, seals the open capture as interrupted, and records that once, so a
+/// later reconcile or cancel keeps the first reading.
+#[test]
+fn cancel_of_a_killed_run_records_the_recovery_query_once() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "cancelled");
+    store
+        .record_step(&run.id, &recovery_step(&Sha256Digest::of(b"in flight")))
+        .unwrap();
+
+    let services = ScriptedRecovery::new(
+        Some(1999),
+        Some(scripted_capture(&handle, &["edit-surface-start"], false)),
+    );
+    let cancelled = store
+        .cancel_run_with_services(&scope, &run.id, Duration::ZERO, &services)
+        .unwrap();
+    assert_eq!(cancelled.termination, JobTermination::Unknown);
+    let reconciled = cancelled.reconciliation.unwrap();
+    assert_eq!(reconciled.effects, Effect::Unknown);
+    let query = reconciled.query.unwrap();
+    assert_eq!(query.units_left, Some(1999));
+    assert_eq!(query.capture, super::CaptureSeal::Interrupted);
+    assert_eq!(services.calls()[0], "query");
+    assert_eq!(recorded_queries(&store), 1);
+
+    let later = ScriptedRecovery::new(Some(2000), None);
+    let again = store
+        .reconcile_run_with_services(&scope, &run.id, &later)
+        .unwrap();
+    assert!(!again.committed);
+    assert_eq!(again.query, Some(query));
+    assert!(later.calls().is_empty());
+}

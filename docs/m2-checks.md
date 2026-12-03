@@ -67,16 +67,52 @@ the pinned Hallpass commit reproducibly (see `docs/two-projects-pass.md`). The
 | Row | Bone |
 | --- | --- |
 | Before the run row; run declared, no step intent; budget draw; step intent persisted, response unavailable | bn-2kqf |
-| Verifier killed mid-run (the harness witness) | bn-1bxq, extended by bn-2kqf |
+| Verifier killed mid-run (the harness witness) | bn-1bxq, query and capture by bn-2kqf |
 | Capture interrupted; evidence stored, acknowledgment lost; record stored, chain head not advanced; report render failed | bn-3rtt |
 
-The verifier-killed row kills `scourge verify` right after Teapot answers the
-first plant, before any of the reply is persisted. It checks that the run is
-listed and recoverable by its request key with effects unknown, that a new
-request for the lead is refused with `CONFLICTING_RUN` before any step, and
-that `run reconcile` finalizes the run with effects unknown and cleanup still
-owed, sends nothing and is idempotent. Querying the instrument's job and
-finalizing the interrupted capture are left to bn-2kqf.
+Every row starts from a fresh demo engagement and kills `scourge verify`
+with `SIGKILL` at one `fault-injection` site. The runner then reads the
+instruments directly, outside Scourge: Teapot's `pass show`, `flows list` and
+`jobs list` through the engagement's explore argv, and Hallpass's `ledger` of
+the bound pass. None of these reads sends target traffic or spends units.
+
+- **Before the run row** (`before-run-row@verify`): no run is listed, the
+  units, flows and Hallpass ledger are unchanged, and the same `verify`
+  command then completes as the only run.
+- **Run declared, no step intent** (`run-declared-no-intent@verify`): one
+  declared run with no steps, the instruments are unchanged, an unissued
+  `--request-key` gets `OBJECT_NOT_FOUND`, and `verify --request-key KEY`
+  reopens and completes that same run.
+- **Budget draw** (`budget-draw@round.1.I1`): the kill lands once the first
+  `teapot requests send` has started, while Teapot draws its first block of
+  units from the Hallpass ledger. The runner waits for that orphaned send to
+  exit. The step's effect stays unknown. `run reconcile` records Teapot's
+  `units_left` exactly as Teapot reports it. A second reconcile commits
+  nothing and keeps the reading, a retry gets `CONFLICTING_RUN`, the keyed
+  request returns the started run with `EFFECT_UNKNOWN`, and the ledger,
+  units and flows do not move. That means no refund and no repeated send
+  (F-13, INV-14).
+- **Step intent persisted, response unavailable**
+  (`intent-persisted-response-unavailable@round.1.P`): the kill lands after
+  the plant's send exits and before its reply is read. Teapot keeps a flow
+  above the step's floor, but the step stays without an outcome and effects
+  stay unknown (INV-41). The retry is refused, the keyed request sends
+  nothing, and reconcile keeps the cleanup obligation owed by name.
+- **Verifier killed mid-run** (`verifier-killed-mid-run@round.1.P`): the
+  kill lands right after Teapot answers the first plant and before any of
+  the reply is persisted. `run reconcile` queries the job and finalizes with
+  what was captured. It records `units_left` and the live jobs once (stored
+  in `run_recovery_queries`, which cannot be updated or deleted). It attaches
+  those readings to the open Investigation capture, seals the capture as
+  interrupted, and links the I1 and I2 originals to their steps. Effects stay
+  unknown, cleanup stays owed, nothing is sent, and a repeat reconcile
+  changes nothing. `run show` reports the recorded query under
+  `reconciliation.query` and each flow's original under `steps[].originals`.
+
+F-13 also has a store test,
+`budget_drawn_and_send_failed_keeps_the_charge_and_assumes_no_refund`, and
+not-started evidence keeps the charge in
+`not_started_evidence_settles_the_effect_but_not_the_charge`.
 
 ## Cancel
 
@@ -159,7 +195,7 @@ asserts the labeled read for a direct, an inherited and an entire withdrawal.
 | Plan IDs | Remaining gate | Bone |
 | --- | --- | --- |
 | F-12 | Native crash matrix | bn-2kqf |
-| F-13 | Failure effects | bn-2kqf |
+| F-13 | Failure effects (store test and the budget-draw row) | bn-2kqf |
 | F-44 | Real-backend accounting, outside spender | bn-398i |
 | F-15–F-19, F-47 | Live fix checks | bn-akc7 |
 | F-46 | Intermittent retest | bn-isz7, bn-1g9c |

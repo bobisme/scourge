@@ -4446,3 +4446,41 @@ esac
     );
     assert!(project.stop());
 }
+
+/// Plan §7.5 "query the job; record units_left when readable": recovery
+/// reads Teapot's own counter and live jobs, keeps the exact bytes it read,
+/// and leaves each value absent rather than guessing when it cannot read it.
+#[test]
+fn recovery_query_reads_units_left_and_live_jobs_and_keeps_what_it_read() {
+    let wrapper = AccountingWrapper::new();
+    let pass = wrapper.pass(Some(ceiling(2000, Some(100), Some(1900))));
+    wrapper.jobs(&[4, 9]);
+    let query = wrapper.teapot.recovery_query();
+    assert_eq!(query.units_left, Some(1900));
+    assert_eq!(query.live_jobs, Some(vec![4, 9]));
+    let keys: Vec<_> = query.originals.iter().map(|(key, _)| *key).collect();
+    assert_eq!(
+        keys,
+        [
+            scourge_core::teapot::RECOVERY_UNITS_KEY,
+            scourge_core::teapot::RECOVERY_JOBS_KEY
+        ]
+    );
+    let read: Value = serde_json::from_slice(&query.originals[0].1).unwrap();
+    assert_eq!(read, pass);
+
+    // An unreadable counter and an unreadable job list are both absent.
+    wrapper.pass(Some(ceiling(2000, None, None)));
+    fs::write(wrapper.root.path().join("jobs.json"), "not json").unwrap();
+    let query = wrapper.teapot.recovery_query();
+    assert_eq!(query.units_left, None);
+    assert_eq!(query.live_jobs, None);
+    assert_eq!(
+        query
+            .originals
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>(),
+        [scourge_core::teapot::RECOVERY_UNITS_KEY]
+    );
+}

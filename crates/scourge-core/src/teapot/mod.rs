@@ -69,7 +69,7 @@ use crate::{
     ids::{SessionName, WireText},
     json_input,
     template::Method,
-    wire::{self, AbsolutePath, Diagnostic, DiagnosticCode, DiagnosticV1, ErrorCode},
+    wire::{self, AbsolutePath, Diagnostic, DiagnosticCode, DiagnosticV1, ErrorCode, Timestamp},
 };
 
 /// Limits of the pinned Teapot control protocol and jobs endpoint.
@@ -450,6 +450,33 @@ impl Teapot {
         Ok(Observation { value, evidence })
     }
 
+    /// The passive reads `run reconcile` makes of the bound engine for an
+    /// interrupted run (plan §7.5): the pass's units left, and the live jobs
+    /// this engine can see. Each read that fails stays absent, never zero,
+    /// and nothing here sends target traffic or spends units.
+    pub fn recovery_query(&self) -> InstrumentQuery {
+        let observed_at = Timestamp::now_utc();
+        let mut originals = Vec::new();
+        let units_left = self.units_left().ok().and_then(|observation| {
+            originals.push((RECOVERY_UNITS_KEY, observation.evidence.stdout().to_vec()));
+            observation.value
+        });
+        let live_jobs = self.list_jobs(MAX_JOBS_LIMIT, None).ok().map(|page| {
+            originals.push((RECOVERY_JOBS_KEY, page.evidence.stdout().to_vec()));
+            page.value
+                .iter()
+                .filter(|job| job.live)
+                .map(|job| job.id)
+                .collect()
+        });
+        InstrumentQuery {
+            observed_at,
+            units_left,
+            live_jobs,
+            originals,
+        }
+    }
+
     /// One page of job records, retaining native timestamps for the caller's
     /// observation window. `before` is an exclusive job ID cursor.
     pub fn list_jobs(
@@ -493,6 +520,11 @@ impl Teapot {
         // Native argv has no expected-instance flag. Check both sides of the
         // call to reject an observed restart, without claiming atomic pinning.
         self.verify_engine()?;
+        #[cfg(feature = "fault-injection")]
+        let _spending = [&SEND, &MACRO_RUN, &MACRO_REPLAY]
+            .into_iter()
+            .any(|spending| std::ptr::eq(spending, spec))
+            .then(crate::fault::spending);
         let reply = self.invoke(spec, words)?;
         self.verify_engine()?;
         Ok(reply)
@@ -857,6 +889,21 @@ mod macro_observation_tests {
         output["run"]["units"] = json!(-1);
         assert!(parse(&output).is_err());
     }
+}
+
+/// Capture keys for the native replies a recovery query retains.
+pub const RECOVERY_UNITS_KEY: &str = "recovery-pass-show";
+pub const RECOVERY_JOBS_KEY: &str = "recovery-jobs-list";
+
+/// What [`Teapot::recovery_query`] read. `units_left` is the pass-wide count
+/// at `observed_at`; it is not a run's charge. `live_jobs` lists only the
+/// jobs visible to this engine. `originals` are the exact native replies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstrumentQuery {
+    pub observed_at: Timestamp,
+    pub units_left: Option<u64>,
+    pub live_jobs: Option<Vec<u64>>,
+    pub originals: Vec<(&'static str, Vec<u8>)>,
 }
 
 /// Convenience fields from a job. The full record is in the page evidence.

@@ -8,14 +8,14 @@ use super::{
 use crate::{
     canonical::Sha256Digest,
     domain::CleanupObjectOutcome,
-    evidence::{CaptureHandle, Evidence, Original},
+    evidence::{Capture, CaptureHandle, CaptureState, Completion, Evidence, Finalized, Original},
     ids::{ArtifactId, RequestKey, WireText},
     rounds::{
         DispatchFailure, PreDispatchRefusal, decode_retained_refusal_instrument, flow_original_key,
         refusal_from_authority,
     },
-    teapot::{Teapot, decode_retained_flow},
-    wire::{Effect, RunFlag, RunState},
+    teapot::{InstrumentQuery, Teapot, decode_retained_flow},
+    wire::{Effect, RunFlag, RunState, Timestamp},
 };
 use rusqlite::OptionalExtension;
 use std::{
@@ -67,6 +67,119 @@ pub struct RunReconciliation {
     pub effects: Effect,
     pub committed: bool,
     pub revision: u64,
+    /// What the first reconciliation of this interrupted run read from the
+    /// instrument and did with its capture, when it had that authority.
+    pub query: Option<RecoveryQuery>,
+}
+
+/// How reconciliation left the run's own Investigation capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSeal {
+    /// The run never opened a capture.
+    None,
+    /// The capture stayed open: Investigation could not be read or sealed.
+    Open,
+    /// The run's own execution had already finalized the capture.
+    Finalized,
+    /// Reconciliation finalized the open capture as interrupted.
+    Interrupted,
+}
+
+/// The durable record of plan §7.5 recovery for an interrupted run: query
+/// the job, record `units_left` when readable, finalize with what was
+/// captured. `units_left` is the pass-wide count the instrument reported at
+/// `observed_at`, not this run's charge, and it is written once: a later
+/// reading never replaces it, so no refund is assumed (F-13). `live_jobs`
+/// names the live jobs visible to the bound engine; null means unreadable.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RecoveryQuery {
+    pub observed_at: Timestamp,
+    pub units_left: Option<u64>,
+    pub live_jobs: Option<Vec<u64>>,
+    pub capture: CaptureSeal,
+    pub originals_linked: u64,
+}
+
+/// The reads reconciliation may make of the bound instrument and of the run's
+/// own Investigation capture. None of them sends target traffic, spends
+/// units or creates a run; each failure leaves the projection unknown.
+pub(crate) trait RecoveryServices {
+    fn authenticate_refusal(
+        &self,
+        db: &rusqlite::Connection,
+        run: &RunId,
+    ) -> Option<AuthenticatedPreDispatchRefusal>;
+    fn query_instrument(&self) -> InstrumentQuery;
+    fn recover_capture(&self, handle: &CaptureHandle, run: &RunId) -> Option<CaptureState>;
+    fn attach(&self, capture: &Capture, position: u64, key: &str, bytes: &[u8]) -> bool;
+    fn finalize_interrupted(
+        &self,
+        capture: &Capture,
+        last_position: Option<u64>,
+        keys: &[&str],
+    ) -> Option<Finalized>;
+    fn link_original(
+        &self,
+        store: &mut Store,
+        handle: &CaptureHandle,
+        run: &RunId,
+        step: u64,
+        flow: u64,
+    ) -> bool;
+}
+
+struct LiveRecovery<'a> {
+    evidence: &'a Evidence,
+    teapot: &'a Teapot,
+}
+
+impl RecoveryServices for LiveRecovery<'_> {
+    fn authenticate_refusal(
+        &self,
+        db: &rusqlite::Connection,
+        run: &RunId,
+    ) -> Option<AuthenticatedPreDispatchRefusal> {
+        authenticate_pre_dispatch_refusal(db, self.evidence, self.teapot, run)
+            .ok()
+            .flatten()
+    }
+
+    fn query_instrument(&self) -> InstrumentQuery {
+        self.teapot.recovery_query()
+    }
+
+    fn recover_capture(&self, handle: &CaptureHandle, run: &RunId) -> Option<CaptureState> {
+        self.evidence.recover_for_run(handle, run).ok()
+    }
+
+    fn attach(&self, capture: &Capture, position: u64, key: &str, bytes: &[u8]) -> bool {
+        self.evidence.attach(capture, position, key, bytes).is_ok()
+    }
+
+    fn finalize_interrupted(
+        &self,
+        capture: &Capture,
+        last_position: Option<u64>,
+        keys: &[&str],
+    ) -> Option<Finalized> {
+        self.evidence
+            .finalize(capture, last_position, Completion::Interrupted, keys)
+            .ok()
+    }
+
+    fn link_original(
+        &self,
+        store: &mut Store,
+        handle: &CaptureHandle,
+        run: &RunId,
+        step: u64,
+        flow: u64,
+    ) -> bool {
+        store
+            .recover_flow_original(self.evidence, handle, run, step, flow)
+            .is_ok()
+    }
 }
 
 impl Store {
@@ -160,6 +273,11 @@ impl Store {
     /// Reconcile with qualified Investigation authority. Only this path may
     /// promote a typed pre-dispatch refusal to `Effect::None`; all Evidence or
     /// runtime mismatches fail closed to the ordinary unknown projection.
+    ///
+    /// For an interrupted run this is also plan §7.5's recovery: it queries
+    /// the bound engine's units and live jobs, finalizes the run's still-open
+    /// capture as interrupted with what it holds, links each retained flow
+    /// original to its step, and records that once (`run_recovery_queries`).
     pub fn reconcile_run_with_evidence(
         &mut self,
         scope: &RequestScope,
@@ -167,14 +285,114 @@ impl Store {
         evidence: &Evidence,
         teapot: &Teapot,
     ) -> Result<RunReconciliation> {
-        self.reconcile_run_inner(scope, run, Some((evidence, teapot)))
+        self.reconcile_run_inner(scope, run, Some(&LiveRecovery { evidence, teapot }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconcile_run_with_services(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        services: &dyn RecoveryServices,
+    ) -> Result<RunReconciliation> {
+        self.reconcile_run_inner(scope, run, Some(services))
+    }
+
+    /// Query the instrument and seal the capture of an interrupted run that
+    /// has not been reconciled or queried before. Returns what to record.
+    fn observe_interrupted(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        services: &dyn RecoveryServices,
+    ) -> Result<Option<RecoveryQuery>> {
+        let exact = exact_recovery_acceptance(&self.db, Some(scope), run)?;
+        let current = exact.acceptance.run;
+        if !exact.trusted_evidence
+            || current.state == RunState::Finalized
+            || super::reconciled_run(&self.db, run)?
+            || recorded_query(&self.db, run)?.is_some()
+        {
+            return Ok(None);
+        }
+        let instrument = services.query_instrument();
+        let mut capture = CaptureSeal::None;
+        let mut originals_linked = 0;
+        if let Some(handle) = &exact.capture_handle {
+            capture = CaptureSeal::Open;
+            let finalized = match services.recover_capture(handle, run) {
+                Some(CaptureState {
+                    finalized: Some(finalized),
+                    ..
+                }) => {
+                    capture = CaptureSeal::Finalized;
+                    Some(finalized)
+                }
+                Some(open) => {
+                    // Retain the instrument's own replies beside what the
+                    // killed verifier captured, then seal exactly the prefix
+                    // Investigation accepted.
+                    let mut position = open.last_position.unwrap_or(0);
+                    for (key, bytes) in &instrument.originals {
+                        position += 1;
+                        if !services.attach(&open.capture, position, key, bytes) {
+                            break;
+                        }
+                    }
+                    services
+                        .recover_capture(handle, run)
+                        .filter(|state| state.finalized.is_none())
+                        .and_then(|state| {
+                            let keys = state
+                                .attachments
+                                .iter()
+                                .map(|attachment| attachment.key.as_str())
+                                .collect::<Vec<_>>();
+                            services.finalize_interrupted(
+                                &state.capture,
+                                state.last_position,
+                                &keys,
+                            )
+                        })
+                        .inspect(|_| capture = CaptureSeal::Interrupted)
+                }
+                None => None,
+            };
+            if let Some(finalized) = finalized {
+                for step in &current.steps {
+                    for flow in &step.flows {
+                        let (Some(id), None) = (flow.flow_id, &flow.original) else {
+                            continue;
+                        };
+                        let Ok((key, _)) = original_identity(step, flow, id) else {
+                            continue;
+                        };
+                        if finalized
+                            .original_artifacts
+                            .iter()
+                            .any(|original| original.attachment.key == key)
+                            && services.link_original(self, handle, run, step.number, id)
+                        {
+                            originals_linked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(RecoveryQuery {
+            observed_at: instrument.observed_at,
+            units_left: instrument.units_left,
+            live_jobs: instrument.live_jobs,
+            capture,
+            originals_linked,
+        }))
     }
 
     fn reconcile_run_inner(
         &mut self,
         scope: &RequestScope,
         run: &RunId,
-        authority: Option<(&Evidence, &Teapot)>,
+        authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunReconciliation> {
         // A live execution writer holds this lease across every adapter call.
         // Recovery never waits and guesses: a live owner is a typed conflict,
@@ -239,7 +457,18 @@ impl Store {
         evidence: &Evidence,
         teapot: &Teapot,
     ) -> Result<RunCancellation> {
-        self.cancel_run_inner(scope, run, wait, Some((evidence, teapot)))
+        self.cancel_run_inner(scope, run, wait, Some(&LiveRecovery { evidence, teapot }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_run_with_services(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        wait: Duration,
+        services: &dyn RecoveryServices,
+    ) -> Result<RunCancellation> {
+        self.cancel_run_inner(scope, run, wait, Some(services))
     }
 
     fn cancel_run_inner(
@@ -247,7 +476,7 @@ impl Store {
         scope: &RequestScope,
         run: &RunId,
         wait: Duration,
-        authority: Option<(&Evidence, &Teapot)>,
+        authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunCancellation> {
         let newly_requested = self.request_cancel(scope, run)?;
         let Some(_lease) = self.await_execution_lease(run, wait)? else {
@@ -318,16 +547,17 @@ impl Store {
         &mut self,
         scope: &RequestScope,
         run: &RunId,
-        authority: Option<(&Evidence, &Teapot)>,
+        authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunReconciliation> {
         // Investigation can take seconds. Authenticate while the kernel
         // recovery lease excludes product writers, but before opening the
         // SQLite write transaction. The transaction reloads the exact row.
-        let authenticated_refusal = authority.and_then(|(evidence, teapot)| {
-            authenticate_pre_dispatch_refusal(&self.db, evidence, teapot, run)
-                .ok()
-                .flatten()
-        });
+        let query = match authority {
+            Some(services) => self.observe_interrupted(scope, run, services)?,
+            None => None,
+        };
+        let authenticated_refusal =
+            authority.and_then(|services| services.authenticate_refusal(&self.db, run));
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -367,7 +597,7 @@ impl Store {
             changed = true;
         }
 
-        let revision = if changed {
+        let (revision, recorded) = if changed {
             if steps_changed {
                 for step in &update.steps {
                     put_step(&tx, run, step)?;
@@ -387,11 +617,16 @@ impl Store {
             if effects != Effect::Unknown && conflicts_resolved(&tx, run)? {
                 super::release_conflict_rows(&tx, run)?;
             }
-            commit(tx, RUN_RECONCILE, run.as_str())?
+            if let Some(query) = &query {
+                insert_recovery_query(&tx, run, query)?;
+            }
+            let recorded = recorded_query(&tx, run)?;
+            (commit(tx, RUN_RECONCILE, run.as_str())?, recorded)
         } else {
-            super::run_metadata_revision(&tx, run)?
+            let revision = super::run_metadata_revision(&tx, run)?
                 .map(|(revision, _)| revision)
-                .ok_or(StoreError::Integrity)?
+                .ok_or(StoreError::Integrity)?;
+            (revision, recorded_query(&tx, run)?)
         };
         exact.acceptance.run = update;
         Ok(RunReconciliation {
@@ -400,6 +635,7 @@ impl Store {
             effects,
             committed: changed,
             revision,
+            query: recorded,
         })
     }
 
@@ -502,6 +738,73 @@ impl Store {
         commit(tx, "run.original.recover", run.as_str())?;
         Ok(())
     }
+}
+
+fn insert_recovery_query(
+    tx: &rusqlite::Connection,
+    run: &RunId,
+    query: &RecoveryQuery,
+) -> Result<()> {
+    let units_left = query
+        .units_left
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| StoreError::CounterRange)?;
+    let live_jobs = query.live_jobs.as_ref().map(json).transpose()?;
+    one(tx.execute(
+        "INSERT INTO run_recovery_queries
+             (run_id, observed_at, units_left, live_jobs, capture, originals_linked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            run.as_str(),
+            query.observed_at.as_str(),
+            units_left,
+            live_jobs,
+            tag(query.capture)?,
+            i64::try_from(query.originals_linked).map_err(|_| StoreError::CounterRange)?,
+        ],
+    )?)
+}
+
+/// The recovery query recorded for a run, if any. A store opened before
+/// migration 19 has none.
+pub(super) fn recorded_query(
+    db: &rusqlite::Connection,
+    run: &RunId,
+) -> Result<Option<RecoveryQuery>> {
+    type Row = (String, Option<i64>, Option<String>, String, i64);
+    let row: Option<Row> = db
+        .query_row(
+            "SELECT observed_at, units_left, live_jobs, capture, originals_linked
+             FROM run_recovery_queries WHERE run_id=?1",
+            [run.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(observed_at, units_left, live_jobs, capture, linked)| {
+        Ok(RecoveryQuery {
+            observed_at: observed_at.try_into().map_err(|_| StoreError::Decode)?,
+            units_left: units_left
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Decode)?,
+            live_jobs: live_jobs
+                .map(|value| json_value::<Vec<u64>>(&value))
+                .transpose()?,
+            capture: serde_json::from_value(serde_json::Value::String(capture))
+                .map_err(|_| StoreError::Decode)?,
+            originals_linked: u64::try_from(linked).map_err(|_| StoreError::Decode)?,
+        })
+    })
+    .transpose()
 }
 
 fn validate_untrusted_recovery_update(
@@ -812,7 +1115,7 @@ struct StoredPreDispatchRefusal {
 }
 
 #[derive(Debug)]
-pub(super) struct AuthenticatedPreDispatchRefusal {
+pub(crate) struct AuthenticatedPreDispatchRefusal {
     stored: StoredPreDispatchRefusal,
     refusal: PreDispatchRefusal,
 }

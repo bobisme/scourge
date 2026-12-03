@@ -64,7 +64,13 @@ mod linux {
         let child =
             spawn(&mut *command, deadline).map_err(|error| RunError::Spawn(error.kind()))?;
         let mut process = Process::new(child);
+        #[cfg(feature = "fault-injection")]
+        crate::fault::spending_started();
         let pipes = collect(&mut process, deadline, limits);
+        #[cfg(feature = "fault-injection")]
+        if pipes.is_ok() {
+            crate::fault::spending_answered();
+        }
         let (status, clean) = process.kill_and_reap();
         match (pipes, status, clean) {
             (Ok((stdout, stderr)), Some(status), true) => Ok(Output {

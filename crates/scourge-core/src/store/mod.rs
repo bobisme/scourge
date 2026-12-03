@@ -8,7 +8,9 @@ mod obligations;
 pub mod read;
 mod recovery;
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose};
-pub use recovery::{JobTermination, RunCancellation, RunReconciliation};
+pub use recovery::{
+    CaptureSeal, JobTermination, RecoveryQuery, RunCancellation, RunReconciliation,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("016_pre_dispatch_refusal.sql"),
     include_str!("017_check_cleanup.sql"),
     include_str!("018_lead_event_history.sql"),
+    include_str!("019_recovery_query.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 

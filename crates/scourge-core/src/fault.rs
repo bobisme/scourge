@@ -18,8 +18,21 @@
 //! such as `scourge run cancel` (M2.3.4). Selection and the record are the
 //! same; the process then sends itself `SIGSTOP` and continues only when the
 //! runner sends `SIGCONT`.
+//!
+//! Two rows stop inside an instrument call rather than at a line of run
+//! orchestration. Run execution names the step whose sends follow with
+//! [`step`], the Teapot adapter marks each call that draws units from the
+//! pass with [`spending`], and the process runner reports the two moments
+//! the verifier cannot otherwise observe: [`spending_started`], once the
+//! instrument's process owns the draw and the send, and
+//! [`spending_answered`], once it has exited with a reply the verifier has
+//! not yet read.
 
-use std::{fs::OpenOptions, io::Write};
+use std::{
+    cell::{Cell, RefCell},
+    fs::OpenOptions,
+    io::Write,
+};
 
 /// The environment variable that selects one `POINT@SITE`.
 pub const SELECT: &str = "SCOURGE_FAULT_POINT";
@@ -105,4 +118,66 @@ fn selected_and_recorded(point: &'static str, site: &str) -> bool {
         }
     }
     true
+}
+
+thread_local! {
+    static STEP: RefCell<Option<String>> = const { RefCell::new(None) };
+    static SPENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Names the run step whose instrument calls follow, until dropped.
+#[must_use]
+pub struct StepSite(());
+
+impl Drop for StepSite {
+    fn drop(&mut self) {
+        STEP.with(|step| *step.borrow_mut() = None);
+    }
+}
+
+/// Name the run step whose instrument calls follow.
+pub fn step(site: &str) -> StepSite {
+    STEP.with(|step| *step.borrow_mut() = Some(site.to_owned()));
+    StepSite(())
+}
+
+/// Marks one instrument call that draws units from the pass, until dropped.
+#[must_use]
+pub struct Spending(());
+
+impl Drop for Spending {
+    fn drop(&mut self) {
+        SPENDING.with(|spending| spending.set(false));
+    }
+}
+
+/// Mark the instrument call that follows as one that spends pass units.
+pub fn spending() -> Spending {
+    SPENDING.with(|spending| spending.set(true));
+    Spending(())
+}
+
+fn spending_step() -> Option<String> {
+    SPENDING
+        .with(Cell::get)
+        .then(|| STEP.with(|step| step.borrow().clone()))
+        .flatten()
+}
+
+/// §7.5 "during the instrument's budget draw": the spending process has
+/// started, so the instrument alone decides whether the unit is drawn and the
+/// request sent, and no reply can reach the verifier.
+pub fn spending_started() {
+    if let Some(site) = spending_step() {
+        reach(BUDGET_DRAW, &site);
+    }
+}
+
+/// §7.5 "step intent persisted, response unavailable": the spending process
+/// has exited, so the instrument has finished the send, and its reply dies
+/// unread with the verifier.
+pub fn spending_answered() {
+    if let Some(site) = spending_step() {
+        reach(INTENT_PERSISTED_RESPONSE_UNAVAILABLE, &site);
+    }
 }

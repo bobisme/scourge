@@ -2559,6 +2559,10 @@ fn execute_step<I: RoundIo>(
         request_digest: step.request_digest.clone(),
     })?;
 
+    // §7.5 "during the instrument's budget draw" and "step intent persisted,
+    // response unavailable" stop inside this step's spending calls.
+    #[cfg(feature = "fault-injection")]
+    let _fault_site = crate::fault::step(step.step.as_str());
     let mut retained = HashSet::new();
     let mut acquired = Vec::new();
     let mut action_executions = Vec::new();

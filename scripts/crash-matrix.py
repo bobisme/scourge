@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -175,6 +176,7 @@ class Context:
         self.workspace = root / "workspace"
         self.record = root / "faults.log"
         self.stop_argv = None
+        self.explore = None
 
     def env(self, fault: str | None = None) -> dict[str, str]:
         env = {"XDG_STATE_HOME": str(self.state), "PATH": "/usr/bin:/bin"}
@@ -235,6 +237,64 @@ class Context:
     def faults(self) -> list[str]:
         return self.record.read_text().splitlines() if self.record.exists() else []
 
+    # Independent reads of the instruments, outside Scourge. They are passive:
+    # Teapot's `pass show`, `flows list` and `jobs list` and Hallpass's
+    # `ledger` send no target traffic and spend no units.
+
+    def teapot(self, *words: str) -> dict:
+        if self.explore is None:
+            self.explore = self.ok(self.cli("status", "--details", "setup"))["explore"]["argv"]
+        done = subprocess.run([*self.explore, "--json", *words], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=TIMEOUT)
+        require(done.returncode == 0, f"teapot {' '.join(words)}: exit {done.returncode}")
+        return json.loads(done.stdout)
+
+    def units(self) -> tuple[int, int]:
+        """Teapot's (spent, left) for the pass's request ceiling."""
+        [ceiling] = [row for row in self.teapot("pass", "show")["pass"]["ceilings"]
+                     if row["counter"] == "requests"]
+        return ceiling["spent"], ceiling["left"]
+
+    def flow_ids(self) -> list[int]:
+        return sorted(flow["id"] for flow in self.teapot("flows", "list")["flows"])
+
+    def live_jobs(self) -> list[int]:
+        return sorted(job["id"] for job in self.teapot("jobs", "list")["jobs"] if job["live"])
+
+    def ledger(self) -> list[dict]:
+        """Hallpass's own ledger of the engagement's pass: every block drawn."""
+        pass_file = self.teapot("pass", "show")["pass"]["pass_file"]
+        done = subprocess.run([str(self.instruments["hallpass"]), "--format", "json", "ledger",
+                               pass_file], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=TIMEOUT)
+        require(done.returncode == 0, f"hallpass ledger: exit {done.returncode}")
+        reply = json.loads(done.stdout)
+        require(reply["result"] == "ok" and reply["verified"] is True,
+                f"hallpass ledger did not verify: {reply.get('result')}")
+        return reply["entries"]
+
+    def wait_for_orphaned_send(self) -> None:
+        """Wait until no `teapot requests send` the killed verifier started
+        is still running, so later reads see the instrument's final state."""
+        require(self.explore is not None, "the bound Teapot is unknown")
+        executable = os.path.realpath(next(word for word in self.explore[1:] if "=" not in word))
+        deadline = time.monotonic() + 60
+        while True:
+            running = []
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    if os.readlink(f"/proc/{pid}/exe") != executable:
+                        continue
+                    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if b"requests" in argv and b"send" in argv:
+                    running.append(pid)
+            if not running:
+                return
+            require(time.monotonic() < deadline, f"orphaned teapot send still running: {running}")
+            time.sleep(0.05)
+
 
 def label(args: list[str]) -> str:
     return " ".join(word for word in args if not word.startswith(("/", "--"))
@@ -248,51 +308,60 @@ def step_summary(steps: list[dict]) -> list[tuple]:
 # ------------------------------------------------------------------ the rows
 
 
-def verifier_killed_mid_run(ctx: Context) -> str:
-    """§7.5: the instrument's job may continue; finalize with what was
-    captured; cleanup remains owed. The verifier dies right after the
-    instrument answered the plant and before any of its reply is persisted.
-    """
-    point = "verifier-killed-mid-run@round.1.P"
+def prepare_verify(ctx: Context) -> list[str]:
+    """Add the demo lead and return the generated live `verify` argv."""
     lead = ctx.ok(ctx.follow(ctx.start))
     plan = ctx.ok(ctx.follow(lead))
     verify = ctx.follow(plan, effects="plant")
     require(verify[6] == "verify" and "--plan" not in verify, f"unexpected verify argv {verify}")
     require(ctx.ok(ctx.cli("list", "runs"))["runs"] == [], "the fixture already has a run")
+    return verify
 
+
+def kill(ctx: Context, verify: list[str], point: str) -> None:
     killed = ctx.raw(verify, fault=point)
     require(killed.returncode == -signal.SIGKILL, f"verify exited {killed.returncode}, not SIGKILL")
     require(killed.stdout == b"", "a killed verifier wrote a reply")
     require(ctx.faults() == [point], f"fault record {ctx.faults()}")
 
-    # The run is listed and recoverable by its key; nothing claims an effect.
+
+def only_run(ctx: Context, state: str) -> tuple[str, dict]:
     runs = ctx.ok(ctx.cli("list", "runs"))["runs"]
-    require(len(runs) == 1 and runs[0]["state"] == "declared", f"runs after kill {runs}")
+    require(len(runs) == 1 and runs[0]["state"] == state, f"runs {runs}")
     run = runs[0]["id"]
-    listed = ctx.ok(ctx.cli("list", "runs"))["run_effects"]
-    require(listed == {run: "unknown"}, f"list runs effects {listed}")
     shown = ctx.ok(ctx.cli("run", "show", run))
     by_key = ctx.ok(ctx.cli("run", "show", "--request-key", shown["request_key"]))
     require(by_key["run"]["id"] == run, "the request key recovers another run")
-    require(shown["run_effects"] == "unknown", f"run effects {shown['run_effects']}")
-    require("EFFECT_UNKNOWN" in shown["blockers"], f"blockers {shown['blockers']}")
-    require(shown["reconciliation"]["unresolved"] is True, "the run is not unresolved")
-    steps = step_summary(shown["steps"])
-    require([step[0] for step in steps] == ["round.1.I1", "round.1.I2", "round.1.P"],
-            f"steps {steps}")
-    require(all(step[1] == "observed" and step[2] for step in steps[:2]), f"identity steps {steps}")
-    require(steps[2][1:] == (None, ()), f"the plant claims an outcome: {steps[2]}")
+    return run, shown
 
-    # A new request for the same lead is refused before any step: the
-    # killed run's conflict holds and nothing is repeated automatically.
+
+def instruments(ctx: Context) -> tuple:
+    """Everything the instruments say that recovery must leave alone."""
+    return ctx.units(), ctx.flow_ids(), ctx.ledger()
+
+
+def refused_retry(ctx: Context, verify: list[str], run: str) -> None:
+    """A new request for the lead is refused before any step: the run's
+    conflict holds and nothing is repeated automatically (INV-14)."""
     code, retry = ctx.call(verify)
     require(code != 0 and retry["error"]["code"] == "CONFLICTING_RUN", f"retry {retry.get('error')}")
-    require(retry["run"]["id"] != run, "the retry reopened the killed run")
+    require(retry["run"]["id"] != run, "the retry reopened the run")
     require(ctx.ok(ctx.cli("run", "show", retry["run"]["id"]))["steps"] == [],
             "the refused retry recorded a step")
 
-    # Reconciliation finalizes what was captured, keeps effects unknown and
-    # cleanup owed, sends nothing and is idempotent.
+
+def keyed_replay(ctx: Context, verify: list[str], run: str, key: str) -> None:
+    """The same request key returns the started run as it stands."""
+    code, replay = ctx.call([*verify, "--request-key", key])
+    require(code != 0 and replay["error"]["code"] == "EFFECT_UNKNOWN", f"keyed {replay.get('error')}")
+    require(replay["run"]["id"] == run and replay["request_key"] == key, "keyed replay names another run")
+    require(replay["recovery"]["target_requests"] == 0, "keyed replay sent")
+
+
+def reconcile_unknown(ctx: Context, run: str, owes_cleanup: bool = True) -> dict:
+    """Reconcile twice: committed once, effects unknown, cleanup still owed
+    when the run reached a plant, the instrument queried once and its record
+    never replaced."""
     _, first = ctx.call(ctx.cli("run", "reconcile", run))
     _, again = ctx.call(ctx.cli("run", "reconcile", run))
     for reply in (first, again):
@@ -300,7 +369,7 @@ def verifier_killed_mid_run(ctx: Context) -> str:
         require(reply["error"]["commit_status"] == "committed", "reconcile commit status")
         require(reply["run"]["state"] == "finalized", f"reconciled state {reply['run']['state']}")
         require("reconciliation_required" in reply["run"]["flags"], "no reconciliation flag")
-        require(reply["run"]["cleanup"] not in ("complete", "not_required"),
+        require(not owes_cleanup or reply["run"]["cleanup"] not in ("complete", "not_required"),
                 f"cleanup {reply['run']['cleanup']} is no longer owed")
         detail = reply["reconciliation"]
         require(detail["effects"] == "unknown", f"reconciled effects {detail['effects']}")
@@ -309,21 +378,191 @@ def verifier_killed_mid_run(ctx: Context) -> str:
     require(again["reconciliation"]["committed"] is False, "second reconcile committed again")
     require(again["reconciliation"]["revision"] == first["reconciliation"]["revision"],
             "second reconcile moved the revision")
+    query = first["reconciliation"]["query"]
+    require(query is not None, "reconcile did not query the instrument")
+    require(again["reconciliation"]["query"] == query, "a later reconcile replaced the query")
+    require(ctx.ok(ctx.cli("run", "show", run))["reconciliation"]["query"] == query,
+            "run show does not keep the recorded query")
+    # Query the job and record units_left when readable (§7.5): the record is
+    # the instrument's own reading at that moment.
+    _, left = ctx.units()
+    require(query["units_left"] == left, f"recorded units_left {query['units_left']}, Teapot {left}")
+    require(query["live_jobs"] == ctx.live_jobs(), f"recorded live jobs {query['live_jobs']}")
+    return query
+
+
+def owed_cleanup(shown: dict) -> list[str]:
+    names = [item["name"] for item in shown["cleanup"] if item["unresolved"]]
+    require(names, f"no cleanup obligation is owed: {shown['cleanup']}")
+    return names
+
+
+def before_run_row(ctx: Context) -> str:
+    """§7.5: nothing happened; a new command is safe."""
+    point = "before-run-row@verify"
+    verify = prepare_verify(ctx)
+    before = instruments(ctx)
+    kill(ctx, verify, point)
+    require(ctx.ok(ctx.cli("list", "runs"))["runs"] == [], "a run row exists")
+    require(instruments(ctx) == before, "the instruments changed before the run row")
+    done = ctx.ok(verify)
+    runs = ctx.ok(ctx.cli("list", "runs"))["runs"]
+    require([run["id"] for run in runs] == [done["run"]["id"]], f"runs after the new command {runs}")
+    require(runs[0]["state"] == "finalized", f"new command state {runs[0]['state']}")
+    return f"killed at {point}; runs=0 units,flows,ledger unchanged; new command={done['result']}"
+
+
+def run_declared_no_intent(ctx: Context) -> str:
+    """§7.5: no step can have started; the same request key reopens the run."""
+    point = "run-declared-no-intent@verify"
+    verify = prepare_verify(ctx)
+    before = instruments(ctx)
+    kill(ctx, verify, point)
+    run, shown = only_run(ctx, "declared")
+    require(shown["steps"] == [], f"steps {shown['steps']}")
+    require(instruments(ctx) == before, "the instruments changed before any step intent")
+    key = shown["request_key"]
+    code, unknown = ctx.call([*verify, "--request-key", "rk_" + "0" * 32])
+    require(code != 0 and unknown["error"]["code"] == "OBJECT_NOT_FOUND",
+            f"an unissued key {unknown.get('error')}")
+    reopened = ctx.ok([*verify, "--request-key", key])
+    require(reopened["run"]["id"] == run and reopened["request_key"] == key,
+            "the request key did not reopen the declared run")
+    runs = ctx.ok(ctx.cli("list", "runs"))["runs"]
+    require([item["id"] for item in runs] == [run], f"runs after reopening {runs}")
+    require(runs[0]["state"] == "finalized", f"reopened state {runs[0]['state']}")
+    return f"killed at {point}; steps=0 instruments unchanged; same key reopened {run}: {reopened['result']}"
+
+
+def budget_draw(ctx: Context) -> str:
+    """§7.5: a charge may have committed; record units_left when readable; no
+    refund is assumed (F-13). The first send of a fresh engine makes Teapot
+    draw a block of request units from the pass's Hallpass ledger. The
+    verifier dies once that send's process has started, so only the
+    instruments know whether the block was drawn and the request sent."""
+    point = "budget-draw@round.1.I1"
+    verify = prepare_verify(ctx)
+    require(ctx.ledger() == [], "a block was drawn before the run")
+    kill(ctx, verify, point)
+    ctx.wait_for_orphaned_send()
+    run, shown = only_run(ctx, "declared")
+    steps = step_summary(shown["steps"])
+    require(steps == [("round.1.I1", None, ())], f"steps {steps}")
+    require(shown["run_effects"] == "unknown", f"run effects {shown['run_effects']}")
+    require("EFFECT_UNKNOWN" in shown["blockers"], f"blockers {shown['blockers']}")
+    drawn = instruments(ctx)
+    blocks = drawn[2]
+    require(len(blocks) <= 1 and all(entry["note"].startswith("teapot") for entry in blocks),
+            f"ledger after the kill {blocks}")
+
+    # I1 plants nothing, so the run owes no cleanup.
+    query = reconcile_unknown(ctx, run, owes_cleanup=False)
+    require(query["capture"] == "interrupted", f"capture {query['capture']}")
+    refused_retry(ctx, verify, run)
+    keyed_replay(ctx, verify, run, shown["request_key"])
+    # The charge stands: no refund entry, no new draw, no repeated send.
+    require(instruments(ctx) == drawn, "recovery changed the instruments")
     after = step_summary(ctx.ok(ctx.cli("run", "show", run))["steps"])
-    require(after == steps, f"steps changed by retry or reconcile: {after}")
-    return (f"killed at {point}; steps={len(steps)} effects=unknown "
-            f"cleanup={first['run']['cleanup']} retry=CONFLICTING_RUN reconcile=finalized,idempotent")
+    require(after == steps, f"steps changed by recovery: {after}")
+    spent, left = drawn[0]
+    return (f"killed at {point}; ledger blocks={len(blocks)} teapot spent={spent} "
+            f"units_left={query['units_left']} recorded; effects=unknown; no refund, nothing repeated")
+
+
+def intent_persisted_response_unavailable(ctx: Context) -> str:
+    """§7.5: the request may have reached the target; effects stay unknown
+    without evidence bound to this run and step, conflicting runs stay
+    blocked, nothing is repeated, and the operator disposes by name. The
+    verifier dies after Teapot finished the plant and before it read the
+    reply, so the plant did reach the target: a flow above the step's floor
+    is not evidence bound to the step (INV-41)."""
+    point = "intent-persisted-response-unavailable@round.1.P"
+    verify = prepare_verify(ctx)
+    kill(ctx, verify, point)
+    run, shown = only_run(ctx, "declared")
+    steps = step_summary(shown["steps"])
+    require([step[0] for step in steps] == ["round.1.I1", "round.1.I2", "round.1.P"],
+            f"steps {steps}")
+    require(steps[2][1:] == (None, ()), f"the plant claims an outcome: {steps[2]}")
+    floor = shown["steps"][2]["flow_id_floor"]
+    sent = instruments(ctx)
+    require(any(flow > floor for flow in sent[1]), "the instrument kept no flow for the plant")
+    require(shown["run_effects"] == "unknown", f"run effects {shown['run_effects']}")
+    names = owed_cleanup(shown)
+
+    query = reconcile_unknown(ctx, run)
+    require(query["capture"] == "interrupted" and query["originals_linked"] == 2,
+            f"capture {query}")
+    refused_retry(ctx, verify, run)
+    keyed_replay(ctx, verify, run, shown["request_key"])
+    require(instruments(ctx) == sent, "recovery sent or spent")
+    later = ctx.ok(ctx.cli("run", "show", run))
+    require(step_summary(later["steps"]) == steps, "recovery changed the steps")
+    require(owed_cleanup(later) == names, "recovery resolved a cleanup obligation")
+    return (f"killed at {point}; plant flow above floor {floor} kept unknown; "
+            f"reconcile=unknown,idempotent owed={','.join(name.split('/')[1] for name in names)}")
+
+
+def verifier_killed_mid_run(ctx: Context) -> str:
+    """§7.5: the instrument's job may continue; query the job; finalize with
+    what was captured; cleanup remains owed. The verifier dies right after
+    the instrument answered the plant and before any of its reply is
+    persisted.
+    """
+    point = "verifier-killed-mid-run@round.1.P"
+    verify = prepare_verify(ctx)
+    kill(ctx, verify, point)
+
+    # The run is listed and recoverable by its key; nothing claims an effect.
+    run, shown = only_run(ctx, "declared")
+    listed = ctx.ok(ctx.cli("list", "runs"))["run_effects"]
+    require(listed == {run: "unknown"}, f"list runs effects {listed}")
+    require(shown["run_effects"] == "unknown", f"run effects {shown['run_effects']}")
+    require("EFFECT_UNKNOWN" in shown["blockers"], f"blockers {shown['blockers']}")
+    require(shown["reconciliation"]["unresolved"] is True, "the run is not unresolved")
+    require(shown["reconciliation"]["query"] is None, "a query exists before reconcile")
+    steps = step_summary(shown["steps"])
+    require([step[0] for step in steps] == ["round.1.I1", "round.1.I2", "round.1.P"],
+            f"steps {steps}")
+    require(all(step[1] == "observed" and step[2] for step in steps[:2]), f"identity steps {steps}")
+    require(steps[2][1:] == (None, ()), f"the plant claims an outcome: {steps[2]}")
+    require(all(original is None for step in shown["steps"] for original in step["originals"]),
+            "an original was linked before reconcile")
+    names = owed_cleanup(shown)
+
+    refused_retry(ctx, verify, run)
+    sent = instruments(ctx)
+
+    # Query the job, finalize the open capture as interrupted with what the
+    # killed verifier captured, link each retained original to its step,
+    # keep effects unknown and cleanup owed, send nothing; idempotent.
+    query = reconcile_unknown(ctx, run)
+    require(query["capture"] == "interrupted", f"capture {query['capture']}")
+    require(query["live_jobs"] == [], f"live jobs {query['live_jobs']}")
+    after = ctx.ok(ctx.cli("run", "show", run))
+    require(step_summary(after["steps"]) == steps, f"steps changed by reconcile: {after['steps']}")
+    originals = [step["originals"] for step in after["steps"]]
+    require(all(original for original in originals[0] + originals[1]) and originals[2] == [],
+            f"originals after reconcile {originals}")
+    require(query["originals_linked"] == 2, f"originals linked {query['originals_linked']}")
+    require(owed_cleanup(after) == names, "reconcile resolved a cleanup obligation")
+    keyed_replay(ctx, verify, run, shown["request_key"])
+    require(instruments(ctx) == sent, "recovery sent or spent")
+    return (f"killed at {point}; steps={len(steps)} effects=unknown retry=CONFLICTING_RUN "
+            f"reconcile: units_left={query['units_left']} live_jobs=0 capture=interrupted "
+            f"originals=2 owed={len(names)} idempotent")
 
 
 ROWS: tuple[Row, ...] = (
-    Row("before-run-row", "Before the run row", "bn-2kqf", ALL_INSTRUMENTS),
+    Row("before-run-row", "Before the run row", "bn-2kqf", ALL_INSTRUMENTS, before_run_row),
     Row("run-declared-no-intent", "Run declared, no step intent persisted", "bn-2kqf",
-        ALL_INSTRUMENTS),
-    Row("budget-draw", "During the instrument's budget draw", "bn-2kqf", ALL_INSTRUMENTS),
+        ALL_INSTRUMENTS, run_declared_no_intent),
+    Row("budget-draw", "During the instrument's budget draw", "bn-2kqf", ALL_INSTRUMENTS,
+        budget_draw),
     Row("intent-persisted-response-unavailable", "Step intent persisted, response unavailable",
-        "bn-2kqf", ALL_INSTRUMENTS),
-    Row("verifier-killed-mid-run", "Verifier killed mid-run", "bn-1bxq",
-        ("teapot", "investigation"), verifier_killed_mid_run),
+        "bn-2kqf", ALL_INSTRUMENTS, intent_persisted_response_unavailable),
+    Row("verifier-killed-mid-run", "Verifier killed mid-run", "bn-2kqf", ALL_INSTRUMENTS,
+        verifier_killed_mid_run),
     Row("capture-interrupted", "Capture interrupted", "bn-3rtt", ALL_INSTRUMENTS),
     Row("evidence-stored-ack-lost", "Evidence stored, acknowledgment lost", "bn-3rtt",
         ALL_INSTRUMENTS),
