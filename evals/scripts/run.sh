@@ -121,7 +121,7 @@ if [[ $mode == scripted ]]; then
   evaluator_version=$(
     cd "$EVAL_REPO_DIR"
     sha256sum evals/scripts/lib/grade.py fixtures/target/referee/{observe.py,check_catalog.py,http_fixture.py} \
-      fixtures/target/example/engagement.toml | sha256sum | cut -d ' ' -f1
+      fixtures/target/referee/operations.toml | sha256sum | cut -d ' ' -f1
   )
 fi
 lock_hash=$(fingerprint "$EVAL_REPO_DIR/Cargo.lock")

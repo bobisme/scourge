@@ -9,7 +9,7 @@ use crate::{
 
 const ENGAGEMENT: &str =
     include_str!("../../../../fixtures/target/schema-examples/engagement.toml");
-const EXAMPLE: &str = include_str!("../../../../fixtures/target/example/engagement.toml");
+const EXAMPLE: &str = include_str!("../../../../fixtures/target/referee/operations.toml");
 const ORIGIN: &str = "http://127.0.0.1:3000";
 
 /// F-51's first three stanzas: orders has no canary-capable field, invoices
@@ -233,7 +233,7 @@ fn development_fixture_plan_resolves_every_stanza_in_the_verify_plan_form() {
     assert_eq!(plan.probes.len(), 2);
     assert_eq!(plan.properties.len(), 12);
     assert_eq!(plan.effects(), [ActionEffect::Observe, ActionEffect::Plant]);
-    // The frozen schema example and the request-line example name the same
+    // The frozen schema example and the referee's request map name the same
     // principals and properties (the schema check compares the rest).
     for label in manifest.properties().keys() {
         assert!(

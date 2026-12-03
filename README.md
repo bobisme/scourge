@@ -75,6 +75,71 @@ status record and sends nothing: it says whether a sequential comparison is
 valid, how many rounds the retest needs and what they cost in requests. The
 live `scourge retest FINDING` and `scourge report` are planned for M2.
 
+### Bind an external target (no demo)
+
+The demo owns its fixture and engine. For a target you run yourself, the
+operator binds it with `scourge init --runtime`. Scourge then builds the same
+verifier runtime the demo builds: a Teapot project for the verifier, the
+engine with your pass, verifier sessions and an Investigation evidence root.
+The operations registry in this build is the development fixture's, so the
+target must implement those routes; `just operator-runtime-check` runs this
+whole flow against the fixture started as an ordinary process.
+
+The operator does these host steps. Scourge never does them:
+
+1. Start the target and note its origin, for example `http://127.0.0.1:3000`.
+2. Write a Hallpass pass for that address and check it:
+   `hallpass check pass.toml`. Use the engagement's pass reference as its `id`.
+3. Log in each account the engagement names. Save each session cookie value
+   in its own file, mode `0600`, outside the workspace. Every principal needs
+   a `verifier_session` with its own account; exploration sessions are
+   optional.
+4. Write the runtime file outside the workspace:
+
+```toml
+schema_version = "scourge.operator-runtime.v1"
+origin = "http://127.0.0.1:3000"
+environment = "simulated"            # original, reconstructed, instrumented or simulated
+home = "/home/me/scourge-op/home"    # new or empty; Scourge provisions it (mode 0700)
+pass = "/home/me/scourge-op/pass.toml"
+owner = "alice"                      # optional: binds the owner slot, as the demo does
+
+[executables]                        # must match the pinned builds
+teapot = "/opt/pins/teapot"
+investigation = "/opt/pins/investigation"
+
+[credentials.alice_verify]           # Teapot session name: session.alice.verify
+cookie = "scourge_session"
+source = "/home/me/scourge-op/creds/alice_verify"
+
+[credentials.bob_verify]
+cookie = "scourge_session"
+source = "/home/me/scourge-op/creds/bob_verify"
+```
+
+Then bind and work as in the demo:
+
+```sh
+scourge init ./orders --engagement fixtures/target/example/engagement.toml \
+    --runtime /home/me/scourge-op/runtime.toml
+scourge --workspace ./orders status --details setup
+scourge --workspace ./orders lead add "bob reads alice's order" \
+    --class web-authz/private-object-read --property orders --slot other=bob
+scourge --workspace ./orders verify "$lead_id" --plan
+scourge --workspace ./orders verify "$lead_id"
+```
+
+`init --runtime` refuses before it creates anything when a path is inside the
+workspace, an executable is missing or differs from its pin, a verifier
+session has no credential source, or a source is readable by group or
+others. Each refusal names the field in `error.message` and in
+`field_errors`. A refused engagement declaration names its stanza the same
+way. Scourge reads each credential once and passes it to Teapot on standard
+input. It never prints a credential and never puts one in an argv. The init
+response's `host_steps` holds the command that stops the engine. Run it when
+the engagement ends. A restarted engine is a new instance, and verify refuses
+it. Bind a new workspace after a restart.
+
 ## Planned stack
 
 Scourge coordinates existing tools rather than replacing them:

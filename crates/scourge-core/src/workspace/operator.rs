@@ -1,0 +1,586 @@
+//! The operator runtime file that `scourge init PATH --engagement FILE
+//! --runtime FILE` binds for an external target (plan §3.3, INV-21, INV-23).
+//!
+//! The file names the instrument executables, the Hallpass pass, the target
+//! origin, a private home for the verifier's Teapot project and evidence
+//! root, and one credential source per Teapot session. Every path must sit
+//! outside the inspected tree. A credential source is read here, checked and
+//! held only in memory; it is never printed, logged or put in an argv.
+//! Validation reports the offending field and never the field's value.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+};
+
+use rustix::fs::{Mode, OFlags};
+use serde::Deserialize;
+use serde_path_to_error::Segment;
+
+use super::FieldRefusal;
+use crate::{
+    engagement::{EngagementDraft, Label},
+    ids::SessionName,
+    rounds::TargetOrigin,
+    wire::{Custody, EnvironmentKind, ErrorCode},
+};
+
+pub const RUNTIME_SCHEMA: &str = "scourge.operator-runtime.v1";
+const RUNTIME_LIMIT: u64 = 64 * 1024;
+const SECRET_LIMIT: u64 = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuntime {
+    schema_version: String,
+    origin: String,
+    environment: EnvironmentKind,
+    home: PathBuf,
+    pass: PathBuf,
+    #[serde(default)]
+    owner: Option<String>,
+    executables: RawExecutables,
+    #[serde(default)]
+    credentials: BTreeMap<String, RawCredential>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExecutables {
+    teapot: PathBuf,
+    investigation: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCredential {
+    cookie: String,
+    source: PathBuf,
+}
+
+/// A credential value read from an operator source. Its `Debug` form is
+/// redacted; only [`Secret::expose`] yields the bytes, for a native stdin.
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(<redacted>)")
+    }
+}
+
+/// One Teapot session the operator supplied a credential source for.
+#[derive(Debug)]
+pub struct SessionCredential {
+    pub session: SessionName,
+    pub cookie: String,
+    pub secret: Secret,
+}
+
+/// A checked operator runtime: every path is absolute, canonical where it
+/// exists, and outside the inspected tree.
+#[derive(Debug)]
+pub struct OperatorRuntime {
+    pub origin: TargetOrigin,
+    /// The origin's host, for Teapot's scope and cookie domain.
+    pub host: String,
+    pub environment: EnvironmentKind,
+    /// Private directory Scourge provisions: absent or empty.
+    pub home: PathBuf,
+    pub pass: PathBuf,
+    pub pass_bytes: Vec<u8>,
+    pub owner: Option<Label>,
+    pub teapot: PathBuf,
+    pub investigation: PathBuf,
+    pub credentials: Vec<SessionCredential>,
+    /// Every Teapot session the verifier may use: each principal's
+    /// verifier session and the anonymous session.
+    pub verifier_sessions: Vec<SessionName>,
+}
+
+/// A refused runtime binding: the error code and the field that caused it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeRefusal {
+    pub code: ErrorCode,
+    pub refusal: FieldRefusal,
+}
+
+fn refuse(code: ErrorCode, field: impl Into<String>, problem: &str) -> RuntimeRefusal {
+    RuntimeRefusal {
+        code,
+        refusal: FieldRefusal {
+            source: "runtime",
+            field: field.into(),
+            problem: problem.to_owned(),
+        },
+    }
+}
+
+const FIELDS: &[&str] = &[
+    "schema_version",
+    "origin",
+    "environment",
+    "home",
+    "pass",
+    "owner",
+    "executables",
+    "teapot",
+    "investigation",
+    "credentials",
+    "cookie",
+    "source",
+];
+
+fn field_path(path: &serde_path_to_error::Path) -> String {
+    let mut parts = Vec::new();
+    let mut entry = false;
+    for segment in path.iter() {
+        match segment {
+            Segment::Map { key } => {
+                if entry {
+                    parts.push(if valid_session_label(key) {
+                        key.clone()
+                    } else {
+                        "*".to_owned()
+                    });
+                    entry = false;
+                } else if FIELDS.contains(&key.as_str()) {
+                    entry = key == "credentials";
+                    parts.push(key.clone());
+                } else {
+                    parts.push("*".to_owned());
+                }
+            }
+            Segment::Seq { index } => parts.push(format!("[{index}]")),
+            Segment::Enum { .. } | Segment::Unknown => break,
+        }
+    }
+    if parts.is_empty() {
+        "runtime".to_owned()
+    } else {
+        parts.join(".")
+    }
+}
+
+fn valid_session_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The directory an inspected tree path names, canonical as far as it
+/// exists. `init` may create the tree, so its missing tail is kept as given.
+pub fn inspected_root(root: &Path) -> Result<PathBuf, RuntimeRefusal> {
+    let unusable = || {
+        refuse(
+            ErrorCode::UsageError,
+            "PATH",
+            "the workspace path is unusable",
+        )
+    };
+    let root = if root.is_absolute() {
+        root.to_owned()
+    } else {
+        std::env::current_dir().map_err(|_| unusable())?.join(root)
+    };
+    let mut tail = Vec::new();
+    let mut current = root.as_path();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(base) => {
+                let mut resolved = base;
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(_) => {
+                let Some(name) = current.file_name() else {
+                    return Err(unusable());
+                };
+                if matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::ParentDir | Component::CurDir)
+                ) {
+                    return Err(unusable());
+                }
+                tail.push(name.to_owned());
+                current = current.parent().ok_or_else(unusable)?;
+            }
+        }
+    }
+}
+
+fn inside(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) || root.starts_with(path)
+}
+
+/// An existing operator path: absolute, canonical, outside the tree.
+fn existing(
+    path: &Path,
+    root: &Path,
+    field: &str,
+    missing: ErrorCode,
+) -> Result<PathBuf, RuntimeRefusal> {
+    if !path.is_absolute() {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field,
+            "must be an absolute path",
+        ));
+    }
+    if inside(path, root) {
+        return Err(refuse(
+            ErrorCode::AuthorityRequired,
+            field,
+            "is inside the inspected tree; operator authority must come from outside it",
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|_| refuse(missing, field, "is missing"))?;
+    if inside(&canonical, root) {
+        return Err(refuse(
+            ErrorCode::AuthorityRequired,
+            field,
+            "resolves inside the inspected tree; operator authority must come from outside it",
+        ));
+    }
+    Ok(canonical)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<(File, Vec<u8>)> {
+    let file = File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("file too large"));
+    }
+    Ok((file, bytes))
+}
+
+fn cookie_value(byte: u8) -> bool {
+    (0x21..=0x7e).contains(&byte) && !matches!(byte, b'"' | b',' | b';' | b'\\')
+}
+
+fn read_secret(path: &Path, field: &str) -> Result<Secret, RuntimeRefusal> {
+    let unsafe_source = || {
+        refuse(
+            ErrorCode::AuthorityRequired,
+            field,
+            "must be a regular file owned by the operator with no group or other access",
+        )
+    };
+    let (file, mut bytes) = read_bounded(path, SECRET_LIMIT).map_err(|_| unsafe_source())?;
+    let metadata = file.metadata().map_err(|_| unsafe_source())?;
+    if metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(unsafe_source());
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.is_empty() || !bytes.iter().copied().all(cookie_value) {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field,
+            "must hold one cookie value on one line",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Secret)
+        .map_err(|_| refuse(ErrorCode::SchemaInvalid, field, "is not text"))
+}
+
+fn origin_host(origin: &TargetOrigin) -> Option<String> {
+    let authority = origin
+        .as_str()
+        .split_once("://")
+        .map(|(_, authority)| authority)?;
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host)
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// Read and check an operator runtime file against the declaration it will
+/// serve and the inspected tree `root` (see [`inspected_root`]). Nothing is
+/// created or started; credential sources are read into memory only.
+pub fn load_runtime(
+    file: &Path,
+    root: &Path,
+    draft: &EngagementDraft,
+) -> Result<OperatorRuntime, RuntimeRefusal> {
+    let file = if file.is_absolute() {
+        file.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| refuse(ErrorCode::UsageError, "--runtime", "is unusable"))?
+            .join(file)
+    };
+    let file = existing(&file, root, "--runtime", ErrorCode::DependencyUnavailable)?;
+    let (_, bytes) = read_bounded(&file, RUNTIME_LIMIT).map_err(|_| {
+        refuse(
+            ErrorCode::DependencyUnavailable,
+            "--runtime",
+            "cannot be read as a regular file of at most 64 KiB",
+        )
+    })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| refuse(ErrorCode::SchemaInvalid, "runtime", "malformed document"))?;
+    let document = toml::de::Deserializer::parse(text)
+        .map_err(|_| refuse(ErrorCode::SchemaInvalid, "runtime", "malformed document"))?;
+    let raw: RawRuntime = serde_path_to_error::deserialize(document).map_err(|error| {
+        refuse(
+            ErrorCode::SchemaInvalid,
+            field_path(error.path()),
+            "invalid, missing or unknown field",
+        )
+    })?;
+    if raw.schema_version != RUNTIME_SCHEMA {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            "schema_version",
+            "must be scourge.operator-runtime.v1",
+        ));
+    }
+    let origin = TargetOrigin::parse(&raw.origin).map_err(|_| {
+        refuse(
+            ErrorCode::SchemaInvalid,
+            "origin",
+            "must be an http:// or https:// origin with no path",
+        )
+    })?;
+    let host = origin_host(&origin)
+        .ok_or_else(|| refuse(ErrorCode::SchemaInvalid, "origin", "names no host"))?;
+
+    let settings = draft.settings();
+    if settings.required_custody != Custody::Shared {
+        return Err(RuntimeRefusal {
+            code: ErrorCode::CustodyUnavailable,
+            refusal: FieldRefusal {
+                source: "engagement",
+                field: "engagement.required_custody".to_owned(),
+                problem: "an operator runtime binds shared custody; isolated custody needs the broker setup".to_owned(),
+            },
+        });
+    }
+
+    let teapot = existing(
+        &raw.executables.teapot,
+        root,
+        "executables.teapot",
+        ErrorCode::DependencyUnavailable,
+    )?;
+    let investigation = existing(
+        &raw.executables.investigation,
+        root,
+        "executables.investigation",
+        ErrorCode::DependencyUnavailable,
+    )?;
+    let pass = existing(&raw.pass, root, "pass", ErrorCode::DependencyUnavailable)?;
+    let (_, pass_bytes) = read_bounded(&pass, RUNTIME_LIMIT).map_err(|_| {
+        refuse(
+            ErrorCode::DependencyUnavailable,
+            "pass",
+            "cannot be read as a regular file of at most 64 KiB",
+        )
+    })?;
+    let home = check_home(&raw.home, root)?;
+
+    let owner = match raw.owner {
+        None => None,
+        Some(owner) => {
+            let label: Label = owner.parse().map_err(|_| {
+                refuse(
+                    ErrorCode::SchemaInvalid,
+                    "owner",
+                    "is not a principal label",
+                )
+            })?;
+            if !draft.principals().contains_key(&label) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "owner",
+                    "names no principal the engagement declares",
+                ));
+            }
+            Some(label)
+        }
+    };
+
+    // Shared custody here records separate_principals_unconfined, so every
+    // principal needs a verifier session of its own (plan §3.4).
+    let mut declared = BTreeSet::new();
+    let mut required = BTreeSet::new();
+    for principal in draft.principals().values() {
+        let Some(verifier) = &principal.verifier_session else {
+            return Err(RuntimeRefusal {
+                code: ErrorCode::CapabilityUnavailable,
+                refusal: FieldRefusal {
+                    source: "engagement",
+                    field: "principal.*.verifier_session".to_owned(),
+                    problem: "every principal needs a verifier session for an operator runtime"
+                        .to_owned(),
+                },
+            });
+        };
+        for (reference, verifier_side) in [(&principal.session, false), (verifier, true)] {
+            let native = crate::teapot::native_session(reference.as_str()).ok_or_else(|| {
+                RuntimeRefusal {
+                    code: ErrorCode::SchemaInvalid,
+                    refusal: FieldRefusal {
+                        source: "engagement",
+                        field: "principal.*.session".to_owned(),
+                        problem: "is not a registered session reference".to_owned(),
+                    },
+                }
+            })?;
+            declared.insert(native.as_str().to_owned());
+            if verifier_side {
+                required.insert(native);
+            }
+        }
+    }
+    let mut credentials = Vec::new();
+    for (session, credential) in &raw.credentials {
+        let field = if valid_session_label(session) {
+            format!("credentials.{session}")
+        } else {
+            "credentials.*".to_owned()
+        };
+        if !declared.contains(session) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field,
+                "is not a session the engagement declares",
+            ));
+        }
+        if !valid_session_label(&credential.cookie) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                format!("{field}.cookie"),
+                "must be a cookie name of letters, digits, '_' or '-'",
+            ));
+        }
+        let source_field = format!("{field}.source");
+        let source = existing(
+            &credential.source,
+            root,
+            &source_field,
+            ErrorCode::DependencyUnavailable,
+        )?;
+        let secret = read_secret(&source, &source_field)?;
+        credentials.push(SessionCredential {
+            session: session
+                .parse()
+                .map_err(|_| refuse(ErrorCode::SchemaInvalid, field.clone(), "invalid session"))?,
+            cookie: credential.cookie.clone(),
+            secret,
+        });
+    }
+    for session in &required {
+        if !raw.credentials.contains_key(session.as_str()) {
+            return Err(refuse(
+                ErrorCode::InputRequired,
+                format!("credentials.{}", session.as_str()),
+                "a verifier session needs an operator credential source",
+            ));
+        }
+    }
+    let mut verifier_sessions: Vec<SessionName> = required.into_iter().collect();
+    verifier_sessions.push(
+        crate::operations::ANONYMOUS_SESSION
+            .parse()
+            .expect("anonymous session name"),
+    );
+    Ok(OperatorRuntime {
+        origin,
+        host,
+        environment: raw.environment,
+        home,
+        pass,
+        pass_bytes,
+        owner,
+        teapot,
+        investigation,
+        credentials,
+        verifier_sessions,
+    })
+}
+
+/// The home must be absolute, outside the tree, and absent or an empty
+/// directory owned by the operator; its parent must exist.
+fn check_home(home: &Path, root: &Path) -> Result<PathBuf, RuntimeRefusal> {
+    if !home.is_absolute()
+        || home
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            "home",
+            "must be an absolute path",
+        ));
+    }
+    let name = home
+        .file_name()
+        .ok_or_else(|| refuse(ErrorCode::SchemaInvalid, "home", "names no directory"))?;
+    let parent = home
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok())
+        .ok_or_else(|| {
+            refuse(
+                ErrorCode::DependencyUnavailable,
+                "home",
+                "has no existing parent directory",
+            )
+        })?;
+    let home = parent.join(name);
+    if inside(&home, root) {
+        return Err(refuse(
+            ErrorCode::AuthorityRequired,
+            "home",
+            "is inside the inspected tree; operator authority must come from outside it",
+        ));
+    }
+    match fs::symlink_metadata(&home) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(home),
+        Ok(metadata)
+            if metadata.is_dir()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && fs::read_dir(&home).is_ok_and(|mut entries| entries.next().is_none()) =>
+        {
+            Ok(home)
+        }
+        _ => Err(refuse(
+            ErrorCode::UsageError,
+            "home",
+            "must be a new or empty directory the operator owns",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

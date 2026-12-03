@@ -72,7 +72,7 @@ impl Drop for OwnedChild {
     }
 }
 
-pub(super) fn native(command: &mut Command, input: Option<&str>) -> io::Result<serde_json::Value> {
+pub(crate) fn native(command: &mut Command, input: Option<&str>) -> io::Result<serde_json::Value> {
     let mut child = OwnedChild::spawn(
         command
             .stdin(if input.is_some() {

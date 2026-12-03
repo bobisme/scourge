@@ -177,8 +177,16 @@ def main():
         macros = agent_tree / "teapot-project" / ".teapot" / "macros"
         shutil.copytree(FIXTURE / "teapot", macros)
         visible = set(agent_tree.rglob("*"))
-        engagement = load_toml(agent_tree / "engagement.toml")
-        hallpass = load_toml(agent_tree / engagement["engagement"]["pass"])
+        # The agent's engagement is the v1 declaration of registered references.
+        # The referee's request map resolves those references to requests.
+        declared = load_toml(agent_tree / "engagement.toml")
+        engagement = load_toml(FIXTURE / "referee" / "operations.toml")
+        require(declared["schema_version"] == "scourge.engagement.v1",
+                "the agent's engagement must be a scourge.engagement.v1 declaration")
+        require(declared["principal"].keys() == engagement["principal"].keys()
+                and declared["property"].keys() == engagement["property"].keys(),
+                "the referee's request map must cover the declared principals and properties")
+        hallpass = load_toml(agent_tree / "passes" / "staging.toml")
         [destination] = hallpass["destination"]
         require(destination == {"label": "development-fixture", "address": "127.0.0.1",
                                 "protocol": "tcp", "ports": [3000]}, "invalid sample pass scope")

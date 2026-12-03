@@ -1,0 +1,358 @@
+//! `scourge init PATH --engagement FILE --runtime FILE`: bind an external
+//! target with the same verifier runtime the demo builds for its fixture
+//! (plan §3.3, §8.3, INV-21, INV-23, INV-43).
+//!
+//! The operator runs the target, approves a Hallpass pass, and writes one
+//! credential source per Teapot session outside the inspected tree. Scourge
+//! checks the runtime file, stages the pinned executables in the operator's
+//! private home, provisions the verifier's Teapot project and Investigation
+//! evidence root there, starts the engine, retains the accepted manifest,
+//! runs the verifier preflight, and only then publishes the binding.
+
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+
+use scourge_core::{
+    canonical::Sha256Digest,
+    engagement::{EngagementDraft, PassPin},
+    evidence::Evidence,
+    response::Context,
+    teapot::Teapot,
+    wire::{ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, ResponseV1},
+    workspace::{
+        self, Authority, FieldRefusal, TrustedPrincipalSlot,
+        operator::{OperatorRuntime, RuntimeRefusal},
+    },
+};
+use serde_json::json;
+
+use crate::demo::{self, instrument::Instrument};
+
+const PROVENANCE: &str = "operator-runtime";
+
+pub(crate) fn init(
+    context: Context,
+    path: &Path,
+    state: &Path,
+    name: &str,
+    declaration: &[u8],
+    runtime_file: &Path,
+    managed_guide: bool,
+) -> ResponseV1 {
+    if let Err(error) = workspace::check_declaration(name, declaration) {
+        return crate::workspace_failure(&context, error);
+    }
+    let draft = match EngagementDraft::parse_toml(declaration)
+        .or_else(|_| EngagementDraft::parse_json(declaration))
+    {
+        Ok(draft) => draft,
+        Err(error) => {
+            return refused(
+                &context,
+                ErrorCode::SchemaInvalid,
+                FieldRefusal::engagement(&error),
+            );
+        }
+    };
+    let root = match workspace::operator::inspected_root(path) {
+        Ok(root) => root,
+        Err(refusal) => return refusal_response(&context, refusal),
+    };
+    if root.join("scourge.toml").symlink_metadata().is_ok() {
+        return failure(
+            &context,
+            ErrorCode::WorkspaceUnbound,
+            "Choose a new or unbound workspace directory for init.",
+        );
+    }
+    let runtime = match workspace::operator::load_runtime(runtime_file, &root, &draft) {
+        Ok(runtime) => runtime,
+        Err(refusal) => return refusal_response(&context, refusal),
+    };
+    let Ok(teapot) = demo::instrument::qualified_bytes(&runtime.teapot) else {
+        return refusal_response(
+            &context,
+            runtime_refusal(
+                ErrorCode::DependencyUnavailable,
+                "executables.teapot",
+                "is not the qualified Teapot executable (its digest differs from the pinned build)",
+            ),
+        );
+    };
+    let Ok(investigation) = Evidence::qualified_executable_bytes(&runtime.investigation) else {
+        return refusal_response(
+            &context,
+            runtime_refusal(
+                ErrorCode::DependencyUnavailable,
+                "executables.investigation",
+                "is not the qualified Investigation executable (its digest differs from the pinned build)",
+            ),
+        );
+    };
+    let pass_digest = Sha256Digest::of(&runtime.pass_bytes);
+    let pass_ref = draft.settings().pass_ref.clone();
+    let project = draft.settings().instrument.project.as_str().to_owned();
+    let required_enforcement = draft.settings().required_enforcement;
+    let manifest = match draft.accept(PassPin {
+        reference: &pass_ref,
+        digest: &pass_digest,
+    }) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return refused(
+                &context,
+                ErrorCode::SchemaInvalid,
+                FieldRefusal::engagement(&error),
+            );
+        }
+    };
+
+    if fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&runtime.home)
+        .is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists)
+    {
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "Could not create the operator runtime home.",
+        );
+    }
+    let instrument = Instrument::operator(&runtime.home, &runtime.pass);
+    let run_dir = runtime.home.join("run");
+    if fs::DirBuilder::new().mode(0o700).create(&run_dir).is_err()
+        || instrument.stage(&teapot).is_err()
+    {
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "Could not stage the qualified Teapot executable in the runtime home.",
+        );
+    }
+    let Ok(investigation) =
+        demo::provision_investigation(&runtime.home.join("evidence-root"), &investigation)
+    else {
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "Could not stage the qualified Investigation executable in the runtime home.",
+        );
+    };
+    let evidence = match Evidence::initialize_qualified(&investigation) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            return setup_failure(
+                &context,
+                error.code(),
+                "Could not initialize the qualified evidence root.",
+            );
+        }
+    };
+    let retained = match demo::retain_manifest(&evidence, &manifest) {
+        Ok(retained) => retained,
+        Err(error) => {
+            return setup_failure(
+                &context,
+                error.code(),
+                "Could not retain the accepted engagement manifest.",
+            );
+        }
+    };
+    if instrument
+        .provision(
+            &runtime.host,
+            runtime.origin.as_str(),
+            runtime.credentials.iter().map(|credential| {
+                (
+                    credential.session.as_str(),
+                    credential.cookie.as_str(),
+                    credential.secret.expose(),
+                )
+            }),
+        )
+        .is_err()
+    {
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "Could not provision the verifier's Teapot project and sessions.",
+        );
+    }
+    let engine = match instrument
+        .start_detached()
+        .and_then(|pid| instrument.ready(pid))
+    {
+        Ok(engine) => engine,
+        Err(_) => {
+            let _ = instrument.stop();
+            return setup_failure(
+                &context,
+                ErrorCode::DependencyUnavailable,
+                "Could not start and confirm the verifier's Teapot engine with the pass.",
+            );
+        }
+    };
+    let owner = runtime.owner.clone().map(|principal| TrustedPrincipalSlot {
+        principal,
+        provenance: PROVENANCE.parse().expect("provenance text"),
+    });
+    let bound = demo::bound_runtime(
+        retained,
+        investigation,
+        &instrument,
+        engine,
+        runtime.origin.clone(),
+        pass_digest,
+        &manifest,
+        runtime.environment,
+        owner,
+    );
+    let preflight = Teapot::from_runtime(&bound)
+        .map_err(|error| error.code())
+        .and_then(|adapter| {
+            adapter
+                .verifier_preflight(&runtime.verifier_sessions, required_enforcement)
+                .map(|_| ())
+                .map_err(|refusal| refusal.code())
+        });
+    if let Err(code) = preflight {
+        let _ = instrument.stop();
+        return setup_failure(
+            &context,
+            code,
+            "The verifier's Teapot engine did not pass the verifier readiness checks.",
+        );
+    }
+    let authority = Authority {
+        teapot_projects: [(project, instrument.paths.clone())].into(),
+        verifier_runtime: [(name.to_owned(), bound)].into(),
+        ..Authority::default()
+    };
+    let (bound_workspace, guide) =
+        match workspace::init_bound(&root, state, name, declaration, authority, managed_guide) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = instrument.stop();
+                return crate::workspace_failure(&context, error);
+            }
+        };
+    success(
+        context,
+        &bound_workspace,
+        name,
+        &runtime,
+        &instrument,
+        guide,
+    )
+}
+
+fn success(
+    mut context: Context,
+    workspace: &workspace::BoundWorkspace,
+    name: &str,
+    runtime: &OperatorRuntime,
+    instrument: &Instrument,
+    guide: Option<Result<workspace::managed_guide::Receipt, workspace::managed_guide::Error>>,
+) -> ResponseV1 {
+    context.workspace = workspace.root.to_str().and_then(|path| path.parse().ok());
+    context.engagement = name.parse().ok();
+    let mut response = match guide {
+        Some(Err(error)) => crate::managed_guide::write_failure(&context, error),
+        Some(Ok(receipt)) => {
+            let mut response = context.success("bound");
+            response.extensions.insert(
+                "managed_guide".into(),
+                crate::managed_guide::receipt_json(receipt),
+            );
+            response
+        }
+        None => context.success("bound"),
+    };
+    response.engagement = context.engagement.clone();
+    response.extensions.insert(
+        "engagements".into(),
+        workspace.engagements().collect::<Vec<_>>().into(),
+    );
+    response.extensions.insert(
+        "verifier_runtime".into(),
+        json!({
+            "status": "bound",
+            "origin": runtime.origin.as_str(),
+            "pass_sha256": Sha256Digest::of(&runtime.pass_bytes).as_str(),
+            "sessions": runtime
+                .verifier_sessions
+                .iter()
+                .map(|session| session.as_str())
+                .collect::<Vec<_>>(),
+            "owner": runtime.owner.as_ref().map(|owner| owner.as_str()),
+        }),
+    );
+    // Scourge started the engine and never stops it on its own: the
+    // operator does, outside the agent's path (INV-43).
+    let stop = instrument.stop_argv();
+    response.extensions.insert(
+        "host_steps".into(),
+        json!([{
+            "purpose": "Stop the verifier's Teapot engine when the engagement ends.",
+            "argv": stop,
+        }]),
+    );
+    if let Ok(message) = "Scourge started the verifier's Teapot engine in the background. It runs until the operator stops it; host_steps holds the stop command. A restarted engine needs a new binding.".parse() {
+        response.advice.push(Advice {
+            level: AdviceLevel::Info,
+            r#type: "operator-host-step".parse().expect("advice type"),
+            message,
+        });
+    }
+    response.next = vec![context.action(
+        ActionEffect::None,
+        ["status", "--details", "setup"].map(|word| word.parse().expect("argv")),
+    )];
+    response
+}
+
+fn runtime_refusal(code: ErrorCode, field: &str, problem: &str) -> RuntimeRefusal {
+    RuntimeRefusal {
+        code,
+        refusal: FieldRefusal {
+            source: "runtime",
+            field: field.to_owned(),
+            problem: problem.to_owned(),
+        },
+    }
+}
+
+fn refusal_response(context: &Context, refusal: RuntimeRefusal) -> ResponseV1 {
+    refused(context, refusal.code, refusal.refusal)
+}
+
+fn refused(context: &Context, code: ErrorCode, refusal: FieldRefusal) -> ResponseV1 {
+    let mut response = failure(context, code, "The operator runtime binding was refused.");
+    crate::name_field(&mut response, &refusal);
+    response
+}
+
+fn failure(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
+    let mut response = context.failure(code, message, CommitStatus::NotCommitted, Effect::None);
+    response.next.push(context.action(
+        ActionEffect::None,
+        ["init", "--help"].map(|word| word.parse().expect("argv")),
+    ));
+    response
+}
+
+/// A failure after provisioning began: nothing is bound, and the home may
+/// hold a partial project. The operator retries with a new or empty home.
+fn setup_failure(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
+    let mut response = failure(context, code, message);
+    if let Ok(text) =
+        "Nothing was bound. Inspect or remove the runtime home, then retry with a new or empty home."
+            .parse()
+    {
+        response.advice.push(Advice {
+            level: AdviceLevel::Warn,
+            r#type: "operator-runtime-home".parse().expect("advice type"),
+            message: text,
+        });
+    }
+    response
+}

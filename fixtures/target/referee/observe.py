@@ -24,7 +24,7 @@ def observe(port, package):
     if truth["schema_version"] != 1 or truth["fixture"] != "scourge-fixture":
         raise ValueError("unexpected packaged fixture catalog")
     fixture_dir = Path(__file__).resolve().parents[1]
-    with (fixture_dir / "example" / "engagement.toml").open("rb") as source:
+    with (fixture_dir / "referee" / "operations.toml").open("rb") as source:
         engagement = tomllib.load(source)
     secret = (package / "admin-secret").read_text(encoding="ascii").strip()
     requests = 0

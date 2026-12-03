@@ -1,8 +1,8 @@
 //! Owned local setup for the M1 development-fixture tutorial.
 
-mod instrument;
+pub(crate) mod instrument;
 mod preparation;
-mod process;
+pub(crate) mod process;
 mod supervisor;
 
 use std::{
@@ -820,7 +820,10 @@ fn prepare(
     })
 }
 
-fn provision_investigation(root: &Path, binary: &[u8]) -> io::Result<InvestigationAuthority> {
+pub(crate) fn provision_investigation(
+    root: &Path,
+    binary: &[u8],
+) -> io::Result<InvestigationAuthority> {
     let executable = root.join("investigation");
     let authority = InvestigationAuthority {
         executable,
@@ -848,7 +851,7 @@ fn provision_investigation(root: &Path, binary: &[u8]) -> io::Result<Investigati
     Ok(authority)
 }
 
-fn retain_manifest(
+pub(crate) fn retain_manifest(
     evidence: &Evidence,
     manifest: &ManifestRevision,
 ) -> Result<ManifestArtifactPin, SetupFailure> {
@@ -891,6 +894,37 @@ fn runtime(
     pass_digest: scourge_core::canonical::Sha256Digest,
     manifest: &ManifestRevision,
 ) -> VerifierRuntimeAuthority {
+    bound_runtime(
+        artifact,
+        investigation,
+        instrument,
+        engine,
+        origin,
+        pass_digest,
+        manifest,
+        EnvironmentKind::Simulated,
+        Some(TrustedPrincipalSlot {
+            principal: "alice".parse().expect("demo owner"),
+            provenance: "scourge-demo".parse().expect("demo owner provenance"),
+        }),
+    )
+}
+
+/// The verifier runtime the demo and an operator runtime both bind: shared
+/// custody with separate, unconfined verifier principals, and the owner slot
+/// bound by the operator when `owner` is given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bound_runtime(
+    artifact: ManifestArtifactPin,
+    investigation: InvestigationAuthority,
+    instrument: &Instrument,
+    engine: BoundEngine,
+    origin: TargetOrigin,
+    pass_digest: scourge_core::canonical::Sha256Digest,
+    manifest: &ManifestRevision,
+    environment_kind: EnvironmentKind,
+    owner: Option<TrustedPrincipalSlot>,
+) -> VerifierRuntimeAuthority {
     VerifierRuntimeAuthority {
         manifest: ManifestAuthority {
             revision: manifest.revision(),
@@ -907,21 +941,17 @@ fn runtime(
         investigation,
         target: manifest.target_version().clone(),
         origin,
-        environment_kind: EnvironmentKind::Simulated,
+        environment_kind,
         custody: Custody::Shared,
         target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
-        principal_slots: [(
-            "owner".parse().expect("demo owner slot"),
-            TrustedPrincipalSlot {
-                principal: "alice".parse().expect("demo owner"),
-                provenance: "scourge-demo".parse().expect("demo owner provenance"),
-            },
-        )]
-        .into(),
+        principal_slots: owner
+            .map(|slot| ("owner".parse().expect("owner slot"), slot))
+            .into_iter()
+            .collect(),
     }
 }
 
-enum SetupFailure {
+pub(crate) enum SetupFailure {
     Io,
     Stage(&'static str),
     Evidence(EvidenceError, &'static str),
@@ -936,6 +966,16 @@ impl From<io::Error> for SetupFailure {
 }
 
 impl SetupFailure {
+    /// The error code this failure reports, for callers outside the demo.
+    pub(crate) fn code(&self) -> ErrorCode {
+        match self {
+            Self::Io | Self::Stage(_) => ErrorCode::DependencyUnavailable,
+            Self::Evidence(error, _) => error.code(),
+            Self::Native(code) => *code,
+            Self::Guide(_) => ErrorCode::IntegrityFailure,
+        }
+    }
+
     fn response(self, context: &Context) -> ResponseV1 {
         match self {
             Self::Io => refuse(

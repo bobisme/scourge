@@ -36,6 +36,22 @@ cached `docker.io/library/debian:13-slim` image, and no network. It is outside
 `crates/scourge/tests/worker_boundary_process.rs` are in it. See
 [the custody ADR](adr/custody-topology.md#worker-boundary).
 
+## Operator runtime binding (bn-2mgj)
+
+`just operator-runtime-check TEAPOT INVESTIGATION HALLPASS` runs the README's
+non-demo quick start on the native pins. It starts the development fixture
+as an ordinary process on a free loopback port and logs in its four accounts.
+It writes owner-only cookie sources, a pass checked by the pinned Hallpass,
+and an operator runtime file outside the workspace. Then it binds with
+`scourge init --runtime` and runs `lead add`, `verify --plan` and `verify`.
+It fails unless the bound pass digest equals Hallpass's digest, no
+credential appears in the init response, and verify returns oracle `true`
+and status `verified` for the cross-user order read. It is a host lane,
+outside `just check`. The refusal paths (missing or unpinned executable,
+authority inside the inspected tree, unsafe or missing credential sources,
+field-named declaration refusals) are process tests in
+`crates/scourge/tests/operator_runtime_process.rs`, which `just check` runs.
+
 ## Crash matrix runner (M2.3)
 
 `just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan

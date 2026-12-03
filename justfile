@@ -107,6 +107,15 @@ demo-check teapot investigation: (_demo-process-check teapot investigation) _dem
 _demo-process-check teapot investigation:
     SCOURGE_TEAPOT_BIN="$1" SCOURGE_INVESTIGATION_BIN="$2" cargo test --offline --locked -p scourge --test demo_process -- --include-ignored
 
+# Bind the development fixture, started as an ordinary external process,
+# with `scourge init --runtime` (no demo) and take one lead through lead add,
+# verify --plan and verify to a verdict. Needs the pinned Teapot,
+# Investigation and Hallpass executables and loopback. See README.
+[positional-arguments]
+operator-runtime-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/operator-runtime-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored
 

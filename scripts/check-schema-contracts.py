@@ -21,7 +21,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "schemas"
 EXAMPLES = ROOT / "fixtures" / "target" / "schema-examples"
-FIXTURE_ENGAGEMENT = ROOT / "fixtures" / "target" / "example" / "engagement.toml"
+FIXTURE_ENGAGEMENT = ROOT / "fixtures" / "target" / "referee" / "operations.toml"
+AGENT_ENGAGEMENT = ROOT / "fixtures" / "target" / "example" / "engagement.toml"
 
 CONTRACTS = {
     "engagement": ("engagement.v1.schema.json", "scourge.engagement.v1"),
@@ -387,6 +388,13 @@ class Contracts(unittest.TestCase):
             self.assertIn("session", record)
             self.assertIn("verifier_session", record)
             self.assertEqual(record["identity_probe"]["operation"], "operation.identity.probe")
+
+    def test_agent_example_is_the_v1_declaration(self):
+        # The engagement an operator passes to scourge init is the frozen v1
+        # declaration, never the referee's request map.
+        agent = tomllib.loads(AGENT_ENGAGEMENT.read_text(encoding="utf-8"))
+        self.check("engagement", agent)
+        self.assertEqual(agent, self.engagement)
 
     def test_engagement_optional_fields(self):
         optional = deepcopy(self.engagement)

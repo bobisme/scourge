@@ -78,9 +78,12 @@ registry too.
 
 ## Evidence and revisit trigger
 
-`just schema-check` validates the example against the schema, compares its
-principals, property names and `readers`/`writers`/`policy` values against
-[`fixtures/target/example/engagement.toml`](../../fixtures/target/example/engagement.toml),
+`just schema-check` validates the example against the schema, checks that
+the operator-facing
+[`fixtures/target/example/engagement.toml`](../../fixtures/target/example/engagement.toml)
+is the same declaration, compares its principals, property names and
+`readers`/`writers`/`policy` values against the referee's request map
+[`fixtures/target/referee/operations.toml`](../../fixtures/target/referee/operations.toml),
 and exercises missing fields, including an omitted `target_version`, invalid
 references, reused session labels, executable-shaped content and unknown
 versions. The recipe runs inside `just check`.

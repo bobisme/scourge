@@ -32,6 +32,7 @@ mod finding;
 mod lead;
 mod managed_guide;
 mod next;
+mod operator;
 mod read;
 mod relay;
 mod retest;
@@ -89,13 +90,19 @@ pub enum Command {
     Version,
     /// Create a workspace bound to an engagement declaration.
     #[command(
-        after_help = "Close other writers of AGENTS.md before installing the guide. A writer holding the old file open can still write to it after the atomic replacement."
+        after_help = "Operator command: scourge init PATH --engagement FILE [--runtime FILE]. Without --runtime the workspace has no verifier runtime: lead add and verify --plan work, live verify does not. With --runtime, Scourge checks the runtime file (every path outside the workspace, executables matching the pinned builds, one credential source per verifier session), stages the executables in the runtime home, provisions the verifier's Teapot project and evidence root there, starts the engine with the pass, and binds it. Credential values reach Teapot on standard input only. The response's host_steps holds the engine's stop command. A refused declaration or runtime file names the field in field_errors.\n\nClose other writers of AGENTS.md before installing the guide. A writer holding the old file open can still write to it after the atomic replacement."
     )]
     Init {
         path: Option<PathBuf>,
         /// Install the optional Scourge block in the workspace's AGENTS.md.
         #[arg(long)]
         managed_guide: bool,
+        /// Operator runtime file (scourge.operator-runtime.v1) outside the
+        /// workspace: pinned executables, pass, target origin, runtime home
+        /// and credential sources. Binds a verifier runtime for an external
+        /// target.
+        #[arg(long, value_name = "FILE")]
+        runtime: Option<PathBuf>,
     },
     /// Start a local development fixture and create a runnable tutorial workspace.
     #[command(
@@ -695,7 +702,32 @@ fn workspace_failure(context: &Context, error: WorkspaceError) -> ResponseV1 {
             .extensions
             .insert("orientation".into(), ORIENTATION.into());
     }
+    if let WorkspaceError::InvalidDeclaration(refusal) = &error {
+        name_field(&mut response, refusal);
+    }
     name_store_file(response, error.store())
+}
+
+/// Name the refused field in the error message and in `field_errors`, so an
+/// operator can repair a declaration or runtime file without guessing. The
+/// field path masks operator-chosen labels and the problem is fixed text.
+pub(crate) fn name_field(response: &mut ResponseV1, refusal: &workspace::FieldRefusal) {
+    let file = match refusal.source {
+        "runtime" => "operator runtime file",
+        _ => "engagement declaration",
+    };
+    if let Some(slot) = response.error.as_mut()
+        && let Ok(message) = format!(
+            "The {file} is invalid at {}: {}.",
+            refusal.field, refusal.problem
+        )
+        .parse()
+    {
+        slot.message = message;
+    }
+    response
+        .extensions
+        .insert("field_errors".into(), serde_json::json!([refusal]));
 }
 
 /// Dispatch using only an operator binding for workspace authority.
@@ -752,6 +784,7 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         Command::Init {
             path,
             managed_guide,
+            runtime,
         } => {
             let Some(path) = path else {
                 return failure(&context, ErrorCode::UsageError, "Provide a workspace path.");
@@ -785,6 +818,17 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
                     );
                 }
             };
+            if let Some(runtime) = runtime {
+                return operator::init(
+                    context,
+                    path,
+                    &state,
+                    name,
+                    &bytes,
+                    runtime,
+                    *managed_guide,
+                );
+            }
             if *managed_guide {
                 return managed_guide::init(context, path, &state, name, &bytes);
             }

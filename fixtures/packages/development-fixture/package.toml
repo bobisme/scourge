@@ -35,7 +35,7 @@ startup_seconds = 60
 [referee]
 ground_truth = "../../target/referee/ground-truth.json"
 secrets = ["admin-secret"]
-checks = [["{python}", "-B", "referee_checks.py", "{port}", "{package_dir}", "{agent_tree}/engagement.toml"]]
+checks = [["{python}", "-B", "referee_checks.py", "{port}", "{package_dir}"]]
 
 [switches]
 kind = "admin_http"

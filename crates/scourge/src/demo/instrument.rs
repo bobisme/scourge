@@ -66,7 +66,7 @@ pub(super) struct PassCounter {
     pub(super) unused: u64,
 }
 
-pub(super) fn qualified_bytes(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn qualified_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let pin: serde_json::Value = serde_json::from_str(PIN)?;
     let file = File::from(open(
         path,
@@ -87,9 +87,9 @@ pub(super) fn qualified_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) struct Instrument {
-    pub(super) paths: TeapotProjectAuthority,
-    pub(super) pass: PathBuf,
+pub(crate) struct Instrument {
+    pub(crate) paths: TeapotProjectAuthority,
+    pub(crate) pass: PathBuf,
 }
 
 impl Instrument {
@@ -110,7 +110,28 @@ impl Instrument {
         }
     }
 
-    pub(super) fn stage(&self, bytes: &[u8]) -> io::Result<()> {
+    /// The verifier's Teapot project for an operator runtime: the staged
+    /// executable, project and control-socket directory live in the
+    /// operator's private `home`, and the engine runs with the operator's
+    /// own pass file.
+    pub(crate) fn operator(home: &Path, pass: &Path) -> Self {
+        Self {
+            paths: TeapotProjectAuthority {
+                executable: home.join("teapot"),
+                project: home.join("project"),
+                home: home.to_owned(),
+                config_home: None,
+                data_home: None,
+                state_home: None,
+                cache_home: None,
+                runtime_dir: Some(home.join("run")),
+                wrapper: false,
+            },
+            pass: pass.to_owned(),
+        }
+    }
+
+    pub(crate) fn stage(&self, bytes: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -182,8 +203,30 @@ requests = 2000
             .open(&self.pass)?;
         pass_file.write_all(pass.as_bytes())?;
         pass_file.sync_all()?;
+        self.provision(
+            "127.0.0.1",
+            &format!("http://{target}"),
+            AUTHENTICATED_SESSIONS
+                .into_iter()
+                .zip(cookies)
+                .map(|(name, cookie)| (name, "scourge_session", cookie.as_str())),
+        )?;
+        Ok(Sha256Digest::of(pass.as_bytes()))
+    }
+
+    /// Initialize the verifier project: scope `host`, require and block on
+    /// the pass, create one cookie session per `(name, cookie, value)` and the
+    /// anonymous session, and install the registry's plant macros for
+    /// `origin`. Each credential value reaches Teapot on standard input only,
+    /// never in an argv.
+    pub(crate) fn provision<'a>(
+        &self,
+        host: &str,
+        origin: &str,
+        sessions: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> io::Result<()> {
         process::native(&mut self.command(&["projects", "init"]), None)?;
-        process::native(&mut self.command(&["scope", "add", "127.0.0.1"]), None)?;
+        process::native(&mut self.command(&["scope", "add", host]), None)?;
         process::native(
             &mut self.command(&["config", "set", "pass.relay", "block"]),
             None,
@@ -192,26 +235,20 @@ requests = 2000
             &mut self.command(&["config", "set", "pass.required", "true"]),
             None,
         )?;
-        for (name, cookie) in AUTHENTICATED_SESSIONS.into_iter().zip(cookies) {
+        for (name, cookie, value) in sessions {
+            let cookie = format!("{cookie}=-");
             process::native(
                 &mut self.command(&[
-                    "sessions",
-                    "create",
-                    name,
-                    "--domain",
-                    "127.0.0.1",
-                    "--cookie",
-                    "scourge_session=-",
+                    "sessions", "create", name, "--domain", host, "--cookie", &cookie,
                 ]),
-                Some(cookie),
+                Some(value),
             )?;
         }
         process::native(
             &mut self.command(&["sessions", "create", "scourge_anonymous"]),
             None,
         )?;
-        self.install_macros(target)?;
-        Ok(Sha256Digest::of(pass.as_bytes()))
+        self.install_macros(origin)
     }
 
     pub(super) fn capture_identities(&self, target: SocketAddr) -> io::Result<Vec<IdentityFlow>> {
@@ -303,7 +340,7 @@ requests = 2000
         })
     }
 
-    fn install_macros(&self, target: SocketAddr) -> io::Result<()> {
+    fn install_macros(&self, origin: &str) -> io::Result<()> {
         let directory = self.paths.project.join(".teapot/macros");
         fs::create_dir_all(&directory)?;
         for (name, route) in [
@@ -321,7 +358,7 @@ requests = 2000
             ("expiring-report", "expiring-reports"),
         ] {
             let body = format!(
-                "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"POST\"\nurl = \"http://{target}/app/api/{route}\"\n"
+                "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"POST\"\nurl = \"{origin}/app/api/{route}\"\n"
             );
             fs::write(directory.join(format!("create-{name}.toml")), body)?;
         }
@@ -363,7 +400,38 @@ requests = 2000
         )
     }
 
-    pub(super) fn ready(&self, owned_pid: u32) -> io::Result<BoundEngine> {
+    /// Start the engine in the background for an operator runtime and
+    /// return its process ID. The engine outlives this command; the
+    /// operator stops it with the printed `proxy stop` host step.
+    pub(crate) fn start_detached(&self) -> io::Result<u32> {
+        let _ = qualified_bytes(&self.paths.executable)?;
+        let reply = process::native(
+            &mut self.command(&[
+                "proxy",
+                "start",
+                "--listen",
+                "127.0.0.1:0",
+                "--lock-policy",
+                "--pass",
+                self.pass.to_str().ok_or_else(process::invalid)?,
+                "--detach",
+            ]),
+            None,
+        )?;
+        reply["proxy"]["engine"]["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(process::invalid)
+    }
+
+    /// The host step that stops this project's engine, as an argv.
+    pub(crate) fn stop_argv(&self) -> Option<Vec<String>> {
+        let mut argv = self.paths.exploration_argv()?;
+        argv.extend(["proxy".to_owned(), "stop".to_owned()]);
+        Some(argv)
+    }
+
+    pub(crate) fn ready(&self, owned_pid: u32) -> io::Result<BoundEngine> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(reply) = process::native(&mut self.command(&["proxy", "status"]), None)
@@ -409,7 +477,7 @@ requests = 2000
         }
     }
 
-    pub(super) fn stop(&self) -> io::Result<()> {
+    pub(crate) fn stop(&self) -> io::Result<()> {
         process::native(&mut self.command(&["proxy", "stop"]), None).map(|_| ())
     }
 }

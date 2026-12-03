@@ -20,6 +20,7 @@ use uuid::Uuid;
 mod coordination;
 mod demo;
 pub mod managed_guide;
+pub mod operator;
 pub use demo::{
     DemoAnchor, DemoAuthority, DemoControl, DemoPublishError, DemoWorkspace, check_demo_root,
     create_demo_root, demo_fallback_control, demo_pending, demo_root_is_current,
@@ -39,6 +40,10 @@ pub enum WorkspaceError {
     EngagementNotFound,
     #[error("invalid engagement declaration")]
     InvalidEngagement,
+    /// A declaration or operator runtime file was refused; the refusal names
+    /// the offending field so the operator can repair it.
+    #[error("invalid {}: {}: {}", .0.source, .0.field, .0.problem)]
+    InvalidDeclaration(FieldRefusal),
     #[error("the bound coordination store is not provisioned")]
     CoordinationUnavailable,
     #[error("the bound coordination path is invalid")]
@@ -66,7 +71,7 @@ impl WorkspaceError {
             Self::Unbound => ErrorCode::WorkspaceUnbound,
             Self::EngagementRequired => ErrorCode::EngagementRequired,
             Self::EngagementNotFound => ErrorCode::ObjectNotFound,
-            Self::InvalidEngagement => ErrorCode::SchemaInvalid,
+            Self::InvalidEngagement | Self::InvalidDeclaration(_) => ErrorCode::SchemaInvalid,
             Self::CoordinationUnavailable => ErrorCode::CapabilityUnavailable,
             Self::CoordinationInvalid => ErrorCode::IntegrityFailure,
             Self::Coordination(error) => error.error_code(),
@@ -74,6 +79,41 @@ impl WorkspaceError {
             Self::Io(_) => ErrorCode::DependencyUnavailable,
         }
     }
+}
+
+/// The field a refused declaration or operator file names, and why. The
+/// field is a stanza path whose operator-chosen labels are masked (`*`), and
+/// the issue is fixed text: neither carries a value from the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FieldRefusal {
+    /// Which input: `engagement` or `runtime`.
+    pub source: &'static str,
+    pub field: String,
+    pub problem: String,
+}
+
+impl FieldRefusal {
+    pub fn engagement(error: &crate::DeclarationError) -> Self {
+        Self {
+            source: "engagement",
+            field: error.stanza().to_owned(),
+            problem: error.issue().to_string(),
+        }
+    }
+}
+
+/// Check an engagement name and declaration, naming the field that fails.
+pub fn check_declaration(name: &str, declaration: &[u8]) -> Result<(), WorkspaceError> {
+    if !valid_name(name) {
+        return Err(WorkspaceError::InvalidDeclaration(FieldRefusal {
+            source: "engagement",
+            field: "name".to_owned(),
+            problem: "not a valid engagement name".to_owned(),
+        }));
+    }
+    parse_declaration(declaration)
+        .and_then(|draft| draft.validate())
+        .map_err(|error| WorkspaceError::InvalidDeclaration(FieldRefusal::engagement(&error)))
 }
 
 /// Explicit operator-provided locators. Empty means no authority configured.
@@ -706,12 +746,12 @@ fn share_runtime(
             format!("The verifier runtime bound to {source} failed its integrity check. Ask the operator to rebind it."),
         )
     })?;
-    let draft = parse_declaration(declaration).map_err(|_| {
+    let draft = parse_declaration(declaration).map_err(|error| {
         differs(
-            "engagement".to_owned(),
+            error.stanza().to_owned(),
             None,
             None,
-            "The declaration does not parse.".to_owned(),
+            format!("The declaration does not parse: {}.", error.issue()),
         )
     })?;
     let rebind = format!(
@@ -805,12 +845,15 @@ fn share_runtime(
             reference: &pass_ref,
             digest: &runtime.pass.digest,
         })
-        .map_err(|_| {
+        .map_err(|error| {
             differs(
-                "engagement".to_owned(),
+                error.stanza().to_owned(),
                 None,
                 None,
-                "The declaration does not validate. Run engagement check --plan for the stanza that fails.".to_owned(),
+                format!(
+                    "The declaration does not validate against the runtime's pass pin: {}.",
+                    error.issue()
+                ),
             )
         })?;
     Ok(manifest)
@@ -868,12 +911,7 @@ type RetainManifest<'a> = dyn FnMut(
     + 'a;
 
 fn valid_engagement(bytes: &[u8]) -> bool {
-    let draft = if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(123) {
-        EngagementDraft::parse_json(bytes)
-    } else {
-        EngagementDraft::parse_toml(bytes)
-    };
-    draft.and_then(|d| d.validate()).is_ok()
+    parse_declaration(bytes).and_then(|d| d.validate()).is_ok()
 }
 fn valid_name(name: &str) -> bool {
     name.parse::<crate::ids::EngagementId>().is_ok()
@@ -1093,6 +1131,60 @@ pub fn init(
     init_with_hook(root, state, name, declaration, authority, |_| Ok(())).map(|(bound, _)| bound)
 }
 
+/// Create a workspace whose binding already holds an operator-provisioned
+/// verifier runtime for `name` (`scourge init --runtime`). The runtime must
+/// resolve against the declaration, and its retained manifest becomes the
+/// engagement's first coordination revision, as the demo's does. With
+/// `guide`, the optional managed block is installed after the binding.
+pub fn init_bound(
+    root: &Path,
+    state: &Path,
+    name: &str,
+    declaration: &[u8],
+    authority: Authority,
+    guide: bool,
+) -> Result<
+    (
+        BoundWorkspace,
+        Option<Result<managed_guide::Receipt, managed_guide::Error>>,
+    ),
+    WorkspaceError,
+> {
+    check_declaration(name, declaration)?;
+    let runtime = authority
+        .verifier_runtime
+        .get(name)
+        .ok_or(WorkspaceError::Unbound)?;
+    let manifest = crate::engagement::ManifestRevision::from_canonical_bytes(
+        &runtime.manifest.canonical_bytes,
+        &runtime.manifest.digest,
+    )
+    .map_err(|_| WorkspaceError::Unbound)?;
+    if manifest.source_digest() != &Sha256Digest::of(declaration) || !valid_runtime(runtime) {
+        return Err(WorkspaceError::Unbound);
+    }
+    let initial = (
+        name.parse()
+            .map_err(|_| WorkspaceError::InvalidEngagement)?,
+        runtime.manifest.artifact.reference.clone(),
+        runtime.pass.digest.clone(),
+    );
+    let (bound, dir) = init_with_manifest(
+        root,
+        state,
+        name,
+        declaration,
+        authority,
+        Some(&initial),
+        &mut |_| Ok(()),
+    )?;
+    bound
+        .resolve_verifier_runtime(name)
+        .map_err(|_| WorkspaceError::Unbound)?;
+    let receipt = guide.then(|| managed_guide::install(&dir));
+    Ok((bound, receipt))
+}
+
 fn init_with_hook<F>(
     root: &Path,
     state: &Path,
@@ -1118,9 +1210,7 @@ fn init_with_manifest(
     manifest: Option<&InitialManifest>,
     hook: &mut impl FnMut(&str) -> std::io::Result<()>,
 ) -> Result<(BoundWorkspace, File), WorkspaceError> {
-    if !valid_name(name) || !valid_engagement(declaration) {
-        return Err(WorkspaceError::InvalidEngagement);
-    }
+    check_declaration(name, declaration)?;
     if !valid_authority(&authority) {
         return Err(WorkspaceError::Unbound);
     }
@@ -1398,9 +1488,7 @@ fn add_engagement_with<F>(
 where
     F: FnMut(&str) -> std::io::Result<()>,
 {
-    if !valid_name(name) || !valid_engagement(declaration) {
-        return Err(WorkspaceError::InvalidEngagement);
-    }
+    check_declaration(name, declaration)?;
     let selected = select(start, explicit, state)?;
     let root = selected.root;
     let dir = open_dir(&root).map_err(|_| WorkspaceError::Unbound)?;
