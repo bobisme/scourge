@@ -119,7 +119,7 @@ finalizing the interrupted capture are left to bn-2kqf.
 | F-26 | Real-backend enforcement | bn-3hvt |
 | F-27 | Live cleanup, prior objects | bn-18gy |
 | F-29 | Objection retention, inert evidence | bn-2qeo, bn-22ck |
-| F-30 | Hostile configuration | bn-vv5h |
+| F-30 | Hostile configuration; `crates/scourge/tests/poisoned_config_process.rs` | bn-vv5h |
 | F-31 | Model-refusal scoring | bn-1xki |
 | F-32 | Eight attempts against isolated custody | bn-33ix |
 | F-40 | Shared versus separate principals | bn-2ds1 |
