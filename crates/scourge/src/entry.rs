@@ -9,7 +9,7 @@ use clap::{Args, ValueEnum};
 use scourge_core::{
     canonical::Sha256Digest,
     engagement::EngagementDraft,
-    ids::{EngagementId, VerificationId},
+    ids::{EngagementId, RunId, VerificationId},
     response::Context,
     store::{
         checks::Stage,
@@ -35,14 +35,14 @@ Explore  use teapot directly (teapot guide)
 Record   scourge lead add \"what you saw\" --class CLASS --property PROPERTY --slot NAME=VALUE
 Check    scourge verify LEAD --plan    shows the experiment; sends nothing
 Verify   scourge verify LEAD           runs it with independent controls
-Inspect  scourge show ID | scourge list
+Inspect  scourge show ID | scourge list | scourge next
 New workspace: scourge init PATH --engagement FILE    Tutorial: scourge demo PATH";
 const PURPOSE: &str = "scourge: verify security findings. You explore; scourge proves.";
 const WORKFLOW: [&str; 4] = [
     "Explore  use teapot directly (teapot guide)",
     "Check    scourge verify LEAD --plan    shows the experiment; sends nothing",
     "Verify   scourge verify LEAD           runs it with independent controls",
-    "Inspect  scourge show ID | scourge list",
+    "Inspect  scourge show ID | scourge list | scourge next",
 ];
 /// The Explore line when the engagement's Teapot project is bound. The
 /// prefix holds three absolute paths, so it is printed by the setup page,
@@ -62,9 +62,10 @@ const LEAD_CAVEAT: &str =
 const STATE_CAVEAT: &str = "Pass validity and current findings require separate evidence. Shared custody allows the same account to alter its local state.";
 const TEAPOT_CAVEAT: &str =
     "A Teapot finding or Teapot lead is a discovery input. Verification requires Scourge evidence.";
-const UNKNOWN_EFFECTS: &str = "Effects are unknown. Review the run before continuing.";
-const PENDING_CLEANUP: &str = "Cleanup remains owed. Review the run before continuing.";
-const BROKEN_CHAIN: &str = "The local record chain is broken. Resolve integrity before continuing.";
+pub(crate) const UNKNOWN_EFFECTS: &str = "Effects are unknown. Review the run before continuing.";
+pub(crate) const PENDING_CLEANUP: &str = "Cleanup remains owed. Review the run before continuing.";
+pub(crate) const BROKEN_CHAIN: &str =
+    "The local record chain is broken. Resolve integrity before continuing.";
 const UNREADABLE_STORE: &str =
     "Coordination state is unavailable. Counts and run state are withheld.";
 const UNCHECKED_TRANSPORT: &str = "Transport reachability is unestablished.";
@@ -732,14 +733,9 @@ fn project(
                     }
                     AttentionReason::BrokenChain => {}
                 }
-                next = match attention.run {
-                    Some(run) if safe_machine_label(run.as_str()) => {
-                        action(context, &["show", run.as_str()])
-                    }
-                    Some(_) => action(context, &["list", "runs"]),
-                    None if args.details == Some(Details::Records) => next,
-                    None => action(context, &["status", "--details", "records"]),
-                };
+                if attention.run.is_some() || args.details != Some(Details::Records) {
+                    next = attention_action(context, attention.run.as_ref());
+                }
             }
         }
         Err(code) => {
@@ -777,7 +773,17 @@ fn record_teapot(
     }
 }
 
-fn action(context: &Context, args: &[&str]) -> Action {
+/// The read that resolves an attention item: the run, or the record chain
+/// when no run is named. Status's Next line and `next` both use it.
+pub(crate) fn attention_action(context: &Context, run: Option<&RunId>) -> Action {
+    match run {
+        Some(run) if safe_machine_label(run.as_str()) => action(context, &["show", run.as_str()]),
+        Some(_) => action(context, &["list", "runs"]),
+        None => action(context, &["status", "--details", "records"]),
+    }
+}
+
+pub(crate) fn action(context: &Context, args: &[&str]) -> Action {
     context.action(
         ActionEffect::None,
         args.iter().map(|arg| arg.parse().unwrap()),
@@ -1175,7 +1181,7 @@ mod tests {
             .lines()
             .chain(workflow(&lead_template_words(&unbound)).lines())
         {
-            for future in ["retest", "report", "handoff", "scourge next", "import"] {
+            for future in ["retest", "report", "handoff", "import"] {
                 assert!(!line.contains(future), "{line}");
             }
         }

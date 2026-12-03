@@ -62,6 +62,14 @@ against the local fixture. The fixture and engine stop after eight hours or
 when you run the stop command. The workspace and evidence remain available
 after stopping.
 
+`scourge next` prints up to three actions with their reasons, in a fixed
+order: runs with unknown effects, runs that still owe cleanup, integrity
+problems, leads ready to verify, leads missing slots, then findings with
+linked records (a disputed one first). Every action is a read that sends
+nothing. `next` reads only local coordination metadata, and when a run or
+the record chain needs attention its first action is the `Next` line of
+`scourge status`.
+
 `scourge retest FINDING --plan` plans a fix comparison against the finding's
 status record and sends nothing: it says whether a sequential comparison is
 valid, how many rounds the retest needs and what they cost in requests. The

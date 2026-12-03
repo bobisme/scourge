@@ -16,13 +16,13 @@ use scourge_core::{
         Environment, ExecutableKind, native_session,
         passive::{PassiveError, PassiveTeapot},
     },
-    template::{ClaimClass, SlotKind, SlotValue, SuppliedBy, Templates},
+    template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates},
     verification::registry::{KNOWN_MISSES, ORACLE_GUIDE_PATH, ORACLE_ID, ORACLE_VERSION},
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
         ResponseV1, Timestamp,
     },
-    workspace::{BoundWorkspace, TeapotProjectAuthority},
+    workspace::{BoundWorkspace, TeapotProjectAuthority, TrustedPrincipalSlot},
 };
 use serde_json::{Value, json};
 
@@ -813,29 +813,13 @@ pub fn plan(
         }
         return binding_failure(&context, &draft, refusal);
     }
-    let mut missing = Vec::new();
     let template = current
         .lead
         .class
         .as_ref()
         .and_then(|class| registered_template(class.as_str()).ok());
-    if current.lead.class.is_none() {
-        missing.push("class".to_owned());
-    }
-    if let Some(template) = template {
-        for (name, declaration) in &template.template.slots {
-            let present = match declaration.kind {
-                SlotKind::Property => current.lead.property.is_some(),
-                _ => current
-                    .lead
-                    .slots
-                    .contains_key(&wire(name.as_str()).expect("registered slot")),
-            };
-            if !present {
-                missing.push(name.as_str().to_owned());
-            }
-        }
-    }
+    let operator = crate::entry::operator_slots(Some(workspace), engagement.as_str());
+    let missing = missing_slots(&current.lead, &operator).unwrap_or_default();
     if template.is_some() {
         project_oracle_guide(&mut experiment);
     }
@@ -1439,6 +1423,37 @@ fn binding_failure(
         ["status", "--details", "setup"].map(|word| wire(word).expect("setup argv")),
     ));
     response
+}
+
+/// The template slots a lead has not supplied, with `class` alone when it
+/// names none. A slot the operator's runtime binds counts as supplied.
+/// `None` when the class has no compiled template: the lead stays a lead.
+/// `verify --plan` and `next` share this readiness.
+pub(crate) fn missing_slots(
+    lead: &LeadRevision,
+    operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
+) -> Option<Vec<String>> {
+    let Some(class) = lead.class.as_ref() else {
+        return Some(vec!["class".to_owned()]);
+    };
+    let template = registered_template(class.as_str()).ok()?;
+    Some(
+        template
+            .template
+            .slots
+            .iter()
+            .filter(|(name, declaration)| match declaration.kind {
+                SlotKind::Property => lead.property.is_none(),
+                _ => {
+                    !operator.contains_key(*name)
+                        && !lead
+                            .slots
+                            .contains_key(&wire(name.as_str()).expect("registered slot"))
+                }
+            })
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect(),
+    )
 }
 
 fn registered_template(

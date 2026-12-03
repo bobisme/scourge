@@ -28,7 +28,7 @@ use crate::{
     ids::{ArtifactId, EngagementId, LeadId, RequestKey, RunId, VerificationId, WireText},
     request::NormalizedInput,
     verification::registry,
-    wire::{Artifact, Completeness, Effect, RunState, RunSummary, Timestamp},
+    wire::{Artifact, Cleanup, Completeness, Effect, RunState, RunSummary, Timestamp},
 };
 
 const REQUEST_KEYS_SCHEMA_VERSION: usize = 3;
@@ -500,9 +500,43 @@ fn validate_wal_header(store: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Untrusted evidence establishes nothing, so its effects are unknown.
-fn established_effects(trusted: bool, known: Effect) -> Effect {
-    if trusted { known } else { Effect::Unknown }
+/// Where a run's effects are established, by the command that accepted it.
+enum Provenance<'a> {
+    /// Verify records steps and a capture handle. Untrusted evidence
+    /// establishes nothing, so its effects are unknown.
+    Steps { trusted: bool },
+    /// `engagement check` records no steps and no capture handle by
+    /// contract. Its effects are the settled `runs.effects`, and only once
+    /// the check is finalized and every plant's cleanup obligation reached a
+    /// terminal outcome; a running check, or one killed between a plant and
+    /// its remove, is unknown.
+    Check {
+        state: RunState,
+        obligations: &'a [super::CleanupObligation],
+    },
+}
+
+/// The one per-command rule every reader applies (`list`, `show`, `run
+/// show`, status and `next`) over effects already derived from the steps.
+fn established_effects(provenance: Provenance<'_>, known: Effect) -> Effect {
+    use crate::domain::CleanupObjectOutcome as Outcome;
+    match provenance {
+        Provenance::Steps { trusted: true } => known,
+        Provenance::Steps { trusted: false } => Effect::Unknown,
+        Provenance::Check { state, obligations } => {
+            let pending = obligations.iter().any(|obligation| {
+                matches!(
+                    obligation.outcome,
+                    Outcome::Owed | Outcome::InFlight | Outcome::Unknown
+                )
+            });
+            if state != RunState::Finalized || pending {
+                Effect::Unknown
+            } else {
+                known
+            }
+        }
+    }
 }
 
 pub struct Snapshot<'a> {
@@ -541,7 +575,17 @@ pub struct RunRecovery {
 
 impl RunRecovery {
     pub fn established_effects(&self) -> Effect {
-        established_effects(self.trusted_evidence, self.acceptance.run.known_effects())
+        let provenance = if self.input.command() == super::ENGAGEMENT_CHECK_COMMAND {
+            Provenance::Check {
+                state: self.acceptance.run.state,
+                obligations: &self.cleanup,
+            }
+        } else {
+            Provenance::Steps {
+                trusted: self.trusted_evidence,
+            }
+        };
+        established_effects(provenance, self.acceptance.run.known_effects())
     }
 
     /// An intent without a durable outcome leaves dispatch unresolved even
@@ -766,6 +810,21 @@ impl LinkedChain {
     }
 }
 
+/// The entry snapshot over a writer's connection, through the same
+/// [`Scope::entry_status`] derivation readers use.
+#[cfg(test)]
+pub(super) fn entry_snapshot(
+    db: &Connection,
+    engagement: &EngagementId,
+) -> Result<super::entry::EntrySnapshot> {
+    Scope {
+        db,
+        engagement: engagement.clone(),
+        schema_version: schema_version(db)?,
+    }
+    .entry_status()
+}
+
 pub struct Scope<'a> {
     db: &'a Connection,
     engagement: EngagementId,
@@ -918,7 +977,30 @@ impl Scope<'_> {
     }
 
     pub fn entry_status(&self) -> Result<super::entry::EntrySnapshot> {
-        super::entry::read(self.db, &self.engagement)
+        super::entry::read(self.db, &self.engagement, self.run_attention()?)
+    }
+
+    /// Runs with unknown effects, then runs with owed cleanup, in ID order.
+    /// Effects come from [`Self::runs`], the derivation `list` and `show`
+    /// use; cleanup reads the run summary and every recorded obligation
+    /// (`run_cleanup` and `run_check_cleanup`) this schema has.
+    pub fn run_attention(&self) -> Result<super::entry::RunAttention> {
+        let mut attention = super::entry::RunAttention::default();
+        for view in self.runs(None, u32::MAX, 0)? {
+            let id = view.run.id;
+            if view.effects == Effect::Unknown {
+                attention.unknown_effects.push(id);
+            } else if matches!(
+                view.run.cleanup,
+                Cleanup::Partial | Cleanup::Failed | Cleanup::Unknown
+            ) || super::obligations::run_obligations(self.db, &id, self.schema_version)?
+                .iter()
+                .any(super::obligations::CleanupObligation::unresolved)
+            {
+                attention.owed_cleanup.push(id);
+            }
+        }
+        Ok(attention)
     }
 
     pub fn entry_record_ids(&self, limit: u32, offset: u32) -> Result<Vec<VerificationId>> {
@@ -1155,19 +1237,37 @@ impl Scope<'_> {
             })?
             .map(|row| row?.as_deref().map(tag_value).transpose())
             .collect::<Result<Vec<Option<Effect>>>>()?;
-        let trusted = if self.schema_version < RUN_RECOVERY_SCHEMA_VERSION {
-            false
+        let check = self.schema_version >= REQUEST_KEYS_SCHEMA_VERSION
+            && exists(
+                self.db,
+                "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
+                params![view.run.id.as_str(), super::ENGAGEMENT_CHECK_COMMAND],
+            )?;
+        let obligations;
+        let provenance = if check {
+            obligations =
+                super::obligations::run_obligations(self.db, &view.run.id, self.schema_version)?;
+            Provenance::Check {
+                state: view.run.state,
+                obligations: &obligations,
+            }
         } else {
-            self.db
-                .query_row(
-                    "SELECT trusted_evidence FROM run_recovery WHERE run_id=?",
-                    [view.run.id.as_str()],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(true)
+            Provenance::Steps {
+                trusted: if self.schema_version < RUN_RECOVERY_SCHEMA_VERSION {
+                    false
+                } else {
+                    self.db
+                        .query_row(
+                            "SELECT trusted_evidence FROM run_recovery WHERE run_id=?",
+                            [view.run.id.as_str()],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(true)
+                },
+            }
         };
-        view.effects = established_effects(trusted, derive_effects(view.effects, steps));
+        view.effects = established_effects(provenance, derive_effects(view.effects, steps));
         Ok(view)
     }
 
@@ -1451,4 +1551,63 @@ fn decode_run(row: RunRow) -> Result<RunView> {
         },
         effects: tag_value(&row.effects)?,
     })
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::{Provenance, established_effects};
+    use crate::{
+        domain::{CleanupObjectOutcome as Outcome, CleanupOwnership},
+        store::CleanupObligation,
+        wire::{Effect, RunState},
+    };
+
+    fn plant(outcome: Outcome) -> CleanupObligation {
+        CleanupObligation {
+            run_id: "R-check".parse().unwrap(),
+            object: "property.orders".into(),
+            object_id: Some("o-1".into()),
+            ownership: CleanupOwnership::Established,
+            outcome,
+        }
+    }
+
+    /// A check's settled effects stand only once it is finalized and every
+    /// plant's cleanup reached a terminal outcome; a failed removal is
+    /// terminal (cleanup is owed, the effect is known).
+    #[test]
+    fn check_effects_need_a_settled_run_and_terminal_obligations() {
+        let check = |state, outcomes: &[Outcome]| {
+            let obligations = outcomes.iter().copied().map(plant).collect::<Vec<_>>();
+            established_effects(
+                Provenance::Check {
+                    state,
+                    obligations: &obligations,
+                },
+                Effect::Observed,
+            )
+        };
+        assert_eq!(check(RunState::Finalized, &[]), Effect::Observed);
+        for terminal in [Outcome::Complete, Outcome::Failed, Outcome::NotRequired] {
+            assert_eq!(check(RunState::Finalized, &[terminal]), Effect::Observed);
+        }
+        for pending in [Outcome::Owed, Outcome::InFlight, Outcome::Unknown] {
+            assert_eq!(
+                check(RunState::Finalized, &[Outcome::Complete, pending]),
+                Effect::Unknown
+            );
+        }
+        for unsettled in [RunState::Declared, RunState::Running] {
+            assert_eq!(check(unsettled, &[]), Effect::Unknown);
+        }
+        // Verify's rule is unchanged: untrusted evidence establishes nothing.
+        assert_eq!(
+            established_effects(Provenance::Steps { trusted: false }, Effect::None),
+            Effect::Unknown
+        );
+        assert_eq!(
+            established_effects(Provenance::Steps { trusted: true }, Effect::None),
+            Effect::None
+        );
+    }
 }

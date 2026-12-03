@@ -278,7 +278,7 @@ fn cleanup_outcome_is_durable_without_erasing_an_oracle_result() {
     let recovered = store.recover_run(&run.id).unwrap();
     assert_eq!(recovered.oracle_result, Some(OracleResult::True));
     assert_eq!(recovered.cleanup, Cleanup::Failed);
-    let entry = entry::read(&store.db, &run.engagement).unwrap();
+    let entry = super::read::entry_snapshot(&store.db, &run.engagement).unwrap();
     let attention = entry.attention.expect("failed cleanup must lead Next");
     assert_eq!(attention.reason, entry::AttentionReason::PendingCleanup);
     assert_eq!(attention.run.as_ref(), Some(&run.id));
@@ -1495,7 +1495,7 @@ fn metadata_receipts_cannot_mutate_execution_cleanup_or_publication() {
     use super::request_tests::seed_recoverable_verification;
 
     for command in ["verify", "other"] {
-        let (_dir, mut store) = open();
+        let (dir, mut store) = open();
         let scope = RequestScope::new("metadata".parse().unwrap(), "one".parse().unwrap());
         let (lead, _, _) = seed_recoverable_verification(&mut store, &scope);
         let input = Invocation::new(command, serde_json::json!({"lead_id": lead}))
@@ -1671,9 +1671,25 @@ fn metadata_receipts_cannot_mutate_execution_cleanup_or_publication() {
                 store.checkpoint(&scope.engagement).unwrap().1,
                 intent.expected_head
             );
-            let status = entry::read(&store.db, &scope.engagement).unwrap();
-            assert_eq!(status.attention_runs, 0);
-            assert!(status.attention.is_none());
+            let status = super::read::entry_snapshot(&store.db, &scope.engagement).unwrap();
+            // Attention derives effects as list and show do (bn-23ed): no
+            // capture handle was retained, so the evidence is untrusted and
+            // the run's effects are unknown, whatever its stored column says.
+            let listed = super::read::ReadStore::open(&dir.path().join("state.sqlite3"))
+                .unwrap()
+                .snapshot(|snapshot| {
+                    let scope = snapshot.scope(scope.engagement.clone())?;
+                    Ok(scope.runs(None, 10, 0)?[0].effects)
+                })
+                .unwrap();
+            assert_eq!(listed, Effect::Unknown);
+            assert_eq!(status.run_attention.unknown_effects, [run.id.clone()]);
+            assert!(status.run_attention.owed_cleanup.is_empty());
+            assert_eq!(status.attention_runs, 1);
+            assert_eq!(
+                status.attention.map(|attention| attention.reason),
+                Some(entry::AttentionReason::UnknownEffects)
+            );
         }
 
         // Re-open a pending candidate retained from before the fallback was
@@ -3742,7 +3758,7 @@ fn broken_predecessor_head_and_index_are_integrity_failures_on_read() {
         let error = store.checkpoint(&first.engagement).unwrap_err();
         assert!(matches!(error, StoreError::Integrity));
         assert_eq!(error.error_code(), crate::wire::ErrorCode::IntegrityFailure);
-        let snapshot = crate::store::entry::read(&store.db, &first.engagement).unwrap();
+        let snapshot = super::read::entry_snapshot(&store.db, &first.engagement).unwrap();
         assert!(snapshot.broken_chain);
     };
 

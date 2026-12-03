@@ -374,6 +374,9 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 "run show \"$run_id\"" | "run show --request-key \"$request_key\"" => "shown",
                 "list leads --limit 10" | "list runs --status finalized --format json" => "listed",
                 "doctor" | "doctor --engagement demo --format json" => "checked",
+                // Next reads coordination metadata only. R-1 has no trusted
+                // evidence, so it suggests that run.
+                "next" | "next --engagement demo --format json" => "next",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -405,7 +408,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 16);
+    assert_eq!(seen.len(), 18);
     assert_eq!(demo_examples.len(), 2);
 }
 #[test]

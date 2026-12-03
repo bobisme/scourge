@@ -30,6 +30,7 @@ mod engagement_draft;
 mod finding;
 mod lead;
 mod managed_guide;
+mod next;
 mod read;
 mod retest;
 mod run;
@@ -71,6 +72,11 @@ pub enum Command {
         after_help = "Examples:\n  scourge list leads --limit 10\n  scourge list runs --status finalized --format json\n\nAgent workflow: follow next to advance a page, or pass a listed ID to show."
     )]
     List(ListArgs),
+    /// Suggest up to three read-only actions with reasons, in a fixed order.
+    #[command(
+        after_help = "Examples:\n  scourge next\n  scourge next --engagement demo --format json\n\nOrder: runs with unknown effects, runs with owed cleanup, integrity problems, leads ready to verify, leads missing slots, findings awaiting retest or report. Every suggestion is a read that sends nothing. Next reads only local coordination metadata: it opens no instrument, evidence or credential."
+    )]
+    Next,
     /// Read the latest recorded checks for an engagement.
     #[command(
         after_help = "Examples:\n  scourge doctor\n  scourge doctor --engagement demo --format json\n\nAgent workflow: inspect the age, missing checks and recorded failures. Doctor runs no checks."
@@ -187,6 +193,7 @@ impl Command {
             Self::Show { .. } => "show",
             Self::List(_) => "list",
             Self::Doctor => "doctor",
+            Self::Next => "next",
             Self::Version => "version",
             Self::Init { .. } => "init",
             Self::Demo(_) => "demo",
@@ -932,6 +939,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             invocation.format,
         );
     }
+    if let Command::Next = &invocation.command {
+        let name = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok((name, _)) => name,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return next::dispatch(context, &selected, engagement);
+    }
     if let Command::Verify(args) = &invocation.command {
         let (name, declaration) = match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
@@ -1111,6 +1131,7 @@ fn write_human(
         if !doctor::write_checks(response, format, stdout)?
             && !run::write_human(response, format, stdout)?
             && !read::write_objects(response, format, stdout)?
+            && !next::write_human(response, format, stdout)?
         {
             if format == Format::Pretty {
                 writeln!(stdout, "{}: {}", command.as_str(), result.as_str())?;

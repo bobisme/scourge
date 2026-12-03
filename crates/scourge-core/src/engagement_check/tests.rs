@@ -49,6 +49,36 @@ fn plan(manifest: &ManifestRevision) -> CheckPlan {
     )
 }
 
+/// What every reader derives for one check run: its listed effects, `run
+/// show`'s effects, and the attention status and `next` both read (bn-3ftz).
+fn read_effects(
+    path: &std::path::Path,
+    scope: &RequestScope,
+    run: &crate::ids::RunId,
+) -> (Effect, Effect, crate::store::entry::RunAttention, bool) {
+    let reader = crate::store::read::ReadStore::open(path).unwrap();
+    let shown = reader
+        .recover(scope, crate::store::read::RecoverySelector::Run(run))
+        .unwrap()
+        .established_effects();
+    reader
+        .snapshot(|snapshot| {
+            let scope = snapshot.scope(scope.engagement.clone())?;
+            let listed = scope
+                .runs(None, 100, 0)?
+                .into_iter()
+                .find(|view| view.run.id == *run)
+                .unwrap()
+                .effects;
+            let entry = scope.entry_status()?;
+            let unknown_first = entry.attention.as_ref().is_some_and(|attention| {
+                attention.reason == crate::store::entry::AttentionReason::UnknownEffects
+            });
+            Ok((listed, shown, entry.run_attention, unknown_first))
+        })
+        .unwrap()
+}
+
 struct Harness {
     _directory: tempfile::TempDir,
     path: PathBuf,
@@ -387,6 +417,14 @@ fn development_fixture_check_passes_probing_planting_and_removing_each_once() {
             .unwrap(),
         report.run
     );
+    // A check has no steps and no capture handle by contract. Settled with
+    // every object removed, it reads its settled effects in list, run show,
+    // status and next: no unknown effects and no owed cleanup.
+    let (listed, shown, attention, unknown_first) =
+        read_effects(&harness.path, &harness.scope, &report.acceptance.run.id);
+    assert_eq!((listed, shown), (Effect::Observed, Effect::Observed));
+    assert_eq!(attention, crate::store::entry::RunAttention::default());
+    assert!(!unknown_first);
 }
 
 #[test]
@@ -931,6 +969,12 @@ fn sigkill_between_plant_and_remove_leaves_a_named_obligation_that_blocks_close(
         .recover(&scope, crate::store::read::RecoverySelector::Run(&run.id))
         .unwrap();
     assert_eq!(recovery.cleanup, obligations);
+    // Every reader, status and next included, reads the killed check's
+    // effects as unknown, not its stored column.
+    let (listed, shown, attention, unknown_first) = read_effects(&path, &scope, &run.id);
+    assert_eq!((listed, shown), (Effect::Unknown, Effect::Unknown));
+    assert_eq!(attention.unknown_effects, std::slice::from_ref(&run.id));
+    assert!(unknown_first);
     // The engagement cannot close until the operator accepts it by name.
     let refused = store
         .close_engagement(&scope.engagement, &BTreeSet::new())

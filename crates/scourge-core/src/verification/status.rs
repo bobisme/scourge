@@ -30,6 +30,23 @@ pub enum LeadState {
     Deferred,
     Blocked,
 }
+/// A lead's disposition from its attributed events: the latest disposition
+/// wins, and a later revision reopens it. Status and `next` share this.
+pub fn lead_state(events: &[crate::domain::LeadEvent]) -> LeadState {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event.kind {
+            LeadEventKind::Withdrawn => Some(LeadState::Withdrawn),
+            LeadEventKind::Duplicate { .. } => Some(LeadState::Duplicate),
+            LeadEventKind::Deferred => Some(LeadState::Deferred),
+            LeadEventKind::Blocked { .. } => Some(LeadState::Blocked),
+            LeadEventKind::Set { .. } => Some(LeadState::Open),
+            _ => None,
+        })
+        .unwrap_or(LeadState::Open)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastOutcome {
     None,
@@ -334,19 +351,7 @@ impl StatusComputer {
             if facts.refutation {
                 return without_record(Status::Refuted);
             }
-            let state = snapshot
-                .events()
-                .iter()
-                .rev()
-                .find_map(|event| match event.kind {
-                    LeadEventKind::Withdrawn => Some(LeadState::Withdrawn),
-                    LeadEventKind::Duplicate { .. } => Some(LeadState::Duplicate),
-                    LeadEventKind::Deferred => Some(LeadState::Deferred),
-                    LeadEventKind::Blocked { .. } => Some(LeadState::Blocked),
-                    LeadEventKind::Set { .. } => Some(LeadState::Open),
-                    _ => None,
-                })
-                .unwrap_or(LeadState::Open);
+            let state = lead_state(snapshot.events());
             let last = records
                 .iter()
                 .rev()

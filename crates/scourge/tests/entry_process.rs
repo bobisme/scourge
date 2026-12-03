@@ -938,7 +938,7 @@ fn cold_agent_reaches_verify_plan_from_discovery_and_supplied_lead() {
             "Record   scourge lead add \"what you saw\" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL --slot owner=PRINCIPAL",
             "Check    scourge verify LEAD --plan    shows the experiment; sends nothing",
             "Verify   scourge verify LEAD           runs it with independent controls",
-            "Inspect  scourge show ID | scourge list",
+            "Inspect  scourge show ID | scourge list | scourge next",
         ]
     );
     assert_eq!(lines.last(), Some(&CLOSING));
@@ -956,7 +956,7 @@ fn cold_agent_reaches_verify_plan_from_discovery_and_supplied_lead() {
     }
     // Property names may contain these words; only the workflow is checked.
     let workflow = lines[..6].join("\n");
-    for future in ["retest", "report", "handoff", "scourge next", "import"] {
+    for future in ["retest", "report", "handoff", "import"] {
         assert!(!workflow.contains(future), "{workflow}");
     }
     // AUTHORITY_REQUIRED carries its meaning and what still works.
@@ -1081,4 +1081,371 @@ fn cold_agent_reaches_verify_plan_from_discovery_and_supplied_lead() {
     assert_eq!(planned.result.unwrap().as_str(), "planned");
     assert_eq!(planned.extensions["experiment"]["lead_id"], id.as_str());
     assert_eq!(planned.extensions["experiment"]["target_traffic"], false);
+}
+
+/// The fixed `next` order of plan §8.3.
+const NEXT_ORDER: [&str; 6] = [
+    "unknown_effects",
+    "owed_cleanup",
+    "integrity_problem",
+    "lead_ready",
+    "lead_missing_slots",
+    "finding_awaiting_retest_or_report",
+];
+
+fn seed_next_lead(store: &mut Store, engagement: &EngagementId, id: &str, class: Option<&str>) {
+    let complete = class == Some("web-authz/private-object-read");
+    store
+        .append_lead_revision(
+            engagement,
+            &LeadRevision {
+                lead_id: id.parse().unwrap(),
+                revision: 1,
+                text: LEAD_BODY.parse().unwrap(),
+                class: class.map(|class| class.parse().unwrap()),
+                property: complete.then(|| "orders".parse().unwrap()),
+                slots: if complete {
+                    BTreeMap::from([
+                        ("owner".parse().unwrap(), serde_json::json!("alice")),
+                        ("other".parse().unwrap(), serde_json::json!("bob")),
+                    ])
+                } else {
+                    BTreeMap::new()
+                },
+                proposed_policy: None,
+                origin: scourge_core::domain::LeadOrigin::Local,
+                source_ref: None,
+                endpoint: None,
+                flow_ids: Vec::new(),
+                producer_confidence: None,
+            },
+        )
+        .unwrap();
+}
+
+/// A two-engagement workspace holding `highest` and every category after it
+/// in the fixed order, plus leads that `next` must pass over: a withdrawn
+/// complete lead and a lead whose class has no template.
+fn next_fixture(highest: &str) -> TestWorkspace {
+    let rank = NEXT_ORDER.iter().position(|name| *name == highest).unwrap();
+    let present = |name: &str| NEXT_ORDER.iter().position(|item| *item == name).unwrap() >= rank;
+    let fixture = TestWorkspace::new();
+    workspace::add_engagement(&fixture.root, None, &fixture.state, "second", DECLARATION).unwrap();
+    let mut store = fixture.store();
+    let class = Some("web-authz/private-object-read");
+
+    // Skipped: withdrawn, and a class with no compiled template.
+    seed_next_lead(&mut store, &fixture.id, "L-00001", class);
+    store
+        .append_lead_event(&scourge_core::domain::LeadEvent {
+            lead_id: "L-00001".parse().unwrap(),
+            lead_revision: 1,
+            kind: scourge_core::domain::LeadEventKind::Withdrawn,
+            actor: "test".parse().unwrap(),
+            reason: "withdrawn".parse().unwrap(),
+            evidence: Vec::new(),
+            recorded_at: OBSERVED.parse().unwrap(),
+        })
+        .unwrap();
+    seed_next_lead(
+        &mut store,
+        &fixture.id,
+        "L-00003",
+        Some("web-authz/no-template"),
+    );
+    // Skipped: a complete lead blocked by a model refusal (bn-1xki) is never
+    // tested here; another authorized model picks it up.
+    seed_next_lead(&mut store, &fixture.id, "L-00006", class);
+    store
+        .append_lead_event(&scourge_core::domain::LeadEvent {
+            lead_id: "L-00006".parse().unwrap(),
+            lead_revision: 1,
+            kind: scourge_core::domain::LeadEventKind::Blocked {
+                code: "model_refused".parse().unwrap(),
+            },
+            actor: "test".parse().unwrap(),
+            reason: "refused".parse().unwrap(),
+            evidence: Vec::new(),
+            recorded_at: OBSERVED.parse().unwrap(),
+        })
+        .unwrap();
+
+    if present("finding_awaiting_retest_or_report") {
+        seed_next_lead(&mut store, &fixture.id, "L-00005", None);
+        let mut run = Run::declare(fixture.id.clone(), Sha256Digest::of(b"experiment"));
+        run.id = "R-finding".parse().unwrap();
+        let revision = historical_run::seed(&fixture.database(), &run);
+        run.state = scourge_core::wire::RunState::Finalized;
+        store.record_run(&run, Some(revision)).unwrap();
+        let mut index = VerificationIndex {
+            engagement: fixture.id.clone(),
+            sequence: 1,
+            record_id: "V-local".parse().unwrap(),
+            run_id: run.id.clone(),
+            lead_id: "L-00005".parse().unwrap(),
+            record: Artifact {
+                artifact_id: "artifact.pointer".parse().unwrap(),
+                digest: Sha256Digest::of(b"only a coordination pointer"),
+            },
+        };
+        let record_bytes = verification_bytes(&index, &run, None);
+        index.record.digest = Sha256Digest::of(&record_bytes);
+        let intent = PublicationIntentV1 {
+            schema: PublicationIntentV1Tag::PublicationIntentV1,
+            intent_id: "P-local".parse().unwrap(),
+            engagement: fixture.id.clone(),
+            run_id: index.run_id.clone(),
+            record_id: index.record_id.clone(),
+            record_digest: index.record.digest.clone(),
+            expected_head: Checkpoint {
+                engagement: fixture.id.clone(),
+                sequence: 0,
+                record_digest: None,
+            },
+            state: PublicationState::Pending,
+            artifact_id: None,
+        };
+        historical_run::seed_linked_record(
+            &fixture.database(),
+            &intent,
+            &index,
+            Some(&record_bytes),
+        );
+    }
+    if present("lead_missing_slots") {
+        seed_next_lead(&mut store, &fixture.id, "L-00004", None);
+    }
+    if present("lead_ready") {
+        seed_next_lead(&mut store, &fixture.id, "L-00002", class);
+    }
+    let raw = Connection::open(fixture.database()).unwrap();
+    raw.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )
+    .unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    if present("integrity_problem") {
+        raw.execute(
+            "UPDATE engagements SET head_sequence=head_sequence+1 WHERE id=?",
+            [fixture.id.as_str()],
+        )
+        .unwrap();
+    }
+    if present("owed_cleanup") {
+        // Only a recorded `engagement check` obligation says cleanup is owed:
+        // the run's own summary reads not_required.
+        let mut run = Run::declare(fixture.id.clone(), Sha256Digest::of(b"check"));
+        run.id = "R-cleanup".parse().unwrap();
+        historical_run::seed(&fixture.database(), &run);
+        raw.execute(
+            "INSERT INTO run_check_cleanup (run_id, property, object_id, ownership, outcome)
+             VALUES ('R-cleanup', 'orders', 'object-1', 'established', 'failed')",
+            [],
+        )
+        .unwrap();
+    }
+    if present("unknown_effects") {
+        // The stored column says none; the step intent with no outcome makes
+        // the derived effects unknown, as list and show derive them.
+        let mut run = Run::declare(fixture.id.clone(), Sha256Digest::of(b"killed"));
+        run.id = "R-effects".parse().unwrap();
+        run.steps.push(scourge_core::domain::RunStep {
+            number: 1,
+            step: "round.1.P".parse().unwrap(),
+            request_digest: Sha256Digest::of(b"plant"),
+            flow_id_floor: Some(30),
+            instrument_reference: None,
+            effects: None,
+            flows: Vec::new(),
+        });
+        historical_run::seed(&fixture.database(), &run);
+    }
+    fixture
+}
+
+/// `next` puts `expected` first, keeps the fixed order, and every argv it
+/// prints passes the M1.2.5 launch check. An attention item is also what
+/// status's Next line names.
+fn assert_next_first(expected: &str) -> ResponseV1 {
+    let fixture = next_fixture(expected);
+    let response = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    assert_eq!(response.command.as_ref().unwrap().as_str(), "next");
+    assert_eq!(response.engagement, Some(fixture.id.clone()));
+    let suggestions = response.extensions["suggestions"].as_array().unwrap();
+    let ranks = suggestions
+        .iter()
+        .map(|item| {
+            assert!(!item["reason"].as_str().unwrap().is_empty(), "{item}");
+            assert_eq!(item["effects"], "none");
+            NEXT_ORDER
+                .iter()
+                .position(|name| *name == item["category"])
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(suggestions[0]["category"], expected, "{suggestions:?}");
+    assert!(ranks.is_sorted(), "{suggestions:?}");
+    assert!((1..=3).contains(&suggestions.len()));
+    assert_eq!(response.next.len(), suggestions.len());
+    // Leads passed over never appear.
+    for skipped in ["L-00001", "L-00003", "L-00006"] {
+        assert!(
+            suggestions.iter().all(|item| item["subject"] != skipped),
+            "{suggestions:?}"
+        );
+    }
+
+    let mut harness = ActionHarness::default();
+    harness.collect(&response);
+    harness.launch_all(&fixture);
+
+    if NEXT_ORDER[..3].contains(&expected) {
+        let status = machine(fixture.call(&["--json", "--engagement", "orders", "status"]));
+        assert_eq!(status.next[0], response.next[0], "status and next disagree");
+    }
+    response
+}
+
+#[test]
+fn next_puts_unknown_effects_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("unknown_effects");
+    assert_eq!(
+        response.extensions["suggestions"][0]["subject"],
+        "R-effects"
+    );
+    assert!(words(&response.next[0]).ends_with(&["show", "R-effects"]));
+    // Six categories are present; three are suggested and the rest counted.
+    assert_eq!(response.next.len(), 3);
+    assert_eq!(response.extensions["suggestions_omitted"], 3);
+}
+
+#[test]
+fn next_puts_owed_cleanup_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("owed_cleanup");
+    assert_eq!(
+        response.extensions["suggestions"][0]["subject"],
+        "R-cleanup"
+    );
+    assert!(words(&response.next[0]).ends_with(&["show", "R-cleanup"]));
+}
+
+#[test]
+fn next_puts_integrity_problems_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("integrity_problem");
+    assert!(words(&response.next[0]).ends_with(&["status", "--details", "records"]));
+}
+
+#[test]
+fn next_puts_ready_leads_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("lead_ready");
+    let suggestions = &response.extensions["suggestions"];
+    assert_eq!(suggestions[0]["subject"], "L-00002");
+    assert!(words(&response.next[0]).ends_with(&["verify", "L-00002", "--plan"]));
+    assert_eq!(suggestions[1]["category"], "lead_missing_slots");
+    assert_eq!(
+        suggestions[2]["category"],
+        "finding_awaiting_retest_or_report"
+    );
+}
+
+#[test]
+fn next_puts_leads_missing_slots_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("lead_missing_slots");
+    let suggestions = &response.extensions["suggestions"];
+    assert_eq!(suggestions[0]["subject"], "L-00004");
+    assert_eq!(suggestions[0]["missing"], serde_json::json!(["class"]));
+    assert!(words(&response.next[0]).ends_with(&["verify", "L-00004", "--plan"]));
+}
+
+#[test]
+fn next_puts_findings_awaiting_retest_or_report_first_when_it_is_the_highest_present() {
+    let response = assert_next_first("finding_awaiting_retest_or_report");
+    assert_eq!(
+        response.extensions["suggestions"][0]["subject"],
+        "finding:L-00005"
+    );
+    assert!(words(&response.next[0]).ends_with(&["show", "finding:L-00005", "--depth", "full"]));
+    assert_eq!(response.next.len(), 1);
+}
+
+#[test]
+fn next_with_nothing_to_do_suggests_nothing_and_says_so() {
+    let fixture = TestWorkspace::new();
+    let response = machine(fixture.call(&["--json", "next"]));
+    assert_eq!(response.result.unwrap().as_str(), "none");
+    assert!(response.next.is_empty());
+    assert_eq!(response.extensions["suggestions"], serde_json::json!([]));
+    let text = String::from_utf8(fixture.call(&["next"]).stdout).unwrap();
+    assert!(text.starts_with("next  none  "), "{text}");
+
+    let busy = next_fixture("unknown_effects");
+    let text = String::from_utf8(busy.call(&["--engagement", "orders", "next"]).stdout).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert!(
+        lines[0].starts_with("1  unknown_effects  R-effects  Effects are unknown."),
+        "{text}"
+    );
+    assert!(lines.contains(&"omitted  3"), "{text}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("next  "))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn next_names_a_disputed_finding_until_its_objection_is_withdrawn() {
+    let fixture = next_fixture("finding_awaiting_retest_or_report");
+    let suggestion = |fixture: &TestWorkspace| {
+        let response = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+        let mut harness = ActionHarness::default();
+        harness.collect(&response);
+        harness.launch_all(fixture);
+        response.extensions["suggestions"][0].clone()
+    };
+    assert!(suggestion(&fixture).get("disputed").is_none());
+
+    let objected = fixture.call(&[
+        "--json",
+        "--engagement",
+        "orders",
+        "finding",
+        "object",
+        "finding:L-00005",
+        "--reason",
+        "the control was not independent",
+        "--actor",
+        "reviewer",
+    ]);
+    assert!(objected.status.success(), "{objected:?}");
+    let disputed = suggestion(&fixture);
+    assert_eq!(disputed["category"], "finding_awaiting_retest_or_report");
+    assert_eq!(disputed["subject"], "finding:L-00005");
+    assert_eq!(disputed["disputed"], true);
+    assert!(
+        disputed["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("An objection is recorded and not withdrawn."),
+        "{disputed}"
+    );
+
+    let withdrawn = fixture.call(&[
+        "--json",
+        "--engagement",
+        "orders",
+        "finding",
+        "object",
+        "finding:L-00005",
+        "--withdraw",
+        "--reason",
+        "checked again",
+        "--actor",
+        "reviewer",
+    ]);
+    assert!(withdrawn.status.success(), "{withdrawn:?}");
+    assert!(suggestion(&fixture).get("disputed").is_none());
 }

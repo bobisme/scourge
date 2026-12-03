@@ -93,6 +93,20 @@ pub struct Attention {
     pub run: Option<RunId>,
 }
 
+/// Runs that need attention before any other work, in ID order. Effects are
+/// derived exactly as `list runs` and `show` derive them, so a run whose
+/// stored column says none but whose step intent has no outcome, or whose
+/// evidence is untrusted, is unknown. A run is in at most one list.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RunAttention {
+    /// Runs whose derived effects are unknown.
+    pub unknown_effects: Vec<RunId>,
+    /// Runs with known effects whose cleanup is owed: a partial, failed or
+    /// unknown cleanup summary, or a recorded cleanup obligation (verify's
+    /// rounds or `engagement check`'s plants) that is unresolved.
+    pub owed_cleanup: Vec<RunId>,
+}
+
 #[derive(Debug, Default)]
 pub struct EntrySnapshot {
     pub leads: u64,
@@ -101,13 +115,21 @@ pub struct EntrySnapshot {
     pub linked_records: u64,
     pub head_sequence: u64,
     pub broken_chain: bool,
+    /// The highest-priority condition: the first of `run_attention`, then
+    /// a broken chain.
     pub attention: Option<Attention>,
+    /// Every run that needs attention, as `next` lists them.
+    pub run_attention: RunAttention,
 }
 
 /// Read counts and the highest-priority outstanding condition from the same
 /// transaction. Only coordination metadata is examined. In particular, a
 /// structurally intact index establishes neither evidence nor finding status.
-pub(super) fn read(db: &Connection, engagement: &EngagementId) -> Result<EntrySnapshot> {
+pub(super) fn read(
+    db: &Connection,
+    engagement: &EngagementId,
+    attention: RunAttention,
+) -> Result<EntrySnapshot> {
     let id = engagement.as_str();
     let leads = count(db, "SELECT count(*) FROM leads WHERE engagement_id=?1", id)?;
     let runs = count(db, "SELECT count(*) FROM runs WHERE engagement_id=?1", id)?;
@@ -138,40 +160,26 @@ pub(super) fn read(db: &Connection, engagement: &EngagementId) -> Result<EntrySn
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
     )?;
 
-    // The same condition drives both the count and the chosen run. An intent
-    // with no recorded outcome is conservatively unresolved even if a process
-    // stopped before updating its parent run.
-    const ATTENTION: &str = "WITH attention AS (
-        SELECT r.id, CASE
-            WHEN r.effects='unknown' OR EXISTS (
-                SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND (s.effects IS NULL OR s.effects='unknown')
-            ) THEN 1
-            WHEN r.cleanup IN ('partial', 'failed', 'unknown') THEN 2
-        END AS priority
-        FROM runs r WHERE r.engagement_id=?1
-    )";
-    let top_run = db
-        .query_row(
-            &format!("{ATTENTION} SELECT count(*) OVER (), id, priority FROM attention WHERE priority IS NOT NULL ORDER BY priority, id LIMIT 1"),
-            [id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, u8>(2)?)),
-        )
-        .optional()?;
-    let attention_runs = unsigned(top_run.as_ref().map_or(0, |(count, _, _)| *count))?;
-    let attention = match top_run {
-        Some((_, run, priority)) => Some(Attention {
-            reason: match priority {
-                1 => AttentionReason::UnknownEffects,
-                2 => AttentionReason::PendingCleanup,
-                _ => return Err(StoreError::Decode),
-            },
-            run: Some(run.try_into().map_err(|_| StoreError::Decode)?),
-        }),
-        None if broken_chain => Some(Attention {
+    // The same derivation drives the count, the chosen run, and `next`.
+    let attention_runs = (attention.unknown_effects.len() + attention.owed_cleanup.len()) as u64;
+    let run_attention = attention.clone();
+    let attention = if let Some(run) = attention.unknown_effects.into_iter().next() {
+        Some(Attention {
+            reason: AttentionReason::UnknownEffects,
+            run: Some(run),
+        })
+    } else if let Some(run) = attention.owed_cleanup.into_iter().next() {
+        Some(Attention {
+            reason: AttentionReason::PendingCleanup,
+            run: Some(run),
+        })
+    } else if broken_chain {
+        Some(Attention {
             reason: AttentionReason::BrokenChain,
             run: None,
-        }),
-        None => None,
+        })
+    } else {
+        None
     };
     Ok(EntrySnapshot {
         leads,
@@ -181,6 +189,7 @@ pub(super) fn read(db: &Connection, engagement: &EngagementId) -> Result<EntrySn
         head_sequence: unsigned(head_sequence)?,
         broken_chain,
         attention,
+        run_attention,
     })
 }
 

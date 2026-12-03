@@ -1158,8 +1158,14 @@ fn no_native_reads(fixture: &Fixture) {
         fs::write(adapter, "#!/bin/sh\nexit 121\n").unwrap();
         fs::set_permissions(adapter, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    // A network sink the hostile config names as its target. A guarded read
+    // that connected anywhere would be killed; this also shows the sink
+    // itself never sees a connection.
+    let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/{SECRET}", sink.local_addr().unwrap());
     fs::write(&config, format!(
-        "teapot = {teapot:?}\ninvestigation = {investigation:?}\ncredentials = {credentials:?}\nevidence_root = {exposed_path:?}\nsocket = {socket:?}\ntarget = 'http://127.0.0.1:1/{SECRET}'\n"
+        "teapot = {teapot:?}\ninvestigation = {investigation:?}\ncredentials = {credentials:?}\nevidence_root = {exposed_path:?}\nsocket = {socket:?}\ntarget = '{target}'\n"
     )).unwrap();
 
     let guarded = |binary: &Path| {
@@ -1221,6 +1227,8 @@ fn no_native_reads(fixture: &Fixture) {
             "/blockers/0",
             "CAPABILITY_UNAVAILABLE",
         ),
+        // `next` reads runs, chain and leads only from coordination metadata.
+        (&["next"][..], "/suggestions/0/category", "unknown_effects"),
     ] {
         let output = guarded(binary)
             .args(["--workspace", root, "--engagement", SCOPE, "--json"])
@@ -1280,6 +1288,11 @@ fn no_native_reads(fixture: &Fixture) {
     assert_eq!(fs::read(wal).unwrap(), wal_before);
     assert_eq!(fs::read(shm).unwrap(), shm_before);
     assert_eq!(fs::read(&original).unwrap(), evidence_before);
+    assert_eq!(
+        sink.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a guarded read reached the network sink"
+    );
     wal::concurrent_doctor(fixture, || guarded(binary));
 }
 
