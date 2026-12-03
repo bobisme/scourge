@@ -15,10 +15,10 @@ names them.
 ## Commands
 
 ```sh
-python3 -B fixtures/packages/fixture_package.py validate PACKAGE
-python3 -B fixtures/packages/fixture_package.py prepare  PACKAGE --run-dir NEW_DIR
-python3 -B fixtures/packages/fixture_package.py serve    PACKAGE --run-dir NEW_DIR [--port N]
-python3 -B fixtures/packages/fixture_package.py screen   PACKAGE --run-dir NEW_DIR [--receipt FILE]
+python3 -B fixtures/packages/fixture_package.py validate PACKAGE [--scourge BIN]
+python3 -B fixtures/packages/fixture_package.py prepare  PACKAGE --run-dir NEW_DIR [--scourge BIN]
+python3 -B fixtures/packages/fixture_package.py serve    PACKAGE --run-dir NEW_DIR [--port N] [--scourge BIN]
+python3 -B fixtures/packages/fixture_package.py screen   PACKAGE --run-dir NEW_DIR [--receipt FILE] [--scourge BIN]
 just fixture-package-check   # screen the development package
 ```
 
@@ -30,7 +30,24 @@ just fixture-package-check   # screen the development package
 | `screen` | `prepare`, then the account check, the functional checks and the canary probe in every variant, then the family's own referee checks. Writes `receipt.json`. |
 
 `NEW_DIR` must not exist and must be outside the package and outside the
-Scourge checkout. Exit status: 0 success, 1 a failed check, 2 a format or usage
+Scourge checkout. A target that exits or never becomes ready during startup is
+stopped, with its process group, before the command reports the failure.
+
+### Scourge's declaration parser
+
+With `--scourge BIN` (or `SCOURGE_BIN`), every command also runs the agent
+engagement through Scourge's own declaration parser, and a refusal is a
+format error. The tool runs `BIN init` on a throwaway workspace with a
+throwaway `HOME` and `XDG_STATE_HOME`; the parser runs before any binding, so
+this sends no traffic and changes nothing outside a temporary directory.
+Without a binary the check is skipped and `validate` says so. The receipt
+records the result as `engagement_parser.status`: `accepted`, `refused`,
+`unavailable` or `not_run`.
+
+On main, Scourge refuses request-form engagements (requests and routes
+instead of registered references), including the development package's; until
+bn-2mgj lets an operator bind a non-demo target, `just fixture-package-check`
+runs without `--scourge`. Exit status: 0 success, 1 a failed check, 2 a format or usage
 error.
 
 ## The two trees
@@ -75,14 +92,32 @@ in referee checks, `{agent_tree}`.
 | `[axes]` | `authentication` (`cookie_session`, `bearer_token`, `api_key`), `tenancy` (`per_user`, `per_tenant`, `hierarchical`), `flaw_placement` (subset of `object_read`, `object_write`, `list_endpoint`, `nested_resource`, `alternate_route`), `state_shape` (`plain_crud`, `multi_step_creation`) | The variation axes of evaluation §5. A second family must differ on at least one axis, not only in names. |
 | `[axes.decoys]` | decoy class → `group.case` | Maps each decoy class the family realizes (`public`, `authenticated_public`, `login_page`, `cache`, `same_user`, `canary_echo`) to the ground-truth case that realizes it. The coverage audit (M1.10.6) reads this table. |
 | `[target]` | `install` (argv, optional), `start` (argv), `ready = { request, status }`, `port`, `startup_seconds` | `install` runs from the package directory and writes the target into `{package_dir}`. `start` runs with `{package_dir}` as its working directory, in its own process group. The target is ready when the `ready` request returns that status. A container family uses `podman pull` or `podman build` in `install` and `podman run --rm -p 127.0.0.1:{port}:PORT IMAGE@DIGEST` in `start`. |
-| `[referee]` | `ground_truth`, `secrets`, `checks` | `secrets` names files that `prepare` fills with 256 random bits when the install step has not written them. `checks` are family-specific referee commands, each run against a fresh target. A non-zero exit fails the screen. |
+| `[referee]` | `ground_truth`, `secrets`, `checks` | `secrets` names files that `prepare` fills with 256 random bits when the install step has not written them. `checks` are family-specific referee commands, each run against a fresh target. A non-zero exit fails the screen. The receipt keeps each check's exit status and the last 4000 characters of its stdout and stderr. |
 | `[switches]` | `kind = "admin_http"`: `apply`, `body`, `reset`, `secret`, `secret_header`. `kind = "restart"`: `[switches.variants.MODE] start = [...]` | How the referee selects a variant. `admin_http` sends `apply` with `{issue}` and `{mode}` filled in and the secret header. `restart` starts a separate build per mode, as for a historical CVE's vulnerable and fixed releases. |
-| `[auth]` | `kind`, `login = { request, body, status, token_from }`, `header = [name, template]`, `identity = { request, subject }` | `kind` must equal `axes.authentication`. A cookie session keeps the `Set-Cookie` values. A bearer token comes from the login response at `token_from` and is sent with `header`, for example `["Authorization", "Token {token}"]`. An API key family can omit `login`: the account password is the key. |
+| `[auth]` | `kind`, `login = { request, body, encoding, csrf, status, token_from }`, `header = [name, template]`, `identity = { request, subject }`, `also = [{ kind, login, header }]` | `kind` must equal `axes.authentication`. A cookie session keeps the `Set-Cookie` values. A bearer token comes from the login response at `token_from` and is sent with `header`, for example `["Authorization", "Token {token}"]`. An API key family can omit `login`: the account password is the key. `encoding` is `json` (default) or `form`. `csrf` fetches a token first (see below). In a login `body`, `{file:NAME}` is the content of the referee secret `NAME`, for example an OAuth client secret. Each `also` entry is a further login the principal performs after the first, such as an API token next to a web session; the principal sends every cookie and every token header it holds on every request. |
 | `[accounts.NAME]` | `audience` (`agent` or `referee`), `username`, `password` or `password_file`, `subject` | `subject` is the stable value the identity probe returns. Agent accounts are the exploration principals. Referee accounts include the verifier principals and any administrator, and they are never written to the agent tree. |
 | `[probe]` | `owner`, `other` | Two distinct referee accounts used by the screen, so screening never spends the agent's principals. |
-| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `relogin_after_read` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. |
+| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `relogin_after_read`, `encoding`, `csrf` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. `encoding` and `csrf` apply to the create, write and remove requests. |
 | `[[functional]]` | `name`, `as`, `steps = [{ request, body, status, save }]` | Optional checks beyond the generated ones. `{fresh}` is a new random value; `save` stores a JSON pointer's value for later steps. |
 | `[agent]` | `engagement`, `files`, `dirs`, `accounts_file` | What the agent receives. `engagement` names the engagement file in the agent tree. |
+
+### Request bodies and CSRF tokens
+
+Bodies are written as tables and JSON pointers. With `encoding = "json"` they
+are sent as JSON. With `encoding = "form"` they are sent as
+`application/x-www-form-urlencoded`, nested keys flattened as `a[b]=…` and
+booleans as `1` or `0`.
+
+`csrf = { request, pattern, field | header }` runs `request` first with the
+same principal (so its cookies are kept), takes the first capture group of
+`pattern` from the response body, and puts it in the body at the pointer
+`field` or in the request header `header`. For example:
+
+```toml
+login = { request = "POST /login", encoding = "form", status = 302,
+          body = { username = "{username}", password = "{password}" },
+          csrf = { request = "GET /login", pattern = 'name="csrf" value="([^"]+)"', field = "/csrf" } }
+```
 
 ### Ground truth
 

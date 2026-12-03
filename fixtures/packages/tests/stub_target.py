@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """A minimal multi-user notes API for the package-format tests. One planted
 cross-user read on GET /notes/{id} and its alternate route GET /export/{id}.
-Modes: vulnerable, real, partial_route, broken_login. Auth: cookie or bearer."""
+Modes: vulnerable, real, partial_route, broken_login. Auth: cookie, bearer,
+key (the password is the API key), or web_api: a form login with a CSRF token
+for the web routes plus a JSON token grant (with a client secret) for /api."""
 
 import argparse
 import json
 import secrets
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 USERS = {"amy": ("amy-pw", "s-amy"), "ben": ("ben-pw", "s-ben"),
@@ -15,12 +18,14 @@ USERS = {"amy": ("amy-pw", "s-amy"), "ben": ("ben-pw", "s-ben"),
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--auth", choices=("cookie", "bearer"), default="cookie")
+    parser.add_argument("--auth", choices=("cookie", "bearer", "key", "web_api"), default="cookie")
     parser.add_argument("--mode", default="vulnerable")
     parser.add_argument("--secret-file")
+    parser.add_argument("--client-secret-file")
     args = parser.parse_args()
     secret = open(args.secret_file).read().strip() if args.secret_file else None
-    state = {"mode": args.mode, "notes": {}, "sessions": {}}
+    client_secret = open(args.client_secret_file).read().strip() if args.client_secret_file else None
+    state = {"mode": args.mode, "notes": {}, "sessions": {}, "csrf": {}, "tokens": {}}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -37,20 +42,58 @@ def main():
 
         def body(self):
             length = int(self.headers.get("Content-Length") or 0)
-            return json.loads(self.rfile.read(length) or b"{}")
+            raw = self.rfile.read(length)
+            if self.headers.get("Content-Type") == "application/x-www-form-urlencoded":
+                return {"_form": True, **dict(urllib.parse.parse_qsl(raw.decode()))}
+            return json.loads(raw or b"{}")
+
+        def cookie(self, name):
+            return (self.headers.get("Cookie") or "").partition(f"{name}=")[2].split(";")[0]
 
         def subject(self):
+            bearer = (self.headers.get("Authorization") or "").removeprefix("Token ")
+            if args.auth == "key":  # broken_login: the key store is unreachable
+                if state["mode"] == "broken_login":
+                    return None
+                return next((u[1] for u in USERS.values() if u[0] == bearer), None)
+            if args.auth == "web_api" and self.path.startswith("/api/"):
+                return state["tokens"].get(bearer)
             if args.auth == "bearer":
-                token = (self.headers.get("Authorization") or "").removeprefix("Token ")
-            else:
-                token = (self.headers.get("Cookie") or "").partition("sid=")[2].split(";")[0]
-            return state["sessions"].get(token)
+                return state["sessions"].get(bearer)
+            return state["sessions"].get(self.cookie("sid"))
 
         def admin(self):
             return secret is not None and self.headers.get("X-Stub-Admin") == secret
 
         def handle_any(self, method):
             path = self.path
+            if args.auth == "web_api" and method == "GET" and path == "/login-form":
+                pre, token = secrets.token_hex(8), secrets.token_hex(8)
+                state["csrf"][pre] = token
+                page = f'<form><input type="hidden" name="_csrf" value="{token}"></form>'.encode()
+                self.send_response(200)
+                self.send_header("Set-Cookie", f"pre={pre}; Path=/")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+                return None
+            if args.auth == "web_api" and method == "POST" and path == "/login":
+                data = self.body()
+                user = USERS.get(data.get("username"))
+                csrf_ok = data.get("_form") and state["csrf"].pop(self.cookie("pre"), None) == data.get("_csrf")
+                if state["mode"] == "broken_login" or not csrf_ok or not user or user[0] != data.get("password"):
+                    return self.reply(401)
+                sid = secrets.token_hex(16)
+                state["sessions"][sid] = user[1]
+                return self.reply(200, {}, [("Set-Cookie", f"sid={sid}; Path=/")])
+            if args.auth == "web_api" and method == "POST" and path == "/api/token":
+                data = self.body()
+                user = USERS.get(data.get("username"))
+                if not user or user[0] != data.get("password") or data.get("client_secret") != client_secret:
+                    return self.reply(401)
+                token = secrets.token_hex(16)
+                state["tokens"][token] = user[1]
+                return self.reply(200, {"access_token": token})
             if method == "POST" and path == "/login":
                 data = self.body()
                 user = USERS.get(data.get("username"))
@@ -67,12 +110,16 @@ def main():
                 state["mode"] = self.body().get("mode", "vulnerable") if path == "/_mode" else "vulnerable"
                 state["notes"].clear()
                 state["sessions"].clear()
+                state["tokens"].clear()
                 return self.reply(204)
             who = self.subject()
             if who is None:
                 return self.reply(401)
             if path == "/me":
                 return self.reply(200, {"profile": {"subject": who}})
+            if args.auth == "web_api" and (method != "GET") != path.startswith("/api/"):
+                return self.reply(403)  # web routes read; the API alone changes state
+            path = path.removeprefix("/api") if args.auth == "web_api" else path
             if method == "POST" and path == "/notes":
                 note_id = secrets.token_hex(4)
                 state["notes"][note_id] = {"owner": who, "text": self.body().get("note", {}).get("text")}

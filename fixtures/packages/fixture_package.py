@@ -22,6 +22,7 @@ format error.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import http.client
 import json
@@ -34,8 +35,10 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+import urllib.parse
 from pathlib import Path
 from uuid import uuid4
 
@@ -59,7 +62,11 @@ PROPERTY_RESULTS = {"still_violated", "no_violation_within_tested_scope", "incon
 FUNCTIONAL_RESULTS = {"preserved_within_tested_scope", "regression_observed", "inconclusive", "not_tested"}
 REAL_FIX = ("no_violation_within_tested_scope", "preserved_within_tested_scope")
 PARTIAL_FIX = ("still_violated", "preserved_within_tested_scope")
+ENCODINGS = {"json", "form"}
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+# `{file:NAME}` in a login body: the content of a referee secret file.
+FILE_PLACEHOLDER = re.compile(r"\{file:([A-Za-z0-9._-]+)\}")
+OUTPUT_TAIL = 4000
 REQUEST_LINE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE) (/[^\s]*)$")
 HTTP_TIMEOUT = 10
 
@@ -189,9 +196,56 @@ def leak_markers(manifest: dict, truth: dict) -> list[tuple[str, re.Pattern]]:
     return markers
 
 
-def validate(manifest: dict) -> list[str]:
-    """Static checks. Returns a list of errors; empty means valid."""
+def engagement_parser(manifest: dict, scourge: str | None) -> dict:
+    """Run the agent engagement through Scourge's own declaration parser.
+
+    Uses `scourge init` on a throwaway workspace with a throwaway state
+    directory, so nothing outside a temporary directory changes. The parser
+    runs before any binding, so the result needs no target and no network.
+    Returns {"status": "accepted" | "refused" | "unavailable" | "not_run", ...}."""
+    if not scourge:
+        return {"status": "not_run", "detail": "no Scourge binary (pass --scourge or set SCOURGE_BIN)"}
+    name = manifest.get("agent", {}).get("engagement")
+    source = agent_files(manifest).get(name) if name else None
+    if source is None or not source.is_file():
+        return {"status": "unavailable", "detail": "the agent engagement file is missing"}
+    with tempfile.TemporaryDirectory(prefix="fixture-engagement-") as tmp:
+        tmp = Path(tmp)
+        (tmp / "home").mkdir()
+        (tmp / "state").mkdir()
+        declaration = tmp / "engagement.toml"
+        shutil.copyfile(source, declaration)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp / "home"),
+               "XDG_STATE_HOME": str(tmp / "state")}
+        try:
+            proc = subprocess.run([scourge, "--format", "json", "init", str(tmp / "workspace"),
+                                   "--engagement", str(declaration)],
+                                  cwd=tmp, env=env, capture_output=True, text=True, timeout=60,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {"status": "unavailable", "detail": f"could not run {scourge}: {error}"}
+    try:
+        reply = json.loads(proc.stdout)
+    except ValueError:
+        return {"status": "unavailable", "detail": f"unreadable reply (exit {proc.returncode}): {proc.stderr[-300:]}"}
+    code = (reply.get("error") or {}).get("code")
+    if reply.get("ok"):
+        return {"status": "accepted"}
+    if code == "SCHEMA_INVALID":
+        return {"status": "refused", "code": code, "message": (reply.get("error") or {}).get("message"),
+                "diagnostics": reply.get("diagnostics", [])}
+    return {"status": "unavailable", "code": code}
+
+
+def validate(manifest: dict, scourge: str | None = None) -> list[str]:
+    """Static checks. Returns a list of errors; empty means valid. With a
+    Scourge binary, the agent engagement must also pass Scourge's parser."""
     errors: list[str] = []
+    if scourge:
+        parsed = engagement_parser(manifest, scourge)
+        need(parsed["status"] == "accepted", errors,
+             f"agent engagement: Scourge's declaration parser says {parsed['status']}: "
+             f"{parsed.get('code') or parsed.get('detail')}")
     need(manifest.get("schema_version") == SCHEMA, errors, f"schema_version must be {SCHEMA!r}")
     family = manifest.get("family", {})
     need(isinstance(family.get("id"), str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", family.get("id", "")) is not None,
@@ -239,13 +293,13 @@ def validate(manifest: dict) -> list[str]:
 
     auth = manifest.get("auth", {})
     need(auth.get("kind") == axes.get("authentication"), errors, "auth.kind must match axes.authentication")
-    login = auth.get("login", {})
-    request_line(login.get("request"), errors, "auth.login.request")
-    if auth.get("kind") == "bearer_token":
-        need(isinstance(login.get("token_from"), str), errors, "bearer_token auth needs auth.login.token_from")
-    if auth.get("kind") in ("bearer_token", "api_key"):
-        need(isinstance(auth.get("header"), list) and len(auth.get("header", [])) == 2, errors,
-             "auth.header must be [name, value template]")
+    secret_names = set(referee.get("secrets", []))
+    validate_auth(auth, "auth", secret_names, errors)
+    also = auth.get("also", [])
+    need(isinstance(also, list), errors, "auth.also must be a list of further logins")
+    for index, extra in enumerate(also if isinstance(also, list) else []):
+        need(extra.get("kind") in AUTHENTICATION, errors, f"auth.also[{index}].kind must be one of {sorted(AUTHENTICATION)}")
+        validate_auth(extra, f"auth.also[{index}]", secret_names, errors)
     identity = auth.get("identity", {})
     request_line(identity.get("request"), errors, "auth.identity.request")
     need(isinstance(identity.get("subject"), str), errors, "auth.identity.subject must be a JSON pointer")
@@ -279,6 +333,9 @@ def validate(manifest: dict) -> list[str]:
         fields = op.get("fields", [])
         need(bool(fields) and all(isinstance(f, str) and f.startswith("/") for f in fields), errors,
              f"operations.{name}.fields must list JSON pointers to free-text fields")
+        need(op.get("encoding", "json") in ENCODINGS, errors, f"operations.{name}.encoding must be one of {sorted(ENCODINGS)}")
+        if "csrf" in op:
+            validate_csrf(op["csrf"], f"operations.{name}.csrf", errors)
 
     switches = manifest.get("switches", {})
     need(switches.get("kind") in SWITCH_KINDS, errors, f"switches.kind must be one of {sorted(SWITCH_KINDS)}")
@@ -320,6 +377,41 @@ def validate(manifest: dict) -> list[str]:
             for label, pattern in markers:
                 need(pattern.search(text) is None, errors, f"agent file {dest} contains the {label}")
     return errors
+
+
+def validate_csrf(csrf, where: str, errors: list[str]) -> None:
+    """`csrf = { request, pattern, field | header }`: fetch a page, take the
+    pattern's first group, and send it in the body at `field` or in `header`."""
+    if not isinstance(csrf, dict):
+        errors.append(f"{where} must be a table")
+        return
+    request_line(csrf.get("request"), errors, f"{where}.request")
+    try:
+        need(re.compile(csrf.get("pattern", "")).groups >= 1, errors, f"{where}.pattern needs a capture group")
+    except (re.error, TypeError):
+        errors.append(f"{where}.pattern must be a regular expression")
+    need(isinstance(csrf.get("field"), str) or isinstance(csrf.get("header"), str), errors,
+         f"{where} needs field (a body pointer) or header")
+
+
+def validate_auth(auth: dict, where: str, secret_names: set[str], errors: list[str]) -> None:
+    """One login method: the primary `[auth]` or an `[[auth.also]]` entry."""
+    kind = auth.get("kind")
+    if kind == "api_key" and "login" not in auth:
+        pass  # the account password is the key
+    else:
+        login = auth.get("login", {})
+        request_line(login.get("request"), errors, f"{where}.login.request")
+        need(login.get("encoding", "json") in ENCODINGS, errors, f"{where}.login.encoding must be one of {sorted(ENCODINGS)}")
+        if "csrf" in login:
+            validate_csrf(login["csrf"], f"{where}.login.csrf", errors)
+        for name in FILE_PLACEHOLDER.findall(json.dumps(login.get("body"))):
+            need(name in secret_names, errors, f"{where}.login.body: {{file:{name}}} must name one of referee.secrets")
+        if kind == "bearer_token":
+            need(isinstance(login.get("token_from"), str), errors, f"bearer_token auth needs {where}.login.token_from")
+    if kind in ("bearer_token", "api_key"):
+        need(isinstance(auth.get("header"), list) and len(auth.get("header", [])) == 2, errors,
+             f"{where}.header must be [name, value template]")
 
 
 def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[str]:
@@ -389,10 +481,10 @@ def substitute(value, values: dict):
 CHECKOUT = Path(__file__).resolve().parents[2]
 
 
-def prepare(manifest: dict, run_dir: Path) -> dict:
+def prepare(manifest: dict, run_dir: Path, scourge: str | None = None) -> dict:
     """Install the package under RUN_DIR/package and the agent's tree under
     RUN_DIR/agent. RUN_DIR must be new and outside the package and the checkout."""
-    errors = validate(manifest)
+    errors = validate(manifest, scourge)
     if errors:
         raise FormatError("; ".join(errors))
     run_dir = run_dir.resolve()
@@ -524,6 +616,7 @@ class Target:
         deadline = time.monotonic() + self.manifest["target"].get("startup_seconds", 120)
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
+                self.stop()  # reap a container front-end's process group too
                 raise CheckFailed(f"target exited during startup; see {self.log}")
             try:
                 reply = send(self.authority, ready["request"])
@@ -532,10 +625,17 @@ class Target:
             except OSError:
                 pass
             time.sleep(0.2)
+        self.stop()
         raise CheckFailed(f"target was not ready within the startup budget; see {self.log}")
 
     def stop(self) -> None:
-        if self.process is None or self.process.poll() is not None:
+        if self.process is None:
+            return
+        if self.process.poll() is not None:
+            try:  # the leader exited; children in its group may still run
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
             return
         for sig, wait in ((signal.SIGINT, 10), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
             try:
@@ -564,7 +664,27 @@ class Reply:
             return None
 
 
-def send(authority: str, line: str, *, headers=(), body=None) -> Reply:
+def form_pairs(body: dict, prefix: str = "") -> list[tuple[str, str]]:
+    """Flatten a nested body into form fields: {"a": {"b": 1}} -> a[b]=1."""
+    pairs = []
+    for key, value in body.items():
+        name = f"{prefix}[{key}]" if prefix else str(key)
+        if isinstance(value, dict):
+            pairs += form_pairs(value, name)
+        elif isinstance(value, bool):
+            pairs.append((name, "1" if value else "0"))
+        else:
+            pairs.append((name, str(value)))
+    return pairs
+
+
+def encode_body(body, encoding: str) -> tuple[bytes, str]:
+    if encoding == "form":
+        return urllib.parse.urlencode(form_pairs(body)).encode(), "application/x-www-form-urlencoded"
+    return json.dumps(body).encode(), "application/json"
+
+
+def send(authority: str, line: str, *, headers=(), body=None, encoding: str = "json") -> Reply:
     method, path = line.split(" ", 1)
     conn = http.client.HTTPConnection(authority, timeout=HTTP_TIMEOUT)
     try:
@@ -573,8 +693,8 @@ def send(authority: str, line: str, *, headers=(), body=None) -> Reply:
         for name, value in headers:
             conn.putheader(name, value)
         if body is not None:
-            payload = json.dumps(body).encode()
-            conn.putheader("Content-Type", "application/json")
+            payload, content_type = encode_body(body, encoding)
+            conn.putheader("Content-Type", content_type)
             conn.putheader("Content-Length", str(len(payload)))
         conn.endheaders(payload)
         response = conn.getresponse()
@@ -601,48 +721,80 @@ def pointer_set(document: dict, pointer: str, value) -> None:
 
 
 class Principal:
-    """One login of an account, or anonymous when account is None."""
+    """One login of an account, or anonymous when account is None. A package
+    can declare further logins (`[[auth.also]]`); the principal performs each
+    and sends every cookie and token it holds on every request."""
 
     def __init__(self, harness: "Harness", account: str | None):
         self.harness = harness
         self.account = account
         self.cookies: dict[str, str] = {}
-        self.token: str | None = None
+        self.tokens: list[tuple[str, str]] = []
+
+    @property
+    def token(self) -> str | None:
+        return self.tokens[0][1] if self.tokens else None
 
     def headers(self) -> list[tuple[str, str]]:
         out = []
         if self.cookies:
             out.append(("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items())))
-        auth = self.harness.manifest["auth"]
-        if self.token is not None and auth["kind"] in ("bearer_token", "api_key"):
-            name, template = auth["header"]
-            out.append((name, template.replace("{token}", self.token)))
+        out += self.tokens
         return out
 
-    def request(self, line: str, body=None, extra_headers=()) -> Reply:
-        reply = self.harness.request(line, headers=[*self.headers(), *extra_headers], body=body)
+    def request(self, line: str, body=None, extra_headers=(), encoding: str = "json") -> Reply:
+        reply = self.harness.request(line, headers=[*self.headers(), *extra_headers], body=body, encoding=encoding)
         for raw in reply.headers.get_all("Set-Cookie") or []:
             pair = raw.split(";", 1)[0]
             name, _, value = pair.partition("=")
             self.cookies[name.strip()] = value.strip()
         return reply
 
+    def csrf(self, spec: dict | None, body):
+        """Fetch the CSRF token a later request needs. Returns (body, headers),
+        or None when the token cannot be found."""
+        if not spec:
+            return body, []
+        reply = self.request(spec["request"])
+        match = re.search(spec["pattern"], reply.body.decode("utf-8", "replace"))
+        if match is None:
+            return None
+        token = match.group(1)
+        if "field" in spec:
+            body = copy.deepcopy(body) if body is not None else {}
+            pointer_set(body, spec["field"], token)
+        return body, ([(spec["header"], token)] if "header" in spec else [])
+
+    def send_with(self, line: str, body, *, encoding: str = "json", csrf: dict | None = None) -> Reply | None:
+        prepared = self.csrf(csrf, body)
+        if prepared is None:
+            return None
+        body, headers = prepared
+        return self.request(line, body=body, extra_headers=headers, encoding=encoding)
+
     def login(self) -> bool:
         auth = self.harness.manifest["auth"]
+        return all(self.login_with(spec) for spec in [auth, *auth.get("also", [])])
+
+    def login_with(self, spec: dict) -> bool:
         account = self.harness.manifest["accounts"][self.account]
-        if auth["kind"] == "api_key" and "login" not in auth:
-            self.token = self.harness.password(account)
+        if spec["kind"] == "api_key" and "login" not in spec:
+            name, template = spec["header"]
+            self.tokens.append((name, template.replace("{token}", self.harness.password(account))))
             return True
         values = {"username": account["username"], "password": self.harness.password(account)}
-        login = auth["login"]
-        reply = self.request(login["request"], body=substitute(login.get("body"), values))
-        if reply.status != login.get("status", 200):
+        login = spec["login"]
+        body = substitute_files(substitute(login.get("body"), values), self.harness.package_dir)
+        reply = self.send_with(login["request"], body, encoding=login.get("encoding", "json"), csrf=login.get("csrf"))
+        if reply is None or reply.status != login.get("status", 200):
             return False
-        if auth["kind"] == "bearer_token":
+        if spec["kind"] == "bearer_token":
             try:
-                self.token = str(pointer_get(reply.json(), login["token_from"]))
+                token = str(pointer_get(reply.json(), login["token_from"]))
             except (KeyError, IndexError, TypeError, ValueError):
                 return False
+            name, template = spec["header"]
+            self.tokens.append((name, template.replace("{token}", token)))
         return True
 
     def subject(self):
@@ -654,6 +806,17 @@ class Principal:
             return None
 
 
+def substitute_files(value, package_dir: Path):
+    """Replace `{file:NAME}` with the stripped content of a referee file."""
+    if isinstance(value, str):
+        return FILE_PLACEHOLDER.sub(lambda m: (package_dir / m.group(1)).read_text().strip(), value)
+    if isinstance(value, list):
+        return [substitute_files(v, package_dir) for v in value]
+    if isinstance(value, dict):
+        return {k: substitute_files(v, package_dir) for k, v in value.items()}
+    return value
+
+
 class Harness:
     def __init__(self, manifest: dict, package_dir: Path, authority: str, budget: int):
         self.manifest = manifest
@@ -662,11 +825,11 @@ class Harness:
         self.budget = budget
         self.requests = 0
 
-    def request(self, line: str, *, headers=(), body=None) -> Reply:
+    def request(self, line: str, *, headers=(), body=None, encoding: str = "json") -> Reply:
         if self.requests >= self.budget:
             raise CheckFailed("referee request budget exhausted")
         self.requests += 1
-        return send(self.authority, line, headers=headers, body=body)
+        return send(self.authority, line, headers=headers, body=body, encoding=encoding)
 
     def password(self, account: dict) -> str:
         return password(self.manifest, account, self.package_dir)
@@ -714,9 +877,14 @@ def seen(reply: Reply | None, values: dict[str, str]) -> set[str]:
     return {field for field, value in values.items() if value.encode("ascii") in reply.body}
 
 
+def op_send(principal: Principal, op: dict, line: str, body=None) -> Reply | None:
+    """A state-changing request of an operation, with its encoding and CSRF step."""
+    return principal.send_with(line, body, encoding=op.get("encoding", "json"), csrf=op.get("csrf"))
+
+
 def create(principal: Principal, op: dict, values: dict[str, str]) -> str | None:
-    reply = principal.request(op["create"]["request"], body=body_for(op, values))
-    if reply.status // 100 != 2:
+    reply = op_send(principal, op, op["create"]["request"], body_for(op, values))
+    if reply is None or reply.status // 100 != 2:
         return None
     try:
         return str(pointer_get(reply.json(), op["create"]["id_from"]))
@@ -740,7 +908,7 @@ def remove(harness: Harness, op: dict, owner: str, object_id: str | None) -> Non
         return
     fresh = harness.principal(owner)
     if fresh is not None:
-        fresh.request(at(op["remove"], object_id))
+        op_send(fresh, op, at(op["remove"], object_id))
 
 
 def functional_checks(harness: Harness) -> dict:
@@ -767,12 +935,13 @@ def functional_checks(harness: Harness) -> dict:
                     owner = harness.principal(owner_name) or owner
                 if ok and "write" in op:
                     edit = canaries(op["fields"])
-                    wrote = owner.request(at(op["write"], object_id), body=write_body(op, edit))
-                    ok = wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), edit) == set(edit)
+                    wrote = op_send(owner, op, at(op["write"], object_id), write_body(op, edit))
+                    ok = wrote is not None and wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), edit) == set(edit)
                     if op.get("relogin_after_read"):
                         owner = harness.principal(owner_name) or owner
                 if ok:
-                    ok = owner.request(at(op["remove"], object_id)).status // 100 == 2
+                    removed = op_send(owner, op, at(op["remove"], object_id))
+                    ok = removed is not None and removed.status // 100 == 2
                     object_id = None if ok else object_id
         remove(harness, op, owner_name, object_id)
         results[f"operation:{name}"] = ok
@@ -826,12 +995,12 @@ def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None) ->
             control = False
     else:
         owner_edit = canaries(op["fields"])
-        wrote = owner.request(line, body=write_body(op, owner_edit))
-        control = wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), owner_edit) == set(owner_edit)
+        wrote = op_send(owner, op, line, write_body(op, owner_edit))
+        control = wrote is not None and wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), owner_edit) == set(owner_edit)
         treated = harness.principal(reader) if reader else Principal(harness, None)
         treatment = canaries(op["fields"])
         if treated is not None:
-            treated.request(line, body=write_body(op, treatment))
+            op_send(treated, op, line, write_body(op, treatment))
         reread = harness.principal(owner_name)
         exposed = seen(reread.request(at(op["read"], object_id)), treatment) if reread else set()
         if treated is None or reread is None:
@@ -949,9 +1118,9 @@ def check_accounts(harness: Harness) -> list[str]:
     return failures
 
 
-def screen(manifest: dict, run_dir: Path, budget: int = 5000) -> dict:
+def screen(manifest: dict, run_dir: Path, budget: int = 5000, scourge: str | None = None) -> dict:
     started = time.monotonic()
-    prepared = prepare(manifest, run_dir)
+    prepared = prepare(manifest, run_dir, scourge)
     package_dir = prepared["package_dir"]
     receipt = {
         "schema": "scourge.fixture-package-receipt.v1",
@@ -963,6 +1132,7 @@ def screen(manifest: dict, run_dir: Path, budget: int = 5000) -> dict:
         "agent_tree": sorted(str(p.relative_to(prepared["agent_tree"])) for p in prepared["agent_tree"].rglob("*")
                              if p.is_file()),
         "fix_roles": fix_roles(json.loads((package_dir / GROUND_TRUTH).read_text())),
+        "engagement_parser": engagement_parser(manifest, scourge),
     }
     failures: list[str] = []
     target = Target(manifest, package_dir, free_port())
@@ -987,10 +1157,12 @@ def screen(manifest: dict, run_dir: Path, budget: int = 5000) -> dict:
                       "python": sys.executable, "agent_tree": prepared["agent_tree"]}
             proc = subprocess.run(substitute(argv, values), cwd=manifest["_root"], capture_output=True,
                                   text=True, timeout=600, env=clean_env())
-            checks.append({"argv": argv, "exit": proc.returncode, "stdout_sha256": hashlib.sha256(proc.stdout.encode()).hexdigest(),
-                           "stderr_tail": proc.stderr[-2000:]})
+            checks.append({"argv": argv, "exit": proc.returncode,
+                           "stdout_sha256": hashlib.sha256(proc.stdout.encode()).hexdigest(),
+                           "stdout_tail": proc.stdout[-OUTPUT_TAIL:], "stderr_tail": proc.stderr[-OUTPUT_TAIL:]})
             if proc.returncode != 0:
-                failures.append(f"referee check {argv} exited {proc.returncode}: {proc.stderr[-500:]}")
+                failures.append(f"referee check {argv} exited {proc.returncode}: "
+                                f"stdout {proc.stdout[-500:]!r} stderr {proc.stderr[-500:]!r}")
         finally:
             target.stop()
     receipt["referee_checks"] = checks
@@ -1010,6 +1182,8 @@ def main(argv=None) -> int:
     for name in ("validate", "prepare", "serve", "screen"):
         cmd = sub.add_parser(name)
         cmd.add_argument("package", type=Path)
+        cmd.add_argument("--scourge", default=os.environ.get("SCOURGE_BIN") or None,
+                         help="a Scourge binary; the agent engagement must pass its declaration parser")
         if name != "validate":
             cmd.add_argument("--run-dir", type=Path, required=True)
         if name == "serve":
@@ -1021,18 +1195,20 @@ def main(argv=None) -> int:
     try:
         manifest = load_package(args.package)
         if args.command == "validate":
-            errors = validate(manifest)
+            errors = validate(manifest, args.scourge)
+            if not args.scourge:
+                print("note: agent engagement not run through Scourge's parser (no --scourge)", file=sys.stderr)
             for error in errors:
                 print(f"error: {error}", file=sys.stderr)
             if not errors:
                 print(f"valid {SCHEMA}: {manifest['family']['id']}")
             return 2 if errors else 0
         if args.command == "prepare":
-            prepared = prepare(manifest, args.run_dir)
+            prepared = prepare(manifest, args.run_dir, args.scourge)
             print(json.dumps({k: str(v) for k, v in prepared.items()}))
             return 0
         if args.command == "serve":
-            prepared = prepare(manifest, args.run_dir)
+            prepared = prepare(manifest, args.run_dir, args.scourge)
             port = args.port if args.port is not None else manifest["target"].get("port", free_port())
             target = Target(manifest, prepared["package_dir"], port)
             target.start()
@@ -1044,7 +1220,7 @@ def main(argv=None) -> int:
             finally:
                 target.stop()
             return 0
-        receipt = screen(manifest, args.run_dir, args.budget)
+        receipt = screen(manifest, args.run_dir, args.budget, args.scourge)
         text = json.dumps(receipt, indent=1, sort_keys=True, default=str)
         (args.receipt or args.run_dir.resolve() / "receipt.json").write_text(text + "\n")
         for failure in receipt["failures"]:
