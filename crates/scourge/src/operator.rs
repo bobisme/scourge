@@ -20,12 +20,15 @@ use scourge_core::{
     wire::{ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, ResponseV1},
     workspace::{
         self, Authority, FieldRefusal, TrustedPrincipalSlot,
-        operator::{OperatorRuntime, RuntimeRefusal},
+        operator::{CredentialKind, OperatorRuntime, RuntimeRefusal, SessionCredential},
     },
 };
 use serde_json::json;
 
-use crate::demo::{self, instrument::Instrument};
+use crate::demo::{
+    self,
+    instrument::{Instrument, OperatorMacro, SessionAuth},
+};
 
 const PROVENANCE: &str = "operator-runtime";
 
@@ -157,28 +160,39 @@ pub(crate) fn init(
             );
         }
     };
-    let operator_macros: Vec<(String, String)> = runtime
+    let operator_macros: Vec<OperatorMacro> = runtime
         .registry
         .iter()
         .flat_map(|registry| &registry.resources)
-        .map(|(name, resource)| {
-            (
-                scourge_core::operator_registry::operator_macro(name),
-                resource.create.path.clone(),
-            )
+        .map(|(name, resource)| OperatorMacro {
+            name: scourge_core::operator_registry::operator_macro(name),
+            method: resource.create.method.clone(),
+            collection: resource.create.path.clone(),
         })
+        .collect();
+    let session_values: Vec<String> = runtime
+        .credentials
+        .iter()
+        .map(SessionCredential::value)
         .collect();
     if instrument
         .provision(
             &runtime.host,
             runtime.origin.as_str(),
-            runtime.credentials.iter().map(|credential| {
-                (
-                    credential.session.as_str(),
-                    credential.cookie.as_str(),
-                    credential.secret.expose(),
-                )
-            }),
+            runtime
+                .credentials
+                .iter()
+                .zip(&session_values)
+                .map(|(credential, value)| {
+                    (
+                        credential.session.as_str(),
+                        match &credential.kind {
+                            CredentialKind::Cookie(cookie) => SessionAuth::Cookie(cookie),
+                            CredentialKind::Header { name, .. } => SessionAuth::Header(name),
+                        },
+                        value.as_str(),
+                    )
+                }),
             &operator_macros,
         )
         .is_err()

@@ -19,9 +19,8 @@ use crate::{
     engagement::{ManifestRevision, VersionRef},
     evidence::{Capture, CaptureHandle, Completion, Evidence, EvidenceError, Finalized},
     ids::{RequestKey, RunId, SessionName, WireText},
-    operations::{
-        FieldSpec, IDENTITY_SUBJECT_FIELD, REGISTRY_ID, Recipe, RegisteredOperations, RegistryError,
-    },
+    operations::{FieldSpec, REGISTRY_ID, Recipe, RegisteredOperations, RegistryError},
+    operator_registry,
     preflight::{LiveAdmission, Prepared},
     store::{ExecutionStore, RunRecovery, Store, StoreError},
     teapot::{
@@ -714,6 +713,30 @@ impl RequestAction {
         Self::fields(Method::Patch, url, session, canaries)
     }
 
+    /// A create or write whose method, body encoding, constants and body
+    /// locations come from an operator entry. `pairs` are body location and
+    /// value, constants included.
+    pub(crate) fn shaped(
+        method: Method,
+        url: WireText,
+        session: SessionName,
+        body: operator_registry::Body,
+        pairs: &[(String, String)],
+    ) -> Result<Self, RoundError> {
+        let mut pairs = pairs.to_vec();
+        pairs.sort();
+        let encoded = operator_registry::encode_body(body, &pairs).ok_or(RoundError::Wire)?;
+        Ok(Self {
+            kind: "send",
+            method,
+            url: url.as_str().to_owned(),
+            session: session.as_str().to_owned(),
+            headers: vec![format!("Content-Type: {}", body.content_type())],
+            body: Some(encoded),
+            cleanup_object: None,
+        })
+    }
+
     fn fields(
         method: Method,
         url: WireText,
@@ -1285,7 +1308,7 @@ pub(crate) struct Readback {
     method: Option<String>,
     pub(crate) status: Option<u16>,
     pub(crate) response_body: Vec<u8>,
-    response_head: Option<String>,
+    pub(crate) response_head: Option<String>,
     pub(crate) completeness: Completeness,
     original: Vec<u8>,
 }
@@ -2175,7 +2198,12 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             io,
             state,
         )?;
-        record_identity(&mut acquired, RoundFlow::I1, &i1.flows);
+        record_identity_at(
+            &mut acquired,
+            RoundFlow::I1,
+            &i1.flows,
+            &operations.shape.subject,
+        );
         acquired.flows.extend(i1.flows);
 
         let i2 = execute_step(
@@ -2192,7 +2220,12 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             io,
             state,
         )?;
-        record_identity(&mut acquired, RoundFlow::I2, &i2.flows);
+        record_identity_at(
+            &mut acquired,
+            RoundFlow::I2,
+            &i2.flows,
+            &operations.shape.subject,
+        );
         acquired.flows.extend(i2.flows);
 
         let mut primary_id = None;
@@ -2205,7 +2238,8 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                RequestAction::plant(
+                plant_action(
+                    &operations.shape,
                     collection.clone(),
                     operations.owner_session.clone(),
                     &primary,
@@ -2223,7 +2257,8 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 round,
                 RoundFlow::P2,
                 CleanupObjectRole::Control,
-                RequestAction::plant(
+                plant_action(
+                    &operations.shape,
                     collection.clone(),
                     operations.owner_session.clone(),
                     &control,
@@ -2234,16 +2269,16 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             control_id = Some(id);
             acquired.flows.extend(flows);
 
-            let primary_url = object_url(
+            let primary_url = item_url(
                 origin,
-                &operations.collection,
+                &operations.read_path,
                 primary_id
                     .as_deref()
                     .ok_or(RoundError::ObjectNotEstablished)?,
             )?;
-            let control_url = object_url(
+            let control_url = item_url(
                 origin,
-                &operations.collection,
+                &operations.read_path,
                 control_id
                     .as_deref()
                     .ok_or(RoundError::ObjectNotEstablished)?,
@@ -2304,7 +2339,12 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            record_identity(&mut acquired, RoundFlow::I3, &i3.flows);
+            record_identity_at(
+                &mut acquired,
+                RoundFlow::I3,
+                &i3.flows,
+                &operations.shape.subject,
+            );
             acquired.flows.extend(i3.flows);
 
             let i4 = execute_step(
@@ -2321,7 +2361,12 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            record_identity(&mut acquired, RoundFlow::I4, &i4.flows);
+            record_identity_at(
+                &mut acquired,
+                RoundFlow::I4,
+                &i4.flows,
+                &operations.shape.subject,
+            );
             acquired.flows.extend(i4.flows);
             Ok(())
         })();
@@ -2403,7 +2448,12 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 io,
                 state,
             )?;
-            record_identity(&mut acquired, contract, &probe.flows);
+            record_identity_at(
+                &mut acquired,
+                contract,
+                &probe.flows,
+                &operations.shape.subject,
+            );
             acquired.flows.extend(probe.flows);
         }
 
@@ -2416,7 +2466,8 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                RequestAction::plant(
+                plant_action(
+                    &operations.shape,
                     collection.clone(),
                     operations.owner_session.clone(),
                     &initial,
@@ -2426,11 +2477,14 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             )?;
             object = Some(id);
             acquired.flows.extend(flows);
-            let url = object_url(
-                origin,
-                &operations.collection,
-                object.as_deref().ok_or(RoundError::ObjectNotEstablished)?,
-            )?;
+            let id = object.as_deref().ok_or(RoundError::ObjectNotEstablished)?;
+            let url = item_url(origin, &operations.read_path, id)?;
+            let write_path = operations
+                .shape
+                .write
+                .as_ref()
+                .map_or(operations.read_path.as_str(), |write| write.path.as_str());
+            let write_url = item_url(origin, write_path, id)?;
             for (contract, session) in [
                 (RoundFlow::W2, &operations.owner_session),
                 (RoundFlow::R2, &operations.owner_session),
@@ -2440,7 +2494,13 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 (RoundFlow::R3, &operations.owner_session),
             ] {
                 let action = match writes.get(&contract) {
-                    Some(values) => RequestAction::write(url.clone(), session.clone(), values)?,
+                    Some(values) => write_action(
+                        &operations.fields,
+                        &operations.shape,
+                        write_url.clone(),
+                        session.clone(),
+                        values,
+                    )?,
                     None => RequestAction::send(Method::Get, url.clone(), session.clone()),
                 };
                 acquired.flows.extend(
@@ -2475,7 +2535,12 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                     io,
                     state,
                 )?;
-                record_identity(&mut acquired, contract, &probe.flows);
+                record_identity_at(
+                    &mut acquired,
+                    contract,
+                    &probe.flows,
+                    &operations.shape.subject,
+                );
                 acquired.flows.extend(probe.flows);
             }
             Ok(())
@@ -2550,9 +2615,10 @@ fn plant_object<I: RoundIo>(
     };
     let action = execution.actions.first().ok_or(RoundError::Wire)?;
     match plant_ownership(
+        &operations.shape,
         action.effect,
         action.status,
-        object_id(&execution.flows).ok(),
+        object_id_for(&execution.flows, &operations.shape).ok(),
     ) {
         (CleanupOwnership::Established, Some(id)) => {
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
@@ -2577,16 +2643,36 @@ fn plant_object<I: RoundIo>(
 /// effect created nothing. Anything else leaves creation unknown: nothing is
 /// removed and cleanup stays owed.
 pub(crate) fn plant_ownership(
+    shape: &operator_registry::Shape,
     effect: Effect,
     status: Option<u16>,
     id: Option<String>,
 ) -> (CleanupOwnership, Option<String>) {
     match id {
-        Some(id) if effect == Effect::Observed && status == Some(201) && valid_object_id(&id) => {
+        Some(id)
+            if effect == Effect::Observed
+                && creation_status_accepted(shape, status)
+                && valid_object_id(&id) =>
+        {
             (CleanupOwnership::Established, Some(id))
         }
         _ if effect == Effect::None => (CleanupOwnership::NotCreated, None),
         _ => (CleanupOwnership::Unknown, None),
+    }
+}
+
+/// The statuses that can establish a creation. The compiled fixture answers
+/// `201`. An operator entry may answer `200` or `201` when its key rule
+/// extracts a key, and `204` only when the key rule is `location`.
+pub(crate) fn creation_status_accepted(
+    shape: &operator_registry::Shape,
+    status: Option<u16>,
+) -> bool {
+    match status {
+        Some(201) => true,
+        Some(200) => shape.lenient,
+        Some(204) => shape.lenient && shape.key == "location",
+        _ => false,
     }
 }
 
@@ -2623,7 +2709,7 @@ fn cleanup_objects<I: RoundIo>(
         .iter()
         .map(|(object, id)| {
             Ok(RequestAction::cleanup(
-                object_url(origin, &operations.collection, id)?,
+                item_url(origin, &operations.shape.delete, id)?,
                 operations.owner_session.clone(),
                 *object,
             ))
@@ -3209,15 +3295,71 @@ pub(crate) fn plant_canaries<E: Entropy>(
         .collect()
 }
 
-pub(crate) fn object_url(
+/// An item route with the key put in.
+pub(crate) fn item_url(
     origin: &TargetOrigin,
-    collection: &str,
+    template: &str,
     id: &str,
 ) -> Result<WireText, RoundError> {
     if !valid_object_id(id) {
         return Err(RoundError::ObjectNotEstablished);
     }
-    origin.join(&format!("{collection}/{id}"))
+    origin.join(&operator_registry::expand(template, id))
+}
+
+/// The create request of `shape`: the compiled one for a classic shape, so
+/// its bytes never change, and the shaped one otherwise.
+pub(crate) fn plant_action(
+    shape: &operator_registry::Shape,
+    url: WireText,
+    session: SessionName,
+    canaries: &[PlantedCanary],
+) -> Result<RequestAction, RoundError> {
+    if shape.is_classic()
+        && canaries
+            .iter()
+            .all(|planted| !planted.field.as_str().starts_with('/'))
+    {
+        return RequestAction::plant(url, session, canaries);
+    }
+    let mut pairs: Vec<(String, String)> = canaries
+        .iter()
+        .map(|planted| {
+            (
+                planted.field.as_str().to_owned(),
+                format!("{}{}", shape.prefix, planted.canary.as_str()),
+            )
+        })
+        .collect();
+    pairs.extend(shape.extra.iter().cloned());
+    RequestAction::shaped(shape.create_method, url, session, shape.body, &pairs)
+}
+
+/// The registered write request: the operator entry's own method, body and
+/// body locations, or the compiled `PATCH` of the object.
+pub(crate) fn write_action(
+    fields: &[FieldSpec],
+    shape: &operator_registry::Shape,
+    url: WireText,
+    session: SessionName,
+    canaries: &[PlantedCanary],
+) -> Result<RequestAction, RoundError> {
+    let Some(write) = &shape.write else {
+        return Err(RoundError::Wire);
+    };
+    if shape.is_classic() && write.method == Method::Patch && write.extra.is_empty() {
+        return RequestAction::write(url, session, canaries);
+    }
+    let mut pairs = Vec::new();
+    for (spec, planted) in fields.iter().zip(canaries) {
+        let location = write.fields.get(&spec.selector).ok_or(RoundError::Wire)?;
+        pairs.push((
+            location.clone(),
+            format!("{}{}", shape.prefix, planted.canary.as_str()),
+        ));
+    }
+    pairs.extend(write.extra.iter().cloned());
+    RequestAction::shaped(write.method, url, session, write.body, &pairs)
 }
 
 fn valid_object_id(id: &str) -> bool {
@@ -3271,6 +3413,32 @@ fn object_id(flows: &[AcquiredFlow]) -> Result<String, RoundError> {
         .ok_or(RoundError::ObjectNotEstablished)
 }
 
+/// The object key the plant step's terminal flow names under `shape`. The
+/// compiled fixture's response is exactly `{"id": ...}`; an operator entry's
+/// key comes from the body by JSON pointer or from the `Location` header.
+fn object_id_for(
+    flows: &[AcquiredFlow],
+    shape: &operator_registry::Shape,
+) -> Result<String, RoundError> {
+    if !shape.lenient {
+        return object_id(flows);
+    }
+    let flow = terminal_flow(flows).ok_or(RoundError::ObjectNotEstablished)?;
+    plant_key(shape, complete_body(flows), flow.response_head.as_deref())
+        .ok_or(RoundError::ObjectNotEstablished)
+}
+
+/// The key a plant response names under an operator entry's rule. The body
+/// is read strictly, so a duplicated member is never guessed at.
+pub(crate) fn plant_key(
+    shape: &operator_registry::Shape,
+    body: Option<&[u8]>,
+    head: Option<&str>,
+) -> Option<String> {
+    let document = body.and_then(|body| crate::wire::from_slice::<serde_json::Value>(body).ok());
+    operator_registry::extract_key(&shape.key, &shape.item, document.as_ref(), head)
+}
+
 /// The object ID a complete plant response body names, read exactly as the
 /// verifier's plant step reads it.
 pub(crate) fn plant_response_id(body: &[u8]) -> Option<String> {
@@ -3290,19 +3458,26 @@ pub(crate) fn plant_response_id(body: &[u8]) -> Option<String> {
     object_id(std::slice::from_ref(&flow)).ok()
 }
 
-/// The subject an identity probe's complete response body names, read
-/// exactly as the verifier's identity flows read it.
-pub(crate) fn identity_subject(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get(IDENTITY_SUBJECT_FIELD)?
-        .as_str()
-        .map(str::to_owned)
+/// The subject an identity probe's complete response body names at the JSON
+/// pointer an operator entry declares.
+pub(crate) fn identity_subject_at(body: &[u8], pointer: &str) -> Option<String> {
+    let document = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    operator_registry::extract_subject(pointer, &document)
 }
 
+#[cfg(test)]
 fn record_identity(round: &mut AcquiredRound, contract: RoundFlow, flows: &[AcquiredFlow]) {
+    record_identity_at(round, contract, flows, operator_registry::DEFAULT_POINTER);
+}
+
+fn record_identity_at(
+    round: &mut AcquiredRound,
+    contract: RoundFlow,
+    flows: &[AcquiredFlow],
+    pointer: &str,
+) {
     let subject_digest = complete_body(flows)
-        .and_then(identity_subject)
+        .and_then(|body| identity_subject_at(body, pointer))
         .map(|subject| Sha256Digest::of(subject.as_bytes()));
     round.identities.push(AcquiredIdentity {
         contract,
@@ -3464,6 +3639,143 @@ fn refusal_evidence_key(refusal: &PreDispatchRefusal) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // -- Operator request shapes (bn-x7ep) -------------------------------------
+
+    fn shape_of(text: &str) -> operator_registry::Shape {
+        let decl: operator_registry::ResourceDecl = toml::from_str(text).unwrap();
+        operator_registry::OperatorRegistry::from_decls(None, [("notes".to_owned(), decl)].into())
+            .unwrap()
+            .shape("notes")
+            .unwrap()
+    }
+
+    const FORM_NOTES: &str = r#"
+fields = { note = "memo", detail = "remarks" }
+canary_prefix = "scg-"
+read = { method = "GET", path = "/api/p/{id}/n/" }
+create = { method = "PUT", path = "/api/p", body = "form", key = "/data/slug", extra = { kind = "note" } }
+delete = { method = "DELETE", path = "/api/p/{id}/n/" }
+write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { note = "/f/memo", detail = "/f/remarks" } }
+"#;
+
+    fn planted(fields: &[&str]) -> Vec<PlantedCanary> {
+        let mut mint = CanaryMint::new(OsEntropy);
+        fields
+            .iter()
+            .map(|field| PlantedCanary {
+                field: (*field).to_owned().try_into().unwrap(),
+                canary: mint.mint().unwrap(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_classic_shape_sends_the_compiled_bytes_and_an_extended_one_its_own() {
+        let url: WireText = "http://127.0.0.1:1/x".to_owned().try_into().unwrap();
+        let session: SessionName = "alice".parse().unwrap();
+        let canaries = planted(&["note"]);
+        let classic = operator_registry::Shape::compiled("/app/api/orders", None);
+        let compiled = plant_action(&classic, url.clone(), session.clone(), &canaries).unwrap();
+        let direct = RequestAction::plant(url.clone(), session.clone(), &canaries).unwrap();
+        assert_eq!(
+            canonical::to_vec(&compiled).unwrap(),
+            canonical::to_vec(&direct).unwrap()
+        );
+
+        let shape = shape_of(FORM_NOTES);
+        let canaries = planted(&["memo", "remarks"]);
+        let put = plant_action(&shape, url.clone(), session.clone(), &canaries).unwrap();
+        assert_eq!(put.method(), Method::Put);
+        assert_eq!(
+            put.headers,
+            ["Content-Type: application/x-www-form-urlencoded"]
+        );
+        let expected = format!(
+            "kind=note&memo=scg-{}&remarks=scg-{}",
+            canaries[0].canary.as_str(),
+            canaries[1].canary.as_str()
+        );
+        assert_eq!(put.body(), Some(expected.as_str()));
+
+        // The write uses its own method, body and body locations.
+        let fields = vec![
+            FieldSpec {
+                selector: "note".into(),
+                json_name: "memo".into(),
+            },
+            FieldSpec {
+                selector: "detail".into(),
+                json_name: "remarks".into(),
+            },
+        ];
+        let write = write_action(&fields, &shape, url, session, &canaries).unwrap();
+        assert_eq!(write.method(), Method::Post);
+        assert_eq!(write.headers, ["Content-Type: application/json"]);
+        let sent: serde_json::Value = serde_json::from_str(write.body().unwrap()).unwrap();
+        assert_eq!(
+            sent["f"]["memo"],
+            format!("scg-{}", canaries[0].canary.as_str())
+        );
+        assert_eq!(
+            sent["f"]["remarks"],
+            format!("scg-{}", canaries[1].canary.as_str())
+        );
+    }
+
+    #[test]
+    fn an_operator_key_comes_from_the_pointer_or_the_location_header_of_the_terminal_flow() {
+        let flow = |body: &[u8], head: Option<&str>| AcquiredFlow {
+            contract: RoundFlow::P,
+            sequence: 1,
+            reference: Flow {
+                step: "P.request".parse().unwrap(),
+                flow_id: None,
+                original: None,
+                completeness: Completeness::Complete,
+                decoder: None,
+            },
+            response_body: body.to_vec(),
+            response_head: head.map(str::to_owned),
+        };
+        let by_pointer = shape_of(FORM_NOTES);
+        // A real application's answer carries more than the key.
+        let body = br#"{"data":{"slug":"my-note","title":"x"},"links":{}}"#;
+        assert_eq!(
+            object_id_for(&[flow(body, None)], &by_pointer).unwrap(),
+            "my-note"
+        );
+        assert!(object_id_for(&[flow(br#"{"id":"o-1"}"#, None)], &by_pointer).is_err());
+        // The compiled fixture's answer is exactly `{"id": ...}`.
+        let compiled = operator_registry::Shape::compiled("/app/api/orders", None);
+        assert!(object_id_for(&[flow(body, None)], &compiled).is_err());
+        assert_eq!(
+            object_id_for(&[flow(br#"{"id":"o-1"}"#, None)], &compiled).unwrap(),
+            "o-1"
+        );
+
+        let located = shape_of(&FORM_NOTES.replace("/data/slug", "location"));
+        let head = "HTTP/1.1 201 Created\r\nLocation: /api/p/s-4/n/\r\n";
+        assert_eq!(
+            object_id_for(&[flow(b"", Some(head))], &located).unwrap(),
+            "s-4"
+        );
+        assert!(object_id_for(&[flow(b"", None)], &located).is_err());
+        let bare = shape_of(&FORM_NOTES.replace("\"/data/slug\"", "\"\""));
+        assert_eq!(
+            object_id_for(&[flow(br#""abc-1""#, None)], &bare).unwrap(),
+            "abc-1"
+        );
+        // A key outside the safe alphabet is never a URL part.
+        assert!(
+            item_url(
+                &TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+                "/api/p/{id}/n/",
+                "../x"
+            )
+            .is_err()
+        );
+    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::{
@@ -6637,6 +6949,51 @@ mod tests {
                 ),
                 TargetIsolation::SharedPrincipals
             );
+        }
+    }
+
+    #[test]
+    fn an_operator_create_may_answer_200_or_201_and_204_only_with_a_location_key() {
+        let pointer = shape_of(FORM_NOTES);
+        let located = shape_of(&FORM_NOTES.replace("/data/slug", "location"));
+        let own = |shape: &operator_registry::Shape, status| {
+            plant_ownership(
+                shape,
+                Effect::Observed,
+                Some(status),
+                Some("s-4".to_owned()),
+            )
+            .0
+        };
+        for status in [200, 201] {
+            assert_eq!(own(&pointer, status), CleanupOwnership::Established);
+            assert_eq!(own(&located, status), CleanupOwnership::Established);
+        }
+        assert_eq!(own(&located, 204), CleanupOwnership::Established);
+        assert_eq!(own(&pointer, 204), CleanupOwnership::Unknown);
+        assert_eq!(own(&pointer, 202), CleanupOwnership::Unknown);
+        // No extracted key, no ownership, whatever the status.
+        assert_eq!(
+            plant_ownership(&pointer, Effect::Observed, Some(200), None).0,
+            CleanupOwnership::Unknown
+        );
+    }
+
+    #[test]
+    fn a_classic_create_still_needs_a_201() {
+        let compiled = operator_registry::Shape::compiled("/app/api/orders", None);
+        let own = |status| {
+            plant_ownership(
+                &compiled,
+                Effect::Observed,
+                Some(status),
+                Some("o-1".to_owned()),
+            )
+            .0
+        };
+        assert_eq!(own(201), CleanupOwnership::Established);
+        for status in [200, 204] {
+            assert_eq!(own(status), CleanupOwnership::Unknown);
         }
     }
 }

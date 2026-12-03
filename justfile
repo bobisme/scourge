@@ -147,6 +147,8 @@ operator-runtime-check teapot investigation hallpass:
 operator-registry-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/operator-runtime-check.py --routed --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --header-api --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --put-routes --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored

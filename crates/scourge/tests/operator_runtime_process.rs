@@ -734,3 +734,203 @@ fn an_engagement_naming_an_unregistered_operation_is_refused_with_its_field() {
         "engagement.principal.alice.identity_probe",
     );
 }
+
+// -- Header credentials and the extended registry vocabulary (bn-x7ep) --------
+
+/// An entry that uses the extended grammar: nested pointers, a prefix,
+/// a different create collection, a write route and an alternate read.
+const EXTENDED: &str = r#"
+[registry.resources.gadgets]
+fields = { note = "/data/memo" }
+canary_prefix = "scg-"
+read = { method = "GET", path = "/edge/gadgets/{id}/view/" }
+create = { method = "PUT", path = "/edge/inbox", body = "json", key = "/data/slug", extra = { kind = "memo" } }
+delete = { method = "DELETE", path = "/edge/gadgets/{id}/view/" }
+write = { method = "PATCH", path = "/edge/gadgets/{id}/edit", fields = { note = "/data/memo" } }
+
+[registry.resources.gadgets.alt_reads.export]
+method = "GET"
+path = "/edge/gadgets/{id}.json?full=1"
+"#;
+
+fn header_runtime(op: &Operator, header: &str, scheme: Option<&str>) -> String {
+    let text = op.runtime_text();
+    let mut block = format!("[credentials.alice_verify]\nheader = \"{header}\"\n");
+    if let Some(scheme) = scheme {
+        block.push_str(&format!("scheme = \"{scheme}\"\n"));
+    }
+    text.replace(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+        &block,
+    )
+}
+
+#[test]
+fn header_credentials_reach_the_pin_check_and_never_print_their_value() {
+    for (header, scheme) in [
+        ("Authorization", Some("Bearer")),
+        ("Authorization", Some("Token")),
+        ("Authorization", Some("Basic")),
+        ("X-Api-Key", None),
+    ] {
+        let op = Operator::new();
+        op.write_runtime(&header_runtime(&op, header, scheme));
+        // The stand-in executables are unpinned, so a runtime that parses
+        // stops at the pin check; `refused` also greps stdout and stderr
+        // for every credential value.
+        op.refused(
+            &op.runtime,
+            7,
+            "DEPENDENCY_UNAVAILABLE",
+            "executables.teapot",
+        );
+    }
+}
+
+#[test]
+fn unsafe_or_malformed_credential_headers_are_refused_by_field() {
+    for (header, scheme, field) in [
+        ("Host", None, "credentials.alice_verify.header"),
+        ("Content-Length", None, "credentials.alice_verify.header"),
+        ("cookie", None, "credentials.alice_verify.header"),
+        ("Transfer-Encoding", None, "credentials.alice_verify.header"),
+        ("Connection", None, "credentials.alice_verify.header"),
+        ("Bad Name", None, "credentials.alice_verify.header"),
+        (
+            "Authorization",
+            Some("Digest"),
+            "credentials.alice_verify.scheme",
+        ),
+    ] {
+        let op = Operator::new();
+        op.write_runtime(&header_runtime(&op, header, scheme));
+        op.refused(&op.runtime, 2, "SCHEMA_INVALID", field);
+    }
+    // Exactly one of cookie and header; a scheme belongs to a header.
+    let op = Operator::new();
+    op.write_runtime(&op.runtime_text().replace(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\nheader = \"Authorization\"\n",
+    ));
+    op.refused(&op.runtime, 2, "SCHEMA_INVALID", "credentials.alice_verify");
+    let op = Operator::new();
+    op.write_runtime(&op.runtime_text().replace(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\nscheme = \"Bearer\"\n",
+    ));
+    op.refused(
+        &op.runtime,
+        2,
+        "SCHEMA_INVALID",
+        "credentials.alice_verify.scheme",
+    );
+    // A header value with a space is not one token.
+    let op = Operator::new();
+    fs::write(op.operator.join("creds/alice_verify"), "two words\n").unwrap();
+    op.write_runtime(&header_runtime(&op, "Authorization", Some("Bearer")));
+    op.refused(
+        &op.runtime,
+        2,
+        "SCHEMA_INVALID",
+        "credentials.alice_verify.source",
+    );
+}
+
+#[test]
+fn the_extended_registry_vocabulary_is_accepted_and_each_refusal_names_its_field() {
+    let op = Operator::new();
+    fs::write(&op.declaration, gadgets_declaration()).unwrap();
+    op.write_runtime(&format!("{}{EXTENDED}", op.runtime_text()));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+
+    let cases: [(&str, String, i32, &str, &str); 9] = [
+        (
+            "bad pointer",
+            EXTENDED.replace("key = \"/data/slug\"", "key = \"data/slug\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.key",
+        ),
+        (
+            "bad field pointer",
+            EXTENDED.replacen(
+                "fields = { note = \"/data/memo\" }",
+                "fields = { note = \"/data//memo\" }",
+                1,
+            ),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.fields.note",
+        ),
+        (
+            "unsafe alt-read method",
+            EXTENDED.replace(
+                "method = \"GET\"\npath = \"/edge/gadgets/{id}.json",
+                "method = \"POST\"\npath = \"/edge/gadgets/{id}.json",
+            ),
+            8,
+            "METHOD_REFUSED",
+            "registry.resources.gadgets.alt_reads.export.method",
+        ),
+        (
+            "write without a canary field",
+            EXTENDED.replace(", fields = { note = \"/data/memo\" } }\n\n", " }\n\n"),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.write.fields",
+        ),
+        (
+            "form body on a read",
+            EXTENDED.replace(
+                "read = { method = \"GET\", path = \"/edge/gadgets/{id}/view/\" }",
+                "read = { method = \"GET\", path = \"/edge/gadgets/{id}/view/\", body = \"form\" }",
+            ),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.body",
+        ),
+        (
+            "item path without a key",
+            EXTENDED.replace(
+                "/edge/gadgets/{id}/view/\" }\ncreate",
+                "/edge/gadgets/view/\" }\ncreate",
+            ),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.read.path",
+        ),
+        (
+            "create path with a key",
+            EXTENDED.replace("path = \"/edge/inbox\"", "path = \"/edge/{id}/inbox\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.create.path",
+        ),
+        (
+            "prefix",
+            EXTENDED.replace("canary_prefix = \"scg-\"", "canary_prefix = \"a b\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.canary_prefix",
+        ),
+        (
+            "form body with a nested field",
+            EXTENDED.replace("body = \"json\"", "body = \"form\""),
+            2,
+            "SCHEMA_INVALID",
+            "registry.resources.gadgets.fields.note",
+        ),
+    ];
+    for (name, entries, exit, code, field) in cases {
+        let op = Operator::new();
+        fs::write(&op.declaration, gadgets_declaration()).unwrap();
+        op.write_runtime(&format!("{}{entries}", op.runtime_text()));
+        let value = op.refused(&op.runtime, exit, code, field);
+        let _ = (name, value);
+    }
+}

@@ -23,6 +23,22 @@ The operator declares those routes as registry entries in a file the runtime
 file names (outside the workspace); the engagement names them by registered
 reference (`resource.purchases`). The proxy answers 404 on the fixture's own
 route names, so the run only succeeds through the operator-declared entries.
+
+With --header-api (bn-x7ep) the target is the same fixture behind a proxy that
+speaks a different API: it authenticates only by `Authorization: Bearer`, takes
+a form-encoded create with a constant `kind` field and a required `scg-` canary
+prefix at /api/v1/workspaces, answers `{"data": {"slug": ...}}`, serves items at
+the trailing-slash nested route /api/v1/workspaces/{slug}/notes/, accepts writes
+by PUT at .../notes/edit with nested JSON, and names the identity subject at
+/data/login. It answers 401 to any request without the header and records any
+Cookie header it sees as a violation. Two leads run through it: the private
+object read and the forbidden state change, both expected `true`.
+
+With --put-routes (bn-x7ep) the proxy serves PUT creates: `tickets` answers 200 with a
+bare JSON string as the id, serves its item only at the suffixed alternate
+route /edge/v3/tickets/{id}.json (the plain item GET is 404) and the property
+reads through it; `parcels` answers 201 with a Location header and no id in the
+body. The object-read verdict is expected `true` for both.
 """
 
 import argparse
@@ -41,6 +57,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -78,9 +95,20 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+# Every byte Scourge printed, for the credential scan at the end.
+OUTPUT = []
+# Scourge's own state directory for this run (set by main).
+STATE = []
+
+
 def scourge(binary, *args, expect_ok=True):
+    env = dict(os.environ)
+    if STATE:
+        env["XDG_STATE_HOME"] = str(STATE[0])
     result = subprocess.run([str(binary), "--format", "json", *map(str, args)],
-                            capture_output=True, text=True, timeout=600, check=False)
+                            capture_output=True, text=True, timeout=600, check=False, env=env)
+    OUTPUT.append(result.stdout)
+    OUTPUT.append(result.stderr)
     try:
         response = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -192,6 +220,247 @@ def start_proxy(upstream_port):
     return server, seen
 
 
+# -- bn-x7ep: header credentials and the extended registry vocabulary -----------
+
+HEADER_REGISTRY = """\
+[identity]
+path = "/api/v1/me"
+subject = "/data/login"
+
+[resources.notes]
+fields = { note = "memo", detail = "remarks" }
+canary_prefix = "scg-"
+read = { method = "GET", path = "/api/v1/workspaces/{id}/notes/" }
+create = { method = "POST", path = "/api/v1/workspaces", body = "form", key = "/data/slug", extra = { kind = "memo" } }
+delete = { method = "DELETE", path = "/api/v1/workspaces/{id}/notes/" }
+write = { method = "PUT", path = "/api/v1/workspaces/{id}/notes/edit", body = "json", fields = { note = "/fields/memo", detail = "/fields/remarks" } }
+"""
+
+PUT_REGISTRY = """\
+[identity]
+path = "/edge/v3/whoami"
+
+[resources.tickets]
+fields = { note = "memo", detail = "remarks" }
+read = { method = "GET", path = "/edge/v3/tickets/{id}" }
+create = { method = "PUT", path = "/edge/v3/tickets", key = "" }
+delete = { method = "DELETE", path = "/edge/v3/tickets/{id}" }
+
+[resources.tickets.alt_reads.json]
+method = "GET"
+path = "/edge/v3/tickets/{id}.json"
+
+[resources.parcels]
+fields = { note = "memo", detail = "remarks" }
+read = { method = "GET", path = "/edge/v3/parcels/{id}" }
+create = { method = "PUT", path = "/edge/v3/parcels", key = "location" }
+delete = { method = "DELETE", path = "/edge/v3/parcels/{id}" }
+"""
+
+
+def upstream(port, method, path, body=None, headers=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    connection.request(method, path, body=body, headers=headers or {})
+    reply = connection.getresponse()
+    payload = reply.read()
+    result = (reply.status, payload, reply.headers.get("Content-Type", "application/json"))
+    connection.close()
+    return result
+
+
+class EdgeHandler(http.server.BaseHTTPRequestHandler):
+    """Shared plumbing of the two proxies: reply helpers."""
+
+    def log_message(self, *_):
+        pass
+
+    def send_reply(self, status, payload=b"", content_type="application/json", extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        for name, value in extra:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def request_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def do_GET(self):
+        self.handle_any()
+
+    do_POST = do_DELETE = do_PUT = do_PATCH = do_HEAD = do_GET
+
+
+def start_header_proxy(upstream_port):
+    """The --header-api target: Authorization-only, form creates, slugs."""
+    seen, violations = [], []
+    base = "/api/v1/workspaces"
+    item = re.compile(r"^/api/v1/workspaces/([A-Za-z0-9_-]+)/notes/$")
+    edit = re.compile(r"^/api/v1/workspaces/([A-Za-z0-9_-]+)/notes/edit$")
+
+    class Handler(EdgeHandler):
+        def handle_any(self):
+            path = self.path
+            auth = self.headers.get("Authorization")
+            seen.append((self.command, path, auth is not None))
+            if self.headers.get("Cookie"):
+                violations.append(f"Cookie header on {self.command} {path}")
+            headers = {}
+            if auth is not None:
+                scheme, _, token = auth.partition(" ")
+                if scheme != "Bearer" or not token:
+                    return self.send_reply(401, b'{"error":"bad authorization"}')
+                headers["Cookie"] = f"scourge_session={token}"
+            if path == "/api/v1/me" and self.command == "GET":
+                status, payload, kind = upstream(upstream_port, "GET", "/app/api/me", None, headers)
+                if status == 200:
+                    payload = json.dumps({"data": {"login": json.loads(payload)["id"]}}).encode()
+                return self.send_reply(status, payload, kind)
+            if path == base and self.command == "POST":
+                if not self.headers.get("Content-Type", "").startswith(
+                        "application/x-www-form-urlencoded"):
+                    return self.send_reply(415, b'{"error":"form required"}')
+                try:
+                    form = urllib.parse.parse_qs(self.request_body().decode(), strict_parsing=True)
+                    memo, remarks = form["memo"][0], form["remarks"][0]
+                    assert form["kind"] == ["memo"] and set(form) == {"kind", "memo", "remarks"}
+                    assert memo.startswith("scg-") and remarks.startswith("scg-")
+                except (KeyError, AssertionError, ValueError):
+                    return self.send_reply(422, b'{"error":"bad form"}')
+                headers["Content-Type"] = "application/json"
+                status, payload, kind = upstream(
+                    upstream_port, "POST", "/app/api/orders",
+                    json.dumps({"note": memo, "detail": remarks}).encode(), headers)
+                if status == 201:
+                    payload = json.dumps({"data": {"slug": json.loads(payload)["id"],
+                                                   "kind": "memo"}, "links": {}}).encode()
+                return self.send_reply(status, payload, kind)
+            match = item.match(path)
+            if match and self.command in ("GET", "DELETE"):
+                status, payload, kind = upstream(
+                    upstream_port, self.command, f"/app/api/orders/{match.group(1)}", None, headers)
+                return self.send_reply(status, payload, kind)
+            match = edit.match(path)
+            if match and self.command == "PUT":
+                if not self.headers.get("Content-Type", "").startswith("application/json"):
+                    return self.send_reply(415, b'{"error":"json required"}')
+                try:
+                    fields = json.loads(self.request_body())["fields"]
+                    assert fields["memo"].startswith("scg-") and fields["remarks"].startswith("scg-")
+                except (KeyError, AssertionError, ValueError):
+                    return self.send_reply(422, b'{"error":"bad write"}')
+                headers["Content-Type"] = "application/json"
+                status, payload, kind = upstream(
+                    upstream_port, "PATCH", f"/app/api/orders/{match.group(1)}",
+                    json.dumps({"note": fields["memo"], "detail": fields["remarks"]}).encode(),
+                    headers)
+                return self.send_reply(status, payload, kind)
+            return self.send_reply(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen, violations
+
+
+def start_put_proxy(upstream_port):
+    """The --put-routes target: PUT creates, a bare-string id, a Location key
+    and a ticket readable only through its suffixed alternate route."""
+    seen = []
+    item = re.compile(r"^/edge/v3/(tickets|parcels)/([A-Za-z0-9_-]+)(\.json)?$")
+    rename = {"memo": "note", "remarks": "detail"}
+
+    class Handler(EdgeHandler):
+        def handle_any(self):
+            path = self.path
+            seen.append((self.command, path, None))
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() in ("cookie", "content-type", "accept")}
+            if path == "/edge/v3/whoami" and self.command == "GET":
+                status, payload, kind = upstream(upstream_port, "GET", "/app/api/me", None, headers)
+                return self.send_reply(status, payload, kind)
+            if path in ("/edge/v3/tickets", "/edge/v3/parcels"):
+                if self.command != "PUT":
+                    return self.send_reply(405)
+                fields = json.loads(self.request_body())
+                body = json.dumps({rename.get(k, k): v for k, v in fields.items()}).encode()
+                status, payload, kind = upstream(
+                    upstream_port, "POST", "/app/api/orders", body, headers)
+                if status != 201:
+                    return self.send_reply(status, payload, kind)
+                created = json.loads(payload)["id"]
+                if path.endswith("tickets"):
+                    return self.send_reply(200, json.dumps(created).encode())
+                return self.send_reply(201, b'{"ok":true}',
+                                       extra=[("Location", f"/edge/v3/parcels/{created}")])
+            match = item.match(path)
+            if match:
+                kind_name, key, suffix = match.groups()
+                # A ticket is readable only through its .json route.
+                if kind_name == "tickets" and self.command == "GET" and not suffix:
+                    return self.send_reply(404)
+                if suffix and self.command != "GET":
+                    return self.send_reply(405)
+                if self.command in ("GET", "DELETE"):
+                    status, payload, kind = upstream(
+                        upstream_port, self.command, f"/app/api/orders/{key}", None, headers)
+                    return self.send_reply(status, payload, kind)
+            return self.send_reply(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def engagement_for(resources, state_change=False):
+    """The example engagement plus one copy of the orders property per
+    (resource, read operation suffix). A state-change run needs the mutate
+    effect allowed; without it a copy drops its write."""
+    text = ENGAGEMENT.read_text()
+    block = re.search(r"\[property\.orders\]\n(?:.*\n)*?(?=\n\[|\Z)", text).group(0)
+    out = text
+    for name, read in resources:
+        copy = block.replace("[property.orders]", f"[property.{name}]")
+        for old, new in (("resource.orders", f"resource.{name}"),
+                         ("operation.orders.", f"operation.{name}."),
+                         ("selector.orders.", f"selector.{name}.")):
+            copy = copy.replace(old, new)
+        if read:
+            copy = copy.replace(f'operation.{name}.read"', f'operation.{name}.{read}"')
+        if not state_change:
+            copy = re.sub(r"^(write|writers) = .*\n", "", copy, flags=re.M)
+        out += "\n" + copy
+    if state_change:
+        out = out.replace('allow_effects = ["observe", "plant"]',
+                          'allow_effects = ["observe", "plant", "mutate"]')
+    return out
+
+
+def scan_for_secrets(secrets, roots):
+    """Fail if any secret value appears in Scourge's output or in the files
+    under roots (the workspace and the evidence root)."""
+    haystack = "\n".join(OUTPUT)
+    for secret in secrets:
+        if secret in haystack:
+            fail("a credential value appeared in Scourge's stdout or stderr")
+    scanned = 0
+    for root in roots:
+        for path in Path(root).rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = path.read_bytes()
+            scanned += 1
+            for secret in secrets:
+                at = data.find(secret.encode())
+                if at >= 0:
+                    around = data[max(0, at - 60):at].decode("latin-1")
+                    fail(f"a credential value appeared in {path}, after {around!r}")
+    print(f"credential scan: {len(secrets)} values absent from {len(OUTPUT)} output streams "
+          f"and {scanned} stored files")
+
+
 def write_pass(path, port):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
@@ -239,7 +508,15 @@ def main():
     parser.add_argument("--routed", action="store_true",
                         help="serve the fixture behind a proxy with other route names and bind "
                              "it with operator-declared registry entries")
+    parser.add_argument("--header-api", action="store_true",
+                        help="a proxy that authenticates by an Authorization header only and "
+                             "speaks form creates, slugs, nested routes and a write route")
+    parser.add_argument("--put-routes", action="store_true",
+                        help="a proxy with PUT creates, a bare-string id, a Location key and an "
+                             "alternate read route")
     args = parser.parse_args()
+    variant = ("header" if args.header_api else "put" if args.put_routes
+               else "routed" if args.routed else "classic")
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
     hallpass = args.hallpass.resolve()
     if sha256(hallpass) != HALLPASS_PIN:
@@ -250,13 +527,20 @@ def main():
     operator, workspace = base / "operator", base / "workspace"
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)
-    fixture, engine_stop, proxy, seen = None, None, None, []
+    (base / "state").mkdir(mode=0o700)
+    STATE.append(base / "state")
+    fixture, engine_stop, proxy, seen, violations = None, None, None, [], []
     try:
         fixture, fixture_origin, fixture_port = start_fixture(fixture_bin, operator)
         print(f"fixture: external process pid {fixture.pid} at {fixture_origin}")
         origin, port = fixture_origin, fixture_port
-        engagement, property_name = ENGAGEMENT, "orders"
-        if args.routed:
+        engagement = ENGAGEMENT
+        # (lead text, class, property, slots, registry resources expected pinned)
+        leads = [("bob reads alice's order", "web-authz/private-object-read", "orders",
+                  ["other=bob"])]
+        pinned_resources = None
+        registry_file = None
+        if variant == "routed":
             proxy, seen = start_proxy(fixture_port)
             port = proxy.server_address[1]
             origin = f"http://127.0.0.1:{port}"
@@ -276,9 +560,52 @@ def main():
                 text = text.replace(old, new)
             engagement = operator / "engagement.toml"
             engagement.write_text(text)
-            property_name = "purchases"
+            leads = [("bob reads alice's order", "web-authz/private-object-read", "purchases",
+                      ["other=bob"])]
+            pinned_resources = ["purchases"]
             registry_file = operator / "registry.toml"
             registry_file.write_text(REGISTRY_ENTRIES)
+        elif variant == "header":
+            proxy, seen, violations = start_header_proxy(fixture_port)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: Authorization-only API under /api/v1 at {origin}")
+            for path in ("/app/api/me", "/api/v1/me"):
+                try:
+                    urllib.request.urlopen(f"{origin}{path}", timeout=10)
+                    fail(f"the proxy answered {path} without an Authorization header")
+                except urllib.error.HTTPError as error:
+                    if error.code not in (401, 404):
+                        fail(f"the proxy answered {error.code} for {path}")
+            seen.clear()
+            engagement = operator / "engagement.toml"
+            engagement.write_text(engagement_for([("notes", None)], state_change=True))
+            leads = [
+                ("bob reads alice's note", "web-authz/private-object-read", "notes",
+                 ["other=bob"]),
+                ("bob changes alice's note", "web-authz/state-change", "notes",
+                 ["other=bob"]),
+            ]
+            pinned_resources = ["notes"]
+            registry_file = operator / "registry.toml"
+            registry_file.write_text(HEADER_REGISTRY)
+        elif variant == "put":
+            proxy, seen = start_put_proxy(fixture_port)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: PUT creates under /edge/v3 at {origin}")
+            engagement = operator / "engagement.toml"
+            engagement.write_text(engagement_for([("tickets", "read.json"), ("parcels", None)]))
+            leads = [
+                ("bob reads alice's ticket", "web-authz/private-object-read", "tickets",
+                 ["other=bob"]),
+                ("bob reads alice's parcel", "web-authz/private-object-read", "parcels",
+                 ["other=bob"]),
+            ]
+            pinned_resources = ["parcels", "tickets"]
+            registry_file = operator / "registry.toml"
+            registry_file.write_text(PUT_REGISTRY)
+        if registry_file is not None:
             registry_file.chmod(0o600)
 
         credentials = {}
@@ -287,6 +614,7 @@ def main():
             source.write_text(login(fixture_origin, session.replace("_", "-"), password) + "\n")
             source.chmod(0o600)
             credentials[session] = source
+        secrets = [source.read_text().strip() for source in credentials.values()]
 
         passfile = operator / "pass.toml"
         write_pass(passfile, port)
@@ -312,9 +640,13 @@ def main():
             f'investigation = "{args.investigation.resolve()}"',
         ]
         for session, source in credentials.items():
-            lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
-                      f'source = "{source}"']
-        if args.routed:
+            if variant == "header":
+                lines += ["", f"[credentials.{session}]", 'header = "Authorization"',
+                          'scheme = "Bearer"', f'source = "{source}"']
+            else:
+                lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
+                          f'source = "{source}"']
+        if registry_file is not None:
             lines += ["", "[registry]", f'file = "{registry_file}"']
         runtime.write_text("\n".join(lines) + "\n")
         runtime.chmod(0o600)
@@ -325,45 +657,53 @@ def main():
         if f'sha256:{bound["verifier_runtime"]["pass_sha256"]}' != pass_digest:
             fail("scourge bound a pass digest other than the one Hallpass checked")
         show("scourge init --runtime", bound)
-        if args.routed:
+        if pinned_resources is not None:
             pinned = (bound["verifier_runtime"].get("registry") or {})
-            if pinned.get("resources") != ["purchases"] or not pinned.get("digest"):
+            if sorted(pinned.get("resources") or []) != pinned_resources \
+                    or not pinned.get("digest"):
                 fail(f"the binding did not pin the operator registry: {pinned}")
             print(f"binding pins operator registry {pinned['digest']}")
         text = json.dumps(bound)
-        for source in credentials.values():
-            if source.read_text().strip() in text:
+        for secret in secrets:
+            if secret in text:
                 fail("a credential value appeared in the init response")
 
         _, status = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
         print(f"--- status --details setup: result={status.get('result')} "
               f"blockers={json.dumps(status.get('blockers'))}")
 
-        _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add",
-                          "bob reads alice's order", "--class", "web-authz/private-object-read",
-                          "--property", property_name, "--slot", "other=bob")
-        lead_id = lead["lead"]["id"]
-        show("lead add", lead)
-        _, plan = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id, "--plan")
-        show("verify --plan", plan)
-        found = find_key(plan, "operator_registry_digest")
-        if args.routed:
-            if found != pinned["digest"]:
-                fail(f"verify --plan shows operator registry digest {found!r}, binding pins "
-                     f"{pinned['digest']}")
-            print(f"verify --plan shows operator registry {found}")
-        elif found is not None:
-            fail(f"verify --plan shows an operator registry digest {found!r} for built-in entries")
-        code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
-                                expect_ok=False)
-        show("verify", verdict)
-        finding = verdict.get("finding") or {}
-        if code != 0 or verdict.get("result") not in ("verified", "true", "false", "invalid") \
-                or (verdict.get("run") or {}).get("oracle_result") not in ("true", "false"):
-            fail(f"verify reached no verdict (exit {code})")
-        if (verdict["run"]["oracle_result"], finding.get("status")) != ("true", "verified"):
-            fail("verify did not confirm the known cross-user order read")
-        if args.routed:
+        verified = []
+        for text_, claim_class, property_name, slots in leads:
+            slot_args = [arg for slot in slots for arg in ("--slot", slot)]
+            _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add", text_,
+                              "--class", claim_class, "--property", property_name, *slot_args)
+            lead_id = lead["lead"]["id"]
+            show("lead add", lead)
+            _, plan = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id, "--plan")
+            show("verify --plan", plan)
+            found = find_key(plan, "operator_registry_digest")
+            if pinned_resources is not None:
+                if found != pinned["digest"]:
+                    fail(f"verify --plan shows operator registry digest {found!r}, binding "
+                         f"pins {pinned['digest']}")
+                print(f"verify --plan shows operator registry {found}")
+            elif found is not None:
+                fail(f"verify --plan shows an operator registry digest {found!r} for "
+                     f"built-in entries")
+            code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
+                                    expect_ok=False)
+            show("verify", verdict)
+            finding = verdict.get("finding") or {}
+            if code != 0 or verdict.get("result") not in ("verified", "true", "false", "invalid") \
+                    or (verdict.get("run") or {}).get("oracle_result") not in ("true", "false"):
+                fail(f"verify of {claim_class} reached no verdict (exit {code})")
+            if (verdict["run"]["oracle_result"], finding.get("status")) != ("true", "verified"):
+                fail(f"verify did not confirm the known cross-user flaw for {claim_class}")
+            scourge(scourge_bin, "--workspace", workspace, "show", lead_id, "--depth", "full")
+            verified.append((lead_id, claim_class, finding, verdict))
+        lead_id, _, finding, verdict = verified[0]
+
+        if variant == "routed":
             hits = {(method, path.rsplit("/", 1)[0] if path.count("/") > 3 else path)
                     for method, path, refused in seen if refused is None}
             print("proxy served (method, route):", sorted(hits))
@@ -373,9 +713,45 @@ def main():
                 fail(f"the verifier did not use the operator routes: missing {needed - hits}")
             if any(not path.startswith("/edge/v2/") for _, path, _ in seen[1:]):
                 fail("traffic reached a route outside the operator-declared layout")
-        print(f"operator-runtime-check: OK: {lead_id} {finding.get('status')} "
+        elif variant == "header":
+            if violations:
+                fail(f"the verifier sent cookies to a header-only API: {violations[:3]}")
+            routes = {(method, re.sub(r"/workspaces/[^/]+/", "/workspaces/{slug}/", path))
+                      for method, path, _ in seen}
+            print("proxy served (method, route):", sorted(routes))
+            needed = {("GET", "/api/v1/me"), ("POST", "/api/v1/workspaces"),
+                      ("GET", "/api/v1/workspaces/{slug}/notes/"),
+                      ("DELETE", "/api/v1/workspaces/{slug}/notes/"),
+                      ("PUT", "/api/v1/workspaces/{slug}/notes/edit")}
+            if not needed <= routes:
+                fail(f"the verifier did not use the operator routes: missing {needed - routes}")
+            authed = sum(1 for _, _, has_header in seen if has_header)
+            anonymous = sum(1 for _, _, has_header in seen if not has_header)
+            if authed == 0 or anonymous == 0:
+                fail(f"expected authenticated and anonymous traffic, saw {authed}/{anonymous}")
+            print(f"proxy: {authed} requests carried Authorization, {anonymous} anonymous, "
+                  f"0 carried Cookie")
+        elif variant == "put":
+            routes = {(method, re.sub(r"/(tickets|parcels)/[^/.]+", r"/\1/{id}", path))
+                      for method, path, _ in seen}
+            print("proxy served (method, route):", sorted(routes))
+            needed = {("PUT", "/edge/v3/tickets"), ("PUT", "/edge/v3/parcels"),
+                      ("GET", "/edge/v3/tickets/{id}.json"), ("GET", "/edge/v3/parcels/{id}"),
+                      ("DELETE", "/edge/v3/tickets/{id}"), ("DELETE", "/edge/v3/parcels/{id}")}
+            if not needed <= routes:
+                fail(f"the verifier did not use the operator routes: missing {needed - routes}")
+            if ("GET", "/edge/v3/tickets/{id}") in routes or ("POST", "/edge/v3/tickets") in routes:
+                fail("the verifier used a route the entry did not declare")
+        # Teapot's session store and Investigation's retained originals hold
+        # the credential by design, under operator authority and outside the
+        # workspace: a bundle redacts them on export. Everything Scourge
+        # prints, and everything it keeps in the workspace and its own state,
+        # must not hold one.
+        scan_for_secrets(secrets, [workspace, base / "state"])
+        print(f"operator-runtime-check: OK ({variant}): {lead_id} {finding.get('status')} "
               f"(oracle {verdict['run']['oracle_result']}, custody {finding.get('custody')}, "
-              f"target_isolation {finding.get('target_isolation')})")
+              f"target_isolation {finding.get('target_isolation')}), "
+              f"{len(verified)} lead(s) verified")
     finally:
         if engine_stop:
             subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)

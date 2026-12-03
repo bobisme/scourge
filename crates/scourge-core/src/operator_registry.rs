@@ -27,6 +27,16 @@ const MAX_RESOURCES: usize = 32;
 const MAX_FIELDS: usize = 4;
 const MAX_PATH: usize = 128;
 const ID_SUFFIX: &str = "/{id}";
+/// The key placeholder of an item path template.
+pub const KEY: &str = "{id}";
+const MAX_TEMPLATE: usize = 256;
+const MAX_EXTRA: usize = 8;
+const MAX_ALT_READS: usize = 4;
+const MAX_POINTER_SEGMENTS: usize = 8;
+/// The compiled key and subject location: a top-level `id` member.
+pub const DEFAULT_POINTER: &str = "/id";
+/// The key rule that reads the `Location` response header.
+pub const KEY_LOCATION: &str = "location";
 
 /// One operator-declared route: the HTTP method and the path template. The
 /// only placeholder is a final `{id}` segment.
@@ -57,7 +67,114 @@ pub struct OperatorRegistry {
     /// Replaces the identity probe route (always `GET`).
     pub identity_path: Option<String>,
     pub resources: BTreeMap<String, Resource>,
+    /// The identity subject: a JSON pointer into the identity response.
+    /// Absent means the compiled top-level `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_subject: Option<String>,
+    /// Vocabulary beyond the classic route shape, by resource name. A
+    /// resource with no entry here has exactly the classic shape.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extended: BTreeMap<String, Extended>,
     pub digest: Sha256Digest,
+}
+
+/// How a request body is encoded.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Body {
+    #[default]
+    Json,
+    Form,
+}
+
+impl Body {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Form => "application/x-www-form-urlencoded",
+        }
+    }
+}
+
+/// The registered field write of an operator resource: its own method, item
+/// path template and body, and the body location of each canary field.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Write {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Body,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+    /// Selector name to body location, for every registered selector.
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Request-grammar vocabulary beyond the classic route shape.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Extended {
+    #[serde(default)]
+    pub body: Body,
+    /// Constant extra body fields the create always sends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+    /// Text the application requires before the canary in each field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_prefix: Option<String>,
+    /// Where the create response names the new object's key: a JSON pointer
+    /// (`""` is a bare JSON string body) or `location`. Absent is `/id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Write>,
+    /// Alternate safe read routes of the same object, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alt_reads: BTreeMap<String, Route>,
+}
+
+/// One declared route as the operator wrote it. Fields beyond `method` and
+/// `path` are checked per role: a read, delete or alternate read sends no
+/// body, and only a create names a key.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteDecl {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+/// One resource as the operator wrote it in the runtime or registry file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceDecl {
+    pub fields: BTreeMap<String, String>,
+    pub read: RouteDecl,
+    pub create: RouteDecl,
+    pub delete: RouteDecl,
+    #[serde(default)]
+    pub write: Option<RouteDecl>,
+    #[serde(default)]
+    pub alt_reads: BTreeMap<String, RouteDecl>,
+    #[serde(default)]
+    pub canary_prefix: Option<String>,
+}
+
+/// The identity table as the operator wrote it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityDecl {
+    pub path: String,
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 /// The Teapot dry-run macro installed for an operator resource.
@@ -89,14 +206,105 @@ impl OperatorRegistry {
         identity_path: Option<String>,
         resources: BTreeMap<String, Resource>,
     ) -> Result<Self, EntryRefusal> {
+        Self::build_extended(identity_path, None, resources, BTreeMap::new())
+    }
+
+    /// As [`OperatorRegistry::build`], with the identity subject location and
+    /// the per-resource vocabulary beyond the classic route shape.
+    pub fn build_extended(
+        identity_path: Option<String>,
+        identity_subject: Option<String>,
+        resources: BTreeMap<String, Resource>,
+        extended: BTreeMap<String, Extended>,
+    ) -> Result<Self, EntryRefusal> {
         let mut registry = Self {
             identity_path,
             resources,
+            identity_subject,
+            extended,
             digest: Sha256Digest::of(b""),
         };
         registry.check()?;
         registry.digest = registry.compute_digest();
         Ok(registry)
+    }
+
+    /// Validate the entries as the operator wrote them: split each resource
+    /// declaration into its classic routes and its extended vocabulary,
+    /// refusing a field on a route that cannot carry it, naming the field.
+    pub fn from_decls(
+        identity: Option<IdentityDecl>,
+        decls: BTreeMap<String, ResourceDecl>,
+    ) -> Result<Self, EntryRefusal> {
+        let mut resources = BTreeMap::new();
+        let mut extended = BTreeMap::new();
+        for (name, decl) in decls {
+            let at = |tail: &str| format!("resources.{}.{tail}", shown(&name));
+            let (resource, ext) = split_decl(decl, &at)?;
+            if let Some(ext) = ext {
+                extended.insert(name.clone(), ext);
+            }
+            resources.insert(name, resource);
+        }
+        let (path, subject) = match identity {
+            Some(identity) => (Some(identity.path), identity.subject),
+            None => (None, None),
+        };
+        Self::build_extended(path, subject, resources, extended)
+    }
+
+    /// The executable request grammar of one operator resource.
+    pub fn shape(&self, name: &str) -> Option<Shape> {
+        let resource = self.resources.get(name)?;
+        let ext = self.extended.get(name);
+        Some(Shape {
+            create_method: if resource.create.method == "PUT" {
+                Method::Put
+            } else {
+                Method::Post
+            },
+            collection: resource.create.path.clone(),
+            item: resource.read.path.clone(),
+            delete: resource.delete.path.clone(),
+            body: ext.map_or(Body::Json, |ext| ext.body),
+            extra: ext
+                .map(|ext| ext.extra.clone().into_iter().collect())
+                .unwrap_or_default(),
+            prefix: ext
+                .and_then(|ext| ext.canary_prefix.clone())
+                .unwrap_or_default(),
+            key: ext
+                .and_then(|ext| ext.key.clone())
+                .unwrap_or_else(|| DEFAULT_POINTER.to_owned()),
+            subject: self
+                .identity_subject
+                .clone()
+                .unwrap_or_else(|| DEFAULT_POINTER.to_owned()),
+            write: ext.and_then(|ext| {
+                ext.write.as_ref().map(|write| WriteShape {
+                    method: if write.method == "PUT" {
+                        Method::Put
+                    } else if write.method == "POST" {
+                        Method::Post
+                    } else {
+                        Method::Patch
+                    },
+                    path: write.path.clone(),
+                    body: write.body,
+                    extra: write.extra.clone().into_iter().collect(),
+                    fields: write.fields.clone(),
+                })
+            }),
+            alt_reads: ext
+                .map(|ext| {
+                    ext.alt_reads
+                        .iter()
+                        .map(|(alt, route)| (alt.clone(), route.path.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            lenient: true,
+        })
     }
 
     /// Whether a binding's stored entries still validate and match their
@@ -127,6 +335,15 @@ impl OperatorRegistry {
                 resource.delete.path,
             ));
         }
+        if let Some(subject) = &self.identity_subject {
+            text.push_str(&format!("\nsubject={subject}"));
+        }
+        for (name, ext) in &self.extended {
+            // Struct fields serialize in declaration order and the maps are
+            // sorted, so this text is the same for the same entry.
+            let json = serde_json::to_string(ext).unwrap_or_default();
+            text.push_str(&format!("\nextended|{name}|{json}"));
+        }
         Sha256Digest::of(text.as_bytes())
     }
 
@@ -138,6 +355,26 @@ impl OperatorRegistry {
                 ErrorCode::SchemaInvalid,
                 "identity.path",
                 "must be an absolute path of letters, digits and '_.~-' segments",
+            ));
+        }
+        if let Some(subject) = &self.identity_subject
+            && !valid_pointer(subject, false)
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                "identity.subject",
+                "must be a JSON pointer such as /user/name",
+            ));
+        }
+        if let Some(name) = self
+            .extended
+            .keys()
+            .find(|name| !self.resources.contains_key(*name))
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                format!("resources.{}", shown(name)),
+                "has extended vocabulary but no routes",
             ));
         }
         if self.resources.len() > MAX_RESOURCES {
@@ -170,7 +407,10 @@ impl OperatorRegistry {
                     "is already registered by the compiled registry; an operator entry cannot replace it",
                 ));
             }
-            self.check_resource(resource, &at)?;
+            match self.extended.get(name) {
+                Some(ext) => self.check_extended(resource, ext, &at)?,
+                None => self.check_resource(resource, &at)?,
+            }
             if collections
                 .insert(resource.create.path.as_str(), name)
                 .is_some()
@@ -181,6 +421,149 @@ impl OperatorRegistry {
                     "is the collection of another operator resource",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn check_extended(
+        &self,
+        resource: &Resource,
+        ext: &Extended,
+        at: &dyn Fn(&str) -> String,
+    ) -> Result<(), EntryRefusal> {
+        check_safe_read(&resource.read, &at("read.method"))?;
+        if !matches!(resource.create.method.as_str(), "POST" | "PUT") {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("create.method"),
+                "must be POST or PUT",
+            ));
+        }
+        if resource.delete.method != "DELETE" {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("delete.method"),
+                "must be DELETE",
+            ));
+        }
+        template(&resource.create.path, 0, 0, &at("create.path"))?;
+        template(&resource.read.path, 1, 1, &at("read.path"))?;
+        template(&resource.delete.path, 1, 1, &at("delete.path"))?;
+        if resource.fields.is_empty() || resource.fields.len() > MAX_FIELDS {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("fields"),
+                "must register between one and four canary fields",
+            ));
+        }
+        for selector in resource.fields.keys() {
+            if !valid_name(selector) || selector == "response" {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("fields.*"),
+                    "is not a selector name of lowercase letters, digits and '-'",
+                ));
+            }
+        }
+        let canaries: Vec<(&str, String)> = resource
+            .fields
+            .iter()
+            .map(|(selector, target)| (target.as_str(), at(&format!("fields.{selector}"))))
+            .collect();
+        let constants: Vec<(&str, String)> = ext
+            .extra
+            .keys()
+            .map(|name| {
+                (
+                    name.as_str(),
+                    at(&format!("create.extra.{}", shown_field(name))),
+                )
+            })
+            .collect();
+        check_body_fields(
+            ext.body,
+            &canaries,
+            &constants,
+            &ext.extra,
+            &at("create.extra"),
+        )?;
+        if let Some(prefix) = &ext.canary_prefix
+            && !valid_prefix(prefix)
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("canary_prefix"),
+                "must be at most 16 letters, digits, '_', '.' or '-'",
+            ));
+        }
+        if let Some(key) = &ext.key
+            && key != KEY_LOCATION
+            && !valid_pointer(key, true)
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("create.key"),
+                "must be a JSON pointer such as /data/slug (empty for a bare JSON string) or location",
+            ));
+        }
+        if ext.alt_reads.len() > MAX_ALT_READS {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("alt_reads"),
+                "declares too many alternate reads",
+            ));
+        }
+        for (alt, route) in &ext.alt_reads {
+            if !valid_name(alt) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("alt_reads.*"),
+                    "is not an alternate read name of lowercase letters, digits and '-'",
+                ));
+            }
+            check_safe_read(route, &at(&format!("alt_reads.{alt}.method")))?;
+            template(&route.path, 0, 1, &at(&format!("alt_reads.{alt}.path")))?;
+        }
+        if let Some(write) = &ext.write {
+            if !matches!(write.method.as_str(), "PUT" | "PATCH" | "POST") {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("write.method"),
+                    "must be PUT, PATCH or POST",
+                ));
+            }
+            template(&write.path, 1, 1, &at("write.path"))?;
+            if write.fields.is_empty() || write.fields.keys().ne(resource.fields.keys()) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("write.fields"),
+                    "must name a canary body field for every registered selector",
+                ));
+            }
+            let targets: Vec<(&str, String)> = write
+                .fields
+                .iter()
+                .map(|(selector, target)| {
+                    (target.as_str(), at(&format!("write.fields.{selector}")))
+                })
+                .collect();
+            let constants: Vec<(&str, String)> = write
+                .extra
+                .keys()
+                .map(|name| {
+                    (
+                        name.as_str(),
+                        at(&format!("write.extra.{}", shown_field(name))),
+                    )
+                })
+                .collect();
+            check_body_fields(
+                write.body,
+                &targets,
+                &constants,
+                &write.extra,
+                &at("write.extra"),
+            )?;
         }
         Ok(())
     }
@@ -281,6 +664,508 @@ impl OperatorRegistry {
         }
         Ok(())
     }
+}
+
+/// A safe read route: `GET` only; `HEAD` is safe but never sent, and any
+/// other method is not a read.
+fn check_safe_read(route: &Route, field: &str) -> Result<(), EntryRefusal> {
+    match Method::try_from(route.method.clone()).ok() {
+        Some(method) if method.is_safe_read() => {
+            if method == Method::Get {
+                Ok(())
+            } else {
+                Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "the verifier sends reads as GET",
+                ))
+            }
+        }
+        _ => Err(refuse(
+            ErrorCode::MethodRefused,
+            field,
+            "resolves to a method that is not GET or HEAD; a read selector must be safe",
+        )),
+    }
+}
+
+fn template(path: &str, min: usize, max: usize, field: &str) -> Result<(), EntryRefusal> {
+    if valid_template(path, min, max) {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorCode::SchemaInvalid,
+        field,
+        match (min, max) {
+            (0, 0) => {
+                "must be an absolute path of letters, digits and '_.~:-' segments with no {id}, and an optional fixed query"
+            }
+            _ => {
+                "must be an absolute path template of letters, digits and '_.~:-' segments with the key placeholder {id} where the key goes (once, in a segment or the query), and an optional fixed query"
+            }
+        },
+    ))
+}
+
+/// A body field location of a canary or a constant, for the body encoding:
+/// a bare name, or a JSON pointer for a JSON body.
+fn valid_target(body: Body, target: &str) -> bool {
+    valid_json_name(target) || (body == Body::Json && valid_pointer(target, false))
+}
+
+/// The body locations of a request: every one valid, no two the same or
+/// nested in one another, and constants short printable text.
+fn check_body_fields(
+    body: Body,
+    canaries: &[(&str, String)],
+    constants: &[(&str, String)],
+    values: &BTreeMap<String, String>,
+    values_field: &str,
+) -> Result<(), EntryRefusal> {
+    if values.len() > MAX_EXTRA {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            values_field,
+            "declares too many constant fields",
+        ));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for (target, field) in canaries.iter().chain(constants) {
+        if !valid_target(body, target) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field.clone(),
+                if body == Body::Form {
+                    "must be a form field name of letters, digits and '_'"
+                } else {
+                    "must be a JSON body field name of letters, digits and '_', or a JSON pointer such as /data/attributes/memo"
+                },
+            ));
+        }
+        let pointer = if target.starts_with('/') {
+            (*target).to_owned()
+        } else {
+            format!("/{target}")
+        };
+        if seen
+            .iter()
+            .any(|other| other == &pointer || nested(other, &pointer) || nested(&pointer, other))
+        {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field.clone(),
+                "places two values in one body field",
+            ));
+        }
+        seen.push(pointer);
+    }
+    for value in values.values() {
+        if value.len() > 64 || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                values_field,
+                "constant values must be at most 64 printable ASCII characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn nested(outer: &str, inner: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn shown_field(name: &str) -> &str {
+    if valid_json_name(name) { name } else { "*" }
+}
+
+fn valid_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.len() <= 16
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// A JSON pointer (RFC 6901) of plain segments, at most eight deep. The
+/// empty pointer names the whole document and is allowed only where
+/// `allow_empty` says so.
+pub fn valid_pointer(pointer: &str, allow_empty: bool) -> bool {
+    if pointer.is_empty() {
+        return allow_empty;
+    }
+    if pointer.len() > MAX_PATH || !pointer.starts_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = pointer[1..].split('/').collect();
+    segments.len() <= MAX_POINTER_SEGMENTS
+        && segments.iter().all(|segment| {
+            !segment.is_empty() && {
+                let bytes = segment.as_bytes();
+                bytes.iter().enumerate().all(|(index, byte)| match byte {
+                    b'~' => matches!(bytes.get(index + 1), Some(b'0' | b'1')),
+                    b'0' | b'1' if index > 0 && bytes[index - 1] == b'~' => true,
+                    byte => byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'),
+                })
+            }
+        })
+}
+
+/// An absolute path template: segments of letters, digits and `_.~:-`, the
+/// key placeholder `{id}` between `min` and `max` times anywhere (inside a
+/// segment, as a suffix such as `.json`, or in the query), an optional
+/// trailing slash, and an optional fixed query string.
+pub fn valid_template(path: &str, min: usize, max: usize) -> bool {
+    if path.len() > MAX_TEMPLATE || !path.starts_with('/') {
+        return false;
+    }
+    let count = path.matches(KEY).count();
+    if count < min || count > max {
+        return false;
+    }
+    let plain = path.replace(KEY, "x");
+    if plain.contains(['{', '}']) {
+        return false;
+    }
+    let (route, query) = match plain.split_once('?') {
+        Some((route, query)) => (route, Some(query)),
+        None => (plain.as_str(), None),
+    };
+    if query.is_some_and(|query| {
+        query.is_empty()
+            || !query.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'.' | b'~' | b'-' | b'=' | b'&' | b'%' | b':')
+            })
+    }) {
+        return false;
+    }
+    let trimmed = route.strip_suffix('/').unwrap_or(route);
+    trimmed.len() > 1
+        && trimmed[1..].split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'~' | b'-' | b':')
+                })
+        })
+}
+
+/// A route template with the key put in. The key is the plain text the
+/// verifier already checked, so nothing here can change the path's shape.
+pub fn expand(template: &str, key: &str) -> String {
+    template.replace(KEY, key)
+}
+
+/// The key a `Location` value names: the part of its path that stands where
+/// `{id}` stands in the item template.
+pub fn key_from_location(location: &str, item: &str) -> Option<String> {
+    let path = location.split_once("://").map_or(location, |(_, rest)| {
+        rest.find('/').map_or("/", |index| &rest[index..])
+    });
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let template = item.split('?').next().unwrap_or(item);
+    let (prefix, suffix) = template.split_once(KEY)?;
+    let middle = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (!middle.is_empty() && !middle.contains('/')).then(|| middle.to_owned())
+}
+
+/// The `Location` value of a rendered response head, whatever the header's
+/// case.
+pub fn location_of(head: &str) -> Option<&str> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("location")
+            .then_some(value.trim())
+    })
+}
+
+fn key_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) if number.is_u64() => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// The object key a create response names under `rule`: a JSON pointer into
+/// the (already strictly parsed) body, naming a string or a whole number, with
+/// the empty pointer naming a bare JSON string body; or the `Location` header
+/// matched against the item template.
+pub fn extract_key(
+    rule: &str,
+    item: &str,
+    document: Option<&serde_json::Value>,
+    head: Option<&str>,
+) -> Option<String> {
+    if rule == KEY_LOCATION {
+        return key_from_location(location_of(head?)?, item);
+    }
+    key_text(document?.pointer(rule)?)
+}
+
+/// The identity subject a probe response names at `pointer`.
+pub fn extract_subject(pointer: &str, document: &serde_json::Value) -> Option<String> {
+    match document.pointer(pointer)? {
+        serde_json::Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The request body for `pairs` of body location and value, then the
+/// constants, encoded as `body`. A location without a leading `/` is a
+/// top-level member.
+pub fn encode_body(body: Body, pairs: &[(String, String)]) -> Option<String> {
+    match body {
+        Body::Form => {
+            let mut parts: Vec<(String, String)> = pairs.to_vec();
+            parts.sort();
+            Some(
+                parts
+                    .iter()
+                    .map(|(name, value)| format!("{}={}", percent(name), percent(value)))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            )
+        }
+        Body::Json => {
+            let mut root = serde_json::Map::new();
+            for (location, value) in pairs {
+                let pointer = if location.starts_with('/') {
+                    location.clone()
+                } else {
+                    format!("/{location}")
+                };
+                let names: Vec<String> = pointer[1..]
+                    .split('/')
+                    .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+                    .collect();
+                let (last, parents) = names.split_last()?;
+                let mut object = &mut root;
+                for name in parents {
+                    object = object
+                        .entry(name.clone())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                        .as_object_mut()?;
+                }
+                if object
+                    .insert(last.clone(), serde_json::Value::String(value.clone()))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            serde_json::to_string(&serde_json::Value::Object(root)).ok()
+        }
+    }
+}
+
+fn percent(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The executable request grammar of one resource, derived from a classic or
+/// extended entry (or the compiled table) and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub create_method: Method,
+    pub collection: String,
+    /// The item read template; `{id}` stands where the key goes.
+    pub item: String,
+    pub delete: String,
+    pub body: Body,
+    pub extra: Vec<(String, String)>,
+    pub prefix: String,
+    pub key: String,
+    pub subject: String,
+    pub write: Option<WriteShape>,
+    pub alt_reads: Vec<(String, String)>,
+    /// Set for an operator entry: the create response may carry members
+    /// besides the key. The compiled fixture's response is exactly `{"id"}`.
+    pub lenient: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteShape {
+    pub method: Method,
+    pub path: String,
+    pub body: Body,
+    pub extra: Vec<(String, String)>,
+    /// Selector name to body location.
+    pub fields: BTreeMap<String, String>,
+}
+
+impl Shape {
+    /// The compiled development fixture's grammar for `collection`.
+    pub fn compiled(collection: &str, write_fields: Option<BTreeMap<String, String>>) -> Self {
+        Self {
+            create_method: Method::Post,
+            collection: collection.to_owned(),
+            item: format!("{collection}{ID_SUFFIX}"),
+            delete: format!("{collection}{ID_SUFFIX}"),
+            body: Body::Json,
+            extra: Vec::new(),
+            prefix: String::new(),
+            key: DEFAULT_POINTER.to_owned(),
+            subject: DEFAULT_POINTER.to_owned(),
+            write: write_fields.map(|fields| WriteShape {
+                method: Method::Patch,
+                path: format!("{collection}{ID_SUFFIX}"),
+                body: Body::Json,
+                extra: Vec::new(),
+                fields,
+            }),
+            alt_reads: Vec::new(),
+            lenient: false,
+        }
+    }
+
+    /// Whether the replay of a retained request needs nothing the compiled
+    /// grammar does not already say.
+    pub fn is_classic(&self) -> bool {
+        self.create_method == Method::Post
+            && self.body == Body::Json
+            && self.extra.is_empty()
+            && self.prefix.is_empty()
+            && self.key == DEFAULT_POINTER
+            && self.subject == DEFAULT_POINTER
+    }
+}
+
+fn split_decl(
+    decl: ResourceDecl,
+    at: &dyn Fn(&str) -> String,
+) -> Result<(Resource, Option<Extended>), EntryRefusal> {
+    // A read, delete or alternate read sends no body and names no key.
+    let bodyless = |route: &RouteDecl, role: &str| -> Result<(), EntryRefusal> {
+        for (present, field) in [
+            (route.body.is_some(), "body"),
+            (!route.extra.is_empty(), "extra"),
+            (route.key.is_some(), "key"),
+            (!route.fields.is_empty(), "fields"),
+        ] {
+            if present {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at(&format!("{role}.{field}")),
+                    "is not accepted on a route that sends no request body",
+                ));
+            }
+        }
+        Ok(())
+    };
+    bodyless(&decl.read, "read")?;
+    bodyless(&decl.delete, "delete")?;
+    for (alt, route) in &decl.alt_reads {
+        bodyless(route, &format!("alt_reads.{}", shown(alt)))?;
+    }
+    if !decl.create.fields.is_empty() {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("create.fields"),
+            "is not accepted here; the resource's fields table names the canary fields",
+        ));
+    }
+    let body = match decl.create.body.as_deref() {
+        None | Some("json") => Body::Json,
+        Some("form") => Body::Form,
+        Some(_) => {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at("create.body"),
+                "must be json or form",
+            ));
+        }
+    };
+    let write = decl
+        .write
+        .map(|write| {
+            if write.key.is_some() {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("write.key"),
+                    "is not accepted on a write; only a create names a key",
+                ));
+            }
+            let body = match write.body.as_deref() {
+                None | Some("json") => Body::Json,
+                Some("form") => Body::Form,
+                Some(_) => {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        at("write.body"),
+                        "must be json or form",
+                    ));
+                }
+            };
+            Ok(Write {
+                method: write.method,
+                path: write.path,
+                body,
+                extra: write.extra,
+                fields: write.fields,
+            })
+        })
+        .transpose()?;
+    let alt_reads: BTreeMap<String, Route> = decl
+        .alt_reads
+        .into_iter()
+        .map(|(name, route)| {
+            (
+                name,
+                Route {
+                    method: route.method,
+                    path: route.path,
+                },
+            )
+        })
+        .collect();
+    // Naming any of body, extra, key, canary_prefix, write or alt_reads (or a
+    // JSON pointer for a canary field) moves the entry to the extended
+    // grammar. An entry that names none keeps the classic rules exactly.
+    let explicit = decl.create.body.is_some()
+        || !decl.create.extra.is_empty()
+        || decl.create.key.is_some()
+        || decl.canary_prefix.is_some()
+        || write.is_some()
+        || !alt_reads.is_empty()
+        || decl.fields.values().any(|field| field.starts_with('/'));
+    let ext = Extended {
+        body,
+        extra: decl.create.extra,
+        canary_prefix: decl.canary_prefix,
+        key: decl.create.key,
+        write,
+        alt_reads,
+    };
+    let resource = Resource {
+        fields: decl.fields,
+        read: Route {
+            method: decl.read.method,
+            path: decl.read.path,
+        },
+        create: Route {
+            method: decl.create.method,
+            path: decl.create.path,
+        },
+        delete: Route {
+            method: decl.delete.method,
+            path: decl.delete.path,
+        },
+    };
+    Ok((resource, explicit.then_some(ext)))
 }
 
 /// A resource name for a field path: the name when it is valid, otherwise `*`,
@@ -426,5 +1311,380 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(refusal.field, "resources.b.create.path");
+    }
+
+    // -- Extended vocabulary (bn-x7ep) ---------------------------------------
+
+    fn decl(text: &str) -> ResourceDecl {
+        toml::from_str(text).expect("a resource declaration")
+    }
+
+    const NOTES: &str = r#"
+fields = { note = "/data/attributes/memo", detail = "/data/attributes/more" }
+canary_prefix = "scg-"
+read = { method = "GET", path = "/api/projects/{id}/notes/" }
+create = { method = "PUT", path = "/api/projects", body = "json", key = "/data/slug", extra = { kind = "note" } }
+delete = { method = "DELETE", path = "/api/projects/{id}/notes/" }
+write = { method = "PATCH", path = "/api/projects/{id}/edit", fields = { note = "/memo", detail = "/more" } }
+
+[alt_reads.export]
+method = "GET"
+path = "/api/projects/{id}/notes.json?full=1"
+"#;
+
+    fn extended(text: &str) -> Result<OperatorRegistry, EntryRefusal> {
+        OperatorRegistry::from_decls(None, [("notes".to_owned(), decl(text))].into())
+    }
+
+    #[test]
+    fn the_extended_vocabulary_builds_a_shape_from_the_entry_alone() {
+        let registry = extended(NOTES).unwrap();
+        assert!(registry.intact());
+        let shape = registry.shape("notes").unwrap();
+        assert_eq!(shape.create_method, Method::Put);
+        assert_eq!(shape.collection, "/api/projects");
+        assert_eq!(shape.item, "/api/projects/{id}/notes/");
+        assert_eq!(shape.key, "/data/slug");
+        assert_eq!(shape.prefix, "scg-");
+        assert_eq!(shape.extra, [("kind".to_owned(), "note".to_owned())]);
+        assert_eq!(
+            shape.alt_reads,
+            [(
+                "export".to_owned(),
+                "/api/projects/{id}/notes.json?full=1".to_owned()
+            )]
+        );
+        let write = shape.write.unwrap();
+        assert_eq!(write.method, Method::Patch);
+        assert_eq!(write.fields["note"], "/memo");
+        // An entry that names no extended key is classic, whatever else is true.
+        let classic = OperatorRegistry::from_decls(
+            None,
+            [(
+                "notes".to_owned(),
+                decl(
+                    r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/a/notes/{id}" }
+create = { method = "POST", path = "/a/notes" }
+delete = { method = "DELETE", path = "/a/notes/{id}" }
+"#,
+                ),
+            )]
+            .into(),
+        )
+        .unwrap();
+        assert!(classic.extended.is_empty());
+        assert_eq!(classic.identity_subject, None);
+        assert!(classic.shape("notes").unwrap().is_classic());
+    }
+
+    #[test]
+    fn every_new_field_changes_the_registry_digest() {
+        let base = extended(NOTES).unwrap().digest;
+        let edits: [(&str, &str, &str); 13] = [
+            (
+                "prefix",
+                "canary_prefix = \"scg-\"",
+                "canary_prefix = \"xyz-\"",
+            ),
+            ("create method", "method = \"PUT\"", "method = \"POST\""),
+            (
+                "create path",
+                "path = \"/api/projects\"",
+                "path = \"/api/other\"",
+            ),
+            ("create body", "body = \"json\"", "body = \"json\"\n#"),
+            ("key", "key = \"/data/slug\"", "key = \"location\""),
+            (
+                "extra",
+                "extra = { kind = \"note\" }",
+                "extra = { kind = \"memo\" }",
+            ),
+            (
+                "read path",
+                "path = \"/api/projects/{id}/notes/\" }\ncreate",
+                "path = \"/api/projects/{id}/notes\" }\ncreate",
+            ),
+            ("write method", "method = \"PATCH\"", "method = \"PUT\""),
+            (
+                "write path",
+                "/api/projects/{id}/edit",
+                "/api/projects/{id}/change",
+            ),
+            ("write field", "note = \"/memo\"", "note = \"/memo2\""),
+            ("alt path", "notes.json?full=1", "notes.json?full=2"),
+            ("alt name", "alt_reads.export", "alt_reads.page"),
+            (
+                "field pointer",
+                "/data/attributes/memo",
+                "/data/attributes/memo2",
+            ),
+        ];
+        for (name, old, new) in edits {
+            if name == "create body" {
+                // Switching a JSON body to a form needs plain field names.
+                continue;
+            }
+            let text = NOTES.replacen(old, new, 1);
+            assert_ne!(text, NOTES, "{name}");
+            let digest = extended(&text)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                .digest;
+            assert_ne!(digest, base, "{name}");
+        }
+        // The identity subject and a form body are part of the digest too.
+        let with_subject = OperatorRegistry::from_decls(
+            Some(IdentityDecl {
+                path: "/me".into(),
+                subject: Some("/data/login".into()),
+            }),
+            [("notes".to_owned(), decl(NOTES))].into(),
+        )
+        .unwrap();
+        let other_subject = OperatorRegistry::from_decls(
+            Some(IdentityDecl {
+                path: "/me".into(),
+                subject: Some("/data/name".into()),
+            }),
+            [("notes".to_owned(), decl(NOTES))].into(),
+        )
+        .unwrap();
+        assert_ne!(with_subject.digest, other_subject.digest);
+        assert_ne!(with_subject.digest, base);
+        let form = extended(
+            r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/a/notes/{id}" }
+create = { method = "POST", path = "/a/notes", body = "form" }
+delete = { method = "DELETE", path = "/a/notes/{id}" }
+"#,
+        )
+        .unwrap();
+        let json = extended(
+            r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/a/notes/{id}" }
+create = { method = "POST", path = "/a/notes", body = "json" }
+delete = { method = "DELETE", path = "/a/notes/{id}" }
+"#,
+        )
+        .unwrap();
+        assert_ne!(form.digest, json.digest);
+        let mut tampered = extended(NOTES).unwrap();
+        tampered.extended.get_mut("notes").unwrap().canary_prefix = Some("evil-".into());
+        assert!(!tampered.intact());
+    }
+
+    #[test]
+    fn extended_refusals_name_their_field() {
+        let cases: [(&str, String, ErrorCode, &str); 12] = [
+            (
+                "pointer",
+                NOTES.replace("/data/slug", "data/slug"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.create.key",
+            ),
+            (
+                "pointer depth",
+                NOTES.replace("/data/slug", "/a/b/c/d/e/f/g/h/i"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.create.key",
+            ),
+            (
+                "alt method",
+                NOTES.replace(
+                    "method = \"GET\"\npath = \"/api/projects/{id}/notes.json",
+                    "method = \"POST\"\npath = \"/api/projects/{id}/notes.json",
+                ),
+                ErrorCode::MethodRefused,
+                "resources.notes.alt_reads.export.method",
+            ),
+            (
+                "write fields",
+                NOTES.replace(
+                    ", fields = { note = \"/memo\", detail = \"/more\" } }",
+                    " }",
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.write.fields",
+            ),
+            (
+                "write selector",
+                NOTES.replace(
+                    "fields = { note = \"/memo\", detail = \"/more\" }",
+                    "fields = { note = \"/memo\" }",
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.write.fields",
+            ),
+            (
+                "write method",
+                NOTES.replace("method = \"PATCH\"", "method = \"DELETE\""),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.write.method",
+            ),
+            (
+                "read body",
+                NOTES.replace(
+                    "path = \"/api/projects/{id}/notes/\" }\ncreate",
+                    "path = \"/api/projects/{id}/notes/\", body = \"form\" }\ncreate",
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.read.body",
+            ),
+            (
+                "delete extra",
+                NOTES.replacen(
+                    "delete = { method = \"DELETE\",",
+                    "delete = { extra = { a = \"b\" }, method = \"DELETE\",",
+                    1,
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.delete.extra",
+            ),
+            (
+                "two key placeholders",
+                NOTES.replace("/api/projects/{id}/edit", "/api/{id}/{id}"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.write.path",
+            ),
+            (
+                "traversal",
+                NOTES.replace("/api/projects\"", "/api/../projects\""),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.create.path",
+            ),
+            (
+                "same body field",
+                NOTES.replace("/data/attributes/more", "/data/attributes/memo"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.fields.note",
+            ),
+            (
+                "nested fields",
+                NOTES.replace("/data/attributes/more", "/data/attributes/memo/more"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.fields.note",
+            ),
+        ];
+        for (name, text, code, field) in cases {
+            let refusal = extended(&text).unwrap_err();
+            assert_eq!(
+                (refusal.field.as_str(), refusal.code),
+                (field, code),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn templates_put_the_key_anywhere_and_refuse_what_is_not_a_route() {
+        for good in [
+            "/a/{id}",
+            "/a/{id}/",
+            "/a/{id}.json",
+            "/a/{id}/export",
+            "/a/x:{id}:y",
+            "/a/{id}?format=full&page=2",
+            "/a?id={id}",
+        ] {
+            assert!(valid_template(good, 1, 1), "{good}");
+        }
+        for bad in [
+            "a/{id}",
+            "/a/{id}/{id}",
+            "/a/../{id}",
+            "/a//{id}",
+            "/a/{id}?",
+            "/a/{id}#frag",
+            "/a/{ id}",
+            "/a/{id}?x={y}",
+            "/a/{id} x",
+            "/",
+        ] {
+            assert!(!valid_template(bad, 1, 1), "{bad}");
+        }
+        assert!(valid_template("/a/list", 0, 1));
+        assert!(!valid_template("/a/list", 1, 1));
+        assert_eq!(expand("/a/{id}.json", "k-1"), "/a/k-1.json");
+    }
+
+    #[test]
+    fn keys_come_from_a_pointer_a_bare_string_or_the_location_header() {
+        let item = "/api/projects/{id}/notes/";
+        let doc = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(
+            extract_key(
+                "/data/slug",
+                item,
+                Some(&doc(r#"{"data":{"slug":"my-note","id":9}}"#)),
+                None
+            ),
+            Some("my-note".into())
+        );
+        assert_eq!(
+            extract_key("/data/n", item, Some(&doc(r#"{"data":{"n":42}}"#)), None),
+            Some("42".into())
+        );
+        assert_eq!(
+            extract_key("/data/n", item, Some(&doc(r#"{"data":{"n":-1}}"#)), None),
+            None
+        );
+        assert_eq!(
+            extract_key("/data/n", item, Some(&doc(r#"{"data":{"n":null}}"#)), None),
+            None
+        );
+        assert_eq!(
+            extract_key("", item, Some(&doc(r#""abc123""#)), None),
+            Some("abc123".into())
+        );
+        assert_eq!(extract_key("", item, Some(&doc(r#"{"a":1}"#)), None), None);
+        let head = "HTTP/1.1 201 Created\r\nlocation: /api/projects/slug-7/notes/\r\n";
+        assert_eq!(
+            extract_key(KEY_LOCATION, item, None, Some(head)),
+            Some("slug-7".into())
+        );
+        let absolute =
+            "HTTP/1.1 201 Created\nLocation: http://127.0.0.1:1/api/projects/s9/notes/?x=1\n";
+        assert_eq!(
+            extract_key(KEY_LOCATION, item, None, Some(absolute)),
+            Some("s9".into())
+        );
+        // A Location that is not the item route names no key.
+        let other = "HTTP/1.1 201\nLocation: /elsewhere/s9\n";
+        assert_eq!(extract_key(KEY_LOCATION, item, None, Some(other)), None);
+        assert_eq!(extract_key(KEY_LOCATION, item, None, None), None);
+        assert_eq!(
+            extract_subject("/data/login", &doc(r#"{"data":{"login":"alice"}}"#)),
+            Some("alice".into())
+        );
+        assert_eq!(extract_subject("/id", &doc(r#"{"id":7}"#)), None);
+    }
+
+    #[test]
+    fn bodies_encode_nested_json_and_forms() {
+        let pairs = [
+            ("/data/attributes/memo".to_owned(), "scg-aa".to_owned()),
+            ("kind".to_owned(), "note".to_owned()),
+        ];
+        assert_eq!(
+            encode_body(Body::Json, &pairs).unwrap(),
+            r#"{"data":{"attributes":{"memo":"scg-aa"}},"kind":"note"}"#
+        );
+        let form = [
+            ("memo".to_owned(), "scg-a b&c".to_owned()),
+            ("kind".to_owned(), "note".to_owned()),
+        ];
+        assert_eq!(
+            encode_body(Body::Form, &form).unwrap(),
+            "kind=note&memo=scg-a%20b%26c"
+        );
+        // Two values for one location are no body.
+        let clash = [
+            ("a".to_owned(), "1".to_owned()),
+            ("/a".to_owned(), "2".to_owned()),
+        ];
+        assert_eq!(encode_body(Body::Json, &clash), None);
     }
 }

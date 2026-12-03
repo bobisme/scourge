@@ -60,15 +60,9 @@ struct RawRegistry {
     #[serde(default)]
     file: Option<PathBuf>,
     #[serde(default)]
-    identity: Option<RawIdentity>,
+    identity: Option<registry::IdentityDecl>,
     #[serde(default)]
-    resources: BTreeMap<String, registry::Resource>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawIdentity {
-    path: String,
+    resources: BTreeMap<String, registry::ResourceDecl>,
 }
 
 #[derive(Deserialize)]
@@ -81,8 +75,30 @@ struct RawExecutables {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCredential {
-    cookie: String,
+    /// A cookie session: the cookie's name.
+    #[serde(default)]
+    cookie: Option<String>,
+    /// A header session: the request header's name.
+    #[serde(default)]
+    header: Option<String>,
+    /// How a header's value starts: `Bearer`, `Token` or `Basic`. Absent
+    /// means the source's text is the whole value.
+    #[serde(default)]
+    scheme: Option<String>,
     source: PathBuf,
+}
+
+/// How a session authenticates to the target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    /// The secret is the value of this cookie.
+    Cookie(String),
+    /// The secret is (after the scheme, when there is one) the value of this
+    /// request header.
+    Header {
+        name: String,
+        scheme: Option<String>,
+    },
 }
 
 /// A credential value read from an operator source. Its `Debug` form is
@@ -105,8 +121,50 @@ impl fmt::Debug for Secret {
 #[derive(Debug)]
 pub struct SessionCredential {
     pub session: SessionName,
-    pub cookie: String,
+    pub kind: CredentialKind,
     pub secret: Secret,
+}
+
+impl SessionCredential {
+    /// What Teapot stores under the credential's name: the cookie value, or
+    /// the header value with its scheme in front.
+    pub fn value(&self) -> String {
+        match &self.kind {
+            CredentialKind::Cookie(_) => self.secret.expose().to_owned(),
+            CredentialKind::Header {
+                scheme: Some(scheme),
+                ..
+            } => format!("{scheme} {}", self.secret.expose()),
+            CredentialKind::Header { scheme: None, .. } => self.secret.expose().to_owned(),
+        }
+    }
+}
+
+/// Headers a credential cannot be: the ones the verifier or the transport
+/// owns, and the hop-by-hop headers a proxy strips.
+const UNSAFE_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    "cookie",
+    "set-cookie",
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "expect",
+];
+
+fn valid_header_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
 }
 
 /// A checked operator runtime: every path is absolute, canonical where it
@@ -162,6 +220,8 @@ const FIELDS: &[&str] = &[
     "investigation",
     "credentials",
     "cookie",
+    "header",
+    "scheme",
     "source",
     "registry",
     "file",
@@ -172,7 +232,14 @@ const FIELDS: &[&str] = &[
     "read",
     "create",
     "delete",
+    "write",
+    "alt_reads",
+    "canary_prefix",
+    "subject",
     "method",
+    "body",
+    "extra",
+    "key",
 ];
 
 fn field_path(path: &serde_path_to_error::Path) -> String {
@@ -189,7 +256,10 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
                     });
                     entry = false;
                 } else if FIELDS.contains(&key.as_str()) {
-                    entry = matches!(key.as_str(), "credentials" | "resources" | "fields");
+                    entry = matches!(
+                        key.as_str(),
+                        "credentials" | "resources" | "fields" | "alt_reads" | "extra"
+                    );
                     parts.push(key.clone());
                 } else {
                     parts.push("*".to_owned());
@@ -314,7 +384,18 @@ fn cookie_value(byte: u8) -> bool {
     (0x21..=0x7e).contains(&byte) && !matches!(byte, b'"' | b',' | b';' | b'\\')
 }
 
-fn read_secret(path: &Path, field: &str) -> Result<Secret, RuntimeRefusal> {
+/// A header value: visible ASCII with no space, so the scheme and the
+/// secret stay one token each.
+fn header_value(byte: u8) -> bool {
+    (0x21..=0x7e).contains(&byte)
+}
+
+fn read_secret(
+    path: &Path,
+    field: &str,
+    allowed: fn(u8) -> bool,
+    shape: &str,
+) -> Result<Secret, RuntimeRefusal> {
     let unsafe_source = || {
         refuse(
             ErrorCode::AuthorityRequired,
@@ -332,12 +413,8 @@ fn read_secret(path: &Path, field: &str) -> Result<Secret, RuntimeRefusal> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    if bytes.is_empty() || !bytes.iter().copied().all(cookie_value) {
-        return Err(refuse(
-            ErrorCode::SchemaInvalid,
-            field,
-            "must hold one cookie value on one line",
-        ));
+    if bytes.is_empty() || !bytes.iter().copied().all(allowed) {
+        return Err(refuse(ErrorCode::SchemaInvalid, field, shape));
     }
     String::from_utf8(bytes)
         .map(Secret)
@@ -518,13 +595,64 @@ pub fn load_runtime(
                 "is not a session the engagement declares",
             ));
         }
-        if !valid_session_label(&credential.cookie) {
-            return Err(refuse(
-                ErrorCode::SchemaInvalid,
-                format!("{field}.cookie"),
-                "must be a cookie name of letters, digits, '_' or '-'",
-            ));
-        }
+        let kind = match (&credential.cookie, &credential.header) {
+            (Some(cookie), None) => {
+                if credential.scheme.is_some() {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("{field}.scheme"),
+                        "applies to a header credential only",
+                    ));
+                }
+                if !valid_session_label(cookie) {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("{field}.cookie"),
+                        "must be a cookie name of letters, digits, '_' or '-'",
+                    ));
+                }
+                CredentialKind::Cookie(cookie.clone())
+            }
+            (None, Some(header)) => {
+                if !valid_header_name(header) {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("{field}.header"),
+                        "must be a header name of letters, digits and '-'",
+                    ));
+                }
+                if UNSAFE_HEADERS
+                    .iter()
+                    .any(|unsafe_name| header.eq_ignore_ascii_case(unsafe_name))
+                {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("{field}.header"),
+                        "is a header the verifier or the transport owns (Host, Content-Length, Content-Type, Cookie, hop-by-hop); a credential cannot be it",
+                    ));
+                }
+                if let Some(scheme) = &credential.scheme
+                    && !matches!(scheme.as_str(), "Bearer" | "Token" | "Basic")
+                {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("{field}.scheme"),
+                        "must be Bearer, Token or Basic",
+                    ));
+                }
+                CredentialKind::Header {
+                    name: header.clone(),
+                    scheme: credential.scheme.clone(),
+                }
+            }
+            _ => {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "must name exactly one of cookie or header",
+                ));
+            }
+        };
         let source_field = format!("{field}.source");
         let source = existing(
             &credential.source,
@@ -532,12 +660,25 @@ pub fn load_runtime(
             &source_field,
             ErrorCode::DependencyUnavailable,
         )?;
-        let secret = read_secret(&source, &source_field)?;
+        let secret = match &kind {
+            CredentialKind::Cookie(_) => read_secret(
+                &source,
+                &source_field,
+                cookie_value,
+                "must hold one cookie value on one line",
+            )?,
+            CredentialKind::Header { .. } => read_secret(
+                &source,
+                &source_field,
+                header_value,
+                "must hold one header value of visible characters with no space on one line",
+            )?,
+        };
         credentials.push(SessionCredential {
             session: session
                 .parse()
                 .map_err(|_| refuse(ErrorCode::SchemaInvalid, field.clone(), "invalid session"))?,
-            cookie: credential.cookie.clone(),
+            kind,
             secret,
         });
     }
@@ -618,7 +759,7 @@ fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry,
             (body.identity, body.resources)
         }
     };
-    OperatorRegistry::build(identity.map(|identity| identity.path), resources).map_err(|entry| {
+    OperatorRegistry::from_decls(identity, resources).map_err(|entry| {
         refuse(
             entry.code,
             format!("registry.{}", entry.field),
@@ -631,9 +772,9 @@ fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry,
 #[serde(deny_unknown_fields)]
 struct RawRegistryFile {
     #[serde(default)]
-    identity: Option<RawIdentity>,
+    identity: Option<registry::IdentityDecl>,
     #[serde(default)]
-    resources: BTreeMap<String, registry::Resource>,
+    resources: BTreeMap<String, registry::ResourceDecl>,
 }
 
 /// Every operation, resource and selector reference the engagement names must

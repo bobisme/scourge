@@ -10,7 +10,7 @@ use crate::{
     canonical::{self, Sha256Digest},
     engagement::{ManifestRevision, Property},
     ids::{SessionName, WireText},
-    operator_registry::OperatorRegistry,
+    operator_registry::{OperatorRegistry, Shape},
     template::{BoundPrincipal, FrozenExperiment, Method},
 };
 
@@ -43,6 +43,25 @@ struct ResourceSpec {
     fields: Vec<FieldSpec>,
     collection: String,
     macro_name: String,
+    /// The request grammar: compiled for the fixture, derived from the
+    /// operator entry otherwise.
+    shape: Shape,
+    /// `(operation reference, path template)` of each alternate read route.
+    alt_reads: Vec<(String, String)>,
+}
+
+impl ResourceSpec {
+    /// The path template an operation reference names as this resource's
+    /// read: the item read, or an alternate read of the same object.
+    fn read_path(&self, operation: &str) -> Option<&str> {
+        if operation == self.read {
+            return Some(self.shape.item.as_str());
+        }
+        self.alt_reads
+            .iter()
+            .find(|(reference, _)| reference == operation)
+            .map(|(_, path)| path.as_str())
+    }
 }
 
 struct StaticSpec {
@@ -320,6 +339,11 @@ pub(crate) struct RegisteredOperations {
     pub other_session: SessionName,
     pub anonymous_session: SessionName,
     pub collection: String,
+    /// The request grammar of the property's resource.
+    pub shape: Shape,
+    /// The read route template the property names: the item read or an
+    /// alternate read of the same object.
+    pub read_path: String,
     /// The identity probe route (`GET`).
     pub identity_path: String,
     /// Passive Teapot dry-run probe only. Execution never replays this mutable macro.
@@ -345,6 +369,7 @@ pub(crate) enum RegistryError {
 pub(crate) struct Registry {
     specs: Vec<ResourceSpec>,
     identity_path: String,
+    identity_subject: String,
     operator: Option<Sha256Digest>,
 }
 
@@ -386,20 +411,40 @@ impl Registry {
                     .collect(),
                 collection: spec.collection.to_owned(),
                 macro_name: spec.macro_name.to_owned(),
+                shape: Shape::compiled(
+                    spec.collection,
+                    spec.write.map(|_| {
+                        spec.fields
+                            .iter()
+                            .map(|(selector, json)| ((*selector).to_owned(), (*json).to_owned()))
+                            .collect()
+                    }),
+                ),
+                alt_reads: Vec::new(),
             })
             .collect();
         let mut identity_path = IDENTITY_PATH.to_owned();
+        let mut identity_subject = crate::operator_registry::DEFAULT_POINTER.to_owned();
         if let Some(operator) = operator {
             if let Some(path) = &operator.identity_path {
                 identity_path.clone_from(path);
             }
+            if let Some(subject) = &operator.identity_subject {
+                identity_subject.clone_from(subject);
+            }
             for (name, entry) in &operator.resources {
+                let shape = operator
+                    .shape(name)
+                    .expect("a registered resource has a shape");
                 specs.push(ResourceSpec {
                     resource: format!("resource.{name}"),
                     read: format!("operation.{name}.read"),
                     plant: format!("operation.{name}.create"),
                     remove: format!("operation.{name}.delete"),
-                    write: None,
+                    write: shape
+                        .write
+                        .as_ref()
+                        .map(|_| format!("operation.{name}.write")),
                     id_from: format!("selector.{name}.response.id"),
                     fields: entry
                         .fields
@@ -411,12 +456,19 @@ impl Registry {
                         .collect(),
                     collection: entry.create.path.clone(),
                     macro_name: operator_macro(name),
+                    alt_reads: shape
+                        .alt_reads
+                        .iter()
+                        .map(|(alt, path)| (format!("operation.{name}.read.{alt}"), path.clone()))
+                        .collect(),
+                    shape,
                 });
             }
         }
         Self {
             specs,
             identity_path,
+            identity_subject,
             operator: operator.map(|operator| operator.digest.clone()),
         }
     }
@@ -432,6 +484,10 @@ impl Registry {
         &self.identity_path
     }
 
+    pub fn identity_subject(&self) -> &str {
+        &self.identity_subject
+    }
+
     fn spec(&self, resource: &str) -> Option<&ResourceSpec> {
         self.specs.iter().find(|spec| spec.resource == resource)
     }
@@ -441,8 +497,10 @@ impl Registry {
     /// and deletes `DELETE`; operator entries are validated to say the same.
     pub fn method_of(&self, operation: &str) -> Option<Method> {
         self.specs.iter().find_map(|spec| {
-            if spec.read == operation {
+            if spec.read == operation || spec.alt_reads.iter().any(|(alt, _)| alt == operation) {
                 Some(Method::Get)
+            } else if spec.write.as_deref() == Some(operation) {
+                spec.shape.write.as_ref().map(|write| write.method)
             } else if spec.plant == operation {
                 Some(Method::Post)
             } else if spec.remove == operation {
@@ -496,9 +554,10 @@ impl Registry {
         if property.remove.as_str() != spec.remove {
             gaps.push(PropertyGap::NoRemoveRoute);
         }
-        if property.read.as_str() != spec.read
+        if spec.read_path(property.read.as_str()).is_none()
             || property.plant.operation.as_str() != spec.plant
             || property.plant.id_from.as_str() != spec.id_from
+            || !write_registered(property, spec)
         {
             gaps.push(PropertyGap::UnregisteredOperation);
         }
@@ -507,6 +566,7 @@ impl Registry {
             Ok(CheckResource {
                 collection: spec.collection.clone(),
                 fields: spec.fields.clone(),
+                shape: spec.shape.clone(),
             })
         } else {
             Err(gaps)
@@ -552,7 +612,7 @@ impl RegisteredOperations {
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
         let recipe = Recipe::of(experiment)?;
-        validate_slot(experiment, "read", &spec.read)?;
+        validate_slot(experiment, "read", property.read.as_str())?;
         validate_slot(experiment, "plant", &spec.plant)?;
         validate_slot(experiment, "remove", &spec.remove)?;
         if recipe == Recipe::StateChange {
@@ -582,6 +642,11 @@ impl RegisteredOperations {
                 .parse()
                 .map_err(|_| RegistryError::Session)?,
             collection: spec.collection.clone(),
+            shape: spec.shape.clone(),
+            read_path: spec
+                .read_path(property.read.as_str())
+                .ok_or(RegistryError::Unsupported)?
+                .to_owned(),
             identity_path: registry.identity_path.clone(),
             macro_name: spec
                 .macro_name
@@ -651,6 +716,7 @@ pub(crate) enum PropertyGap {
 pub(crate) struct CheckResource {
     pub collection: String,
     pub fields: Vec<FieldSpec>,
+    pub shape: Shape,
 }
 
 /// Classify one property against the compiled registry only.
@@ -693,13 +759,29 @@ fn fields_registered(fields: &[crate::engagement::SelectorRef], expected: &[Stri
             .all(|expected| fields.iter().any(|actual| actual.as_str() == expected))
 }
 
+/// An operator entry's resource answers for the write a property declares:
+/// the write operation must be the one the entry registers, with exactly the
+/// registered canary fields. A declared write against a resource that
+/// registers none has always been ignored unless the oracle writes, so only
+/// an operator entry that registers a write is checked.
+fn write_registered(property: &Property, spec: &ResourceSpec) -> bool {
+    let Some(declared) = &property.write else {
+        return true;
+    };
+    !spec.shape.lenient
+        || spec.write.is_none()
+        || (spec.write.as_deref() == Some(declared.operation.as_str())
+            && fields_registered(&declared.fields, &expected_fields(spec)))
+}
+
 fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), RegistryError> {
     let expected_fields = expected_fields(spec);
-    if property.read.as_str() != spec.read
+    if spec.read_path(property.read.as_str()).is_none()
         || property.plant.operation.as_str() != spec.plant
         || property.remove.as_str() != spec.remove
         || property.plant.id_from.as_str() != spec.id_from
         || !plant_fields_registered(property, &expected_fields)
+        || !write_registered(property, spec)
     {
         return Err(RegistryError::Unsupported);
     }

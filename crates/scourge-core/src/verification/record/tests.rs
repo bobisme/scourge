@@ -4096,3 +4096,98 @@ pub(crate) fn genuine_record() -> GenuineRecord {
         artifacts,
     }
 }
+
+// -- Replay without the operator entry (bn-x7ep) ------------------------------
+
+#[test]
+fn object_keys_and_subjects_replay_from_the_retained_response_alone() {
+    let key = |body: &[u8], head: Option<&str>| {
+        object_key(body, head)
+            .unwrap()
+            .map(|key| key.as_str().to_owned())
+    };
+    // The compiled key is unchanged.
+    assert_eq!(key(br#"{"id":"o-1"}"#, None).as_deref(), Some("o-1"));
+    // A bare JSON string body, a Location header, and any other response
+    // each give a distinct, deterministic key.
+    assert_eq!(key(br#""slug-9""#, None).as_deref(), Some("slug-9"));
+    let head = "HTTP/1.1 201 Created\r\nLocation: /api/notes/a\r\n";
+    let other = "HTTP/1.1 201 Created\r\nLocation: /api/notes/b\r\n";
+    assert_ne!(key(b"", Some(head)), key(b"", Some(other)));
+    assert!(key(b"", Some(head)).unwrap().starts_with("loc-"));
+    let nested = key(br#"{"data":{"slug":"x"}}"#, None).unwrap();
+    assert!(nested.starts_with("body-"));
+    assert_ne!(Some(nested), key(br#"{"data":{"slug":"y"}}"#, None));
+    assert_eq!(key(b"", None), None);
+
+    // A subject an operator entry names anywhere in the response is
+    // re-found by the digest the record pinned.
+    let original = Artifact {
+        artifact_id: "art_pointer_subject".parse().unwrap(),
+        digest: Sha256Digest::of(b"pointer subject"),
+    };
+    let recorded = Identity {
+        principal: principal(RoundFlow::I1).parse().unwrap(),
+        step: "I1".parse().unwrap(),
+        subject_digest: Some(Sha256Digest::of(b"alice")),
+        original: Some(original.clone()),
+    };
+    let body = br#"{"data":{"login":"alice"},"id":"u-1"}"#;
+    assert_eq!(
+        subject_from_body(body, RoundFlow::I1, &original, Some(&recorded))
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "alice"
+    );
+    assert!(matches!(
+        subject_from_body(
+            br#"{"data":{"login":"mallory"}}"#,
+            RoundFlow::I1,
+            &original,
+            Some(&recorded)
+        ),
+        Err(RecordError::DigestMismatch)
+    ));
+}
+
+#[test]
+fn request_canaries_replay_from_json_nested_pointers_forms_and_prefixes() {
+    let canary = "0123456789abcdef0123456789abcdef";
+    let digest = Sha256Digest::of(canary.as_bytes());
+    // The sent value, or the value after the application's prefix.
+    assert_eq!(canary_of(canary, &digest).as_deref(), Some(canary));
+    assert_eq!(
+        canary_of(&format!("scg-{canary}"), &digest).as_deref(),
+        Some(canary)
+    );
+    assert_eq!(canary_of("scg-other", &digest), None);
+    assert_eq!(canary_of("short", &digest), None);
+
+    let form = request_document(
+        format!("kind=note&memo=scg-{canary}&x=a%20b%2Bc+d").as_bytes(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(form["x"], "a b+c d");
+    assert_eq!(
+        string_with_digest_in(&form, &digest).as_deref(),
+        Some(canary)
+    );
+    assert!(request_document(b"a=1&a=2", true).is_err());
+    assert!(request_document(b"a=%zz", true).is_err());
+    let json = request_document(
+        format!(r#"{{"data":{{"attributes":{{"memo":"scg-{canary}"}}}}}}"#).as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        json.pointer("/data/attributes/memo")
+            .and_then(|v| v.as_str()),
+        Some(format!("scg-{canary}").as_str())
+    );
+    assert_eq!(
+        string_with_digest_in(&json, &digest).as_deref(),
+        Some(canary)
+    );
+}

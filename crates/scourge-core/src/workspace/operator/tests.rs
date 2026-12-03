@@ -90,3 +90,54 @@ fn a_cookie_value_is_one_token_of_printable_bytes() {
         assert!(!cookie_value(byte), "{byte}");
     }
 }
+
+#[test]
+fn a_header_credential_carries_its_scheme_and_stays_redacted() {
+    let credential = |kind| SessionCredential {
+        session: "alice_verify".parse().unwrap(),
+        kind,
+        secret: Secret("s3cr3t-token".to_owned()),
+    };
+    let bearer = credential(CredentialKind::Header {
+        name: "Authorization".to_owned(),
+        scheme: Some("Bearer".to_owned()),
+    });
+    assert_eq!(bearer.value(), "Bearer s3cr3t-token");
+    assert_eq!(
+        credential(CredentialKind::Header {
+            name: "X-Api-Key".to_owned(),
+            scheme: None
+        })
+        .value(),
+        "s3cr3t-token"
+    );
+    assert_eq!(
+        credential(CredentialKind::Cookie("scourge_session".to_owned())).value(),
+        "s3cr3t-token"
+    );
+    assert!(!format!("{bearer:?}").contains("s3cr3t"));
+    for name in [
+        "Host",
+        "HOST",
+        "Content-Length",
+        "cookie",
+        "Set-Cookie",
+        "Connection",
+        "Upgrade",
+    ] {
+        assert!(
+            UNSAFE_HEADERS.contains(&name.to_ascii_lowercase().as_str()),
+            "{name}"
+        );
+    }
+    assert!(valid_header_name("X-Api-Key"));
+    assert!(!valid_header_name("X Api"));
+    assert!(!valid_header_name("-lead"));
+    assert!(header_value(b'~') && !header_value(b' '));
+    assert_eq!(
+        path_of(&format!(
+            "{BASE}\n[credentials.alice_verify]\nheader = 1\nsource = \"/x\"\n"
+        )),
+        "credentials.alice_verify.header"
+    );
+}

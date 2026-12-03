@@ -118,6 +118,29 @@ cookie = "scourge_session"
 source = "/home/me/scourge-op/creds/bob_verify"
 ```
 
+A session that authenticates by a request header instead of a cookie names the
+header, and optionally a scheme (`Bearer`, `Token` or `Basic`), where the
+cookie name was. Exactly one of `cookie` and `header` is allowed per session,
+and `scheme` applies to `header` only:
+
+```toml
+[credentials.alice_verify]
+header = "Authorization"      # or a custom header such as "X-Api-Key"
+scheme = "Bearer"             # optional; absent means the source's text is the whole value
+source = "/home/me/scourge-op/creds/alice_verify"
+```
+
+The source file holds the secret on one line, in visible characters with no
+space (for `Basic`, the base64 text). Scourge sends it as `Authorization:
+Bearer <secret>` only to the target's origin, through a Teapot session that
+names that origin. The value is read once, goes to Teapot on standard input,
+and is redacted everywhere a cookie value is: flows, records, bundles, stdout,
+stderr and diagnostics. A header name the verifier or the transport owns is
+refused with the field named (`credentials.alice_verify.header`): `Host`,
+`Content-Length`, `Content-Type`, `Content-Encoding`, `Cookie`, `Set-Cookie`,
+`Expect` and the hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`,
+`Trailer`, `Transfer-Encoding`, `Upgrade`, `Proxy-*`).
+
 Then bind and work as in the demo:
 
 ```sh
@@ -185,6 +208,74 @@ Entries cannot come from the inspected tree, from a lead, from the engagement
 declaration or from a worker's forwarded command.
 `just operator-registry-check` runs the fixture behind a loopback proxy that
 serves other route names and binds it this way.
+
+##### Routes real applications use
+
+An entry may use more of the request grammar. Every addition is optional and
+an entry without them means exactly what it did above, with the classic rules
+(`POST` create, read and delete at the collection path plus `/{id}`). Naming
+any of `body`, `extra`, `key`, `canary_prefix`, `write` or `alt_reads` on an
+entry (or a JSON pointer as a `fields` target) moves that entry to the
+grammar below; `create.body = "json"` alone is enough. The registry digest
+covers each addition.
+
+```toml
+[identity]
+path    = "/api/v1/me"
+subject = "/data/login"        # JSON pointer of the subject in the probe response; default /id
+
+[resources.notes]
+fields        = { note = "/data/attributes/memo" }  # selector = body name, or a JSON pointer (JSON bodies)
+canary_prefix = "scg-"                              # text the application requires before each canary
+read   = { method = "GET", path = "/api/projects/{id}/notes/" }
+create = { method = "PUT", path = "/api/projects", body = "form", key = "/data/slug", extra = { kind = "note" } }
+delete = { method = "DELETE", path = "/api/projects/{id}/notes/" }
+write  = { method = "PUT", path = "/api/projects/{id}", body = "json", fields = { note = "/memo" } }
+
+[resources.notes.alt_reads.export]                  # operation.notes.read.export
+method = "GET"
+path   = "/api/projects/{id}/notes.json?format=full"
+```
+
+- Paths are templates. `{id}` stands where the object's key goes, once per
+  path, anywhere: in a nested route (`/projects/{id}/notes/`), before a
+  suffix (`/{id}.json`, `/{id}/export`), inside a segment (`/items:{id}`) or in
+  a fixed query string. A trailing slash is kept. Segments use letters,
+  digits and `_.~:-`; `.` and `..` are refused. `create` has no `{id}` and
+  may differ from the `read` and `delete` collections.
+- `create.method` is `POST` or `PUT`. `create.body` is `json` (default) or
+  `form` (`application/x-www-form-urlencoded`; plain field names only).
+  `create.extra` holds constant extra body fields (strings, at most 8).
+  `canary_prefix` is put before each canary the verifier writes.
+- `create.key` says where the response names the new object's key, which then
+  stands in `{id}` for every later request: a JSON pointer into the body
+  (`"/data/slug"`; a string or whole number; `""` is a bare JSON string body)
+  or `"location"` (the `Location` header, matched against the `read` template).
+  Absent means `/id`. The key may be a slug or any server-assigned value of
+  letters, digits, `-` and `_`. An operator create may answer `200` or `201` when the key rule extracts a key, and `204` only with `key = "location"`; the compiled fixture still answers `201`.
+- A `fields` target is a body field name, or a JSON pointer such as
+  `/data/attributes/memo` that nests the canary in the request. No two
+  targets or constants may share or nest in a field.
+- `write` registers `operation.notes.write` for
+  `web.forbidden-state-change.v1`: its own method (`PUT`, `PATCH` or `POST`),
+  item path template, body encoding and constants. Its `fields` must name a
+  body location for every registered selector. The control read of that
+  oracle uses the `read` route, which may differ from the write route.
+- `alt_reads` register further safe `GET` routes of the same object (item,
+  list, page, export) as `operation.notes.read.<name>`. A property's `read`
+  may name one; the verifier then reads every object through it (the item
+  `read` route stays registered for the lead-read safe-method guard). A
+  route with no `{id}` is sent as written.
+- `identity.subject` is the JSON pointer of the subject in the identity probe
+  response; `identity.path` is as before.
+
+A refusal names its field: `registry.resources.notes.create.key` (not a
+pointer), `...alt_reads.export.method` (`METHOD_REFUSED` for an unsafe
+method), `...write.fields` (a write with no canary field for a selector),
+`...read.body` (a body on a route that sends none), `...create.body`,
+`...read.path`, `...fields.note`. Size limits stay: at most 32 resources, four
+fields, eight constants and four alternate reads per resource, templates of at
+most 256 bytes.
 
 ## Planned stack
 

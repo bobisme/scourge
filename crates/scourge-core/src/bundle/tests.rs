@@ -716,3 +716,47 @@ fn forged_response_and_reason_text_ship_only_as_inert_data() {
     assert!(manifest_seen && body_seen);
     assert_eq!(exported.manifest.omissions, Vec::new());
 }
+
+/// A header credential is redacted from a retained flow exactly as a cookie
+/// is (bn-x7ep): the request head Teapot retains carries `Authorization:
+/// Bearer <secret>` or a custom header, and no bundle file ships the secret.
+#[test]
+fn a_header_credential_in_a_retained_request_head_appears_nowhere() {
+    let fixture = Fixture::with_flow(format!(
+        "GET /api/v1/me HTTP/1.1\r\nHost: 127.0.0.1:1\r\nAuthorization: Bearer {SECRET}\r\nX-Api-Key: {SECRET}\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{{\"label\":\"x\"}}"
+    ));
+    let record = fixture.record("V-header", "isolated");
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("bundle");
+    let exported = export_with(&fixture.store, &selection, &options(&[]), &destination).unwrap();
+    assert_clear(&destination);
+    let derived = exported
+        .manifest
+        .files
+        .iter()
+        .find(|file| file.form == Form::Redacted)
+        .unwrap();
+    let shipped = String::from_utf8(fs::read(destination.join(&derived.path)).unwrap()).unwrap();
+    assert!(shipped.contains(&format!("Authorization: Bearer {PLACEHOLDER}")));
+    assert!(shipped.contains(&format!("X-Api-Key: {PLACEHOLDER}")));
+
+    // Without the declaration the same export ships the secret.
+    let unredacted = directory.path().join("unredacted");
+    export_with(
+        &fixture.store,
+        &selection,
+        &ExportOptions::default(),
+        &unredacted,
+    )
+    .unwrap();
+    let redactor = Redactor::new(vec![Secret::new(SECRET).unwrap()]);
+    assert!(
+        bundle_contents(&unredacted)
+            .iter()
+            .any(|(_, bytes)| redactor.found_in(bytes))
+    );
+}

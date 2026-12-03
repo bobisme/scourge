@@ -92,6 +92,23 @@ pub(crate) struct Instrument {
     pub(crate) pass: PathBuf,
 }
 
+/// How a Teapot session authenticates to the target.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionAuth<'a> {
+    /// The standard-input value is this cookie's value.
+    Cookie(&'a str),
+    /// The standard-input value is this request header's whole value.
+    Header(&'a str),
+}
+
+/// The dry-run create macro of one operator registry entry.
+#[derive(Clone, Debug)]
+pub(crate) struct OperatorMacro {
+    pub name: String,
+    pub method: String,
+    pub collection: String,
+}
+
 impl Instrument {
     pub(super) fn new(home: &Path, runtime: &Path) -> Self {
         Self {
@@ -209,7 +226,13 @@ requests = 2000
             AUTHENTICATED_SESSIONS
                 .into_iter()
                 .zip(cookies)
-                .map(|(name, cookie)| (name, "scourge_session", cookie.as_str())),
+                .map(|(name, cookie)| {
+                    (
+                        name,
+                        SessionAuth::Cookie("scourge_session"),
+                        cookie.as_str(),
+                    )
+                }),
             &[],
         )?;
         Ok(Sha256Digest::of(pass.as_bytes()))
@@ -224,8 +247,8 @@ requests = 2000
         &self,
         host: &str,
         origin: &str,
-        sessions: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
-        operator_macros: &[(String, String)],
+        sessions: impl IntoIterator<Item = (&'a str, SessionAuth<'a>, &'a str)>,
+        operator_macros: &[OperatorMacro],
     ) -> io::Result<()> {
         process::native(&mut self.command(&["projects", "init"]), None)?;
         process::native(&mut self.command(&["scope", "add", host]), None)?;
@@ -237,14 +260,29 @@ requests = 2000
             &mut self.command(&["config", "set", "pass.required", "true"]),
             None,
         )?;
-        for (name, cookie, value) in sessions {
-            let cookie = format!("{cookie}=-");
-            process::native(
-                &mut self.command(&[
-                    "sessions", "create", name, "--domain", host, "--cookie", &cookie,
-                ]),
-                Some(value),
-            )?;
+        for (name, auth, value) in sessions {
+            match auth {
+                SessionAuth::Cookie(cookie) => {
+                    let cookie = format!("{cookie}=-");
+                    process::native(
+                        &mut self.command(&[
+                            "sessions", "create", name, "--domain", host, "--cookie", &cookie,
+                        ]),
+                        Some(value),
+                    )?;
+                }
+                SessionAuth::Header(header) => {
+                    // Teapot sends a header only to an origin the session
+                    // names; the value is standard input, never an argv.
+                    let header = format!("{header}: -");
+                    process::native(
+                        &mut self.command(&[
+                            "sessions", "create", name, "--origin", origin, "--header", &header,
+                        ]),
+                        Some(value),
+                    )?;
+                }
+            }
         }
         process::native(
             &mut self.command(&["sessions", "create", "scourge_anonymous"]),
@@ -342,9 +380,9 @@ requests = 2000
         })
     }
 
-    /// `operator_macros` are `(macro name, collection path)` pairs for the
-    /// operator's registry entries; the compiled fixture macros always install.
-    fn install_macros(&self, origin: &str, operator_macros: &[(String, String)]) -> io::Result<()> {
+    /// `operator_macros` name the dry-run create of each operator registry
+    /// entry; the compiled fixture macros always install.
+    fn install_macros(&self, origin: &str, operator_macros: &[OperatorMacro]) -> io::Result<()> {
         let directory = self.paths.project.join(".teapot/macros");
         fs::create_dir_all(&directory)?;
         for (name, route) in [
@@ -366,9 +404,14 @@ requests = 2000
             );
             fs::write(directory.join(format!("create-{name}.toml")), body)?;
         }
-        for (name, collection) in operator_macros {
+        for OperatorMacro {
+            name,
+            method,
+            collection,
+        } in operator_macros
+        {
             let body = format!(
-                "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"POST\"\nurl = \"{origin}{collection}\"\n"
+                "format = 1\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = \"{method}\"\nurl = \"{origin}{collection}\"\n"
             );
             fs::write(directory.join(format!("{name}.toml")), body)?;
         }

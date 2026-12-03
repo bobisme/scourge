@@ -28,8 +28,8 @@ use crate::{
     request::Invocation,
     rounds::{
         CanaryMint, OsEntropy, RequestAction, RoundError, TargetOrigin, combine_effect,
-        identity_subject, object_url, plant_canaries, plant_ownership, plant_response_id,
-        removal_outcome, teapot_dispatch, teapot_read,
+        identity_subject_at, item_url, plant_action, plant_canaries, plant_key, plant_ownership,
+        plant_response_id, removal_outcome, teapot_dispatch, teapot_read,
     },
     store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
     teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
@@ -167,6 +167,7 @@ pub struct PlannedProperty {
     session: SessionName,
     collection: String,
     fields: Vec<FieldSpec>,
+    shape: crate::operator_registry::Shape,
 }
 
 /// Everything the check will send, resolved before anything is sent.
@@ -178,6 +179,8 @@ pub struct CheckPlan {
     pub unusable: Vec<StanzaFinding>,
     required_enforcement: crate::engagement::RequiredEnforcement,
     identity_path: String,
+    /// The JSON pointer of the identity subject in the probe response.
+    identity_subject: String,
     /// Set only when operator entries extend the compiled registry.
     registry_digest: Option<Sha256Digest>,
 }
@@ -254,7 +257,11 @@ impl CheckPlan {
                     &stanza,
                     Unusable::PlantNotAllowed,
                 )),
-                Ok(CheckResource { collection, fields }) => {
+                Ok(CheckResource {
+                    collection,
+                    fields,
+                    shape,
+                }) => {
                     let Some((owner, session)) = owner
                         .as_ref()
                         .and_then(|owner| Some((owner.clone(), sessions.get(owner)?.clone())))
@@ -274,6 +281,7 @@ impl CheckPlan {
                         session,
                         collection,
                         fields,
+                        shape,
                     });
                 }
             }
@@ -284,6 +292,7 @@ impl CheckPlan {
             unusable,
             required_enforcement: settings.required_enforcement,
             identity_path: registry.identity_path().to_owned(),
+            identity_subject: registry.identity_subject().to_owned(),
             registry_digest: operator.map(|_| registry.digest()),
         }
     }
@@ -519,10 +528,17 @@ impl CheckReply {
 
 pub(crate) trait CheckIo {
     fn send(&mut self, action: &RequestAction) -> CheckReply;
+
+    /// The rendered response head of the last send, when the target's
+    /// answer is retained whole. Only a `Location` key needs it.
+    fn head(&self) -> Option<&str> {
+        None
+    }
 }
 
 struct LiveCheckIo<'a> {
     teapot: &'a Teapot,
+    head: Option<String>,
 }
 
 impl CheckIo for LiveCheckIo<'_> {
@@ -532,6 +548,8 @@ impl CheckIo for LiveCheckIo<'_> {
             return CheckReply::unknown();
         };
         let effect = combine_effect(Effect::None, receipt.dispatch);
+        self.head = None;
+        let mut head = None;
         let body = match receipt.flows.last() {
             Some(flow) if matches!(flow.role, FlowRole::Request | FlowRole::Retry) => {
                 match flow.reference {
@@ -542,17 +560,25 @@ impl CheckIo for LiveCheckIo<'_> {
                                 && readback.completeness == Completeness::Complete
                                 && readback.status == receipt.status
                         })
-                        .map(|readback| readback.response_body),
+                        .map(|readback| {
+                            head = readback.response_head;
+                            readback.response_body
+                        }),
                     FlowReference::Missing => None,
                 }
             }
             _ => None,
         };
+        self.head = head;
         CheckReply {
             effect,
             status: receipt.status,
             body,
         }
+    }
+
+    fn head(&self) -> Option<&str> {
+        self.head.as_deref()
     }
 }
 
@@ -578,7 +604,13 @@ pub fn execute_live(
                 .map_err(|refusal| CheckFailure::Gate(Box::new(refusal)))
         },
     };
-    execute(store, scope, plan, target, &mut LiveCheckIo { teapot })
+    execute(
+        store,
+        scope,
+        plan,
+        target,
+        &mut LiveCheckIo { teapot, head: None },
+    )
 }
 
 /// What the check binds before it sends: the manifest revision, the
@@ -656,7 +688,10 @@ where
             },
         };
         effects = merge(effects, reply.effect);
-        let subject = reply.body.as_deref().and_then(identity_subject);
+        let subject = reply
+            .body
+            .as_deref()
+            .and_then(|body| identity_subject_at(body, &plan.identity_subject));
         match &subject {
             None => unusable.push(StanzaFinding::new(
                 &probe.stanza,
@@ -690,7 +725,7 @@ where
             .join(&property.collection)
             .and_then(|url| {
                 let canaries = plant_canaries(&property.fields, &mut mint)?;
-                RequestAction::plant(url, property.session.clone(), &canaries)
+                plant_action(&property.shape, url, property.session.clone(), &canaries)
             })
             .ok();
         // INV-19: the plant's obligation is durable before the plant can
@@ -709,9 +744,14 @@ where
         };
         effects = merge(effects, reply.effect);
         let (ownership, id) = plant_ownership(
+            &property.shape,
             reply.effect,
             reply.status,
-            reply.body.as_deref().and_then(plant_response_id),
+            if property.shape.lenient {
+                plant_key(&property.shape, reply.body.as_deref(), io.head())
+            } else {
+                reply.body.as_deref().and_then(plant_response_id)
+            },
         );
         obligation.ownership = ownership;
         obligation.object_id = id.clone();
@@ -731,7 +771,7 @@ where
         };
         match (ownership, id) {
             (CleanupOwnership::Established, Some(id)) => {
-                let remove = object_url(origin, &property.collection, &id)
+                let remove = item_url(origin, &property.shape.delete, &id)
                     .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
                     .map_err(|_: RoundError| ());
                 // The named object is in flight before its remove is sent.

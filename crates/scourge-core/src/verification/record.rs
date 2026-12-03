@@ -1367,8 +1367,16 @@ pub(crate) fn observations_from_acquired(
             continue;
         };
         let plant = match contract {
-            RoundFlow::P => Some(plant_detail(&flow.response_body, &round.primary)?),
-            RoundFlow::P2 => Some(plant_detail(&flow.response_body, &round.control)?),
+            RoundFlow::P => Some(plant_detail(
+                &flow.response_body,
+                flow.response_head.as_deref(),
+                &round.primary,
+            )?),
+            RoundFlow::P2 => Some(plant_detail(
+                &flow.response_body,
+                flow.response_head.as_deref(),
+                &round.control,
+            )?),
             _ => None,
         };
         let subject = identities
@@ -1458,14 +1466,12 @@ fn missing_flow(run: &RunId, flow: FlowId, sequence: u64) -> SavedFlow {
     }
 }
 
-fn plant_detail(body: &[u8], planted: &[PlantedCanary]) -> Result<PlantDetail, RecordError> {
-    let document: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-    let object = document
-        .get(REGISTERED_ID_FIELD)
-        .and_then(serde_json::Value::as_str)
-        .map(wire_text)
-        .transpose()?
-        .map(ObjectKey::from);
+fn plant_detail(
+    body: &[u8],
+    head: Option<&str>,
+    planted: &[PlantedCanary],
+) -> Result<PlantDetail, RecordError> {
+    let object = object_key(body, head)?;
     let canaries = planted
         .iter()
         .map(|planted| {
@@ -1476,6 +1482,26 @@ fn plant_detail(body: &[u8], planted: &[PlantedCanary]) -> Result<PlantDetail, R
         })
         .collect::<Result<_, RecordError>>()?;
     Ok(PlantDetail { object, canaries })
+}
+
+/// The identity of the object a plant response established. It reads no
+/// operator entry, so a live record and its offline re-evaluation derive the
+/// same key from the same retained response: a top-level `id` string, a bare
+/// JSON string, the `Location` header, and otherwise the digest of the
+/// response. Whether the plant established an object is decided when it is
+/// sent; this key only tells two established objects apart.
+fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, RecordError> {
+    let document: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let key = match (document.get(REGISTERED_ID_FIELD), &document) {
+        (Some(serde_json::Value::String(id)), _) => id.clone(),
+        (_, serde_json::Value::String(text)) => text.clone(),
+        _ => match head.and_then(crate::operator_registry::location_of) {
+            Some(location) => format!("loc-{}", Sha256Digest::of(location.as_bytes()).as_str()),
+            None if body.is_empty() && head.is_none() => return Ok(None),
+            None => format!("body-{}", Sha256Digest::of(body).as_str()),
+        },
+    };
+    Ok(Some(ObjectKey::from(wire_text(&key)?)))
 }
 
 fn record_round(
@@ -1990,16 +2016,111 @@ fn subject_from_body(
     {
         return Err(RecordError::DigestMismatch);
     }
-    let subject = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
+    let document = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let subject = document
+        .as_ref()
         .and_then(|value| value.get(REGISTERED_ID_FIELD)?.as_str().map(str::to_owned));
     match (subject, recorded.subject_digest.as_ref()) {
         (None, None) => Ok(None),
         (Some(subject), Some(digest)) if *digest == Sha256Digest::of(subject.as_bytes()) => {
             Ok(Some(Subject::from(wire_text(&subject)?)))
         }
+        // An operator entry may name the subject elsewhere than the top-level
+        // `id`. The record pins the subject's digest; the response must hold
+        // a string with exactly that digest.
+        (_, Some(digest)) => document
+            .as_ref()
+            .and_then(|value| string_with_digest(value, digest))
+            .map(|subject| Ok(Some(Subject::from(wire_text(&subject)?))))
+            .unwrap_or(Err(RecordError::DigestMismatch)),
         _ => Err(RecordError::DigestMismatch),
     }
+}
+
+/// A string anywhere in `value` that carries the canary with digest `digest`.
+fn string_with_digest_in(value: &serde_json::Value, digest: &Sha256Digest) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => canary_of(text, digest),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| string_with_digest_in(item, digest)),
+        serde_json::Value::Object(members) => members
+            .values()
+            .find_map(|item| string_with_digest_in(item, digest)),
+        _ => None,
+    }
+}
+
+/// A string anywhere in `value` whose digest is `digest`.
+fn string_with_digest(value: &serde_json::Value, digest: &Sha256Digest) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => {
+            (Sha256Digest::of(text.as_bytes()) == *digest).then(|| text.clone())
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| string_with_digest(item, digest)),
+        serde_json::Value::Object(members) => members
+            .values()
+            .find_map(|item| string_with_digest(item, digest)),
+        _ => None,
+    }
+}
+
+/// A request body as a JSON document: a JSON body as it is, a form body as
+/// an object of its decoded fields.
+fn request_document(body: &[u8], form: bool) -> Result<serde_json::Value, RecordError> {
+    if !form {
+        return serde_json::from_slice(body).map_err(|_| RecordError::MalformedOriginal);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| RecordError::MalformedOriginal)?;
+    let mut members = serde_json::Map::new();
+    for pair in text.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = percent_decode(name).ok_or(RecordError::MalformedOriginal)?;
+        let value = percent_decode(value).ok_or(RecordError::MalformedOriginal)?;
+        if members
+            .insert(name, serde_json::Value::String(value))
+            .is_some()
+        {
+            return Err(RecordError::MalformedOriginal);
+        }
+    }
+    Ok(serde_json::Value::Object(members))
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let pair = text.get(index + 1..index + 3)?;
+                out.push(u8::from_str_radix(pair, 16).ok()?);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The canary a sent value carries: the value, or the value after the
+/// application's required prefix. A canary is exactly 32 characters.
+fn canary_of(value: &str, digest: &Sha256Digest) -> Option<String> {
+    if Sha256Digest::of(value.as_bytes()) == *digest {
+        return Some(value.to_owned());
+    }
+    let tail = value.get(value.len().checked_sub(32)?..)?;
+    (Sha256Digest::of(tail.as_bytes()) == *digest).then(|| tail.to_owned())
 }
 
 fn plant_from_record(
@@ -2008,13 +2129,7 @@ fn plant_from_record(
     round: &Round,
     object: &str,
 ) -> Result<PlantDetail, RecordError> {
-    let response: serde_json::Value = serde_json::from_slice(response_body).unwrap_or_default();
-    let object_key = response
-        .get(REGISTERED_ID_FIELD)
-        .and_then(serde_json::Value::as_str)
-        .map(wire_text)
-        .transpose()?
-        .map(ObjectKey::from);
+    let object_key = object_key(response_body, retained.response.rendered_head.as_deref())?;
     let request_body = retained
         .request
         .body
@@ -2024,27 +2139,31 @@ fn plant_from_record(
         })
         .and_then(|body| body.bytes.as_deref())
         .ok_or(RecordError::MissingOriginal)?;
-    let request: serde_json::Value =
-        serde_json::from_slice(request_body).map_err(|_| RecordError::MalformedOriginal)?;
+    let form = single_header(retained.request.rendered_head.as_deref(), "content-type")?
+        .is_some_and(|value| value.to_ascii_lowercase().contains("x-www-form-urlencoded"));
+    let request = request_document(request_body, form)?;
     let mut canaries = Vec::new();
     for expected in round
         .canaries
         .iter()
         .filter(|canary| canary.object.as_str() == object)
     {
-        let Some(value) = request
-            .get(expected.field.as_str())
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        if Sha256Digest::of(value.as_bytes()) != expected.digest {
-            return Err(RecordError::DigestMismatch);
+        let named = if expected.field.as_str().starts_with('/') {
+            request.pointer(expected.field.as_str())
+        } else {
+            request.get(expected.field.as_str())
         }
-        let canary = value
-            .to_owned()
-            .try_into()
-            .map_err(|_| RecordError::InvalidRecord)?;
+        .and_then(serde_json::Value::as_str);
+        let value = match named {
+            Some(value) => canary_of(value, &expected.digest).ok_or(RecordError::DigestMismatch)?,
+            // A write may carry the canary in a different body location than
+            // the plant did: find the value by its pinned digest.
+            None => match string_with_digest_in(&request, &expected.digest) {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        let canary = value.try_into().map_err(|_| RecordError::InvalidRecord)?;
         canaries.push(ObservationCanary {
             field: FieldName::from(expected.field.clone()),
             canary,
