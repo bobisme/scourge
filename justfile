@@ -181,6 +181,12 @@ state-change-mutation-check:
     cargo test --offline --locked -p scourge-core --lib frozen_state_change_mutation_suite -- --nocapture
     cargo test --offline --locked -p scourge-verify --test state_change_properties
 
+# The Tier 1 oracle mutation gate: replay both shipped oracles' frozen mutation suites and
+# print the per-oracle matrix (mutant, killers, survived). A surviving mutant exits nonzero.
+# The Tier 1 runner runs this same gate before it scores anything.
+oracle-mutation-gate:
+    python3 -B evals/m1-trial/mutation_gate.py
+
 # Qualify the first oracle against the owned loopback fixture and exact native
 # dependencies. Missing or mismatched dependencies fail; no case is skipped.
 [positional-arguments]
@@ -426,6 +432,7 @@ check:
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py
     python3 -B evals/m1-trial/test_tier1.py
+    python3 -B evals/m1-trial/test_mutation_gate.py
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture
     python3 -B fixtures/packages/test_fixture_package.py

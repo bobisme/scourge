@@ -52,6 +52,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "fixtures" / "packages"))
 
 import fixture_package as fp  # noqa: E402
+import mutation_gate  # noqa: E402
 import run as m19  # noqa: E402
 
 MATERIALS = REPO / "evals" / "tier1"
@@ -645,13 +646,20 @@ def main() -> int:
     if "C" in conditions and not (args.teapot and args.investigation and args.hallpass):
         ap.error("condition C needs --teapot, --investigation and --hallpass")
     out.mkdir(parents=True)
+    # Oracle mutation gate (plan.evaluation.md section 7): required before anything is scored.
+    matrix = mutation_gate.gate()
+    (out / "oracle-mutation.json").write_text(json.dumps(matrix, indent=1))
+    print(mutation_gate.summary(matrix), file=sys.stderr)
+    if not matrix["ok"]:
+        print("tier1: oracle mutation gate failed; nothing was run or scored", file=sys.stderr)
+        return 3
     tools = None
     if "C" in conditions:
         tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-", dir="/tmp")))
     rng = random.Random(args.seed)
     record = {"schema": "scourge.tier1-run.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "seed": args.seed,
               "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
-              "pins": tools.pins() if tools else {}, "scripted": True, "model_endpoint": None,
+              "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": True, "model_endpoint": None,
               "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
     exit_code = 0
     try:
