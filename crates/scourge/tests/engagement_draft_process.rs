@@ -705,6 +705,10 @@ fn qualified_true_result_on_a_drafted_property_with_unset_rules_is_conditional()
     println!("--- verify on unset rules ---\n{verified:#}\n--- end ---");
     assert_eq!(verified["ok"], true, "{verified:#}");
     assert_eq!(verified["verification"]["result"], "true", "{verified:#}");
+    assert!(
+        verified["verification"]["status_source"].is_null(),
+        "{verified:#}"
+    );
     assert_eq!(verified["result"], "conditional", "{verified:#}");
     assert_eq!(verified["finding"]["status"], "conditional", "{verified:#}");
     assert_eq!(

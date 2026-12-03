@@ -615,20 +615,31 @@ pub fn execute(
     };
     response.run = summary;
     response.advice.extend(no_admitted_rule(badge.as_ref()));
+    let mut verification = json!({
+        "record_id": record.record_id,
+        "result": record.result,
+        "publication_revision": published.publication.revision,
+        "artifact": published.stored.artifact,
+    });
+    if let Some(source) = status_source(badge.as_ref()) {
+        verification["status_source"] = json!(source);
+    }
     response.finding = badge;
     response.finding_caveats = after_owner_read
         .map(|after_owner_read| scourge_core::wire::FindingCaveats { after_owner_read });
-    response.extensions.insert(
-        "verification".into(),
-        json!({
-            "record_id": record.record_id,
-            "result": record.result,
-            "status_source": "operator_policy",
-            "publication_revision": published.publication.revision,
-            "artifact": published.stored.artifact,
-        }),
-    );
     response
+        .extensions
+        .insert("verification".into(), verification);
+    response
+}
+
+/// The source of the finding's status. A finding with no policy source had no
+/// admitted rule, so there is no operator policy to name (`no_admitted_rule`
+/// says so in the advice).
+fn status_source(finding: Option<&scourge_core::wire::FindingSummary>) -> Option<&'static str> {
+    finding
+        .and_then(|finding| finding.policy_source.as_ref())
+        .map(|_| "operator_policy")
 }
 
 /// The headline names the computed finding status, never just that the
@@ -896,6 +907,18 @@ mod result_label_tests {
         refuted.policy_source = None;
         assert!(super::no_admitted_rule(Some(&refuted)).is_none());
         assert!(super::no_admitted_rule(None).is_none());
+    }
+
+    #[test]
+    fn status_source_names_operator_policy_only_when_a_rule_was_admitted() {
+        let mut unset: FindingSummary = finding("conditional");
+        unset.policy_source = None;
+        assert_eq!(super::status_source(Some(&unset)), None);
+        assert_eq!(
+            super::status_source(Some(&finding("conditional"))),
+            Some("operator_policy")
+        );
+        assert_eq!(super::status_source(None), None);
     }
 }
 
