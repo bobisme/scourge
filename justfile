@@ -23,6 +23,21 @@ broker-transport-check:
 worker-boundary-check:
     cargo test --locked -p scourge --test worker_boundary_process -- --ignored --exact worker_following_printed_setup_explores_through_relay_and_cannot_reach_control_socket --nocapture
 
+# Qualify this host for the isolated tier (bn-3pfw, INV-38): follow the printed
+# worker setup with rootless Podman, probe the boundary from inside the worker
+# (no network, read-only relay, no control socket, no store access) and write
+# the qualification record that `scourge` reads for the custody badge and
+# `status --details setup`. The record is results and digests only, in
+# $XDG_STATE_HOME/scourge-qualification/. Not part of `check`.
+qualify-isolated-custody:
+    cargo test --locked -p scourge --test isolated_qualification_process -- --ignored --exact qualify_this_host --nocapture
+
+# Run deliberately broken boundaries (network allowed, control socket mounted,
+# relay or root filesystem writable) and require each to fail exactly its
+# probe. Writes no record.
+isolated-qualification-check:
+    cargo test --locked -p scourge --test isolated_qualification_process -- --ignored --exact a_broken_boundary_fails_qualification --nocapture
+
 # Focused parser check: replay every checked-in corpus entry with its expected
 # outcome, then run the mutation witnesses. Also part of `just test`.
 parser-corpus-check:

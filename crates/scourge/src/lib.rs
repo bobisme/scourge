@@ -37,6 +37,7 @@ mod lead;
 mod managed_guide;
 mod next;
 mod operator;
+pub mod qualification;
 mod read;
 mod relay;
 mod retest;
@@ -662,7 +663,7 @@ fn usage_error(message: &'static str) -> ResponseV1 {
     response
 }
 
-fn state_root(create: bool) -> io::Result<PathBuf> {
+pub(crate) fn state_root(create: bool) -> io::Result<PathBuf> {
     let path = std::env::var_os("XDG_STATE_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)

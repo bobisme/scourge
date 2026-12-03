@@ -12,6 +12,8 @@
 use std::path::Path;
 
 use scourge_core::workspace::BoundWorkspace;
+
+use crate::qualification;
 use serde_json::{Value, json};
 
 /// Where the worker's container sees the broker socket.
@@ -46,7 +48,11 @@ fn words(values: &[&str]) -> Vec<String> {
 /// The host setup for the selected isolated engagement: the broker with its
 /// relay, and the worker container. `target` is the bound target origin, if
 /// a verifier runtime declares one.
-pub(crate) fn setup(workspace: &BoundWorkspace, target: Option<&str>) -> Value {
+pub(crate) fn setup(
+    workspace: &BoundWorkspace,
+    target: Option<&str>,
+    qualification: bool,
+) -> Value {
     let sockets = &workspace.authority.sockets;
     let broker = host_value(sockets.get("broker").map(AsRef::as_ref), "BROKER_SOCKET");
     let relay = host_value(sockets.get("relay").map(AsRef::as_ref), "RELAY_SOCKET");
@@ -96,8 +102,27 @@ pub(crate) fn setup(workspace: &BoundWorkspace, target: Option<&str>) -> Value {
         "IMAGE",
         "COMMAND",
     ]);
+    let qualification = qualification.then(|| {
+        let state = crate::state_root(false).ok();
+        let executable = std::env::current_exe().unwrap_or_default();
+        let status = qualification::host_status(
+            state.as_deref(),
+            &executable,
+            Some(&qualification::shape_digest(&worker)),
+        );
+        json!({
+            "status": status.label(),
+            "reason": status.reason(),
+            "expires_at": match status {
+                qualification::Status::Qualified { expires_at } => Some(expires_at),
+                _ => None,
+            },
+            "command": qualification::RECIPE,
+        })
+    });
     json!({
         "custody": "isolated",
+        "qualification": qualification,
         "rule": RULE,
         "serve": serve,
         "worker": worker,
@@ -142,6 +167,18 @@ pub(crate) fn render(boundary: &Value, render_command: impl Fn(&[&str]) -> Strin
         "Replace  EXPLORATION_PROXY with the exploration project's proxy listener, IMAGE and COMMAND with the worker image and agent command".to_owned(),
         EXPLORE.to_owned(),
     ];
+    let qualification = &boundary["qualification"];
+    if let Some(status) = qualification["status"].as_str() {
+        lines.push(match qualification["reason"].as_str() {
+            None => format!(
+                "Qualification  {status}. The probes passed on this host for this scourge and boundary"
+            ),
+            Some(reason) => format!(
+                "Qualification  {status}. {reason}. Run {} before scored or third-party use",
+                qualification["command"].as_str().unwrap_or(qualification::RECIPE)
+            ),
+        });
+    }
     if let Some(target) = boundary["explore"]["target"].as_str() {
         let target: String = target.chars().flat_map(char::escape_debug).collect();
         lines.push(format!("Target  {target}"));

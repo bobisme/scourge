@@ -43,3 +43,8 @@ tower = "=0.5.3"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json", "std"] }
 uuid = "=1.29.3"
+
+# The isolated-tier qualification record hashes the `scourge` executable
+# (bn-3pfw); an unoptimised SHA-256 over a debug binary takes seconds.
+[profile.dev.package.sha2]
+opt-level = 3

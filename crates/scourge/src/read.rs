@@ -3,6 +3,7 @@
 
 use std::{
     io::{self, Write},
+    path::Path,
     str::FromStr,
     time::SystemTime,
 };
@@ -911,6 +912,7 @@ pub(crate) fn write_objects(
                         .finding_caveats
                         .as_ref()
                         .map(|caveats| caveats.after_owner_read),
+                    host_qualified(finding.custody),
                     format,
                     stream,
                 )?;
@@ -928,6 +930,7 @@ pub(crate) fn write_objects(
                 .finding_caveats
                 .as_ref()
                 .map(|caveats| caveats.after_owner_read),
+            host_qualified(finding.custody),
             format,
             stream,
         )?;
@@ -1063,17 +1066,35 @@ fn write_objections(
     Ok(())
 }
 
+/// Whether this host holds a valid isolated-tier qualification record for
+/// this executable (bn-3pfw). Read only when a finding claims isolated custody.
+fn host_qualified(custody: Custody) -> bool {
+    let state = crate::state_root(false).ok();
+    let executable = std::env::current_exe().unwrap_or_default();
+    qualified_in(state.as_deref(), &executable, custody)
+}
+
+fn qualified_in(state: Option<&Path>, executable: &Path, custody: Custody) -> bool {
+    custody == Custody::Isolated
+        && crate::qualification::host_status(state, executable, None).is_qualified()
+}
+
 /// The custody badge (plan §3.4): the tier, and the target isolation unless
 /// the verifier used private accounts behind the worker boundary. A verified
-/// finding leads with how it was verified.
+/// finding leads with how it was verified. An isolated claim on a host without
+/// a valid qualification record reads "(unqualified)".
 pub(crate) fn custody_badge(
     status: FindingStatus,
     custody: Custody,
     isolation: TargetIsolation,
+    qualified: bool,
 ) -> String {
     let mut badge = match custody {
         Custody::Shared => "shared custody",
-        Custody::Isolated => "isolated custody",
+        Custody::Isolated if qualified => "isolated custody",
+        // INV-38: the tier is claimed only on a host whose boundary passed
+        // the qualification probes (bn-3pfw).
+        Custody::Isolated => "isolated custody (unqualified)",
     }
     .to_owned();
     if status == FindingStatus::Verified {
@@ -1094,10 +1115,16 @@ pub(crate) fn custody_badge(
 fn write_finding(
     summary: &FindingSummary,
     after_owner_read: Option<bool>,
+    qualified: bool,
     format: Format,
     stream: &mut impl Write,
 ) -> io::Result<()> {
-    let badge = custody_badge(summary.status, summary.custody, summary.target_isolation);
+    let badge = custody_badge(
+        summary.status,
+        summary.custody,
+        summary.target_isolation,
+        qualified,
+    );
     let finding = json!(summary);
     let field = |name| finding[name].as_str().unwrap_or("-");
     let id = field("id");
@@ -1260,8 +1287,28 @@ mod tests {
                 "shared custody · shared principals",
             ),
         ] {
-            assert_eq!(custody_badge(status, custody, isolation), expected);
+            assert_eq!(custody_badge(status, custody, isolation, true), expected);
         }
+
+        // Without a qualification record the tier is not claimed.
+        assert_eq!(
+            custody_badge(
+                Verified,
+                Custody::Isolated,
+                TargetIsolation::SeparatePrincipals,
+                false
+            ),
+            "Verified by controlled execution · isolated custody (unqualified)"
+        );
+        assert_eq!(
+            custody_badge(
+                Verified,
+                Custody::Shared,
+                TargetIsolation::SharedPrincipals,
+                false
+            ),
+            "Verified by controlled execution · shared custody · shared principals"
+        );
 
         let finding: FindingSummary = serde_json::from_value(json!({
             "id": "L-1",
@@ -1280,12 +1327,54 @@ mod tests {
         }))
         .unwrap();
         let mut rendered = Vec::new();
-        write_finding(&finding, None, Format::Text, &mut rendered).unwrap();
+        write_finding(&finding, None, true, Format::Text, &mut rendered).unwrap();
         let rendered = String::from_utf8(rendered).unwrap();
         assert!(rendered.contains(
             "L-1  badge  Verified by controlled execution · isolated custody · shared principals\n"
         ));
         assert!(rendered.contains("L-1  target isolation  shared_principals\n"));
+    }
+
+    /// bn-3pfw: the badge's qualification comes from the host's record for
+    /// this executable, and from nothing else.
+    #[test]
+    fn badge_qualification_is_read_from_the_host_record() {
+        use crate::qualification::{self as q, Check, Measured, Record};
+        let state = tempfile::tempdir().unwrap();
+        let executable = state.path().join("scourge");
+        std::fs::write(&executable, b"one build").unwrap();
+        let isolated = |path: &Path| qualified_in(Some(state.path()), path, Custody::Isolated);
+        assert!(!isolated(&executable), "no record");
+        let measured = |passed: bool| Measured {
+            now: q::now(),
+            scourge: q::digest_file(&executable).unwrap(),
+            boundary: "b".repeat(64),
+            probe: "c".repeat(64),
+            podman: "6.2.1".to_owned(),
+            image: "image".to_owned(),
+            image_id: "d".repeat(64),
+            checks: q::REQUIRED_CHECKS
+                .iter()
+                .map(|name| Check {
+                    name: (*name).to_owned(),
+                    passed,
+                })
+                .collect(),
+        };
+        q::write(state.path(), &Record::new(measured(false))).unwrap();
+        assert!(!isolated(&executable), "failed record");
+        q::write(state.path(), &Record::new(measured(true))).unwrap();
+        assert!(isolated(&executable));
+        // Shared custody never reads the record.
+        assert!(!qualified_in(
+            Some(state.path()),
+            &executable,
+            Custody::Shared
+        ));
+        // Another build of scourge is not covered by the record.
+        std::fs::write(&executable, b"another build").unwrap();
+        assert!(!isolated(&executable), "changed executable");
+        assert!(!qualified_in(None, &executable, Custody::Isolated));
     }
 
     #[test]

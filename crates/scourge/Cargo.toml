@@ -17,6 +17,7 @@ scourge-core.workspace = true
 scourge-fixture.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }

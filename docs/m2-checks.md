@@ -36,6 +36,19 @@ cached `docker.io/library/debian:13-slim` image, and no network. It is outside
 `crates/scourge/tests/worker_boundary_process.rs` are in it. See
 [the custody ADR](adr/custody-topology.md#worker-boundary).
 
+## Isolated-tier qualification (M2.4.5a)
+
+`just qualify-isolated-custody` follows the same printed setup, probes the
+boundary from inside the worker (no network, read-only relay and root, no
+control socket, no store access) and writes the host's qualification record,
+results and digests only. `just isolated-qualification-check` runs boundaries
+with a defect and requires each to fail exactly its probe. Both need rootless
+Podman and the cached image, and are outside `just check`. The record
+validation and its reading by `status --details setup` and the custody badge
+are in `just check` (`crates/scourge/src/qualification.rs`,
+`crates/scourge/tests/isolated_qualification_process.rs`). See
+[the custody ADR](adr/custody-topology.md#qualification-record).
+
 ## Operator runtime binding (bn-2mgj)
 
 `just operator-runtime-check TEAPOT INVESTIGATION HALLPASS` runs the README's

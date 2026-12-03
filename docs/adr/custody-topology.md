@@ -168,6 +168,31 @@ relay and a loopback proxy stand-in with rootless Podman. The worker explores
 through the relay, cannot see the control socket path, and cannot reach the
 proxy directly.
 
+### Qualification record
+
+M2.4.5a (bn-3pfw) adds `just qualify-isolated-custody`. It follows the
+printed `serve` and `worker` commands, then probes the boundary from inside
+the worker: the broker answers, the relay explores, there is no network
+interface but loopback, the root filesystem and both sockets are read-only
+mounts, and neither the instrument control socket path nor the store paths
+exist. It writes `scourge-qualification/isolated-custody.json` under the state
+root: the probe results, SHA-256 digests of the `scourge` executable, the
+printed worker command's shape (host paths removed) and the probe script, the
+Podman version and the image reference and ID. It keeps no output, paths or
+trees. The record is valid for 7 days. `just isolated-qualification-check`
+runs boundaries with a defect (network allowed, control socket or store
+mounted, relay or root filesystem writable) and requires each to fail
+exactly its probe.
+
+`scourge` reads the record. `status --details setup` prints `qualification`
+as `qualified`, `missing`, `failed`, `stale` (another executable, another
+boundary shape, or expired) or `unreadable`. A finding that claims isolated
+custody shows the badge `isolated custody` only when the host's record is
+qualified for the running executable. Otherwise it shows `isolated custody
+(unqualified)`. The record is operator-owned state, and a probe run is not a
+proof: it shows that this boundary configuration, on this host and image,
+passed these probes (INV-38).
+
 ## Target isolation
 
 | Configuration | Record `target_isolation` | What supports the label |

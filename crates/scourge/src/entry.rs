@@ -385,7 +385,11 @@ pub(crate) fn bound(
             .verifier_runtime
             .get(name)
             .map(|runtime| runtime.origin.as_str().to_owned());
-        Tier::Isolated(boundary::setup(workspace, target.as_deref()))
+        Tier::Isolated(boundary::setup(
+            workspace,
+            target.as_deref(),
+            args.details == Some(Details::Setup),
+        ))
     } else {
         Tier::Shared(Explore::from_workspace(workspace, name, &draft))
     };
