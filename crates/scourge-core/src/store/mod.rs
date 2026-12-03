@@ -7,7 +7,7 @@ pub mod entry;
 mod obligations;
 pub mod read;
 mod recovery;
-pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose};
+pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
     CaptureSeal, JobTermination, RecoveryQuery, RunCancellation, RunReconciliation,
 };

@@ -140,6 +140,39 @@ F-13 also has a store test,
 not-started evidence keeps the charge in
 `not_started_evidence_settles_the_effect_but_not_the_charge`.
 
+## Engagement close and prior objects (M2.3.5)
+
+`scourge engagement close [--accept NAME]...` (bn-18gy, plan §7.7) closes
+the engagement only when no cleanup is owed and no run has unknown effects
+(INV-19, F-27). Otherwise it is refused with `EFFECT_UNKNOWN`, exit 7,
+`not_committed`, and `close.unresolved` lists each item by the name
+`--accept` takes: `RUN/OBJECT` for an owed or failed cleanup object
+(`RUN/round.N.primary`, `RUN/property.LABEL`) and `RUN/effects` for a run
+whose effects are unknown, derived as `list` and `show` derive them. The
+operator accepts each item by name, once per item; a partial acceptance is
+still refused, and a name that is not an unresolved item is
+`OBJECT_NOT_FOUND` and closes nothing. A close records the accepted names,
+sends no target traffic and removes nothing, so an object that existed
+before the run is untouched by it. A second close is `CONFLICTING_RUN`.
+Process tests: `engagement_close_waits_for_unknown_effects_until_accepted_by_name`
+and `engagement_close_with_nothing_unresolved_closes_without_acceptance` in
+`crates/scourge/tests/pass_process.rs`; store tests
+`store::request_tests::a_run_with_unknown_effects_blocks_close_until_accepted_by_name`
+and `rounds::tests::owed_cleanup_blocks_close_and_the_earlier_object_survives_every_step`.
+
+`just prior-object-check TEAPOT HALLPASS INVESTIGATION` is the native lane
+for INV-40. On the development fixture it creates an order as the owner
+before any run, reads it back through the bound engine (outside Scourge),
+then (1) kills `verify` at `intent-persisted-response-unavailable@round.1.P`
+so the plant response is lost and cleanup stays owed: `engagement close`
+refuses by name, a partial acceptance still refuses, a wrong name is
+`OBJECT_NOT_FOUND`, the full acceptance closes, and Teapot's units, flows
+and the Hallpass ledger do not move; and (2) in a fresh fixture runs `verify`
+to completion, whose cleanup removes only the run's four objects, and the
+close needs no acceptance. The prior order's response body is identical
+after every step. It reuses the crash-matrix instrumented build and is
+outside `just check`.
+
 ## Cancel
 
 `scourge run cancel RUN` (bn-20fg, plan §7.7) requests cancellation, observes
@@ -250,7 +283,7 @@ with recorded Hallpass replies (`hallpass::tests`), a stand-in Hallpass
 | INV-12, 13, 14, 18, 25, 41 | Native crash matrix, live shared-pass serialization | bn-2kqf, bn-3rtt, bn-398i (INV-18) |
 | INV-15, 21, 30–34, 43, 46 | Isolated setup, M2 read commands as they ship | bn-13w6, bn-3ftz, bn-39hx |
 | INV-16, 17, 49 | Isolated broker, live enforced authority | bn-3qi8, bn-3hvt |
-| INV-19, 40 | Live cleanup, prior objects, engagement closure | bn-18gy |
+| INV-19, 40 | Live cleanup, prior objects, engagement closure: `just prior-object-check` | bn-18gy |
 | INV-22, 23, 24 | Seeded secrets in reports and exports, adversarial input, refusal | bn-22ck, bn-1jxq, bn-1xki, bn-1vw, bn-bv9 |
 | INV-26 | Storage-fault profile | bn-jjy |
 | INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |

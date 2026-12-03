@@ -137,9 +137,22 @@ pub enum EngagementClose {
     Closed {
         revision: u64,
         accepted: Vec<CleanupObligation>,
+        /// Runs whose unknown effects the operator accepted by
+        /// [`effects_name`].
+        accepted_effects: Vec<RunId>,
     },
-    /// Not closed: these unresolved obligations were not accepted by name.
-    Refused { unresolved: Vec<CleanupObligation> },
+    /// Not closed: these unresolved obligations and runs with unknown
+    /// effects were not accepted by name.
+    Refused {
+        unresolved: Vec<CleanupObligation>,
+        unknown_effects: Vec<RunId>,
+    },
+}
+
+/// The name an operator accepts a run's unknown effects by: `RUN/effects`.
+/// No cleanup object is named `effects`, so the two never collide.
+pub fn effects_name(run: &RunId) -> String {
+    format!("{}/effects", run.as_str())
 }
 
 impl Store {
@@ -223,8 +236,9 @@ impl Store {
     /// (INV-19). A name that matches no unresolved obligation is refused as
     /// not found, so a stale or mistyped acceptance never closes anything.
     ///
-    /// This is the minimum close bn-wmd8 needs: unknown run effects and the
-    /// operator surface are added by bn-18gy (F-27).
+    /// A run whose effects are unknown, derived as `list` and `show` derive
+    /// them, blocks close the same way and is accepted as `RUN/effects`
+    /// ([`effects_name`]) (F-27).
     pub fn close_engagement(
         &mut self,
         engagement: &EngagementId,
@@ -251,24 +265,32 @@ impl Store {
             .into_iter()
             .filter(CleanupObligation::unresolved)
             .collect::<Vec<_>>();
+        let unknown = super::read::run_attention(&tx, engagement)?.unknown_effects;
         let names = unresolved
             .iter()
             .map(CleanupObligation::name)
+            .chain(unknown.iter().map(effects_name))
             .collect::<BTreeSet<_>>();
         if !accepted.is_subset(&names) {
             return Err(StoreError::SelectorNotFound);
         }
+        let requested = accepted;
         let (accepted, refused): (Vec<_>, Vec<_>) = unresolved
             .into_iter()
-            .partition(|obligation| accepted.contains(&obligation.name()));
-        if !refused.is_empty() {
+            .partition(|obligation| requested.contains(&obligation.name()));
+        let (accepted_effects, refused_effects): (Vec<_>, Vec<_>) = unknown
+            .into_iter()
+            .partition(|run| requested.contains(&effects_name(run)));
+        if !refused.is_empty() || !refused_effects.is_empty() {
             return Ok(EngagementClose::Refused {
                 unresolved: refused,
+                unknown_effects: refused_effects,
             });
         }
         let names = accepted
             .iter()
             .map(CleanupObligation::name)
+            .chain(accepted_effects.iter().map(effects_name))
             .collect::<Vec<_>>();
         one(tx.execute(
             "INSERT INTO engagement_closures (engagement_id, accepted) VALUES (?1, ?2)",
@@ -276,7 +298,11 @@ impl Store {
         )?)?;
         let revision = advance(&tx, "engagement.close", engagement.as_str())?;
         tx.commit()?;
-        Ok(EngagementClose::Closed { revision, accepted })
+        Ok(EngagementClose::Closed {
+            revision,
+            accepted,
+            accepted_effects,
+        })
     }
 }
 

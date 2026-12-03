@@ -1451,7 +1451,8 @@ fn a_verify_cleanup_obligation_is_listed_and_blocks_close_until_accepted_by_name
             .close_engagement(&engagement, &BTreeSet::new())
             .unwrap(),
         EngagementClose::Refused {
-            unresolved: obligations.clone()
+            unresolved: obligations.clone(),
+            unknown_effects: Vec::new(),
         }
     );
     assert!(matches!(

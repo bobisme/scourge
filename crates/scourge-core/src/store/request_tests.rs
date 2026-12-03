@@ -1936,6 +1936,57 @@ fn killed_run_reads_unknown_effects_in_list_and_show_alike() {
 }
 
 #[test]
+fn a_run_with_unknown_effects_blocks_close_until_accepted_by_name() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (killed, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "killed");
+    let (settled, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "settled");
+    let mut step = RunStep {
+        number: 1,
+        step: "round.1.P".parse().unwrap(),
+        request_digest: Sha256Digest::of(b"plant"),
+        flow_id_floor: Some(30),
+        instrument_reference: None,
+        effects: None,
+        flows: vec![],
+    };
+    store.record_step(&killed.id, &step).unwrap();
+    store.record_step(&settled.id, &step).unwrap();
+    step.effects = Some(Effect::None);
+    store.record_step(&settled.id, &step).unwrap();
+
+    let engagement = scope.engagement.clone();
+    let name = effects_name(&killed.id);
+    assert_eq!(name, format!("{}/effects", killed.id.as_str()));
+    // Refused naming only the unsettled run, never the settled one.
+    assert_eq!(
+        store
+            .close_engagement(&engagement, &BTreeSet::new())
+            .unwrap(),
+        EngagementClose::Refused {
+            unresolved: Vec::new(),
+            unknown_effects: vec![killed.id.clone()],
+        }
+    );
+    // A name for a run whose effects are settled is not an unresolved item.
+    assert!(matches!(
+        store.close_engagement(&engagement, &BTreeSet::from([effects_name(&settled.id)])),
+        Err(StoreError::SelectorNotFound)
+    ));
+    assert!(!store.engagement_closed(&engagement).unwrap());
+    assert!(matches!(
+        store
+            .close_engagement(&engagement, &BTreeSet::from([name]))
+            .unwrap(),
+        EngagementClose::Closed { accepted_effects, .. } if accepted_effects == [killed.id.clone()]
+    ));
+    assert!(store.engagement_closed(&engagement).unwrap());
+}
+
+#[test]
 fn read_store_recovery_keeps_intents_and_effects_bound_to_their_runs() {
     let (dir, mut store) = open();
     let scope = scope("local", "workspace:local");

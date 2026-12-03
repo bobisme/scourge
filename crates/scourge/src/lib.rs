@@ -28,6 +28,7 @@ mod bundle;
 mod demo;
 mod doctor;
 mod engagement_check;
+mod engagement_close;
 mod engagement_draft;
 mod engagement_stop;
 mod finding;
@@ -185,6 +186,10 @@ pub enum EngagementCommand {
     /// of the active one.
     #[command(after_help = engagement_stop::AFTER_HELP)]
     Stop(engagement_stop::StopArgs),
+    /// Close the engagement once cleanup and unknown effects are resolved or
+    /// accepted by name.
+    #[command(after_help = engagement_close::AFTER_HELP)]
+    Close(engagement_close::CloseArgs),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -232,6 +237,9 @@ impl Command {
             Self::Engagement {
                 action: Some(EngagementCommand::Stop(_)),
             } => "engagement stop",
+            Self::Engagement {
+                action: Some(EngagementCommand::Close(_)),
+            } => "engagement close",
             Self::Engagement { action: None } => "engagement",
             Self::Lead {
                 action: Some(LeadCommand::Add(_)),
@@ -1045,6 +1053,20 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
         };
         return next::dispatch(context, &selected, engagement);
+    }
+    if let Command::Engagement {
+        action: Some(EngagementCommand::Close(args)),
+    } = &invocation.command
+    {
+        return match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok((name, _)) => match name.parse() {
+                Ok(engagement) => engagement_close::execute(context, &selected, engagement, args),
+                Err(_) => workspace_failure(&context, WorkspaceError::InvalidEngagement),
+            },
+            Err(error) => workspace_failure(&context, error),
+        };
     }
     if let Command::Engagement {
         action: Some(EngagementCommand::Stop(args)),

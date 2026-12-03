@@ -834,6 +834,19 @@ pub(super) fn entry_snapshot(
     .entry_status()
 }
 
+/// The run attention list over a writer's connection, derived as readers do.
+pub(super) fn run_attention(
+    db: &Connection,
+    engagement: &EngagementId,
+) -> Result<super::entry::RunAttention> {
+    Scope {
+        db,
+        engagement: engagement.clone(),
+        schema_version: schema_version(db)?,
+    }
+    .run_attention()
+}
+
 pub struct Scope<'a> {
     db: &'a Connection,
     engagement: EngagementId,

@@ -4600,6 +4600,104 @@ mod tests {
         );
     }
 
+    /// F-27 and INV-40 together: the engagement does not close over owed
+    /// cleanup, closing and accepting it send nothing, and an object that
+    /// existed before the run is identical before, during and after.
+    #[test]
+    fn owed_cleanup_blocks_close_and_the_earlier_object_survives_every_step() {
+        use crate::store::{EngagementClose, StoreError, effects_name};
+        let (manifest, experiment) = fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let earlier = BTreeMap::from([
+            ("note".to_owned(), "same-name".to_owned()),
+            ("detail".to_owned(), "original".to_owned()),
+        ]);
+
+        // A completed run leaves nothing owed: it closes with no acceptance.
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut io = FakeIo::default();
+        io.objects.insert("earlier".to_owned(), earlier.clone());
+        acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut CanaryMint::new(CounterEntropy { next: 90 }),
+            &mut io,
+            &mut AcquisitionState::default(),
+        )
+        .unwrap();
+        assert_eq!(io.deletes, 2);
+        assert_eq!(io.objects.get("earlier"), Some(&earlier));
+        assert_eq!(io.objects.len(), 1, "only this run's objects were removed");
+        assert!(matches!(
+            store.close_engagement(&run.engagement, &BTreeSet::new()).unwrap(),
+            EngagementClose::Closed { accepted, accepted_effects, .. }
+                if accepted.is_empty() && accepted_effects.is_empty()
+        ));
+
+        // A lost plant response leaves cleanup owed: close refuses by name.
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut io = FakeIo {
+            drop_plant: Some(1),
+            ..FakeIo::default()
+        };
+        io.objects.insert("earlier".to_owned(), earlier.clone());
+        acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut CanaryMint::new(CounterEntropy { next: 91 }),
+            &mut io,
+            &mut AcquisitionState::default(),
+        )
+        .unwrap_err();
+        let sent = io.requests.len();
+        let owed = store.run_obligations(&run.id).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert!(owed[0].unresolved());
+        let EngagementClose::Refused {
+            unresolved,
+            unknown_effects,
+        } = store
+            .close_engagement(&run.engagement, &BTreeSet::new())
+            .unwrap()
+        else {
+            panic!("owed cleanup must block close");
+        };
+        assert_eq!(unresolved, owed);
+        assert_eq!(unknown_effects, std::slice::from_ref(&run.id));
+        // Naming only the object leaves the run's unknown effects.
+        assert!(matches!(
+            store
+                .close_engagement(&run.engagement, &BTreeSet::from([owed[0].name()]))
+                .unwrap(),
+            EngagementClose::Refused { .. }
+        ));
+        assert!(matches!(
+            store.close_engagement(
+                &run.engagement,
+                &BTreeSet::from(["bogus/object".to_owned()])
+            ),
+            Err(StoreError::SelectorNotFound)
+        ));
+        assert!(!store.engagement_closed(&run.engagement).unwrap());
+        assert_eq!(io.objects.get("earlier"), Some(&earlier));
+        let accepted = BTreeSet::from([owed[0].name(), effects_name(&run.id)]);
+        assert!(matches!(
+            store.close_engagement(&run.engagement, &accepted).unwrap(),
+            EngagementClose::Closed { .. }
+        ));
+        assert!(store.engagement_closed(&run.engagement).unwrap());
+        assert_eq!(io.requests.len(), sent, "close sends nothing");
+        assert_eq!(io.deletes, 0, "close removes nothing");
+        assert_eq!(io.objects.get("earlier"), Some(&earlier));
+    }
+
     #[test]
     fn lost_second_plant_response_abstains_from_all_cleanup() {
         let (manifest, experiment) = fixture();

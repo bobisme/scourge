@@ -393,3 +393,49 @@ fn engagement_stop_refuses_new_runs_and_cancels_the_unfinished_one() {
     assert_eq!(again["stop"]["runs"][0]["run_id"], unfinished.as_str());
     assert_eq!(again["stop"]["runs"][0]["newly_requested"], false);
 }
+
+#[test]
+fn engagement_close_waits_for_unknown_effects_until_accepted_by_name() {
+    // F-27, INV-19: a run whose effects are unknown blocks the close. The
+    // refusal names it, a wrong name closes nothing, and accepting the exact
+    // name closes once.
+    let world = World::new(Some(Reply::Pinned(ACTIVE, 0)));
+    let lead = world.lead();
+    let (_, accepted) = world.json(&["verify", &lead]);
+    let unfinished = accepted["run"]["id"].as_str().unwrap().to_owned();
+    let (_, _) = world.json(&["engagement", "stop", "--wait", "0"]);
+    let name = format!("{unfinished}/effects");
+
+    let (code, refused) = world.json(&["engagement", "close"]);
+    assert_eq!(code, 7, "{refused:#}");
+    assert_eq!(refused["error"]["code"], "EFFECT_UNKNOWN", "{refused:#}");
+    assert_eq!(refused["error"]["commit_status"], "not_committed");
+    assert_eq!(refused["close"]["closed"], false);
+    let listed = refused["close"]["unresolved"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{refused:#}");
+    assert_eq!(listed[0]["name"], name.as_str());
+    assert_eq!(listed[0]["kind"], "unknown_effects");
+
+    let (code, wrong) = world.json(&["engagement", "close", "--accept", "nope/effects"]);
+    assert_eq!(code, 3, "{wrong:#}");
+    assert_eq!(wrong["error"]["code"], "OBJECT_NOT_FOUND", "{wrong:#}");
+
+    let (code, closed) = world.json(&["engagement", "close", "--accept", &name]);
+    assert_eq!(code, 0, "{closed:#}");
+    assert_eq!(closed["result"], "engagement-closed");
+    assert_eq!(closed["close"]["closed"], true);
+    assert_eq!(closed["close"]["accepted"][0]["name"], name.as_str());
+    assert_eq!(closed["close"]["target_requests"], 0);
+
+    let (code, again) = world.json(&["engagement", "close", "--accept", &name]);
+    assert_eq!(code, 4, "{again:#}");
+    assert_eq!(again["error"]["code"], "CONFLICTING_RUN", "{again:#}");
+}
+
+#[test]
+fn engagement_close_with_nothing_unresolved_closes_without_acceptance() {
+    let world = World::new(Some(Reply::Pinned(ACTIVE, 0)));
+    let (code, closed) = world.json(&["engagement", "close"]);
+    assert_eq!(code, 0, "{closed:#}");
+    assert_eq!(closed["close"]["accepted"], serde_json::json!([]));
+}

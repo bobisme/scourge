@@ -310,6 +310,11 @@ fn help_flag_wins_over_missing_required_arguments() {
             "engagement stop",
             "Usage: scourge engagement stop",
         ),
+        (
+            &["engagement", "close", "--help"],
+            "engagement close",
+            "Usage: scourge engagement close",
+        ),
     ] {
         let output = command()
             .args(["--format", "json"])

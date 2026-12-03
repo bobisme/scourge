@@ -168,6 +168,16 @@ m1-qualification-check oracle_teapot recovery_teapot investigation:
 crash-matrix teapot hallpass investigation:
     python3 -B scripts/crash-matrix.py --teapot "$1" --hallpass "$2" --investigation "$3"
 
+# Qualify engagement close and prior objects (M2.3.5, INV-19, INV-40, F-27) on
+# the development fixture with the real pinned instruments: an object the owner
+# created before the run survives a lost plant response (cleanup refused and
+# owed, close refusing by name) and a completed cleanup byte for byte. Reuses
+# the crash-matrix instrumented build. Not part of `check`. See
+# docs/m2-checks.md.
+[positional-arguments]
+prior-object-check teapot hallpass investigation:
+    python3 -B scripts/prior-object-check.py --teapot "$1" --hallpass "$2" --investigation "$3"
+
 # Qualify `scourge run cancel` (M2.3.4) on the development fixture with the
 # same instrumented build: a cancelled live run is observed stopped and
 # reconciled, and a killed CLI leaves effects unknown. Not part of `check`.

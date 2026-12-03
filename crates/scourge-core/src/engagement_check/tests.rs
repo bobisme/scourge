@@ -778,7 +778,7 @@ fn an_unestablished_plant_stays_owed_and_blocks_close_until_accepted_by_name() {
     let run = &report.acceptance.run.id;
     let name = format!("{}/property.tenant_notes", run.as_str());
     let engagement = harness.scope.engagement.clone();
-    let crate::store::EngagementClose::Refused { unresolved } = harness
+    let crate::store::EngagementClose::Refused { unresolved, .. } = harness
         .store
         .close_engagement(&engagement, &BTreeSet::new())
         .unwrap()
@@ -803,7 +803,22 @@ fn an_unestablished_plant_stays_owed_and_blocks_close_until_accepted_by_name() {
         )]
     );
     assert!(!harness.store.engagement_closed(&engagement).unwrap());
+    // The check's effects are unknown as well (the plant's response did not
+    // establish creation), so that is a second item to accept by name.
     let accepted = BTreeSet::from([name.clone()]);
+    let crate::store::EngagementClose::Refused {
+        unresolved,
+        unknown_effects,
+    } = harness
+        .store
+        .close_engagement(&engagement, &accepted)
+        .unwrap()
+    else {
+        panic!("the run's unknown effects must still block close");
+    };
+    assert!(unresolved.is_empty());
+    assert_eq!(unknown_effects, std::slice::from_ref(run));
+    let accepted = BTreeSet::from([name.clone(), crate::store::effects_name(run)]);
     let crate::store::EngagementClose::Closed { accepted, .. } = harness
         .store
         .close_engagement(&engagement, &accepted)
@@ -987,7 +1002,8 @@ fn sigkill_between_plant_and_remove_leaves_a_named_obligation_that_blocks_close(
     assert_eq!(
         refused,
         crate::store::EngagementClose::Refused {
-            unresolved: obligations.clone()
+            unresolved: obligations.clone(),
+            unknown_effects: vec![run.id.clone()],
         }
     );
     for wrong in [
@@ -1000,8 +1016,19 @@ fn sigkill_between_plant_and_remove_leaves_a_named_obligation_that_blocks_close(
         ));
     }
     assert!(!store.engagement_closed(&scope.engagement).unwrap());
+    // Accepting only the object leaves the run's unknown effects unaccepted.
+    assert!(matches!(
+        store
+            .close_engagement(&scope.engagement, &BTreeSet::from([name.clone()]))
+            .unwrap(),
+        crate::store::EngagementClose::Refused { ref unresolved, ref unknown_effects }
+            if unresolved.is_empty() && *unknown_effects == [run.id.clone()]
+    ));
     let closed = store
-        .close_engagement(&scope.engagement, &BTreeSet::from([name]))
+        .close_engagement(
+            &scope.engagement,
+            &BTreeSet::from([name, crate::store::effects_name(&run.id)]),
+        )
         .unwrap();
     assert!(matches!(
         closed,
