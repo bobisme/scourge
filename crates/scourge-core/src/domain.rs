@@ -179,19 +179,31 @@ impl Run {
     /// Effects established by durable outcomes, including uncertainty from
     /// any step intent that has no established outcome.
     pub fn known_effects(&self) -> Effect {
-        if self.steps.is_empty() || self.effects == Effect::Unknown {
-            return self.effects;
-        }
-        let mut effects = Effect::None;
-        for step in &self.steps {
-            match step.effects {
-                None | Some(Effect::Unknown) => return Effect::Unknown,
-                Some(Effect::Observed) if effects == Effect::None => effects = Effect::Observed,
-                Some(Effect::None | Effect::Observed) => {}
-            }
-        }
-        effects
+        derive_effects(self.effects, self.steps.iter().map(|step| step.effects))
     }
+}
+
+/// The one derivation of a run's effects from its stored run-level effect
+/// and its steps' recorded outcomes, shared by every reader. A step with no
+/// outcome, or an unknown one, makes the run unknown: unknown never reads as
+/// none.
+pub fn derive_effects(stored: Effect, steps: impl IntoIterator<Item = Option<Effect>>) -> Effect {
+    if stored == Effect::Unknown {
+        return stored;
+    }
+    let mut steps = steps.into_iter().peekable();
+    if steps.peek().is_none() {
+        return stored;
+    }
+    let mut effects = Effect::None;
+    for step in steps {
+        match step {
+            None | Some(Effect::Unknown) => return Effect::Unknown,
+            Some(Effect::Observed) if effects == Effect::None => effects = Effect::Observed,
+            Some(Effect::None | Effect::Observed) => {}
+        }
+    }
+    effects
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

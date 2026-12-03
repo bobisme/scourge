@@ -626,7 +626,8 @@ fn step_free_run_updates_cannot_fabricate_dispatch_or_outcomes() {
                 let detail = snapshot
                     .scope(scope.engagement.clone())?
                     .run(&accepted.run.id)?;
-                assert_eq!(detail.view.effects, Effect::None);
+                // Untrusted evidence is unknown, as run show reports it.
+                assert_eq!(detail.view.effects, Effect::Unknown);
                 assert_eq!(detail.view.run.oracle_result, None);
                 Ok(())
             })
@@ -1872,6 +1873,64 @@ pub(super) fn seed_recoverable_verification(
         )
         .unwrap();
     (lead, manifest, artifact)
+}
+
+/// bn-23ed: a verifier killed after the instrument answered leaves a step
+/// intent with no outcome while the run row still stores `effects=none`.
+/// Every reader must derive unknown from the steps; none is never reported.
+#[test]
+fn killed_run_reads_unknown_effects_in_list_and_show_alike() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let reader = ReadStore::open(&dir.path().join("state.sqlite3")).unwrap();
+    let (killed, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "killed");
+    let (settled, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "settled");
+    let mut step = RunStep {
+        number: 1,
+        step: "round.1.P".parse().unwrap(),
+        request_digest: Sha256Digest::of(b"plant"),
+        flow_id_floor: Some(30),
+        instrument_reference: None,
+        effects: None,
+        flows: vec![],
+    };
+    store.record_step(&killed.id, &step).unwrap();
+    store.record_step(&settled.id, &step).unwrap();
+    step.effects = Some(Effect::None);
+    store.record_step(&settled.id, &step).unwrap();
+
+    let recovered = reader
+        .recover(&scope, RecoverySelector::Run(&killed.id))
+        .unwrap();
+    assert_eq!(
+        recovered.acceptance.run.effects,
+        Effect::None,
+        "stored column"
+    );
+    assert!(recovered.trusted_evidence);
+    assert_eq!(recovered.established_effects(), Effect::Unknown);
+
+    reader
+        .snapshot(|snapshot| {
+            let scope = snapshot.scope(scope.engagement.clone())?;
+            let listed = scope.runs(None, 100, 0)?;
+            let effects = |id: &RunId| {
+                listed
+                    .iter()
+                    .find(|view| view.run.id == *id)
+                    .map(|view| view.effects)
+            };
+            assert_eq!(effects(&killed.id), Some(Effect::Unknown));
+            assert_eq!(scope.run(&killed.id)?.view.effects, Effect::Unknown);
+            // A step with a recorded outcome is not blanket unknown.
+            assert_eq!(effects(&settled.id), Some(Effect::None));
+            assert_eq!(scope.run(&settled.id)?.view.effects, Effect::None);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

@@ -634,7 +634,7 @@ fn views_and_blockers(fixture: &Fixture) {
         run.stdout,
         concat!(
             "R-local  run  finalized  invalid  not_reproduced  unknown  reconciliation_required  effects=unknown\n",
-            "R-recovery  run  declared  -  not_attempted  not_required  -  effects=none\n"
+            "R-recovery  run  declared  -  not_attempted  not_required  -  effects=unknown\n"
         )
         .as_bytes()
     );
@@ -643,7 +643,7 @@ fn views_and_blockers(fixture: &Fixture) {
         str::from_utf8(&run.stdout).unwrap(),
         concat!(
             "R-local  │  run  │  finalized  │  invalid  │  not_reproduced  │  unknown  │  reconciliation_required  │  effects=unknown\n",
-            "R-recovery  │  run  │  declared  │  -  │  not_attempted  │  not_required  │  -  │  effects=none\n"
+            "R-recovery  │  run  │  declared  │  -  │  not_attempted  │  not_required  │  -  │  effects=unknown\n"
         )
     );
 

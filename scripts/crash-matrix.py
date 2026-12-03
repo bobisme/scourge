@@ -255,6 +255,8 @@ def verifier_killed_mid_run(ctx: Context) -> str:
     runs = ctx.ok(ctx.cli("list", "runs"))["runs"]
     require(len(runs) == 1 and runs[0]["state"] == "declared", f"runs after kill {runs}")
     run = runs[0]["id"]
+    listed = ctx.ok(ctx.cli("list", "runs"))["run_effects"]
+    require(listed == {run: "unknown"}, f"list runs effects {listed}")
     shown = ctx.ok(ctx.cli("run", "show", run))
     by_key = ctx.ok(ctx.cli("run", "show", "--request-key", shown["request_key"]))
     require(by_key["run"]["id"] == run, "the request key recovers another run")

@@ -21,7 +21,9 @@ use super::{
 };
 use crate::{
     canonical::Sha256Digest,
-    domain::{LeadEvent, LeadEventKind, LeadOrigin, LeadRevision, VerificationIndex},
+    domain::{
+        LeadEvent, LeadEventKind, LeadOrigin, LeadRevision, VerificationIndex, derive_effects,
+    },
     evidence::CaptureHandle,
     ids::{ArtifactId, EngagementId, LeadId, RequestKey, RunId, VerificationId, WireText},
     request::NormalizedInput,
@@ -498,6 +500,11 @@ fn validate_wal_header(store: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Untrusted evidence establishes nothing, so its effects are unknown.
+fn established_effects(trusted: bool, known: Effect) -> Effect {
+    if trusted { known } else { Effect::Unknown }
+}
+
 pub struct Snapshot<'a> {
     db: &'a Connection,
     schema_version: usize,
@@ -534,11 +541,7 @@ pub struct RunRecovery {
 
 impl RunRecovery {
     pub fn established_effects(&self) -> Effect {
-        if self.trusted_evidence {
-            self.acceptance.run.known_effects()
-        } else {
-            Effect::Unknown
-        }
+        established_effects(self.trusted_evidence, self.acceptance.run.known_effects())
     }
 
     /// An intent without a durable outcome leaves dispatch unresolved even
@@ -1084,7 +1087,7 @@ impl Scope<'_> {
                 .optional()?
                 .ok_or(StoreError::SelectorNotFound)?;
             return Ok(RunDetail {
-                view: decode_run(run)?,
+                view: self.derived_run(run)?,
                 request_key: key.parse().map_err(|_| StoreError::Decode)?,
                 experiment_digest: digest.parse().map_err(|_| StoreError::Decode)?,
                 experiment_artifact_id: None,
@@ -1098,7 +1101,7 @@ impl Scope<'_> {
             |row| Ok((run_row(row)?, row.get::<_, String>(7)?, row.get::<_, String>(8)?, row.get::<_, Option<String>>(9)?)),
         ).optional()?.ok_or(StoreError::SelectorNotFound)?;
         Ok(RunDetail {
-            view: decode_run(run)?,
+            view: self.derived_run(run)?,
             request_key: key.parse().map_err(|_| StoreError::Decode)?,
             experiment_digest: digest.parse().map_err(|_| StoreError::Decode)?,
             experiment_artifact_id: artifact
@@ -1123,8 +1126,38 @@ impl Scope<'_> {
                 ],
                 run_row,
             )?
-            .map(|row| decode_run(row?))
+            .map(|row| self.derived_run(row?))
             .collect()
+    }
+
+    /// Decode a run row and derive its effects exactly as run show does
+    /// (`RunRecovery::established_effects`), not from the stored column
+    /// alone: a step intent with no outcome leaves the stored column stale.
+    fn derived_run(&self, row: RunRow) -> Result<RunView> {
+        let mut view = decode_run(row)?;
+        let mut steps = self.db.prepare(
+            "SELECT effects FROM run_steps WHERE run_id=? ORDER BY CAST(number AS INTEGER)",
+        )?;
+        let steps = steps
+            .query_map([view.run.id.as_str()], |row| {
+                row.get::<_, Option<String>>(0)
+            })?
+            .map(|row| row?.as_deref().map(tag_value).transpose())
+            .collect::<Result<Vec<Option<Effect>>>>()?;
+        let trusted = if self.schema_version < RUN_RECOVERY_SCHEMA_VERSION {
+            false
+        } else {
+            self.db
+                .query_row(
+                    "SELECT trusted_evidence FROM run_recovery WHERE run_id=?",
+                    [view.run.id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(true)
+        };
+        view.effects = established_effects(trusted, derive_effects(view.effects, steps));
+        Ok(view)
     }
 
     pub fn record(&self, id: &VerificationId) -> Result<RecordView> {
