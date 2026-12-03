@@ -40,6 +40,7 @@ mod operator;
 pub mod qualification;
 mod read;
 mod relay;
+mod repair;
 mod retest;
 mod run;
 mod verify;
@@ -139,6 +140,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<run::RunCommand>,
     },
+    /// Repair derived local state from its chain. Operator only.
+    Repair {
+        #[command(subcommand)]
+        action: Option<repair::RepairCommand>,
+    },
     /// Plan or execute verification of a lead.
     #[command(
         after_help = "Examples:\n  scourge verify \"$lead_id\" --plan\n\nUse a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. retest FINDING --plan plans a fix comparison; a live retest is planned for M2."
@@ -151,7 +157,7 @@ pub enum Command {
     Retest(retest::RetestArgs),
     /// Serve the broker socket for an isolated worker.
     #[command(
-        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
+        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
     )]
     Serve(broker::ServeArgs),
     /// Check a reproduction bundle offline. Needs no workspace.
@@ -285,6 +291,10 @@ impl Command {
                 action: Some(run::RunCommand::Cancel { .. }),
             } => "run cancel",
             Self::Run { action: None } => "run",
+            Self::Repair {
+                action: Some(repair::RepairCommand::Index),
+            } => "repair index",
+            Self::Repair { action: None } => "repair",
             Self::Verify(_) => "verify",
             Self::Retest(_) => "retest",
             Self::Serve(_) => "serve",
@@ -564,6 +574,7 @@ fn parse_and_dispatch(
         Command::Lead { action: None } => usage_error("Choose a lead command."),
         Command::Finding { action: None } => usage_error("Choose a finding command."),
         Command::Run { action: None } => usage_error("Choose a run command."),
+        Command::Repair { action: None } => usage_error("Choose a repair command."),
         Command::Bundle { action: None } => usage_error("Choose a bundle command."),
         Command::Show { id: None, .. } => usage_error("Show requires an explicit ID."),
         Command::List(args) if !args.valid_status() => {
@@ -949,6 +960,12 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             invocation.engagement.as_ref(),
             args,
         );
+    }
+    if let Command::Repair {
+        action: Some(action),
+    } = &invocation.command
+    {
+        return repair::dispatch(context, &selected, invocation.engagement.as_ref(), action);
     }
     if let Command::Run {
         action: Some(action),

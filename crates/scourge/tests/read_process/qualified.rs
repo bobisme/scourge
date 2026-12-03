@@ -187,7 +187,36 @@ fn assert_lead_answer(view: ResponseV1) {
 }
 
 fn stock(root: &Path, args: &[&str], code: Option<ErrorCode>) -> ResponseV1 {
-    let output = stock_command(&root.join("workspace"), &root.join("state"))
+    stock_in(root, &root.join("workspace"), args, code)
+}
+
+fn stock_in(root: &Path, workspace: &Path, args: &[&str], code: Option<ErrorCode>) -> ResponseV1 {
+    run_stock(
+        stock_command(workspace, &root.join("state")),
+        root,
+        args,
+        code,
+    )
+}
+
+/// An operator command: the broker refuses these from a worker, so they run
+/// directly even when the suite routes reads through the broker.
+fn operator(root: &Path, args: &[&str], code: Option<ErrorCode>) -> ResponseV1 {
+    let mut direct = Command::new(transport::direct());
+    direct
+        .current_dir(root.join("workspace"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("FORMAT");
+    run_stock(direct, root, args, code)
+}
+
+fn run_stock(
+    mut command: Command,
+    _root: &Path,
+    args: &[&str],
+    code: Option<ErrorCode>,
+) -> ResponseV1 {
+    let output = command
         .args(["--engagement", SCOPE, "--json"])
         .args(args)
         .output()
@@ -195,6 +224,155 @@ fn stock(root: &Path, args: &[&str], code: Option<ErrorCode>) -> ResponseV1 {
     let view = response(&output, code.map_or(0, |code| i32::from(code.exit_code()))).0;
     assert_eq!(view.error.as_ref().map(|error| error.code), code);
     view
+}
+
+/// The derived index, the engagement heads and every table a repair must
+/// leave alone, as text. Audit history is returned separately.
+fn index_snapshot(db: &Path) -> (String, Vec<String>) {
+    let db = rusqlite::Connection::open(db).unwrap();
+    let dump = |sql: &str| -> Vec<String> {
+        let mut query = db.prepare(sql).unwrap();
+        let width = query.column_count();
+        query
+            .query_map([], |row| {
+                Ok((0..width)
+                    .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("|"))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let index = [
+        "SELECT * FROM verifications ORDER BY sequence",
+        "SELECT * FROM engagements ORDER BY id",
+        "SELECT * FROM publication_intents ORDER BY id",
+        "SELECT * FROM publication_candidates ORDER BY intent_id",
+        "SELECT * FROM runs ORDER BY id",
+        "SELECT * FROM leads ORDER BY id",
+    ]
+    .map(|sql| dump(sql).join("\n"))
+    .join("\n--\n");
+    (index, dump("SELECT * FROM audit_events ORDER BY revision"))
+}
+
+/// Plan §9.4: `repair index` is a local write, apart from the read-only
+/// diagnosis. Damage the derived index of a known-good workspace and rebuild
+/// it from the chain, with the originals read from native Investigation.
+fn repair_index_on_native_chain(root: &Path) {
+    let db_path = root.join("workspace/.scourge/state.sqlite3");
+    let (good, good_audit) = index_snapshot(&db_path);
+    let args = ["show", "finding:L-linked", "--depth", "full"];
+
+    // The documented example: repair a copy. A binding belongs to the
+    // workspace's own path, so the copy takes the original's place. The
+    // original is set aside whole and stays the way back.
+    let aside = root.join("workspace.orig");
+    fs::rename(root.join("workspace"), &aside).unwrap();
+    assert!(
+        Command::new("cp")
+            .arg("-a")
+            .arg(&aside)
+            .arg(root.join("workspace"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    {
+        let damage = rusqlite::Connection::open(&db_path).unwrap();
+        damage
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TRIGGER verification_no_delete;
+                 DELETE FROM verifications;
+                 UPDATE engagements SET head_sequence=0, head_digest=NULL;",
+            )
+            .unwrap();
+    }
+    let on_copy = operator(root, &["repair", "index"], None);
+    assert_eq!(on_copy.extensions["repair"]["changed"], true);
+    assert_eq!(index_snapshot(&db_path).0, good);
+    // The set-aside original was never touched by the repair of its copy.
+    assert_eq!(
+        index_snapshot(&aside.join(".scourge/state.sqlite3")),
+        (good.clone(), good_audit.clone())
+    );
+    let (good, good_audit) = index_snapshot(&db_path);
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TRIGGER verification_no_update;
+         DROP TRIGGER verification_no_delete;
+         DELETE FROM verifications;
+         UPDATE engagements SET head_sequence=0, head_digest=NULL;",
+    )
+    .unwrap();
+    let (damaged, damaged_audit) = index_snapshot(&db_path);
+    assert_ne!(damaged, good);
+    // Diagnosis is read-only: it names the failure and changes nothing.
+    stock(root, &["next"], None);
+    assert_eq!(index_snapshot(&db_path), (damaged.clone(), damaged_audit));
+
+    let repaired = operator(root, &["repair", "index"], None);
+    assert_eq!(repaired.result.as_ref().unwrap().as_str(), "index-rebuilt");
+    assert_eq!(repaired.extensions["repair"]["changed"], true);
+    assert_eq!(repaired.extensions["repair"]["head"]["sequence"], 1);
+    assert_eq!(
+        repaired.extensions["repair"]["records"][0]["record_id"],
+        "V-fixture"
+    );
+    let (rebuilt, rebuilt_audit) = index_snapshot(&db_path);
+    // Record IDs, heads, intents, runs and leads equal the known-good copy;
+    // history is the known-good history plus the one repair event.
+    assert_eq!(rebuilt, good);
+    assert_eq!(rebuilt_audit[..good_audit.len()], good_audit[..]);
+    assert_eq!(rebuilt_audit.len(), good_audit.len() + 1);
+    assert_lead_answer(stock(root, &args, None));
+
+    // A repeat gives the same index and writes nothing.
+    let again = operator(root, &["repair", "index"], None);
+    assert_eq!(again.result.as_ref().unwrap().as_str(), "index-intact");
+    assert_eq!(again.extensions["repair"]["changed"], false);
+    assert_eq!(index_snapshot(&db_path), (rebuilt, rebuilt_audit.clone()));
+
+    // A record whose original the evidence store does not hold stays an
+    // integrity failure, and the repair changes nothing.
+    let original: String = raw
+        .query_row(
+            "SELECT artifact_id FROM publication_intents WHERE state='complete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER publication_intent_transition;
+         DROP TRIGGER verification_no_update;
+         DROP TRIGGER verification_no_delete;
+         DELETE FROM verifications;
+         UPDATE engagements SET head_sequence=0, head_digest=NULL;
+         UPDATE publication_intents SET artifact_id='art_30000000-0000-4000-8000-0000000000aa' WHERE state='complete';",
+    )
+    .unwrap();
+    let before = index_snapshot(&db_path);
+    let refused = operator(
+        root,
+        &["repair", "index"],
+        Some(ErrorCode::IntegrityFailure),
+    );
+    assert_eq!(refused.extensions["repair"]["changed"], false);
+    assert_eq!(refused.extensions["repair"]["reason"], "missing-original");
+    assert_eq!(refused.extensions["repair"]["broken_at_sequence"], 1);
+    assert_eq!(index_snapshot(&db_path), before);
+    // With the chain whole again, the same repair completes.
+    raw.execute(
+        "UPDATE publication_intents SET artifact_id=? WHERE state='complete'",
+        [&original],
+    )
+    .unwrap();
+    operator(root, &["repair", "index"], None);
+    assert_lead_answer(stock(root, &args, None));
 }
 
 pub(super) fn passive_reads_stay_local() {
@@ -233,6 +411,17 @@ pub(super) fn passive_reads_stay_local() {
         );
     }
     assert_eq!(root.join("scratch").read_dir().unwrap().count(), 0);
+    // The repair needs the originals. Without qualified evidence it refuses
+    // before any write.
+    let db_path = root.join("workspace/.scourge/state.sqlite3");
+    let before = index_snapshot(&db_path);
+    let refused = operator(
+        &root,
+        &["repair", "index"],
+        Some(ErrorCode::IntegrityFailure),
+    );
+    assert_eq!(refused.extensions["repair"]["changed"], false);
+    assert_eq!(index_snapshot(&db_path), before);
 }
 
 fn qualified_backend(binary: PathBuf) {
@@ -311,6 +500,7 @@ fn qualified_backend(binary: PathBuf) {
     // The retained outcome is invalid, so a coherent read cannot award a
     // badge. That is an answer: the lead stays a lead with its last outcome.
     assert_lead_answer(stock(&root, &args, None));
+    repair_index_on_native_chain(&root);
 
     // Change only the indexed pass. The manifest artifact and revision remain
     // unchanged, so a read must independently compare the pass digest.

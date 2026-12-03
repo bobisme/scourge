@@ -7,10 +7,12 @@ pub mod entry;
 mod obligations;
 pub mod read;
 mod recovery;
+mod repair;
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
     CaptureSeal, JobTermination, RecoveryQuery, RunCancellation, RunReconciliation,
 };
+pub use repair::{ChainFault, IndexRebuild, IndexedRecord, OriginalError, RebuildError};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

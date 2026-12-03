@@ -306,6 +306,11 @@ fn help_flag_wins_over_missing_required_arguments() {
             "Usage: scourge run cancel",
         ),
         (
+            &["repair", "index", "--help"],
+            "repair index",
+            "Usage: scourge repair index",
+        ),
+        (
             &["engagement", "stop", "--help"],
             "engagement stop",
             "Usage: scourge engagement stop",

@@ -494,7 +494,8 @@ fn operator_only(seed: &[String]) -> bool {
     dispatched
         && matches!(
             words.as_slice(),
-            ["serve" | "init" | "demo", ..] | ["engagement", "add" | "check" | "draft", ..]
+            ["serve" | "init" | "demo" | "repair", ..]
+                | ["engagement", "add" | "check" | "draft", ..]
         )
 }
 

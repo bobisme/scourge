@@ -351,6 +351,77 @@ retracted flow original, experiment or the record itself) and, on the pinned
 binary, `withdrawal_refuses_direct_and_inherited_evidentiary_use`, which also
 asserts the labeled read for a direct, an inherited and an entire withdrawal.
 
+## Rebuild the local record index (plan §9.4, bn-1o3)
+
+Two different things answer a damaged record index, and they must not be
+confused.
+
+**Diagnosis is read-only.** `scourge doctor`, `status`, `next` and `handoff`
+only read the coordination store. A chain whose index, head or links do not
+agree is reported as `INTEGRITY_FAILURE` (and as `broken_chain` in the
+orientation reads). They repair nothing, and they send nothing.
+
+**`scourge repair index` is a local repair that writes.** It is an operator
+command: the broker refuses it from a worker with `AUTHORITY_REQUIRED` and the
+advice type `worker-local-repair`. For the selected engagement it:
+
+1. reads every completed publication intent in sequence order (the write-ahead
+   ledger) and the record original each one names from the qualified evidence
+   store;
+2. checks, for each record, that its bytes hash to the intent's digest, that
+   it names the same engagement, sequence, record, run and predecessor, and
+   that the intents form an unbroken chain from sequence 1;
+3. only then rewrites the derived `verifications` rows and the engagement
+   head in one transaction, restoring the index's immutability triggers
+   before it commits, and appends one `repair.index` audit event.
+
+The repair is repeatable. On an index that already matches its chain it
+writes nothing (`index-intact`, no new revision). If it stops at any point,
+including a kill, the transaction rolls back and the previously visible index
+is unchanged, so the same command is retried from the same chain. If the
+evidence store cannot be read (`DEPENDENCY_UNAVAILABLE`) nothing is checked or
+changed.
+
+A broken chain stays visible. A gap, a wrong predecessor, an original that is
+missing from the evidence store, or bytes that do not match the record are
+reported as `INTEGRITY_FAILURE` with `repair.broken_at_sequence`,
+`repair.reason` (`gap`, `broken-link`, `missing-original`,
+`record-mismatch`) and `repair.changed: false`; the index is left as it was.
+The repair never deletes or completes a record. Evidence originals, runs,
+unknown effects, owed cleanup, pending and superseded intents, staged
+candidates, leads and the existing audit history are not read for writing and
+are not touched. Run reconciliation stays with `run reconcile` (M1.7).
+
+Example on a copy of the workspace. The operator binding belongs to the
+workspace's own path, so a copy at another path is unbound. Set the original
+aside and let a copy take its place; the original stays the way back:
+
+```
+mv ./work ./work.orig && cp -a ./work.orig ./work   # the copy takes the path
+scourge --workspace ./work doctor                   # read-only diagnosis
+scourge --workspace ./work --engagement demo repair index
+scourge --workspace ./work --engagement demo --format json next
+# satisfied: rm -r ./work.orig.  Not satisfied: rm -r ./work && mv ./work.orig ./work
+```
+
+`repair index` prints `repair.head`, and one entry per rebuilt record with its
+`record_id` and `record_digest`. Compare them with the known-good record IDs and head (`scourge show V-...`)
+before you remove the set-aside original.
+
+Checks. Unit tests in `scourge-core` (`store::tests::`):
+`rebuild_restores_a_damaged_index_to_the_known_good_copy` (three kinds of
+damage compared with a known-good copy by record IDs, heads and every
+untouched table, plus the audit history prefix),
+`repeat_rebuild_writes_nothing_and_gives_the_same_index`,
+`interrupted_rebuild_leaves_the_visible_index_and_is_retryable` (an
+interruption after each write statement, and one while reading originals) and
+`broken_chain_or_missing_original_stays_an_integrity_failure`. The process
+test `read_process::qualified::passive_reads_stay_local` shows the refusal
+without qualified evidence, and the native lane (`just _evidence-read-check`,
+`read_process -- --qualified`) runs `repair index` against the pinned
+Investigation for the rebuild, the repeat and a missing original.
+`broker_process` asserts the broker refuses it from a worker.
+
 ## Fixtures
 
 | Plan IDs | Remaining gate | Bone |

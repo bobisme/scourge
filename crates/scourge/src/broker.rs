@@ -348,6 +348,9 @@ pub(crate) enum WorkerRefusal {
     /// A disposition of a lead with linked verification records, or a change
     /// to the class, property or slots those records bind (INV-39).
     RecordedLead,
+    /// `repair index`: a local write to the coordination store's derived
+    /// state, run on the operator's side only.
+    LocalRepair,
 }
 
 impl WorkerRefusal {
@@ -359,6 +362,7 @@ impl WorkerRefusal {
             Self::VerifierSession => "worker-verifier-session",
             Self::VerifierFlow => "worker-verifier-flow",
             Self::RecordedLead => "worker-recorded-lead",
+            Self::LocalRepair => "worker-local-repair",
         }
     }
 
@@ -376,6 +380,9 @@ impl WorkerRefusal {
             }
             Self::VerifierFlow => {
                 "Flows recorded by verifier runs stay outside the worker boundary. Use run show for run metadata."
+            }
+            Self::LocalRepair => {
+                "Repairing the local record index rewrites coordination state from the evidence store. Only the operator runs it, outside the worker boundary."
             }
             Self::RecordedLead => {
                 "This lead has verification records. Only the operator disposes of it or changes its class, property or slots; record an objection with finding object instead."
@@ -409,6 +416,7 @@ impl WorkerRefusal {
             Command::Engagement {
                 action: Some(EngagementCommand::Check(_)),
             } => Some(Self::VerifierSession),
+            Command::Repair { .. } => Some(Self::LocalRepair),
             Command::Show {
                 id: Some(ObjectId::TeapotFlow(_)),
                 ..
@@ -1063,6 +1071,11 @@ mod tests {
                 WorkerRefusal::VerifierSession,
             ),
             (&["engagement", "check"], WorkerRefusal::VerifierSession),
+            (&["repair", "index"], WorkerRefusal::LocalRepair),
+            (
+                &["--engagement", "demo", "repair", "index"],
+                WorkerRefusal::LocalRepair,
+            ),
             (
                 &["show", "teapot:flow:7", "--depth", "full"],
                 WorkerRefusal::VerifierFlow,

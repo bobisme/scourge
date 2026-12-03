@@ -4354,3 +4354,456 @@ fn objections_bind_the_chain_head_and_only_the_objector_withdraws_append_only_hi
         [true, false, true, false]
     );
 }
+
+// ---- local index rebuild (bn-1o3) ----
+
+struct IndexFixture {
+    _dir: TempDir,
+    path: std::path::PathBuf,
+    engagement: EngagementId,
+    originals: std::collections::BTreeMap<ArtifactId, Vec<u8>>,
+}
+
+impl IndexFixture {
+    fn reader(
+        &self,
+    ) -> impl FnMut(&ArtifactId) -> std::result::Result<Vec<u8>, OriginalError> + '_ {
+        move |id| {
+            self.originals
+                .get(id)
+                .cloned()
+                .ok_or(OriginalError::Missing)
+        }
+    }
+}
+
+/// A known-good store: a three-record chain, one pending publication, and a
+/// run whose effects are unknown. Returns the fixture and a snapshot copy.
+fn index_fixture() -> IndexFixture {
+    let (dir, mut store) = open();
+    let (first, revision) = declared_run(&mut store);
+    let first = finalize_run(&mut store, &first, revision);
+    let lead = LeadRevision {
+        lead_id: LeadId::generate(),
+        revision: 1,
+        text: "index witness".parse().unwrap(),
+        class: None,
+        property: None,
+        slots: Default::default(),
+        proposed_policy: None,
+        origin: crate::domain::LeadOrigin::Local,
+        source_ref: None,
+        endpoint: None,
+        flow_ids: Vec::new(),
+        producer_confidence: None,
+    };
+    store
+        .append_lead_revision(&first.engagement, &lead)
+        .unwrap();
+    let mut originals = std::collections::BTreeMap::new();
+    let mut run = first.clone();
+    for (n, artifact) in ["art_index_one", "art_index_two", "art_index_three"]
+        .into_iter()
+        .enumerate()
+    {
+        if n > 0 {
+            run = Run::declare(first.engagement.clone(), first.experiment_digest.clone());
+            let revision = store.seed_historical_run_fixture(&run).unwrap();
+            run = finalize_run(&mut store, &run, revision);
+        }
+        let (intent, index, bytes) = stage_test_record(&mut store, &run, &lead, artifact);
+        store
+            .complete_publication_fixture(&intent.intent_id, &index.record, &bytes)
+            .unwrap();
+        originals.insert(index.record.artifact_id.clone(), bytes);
+    }
+    // Pending work: a staged publication that is not linked.
+    let pending = Run::declare(first.engagement.clone(), first.experiment_digest.clone());
+    let revision = store.seed_historical_run_fixture(&pending).unwrap();
+    let pending = finalize_run(&mut store, &pending, revision);
+    stage_test_record(&mut store, &pending, &lead, "art_index_pending");
+    // An unfinished run with unknown effects.
+    let mut unknown = Run::declare(first.engagement.clone(), first.experiment_digest.clone());
+    unknown.effects = Effect::Unknown;
+    store.seed_historical_run_fixture(&unknown).unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let engagement = first.engagement.clone();
+    drop(store);
+    IndexFixture {
+        _dir: dir,
+        path,
+        engagement,
+        originals,
+    }
+}
+
+/// Copy the store file family into a new directory, as an operator copies a
+/// workspace before repairing it.
+fn copy_store(from: &IndexFixture) -> (TempDir, std::path::PathBuf) {
+    let copy = tempfile::tempdir().unwrap();
+    let path = copy.path().join("state.sqlite3");
+    Connection::open(&from.path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    (copy, path)
+}
+
+fn table_rows(db: &Connection, table: &str, order: &str) -> Vec<Vec<String>> {
+    let mut query = db
+        .prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))
+        .unwrap();
+    let width = query.column_count();
+    query
+        .query_map([], |row| {
+            (0..width)
+                .map(|i| {
+                    Ok(match row.get_ref(i)? {
+                        ValueRef::Null => "NULL".to_owned(),
+                        ValueRef::Integer(v) => v.to_string(),
+                        ValueRef::Real(v) => v.to_string(),
+                        ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned(),
+                        ValueRef::Blob(v) => format!("blob:{}", v.len()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Everything the rebuild must never touch, and the index it rebuilds.
+fn untouched(db: &Connection) -> Vec<Vec<Vec<String>>> {
+    [
+        ("runs", "id"),
+        ("run_steps", "run_id, number"),
+        ("publication_intents", "id"),
+        ("publication_candidates", "intent_id"),
+        ("leads", "id"),
+        ("lead_revisions", "lead_id, revision"),
+        ("lead_events", "id"),
+    ]
+    .into_iter()
+    .map(|(table, order)| table_rows(db, table, order))
+    .collect()
+}
+
+fn index_state(db: &Connection) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    (
+        table_rows(db, "verifications", "engagement_id, sequence"),
+        table_rows(db, "engagements", "id"),
+    )
+}
+
+/// Damage the derived index in the ways a bad edit, restore or crash could.
+fn damage_index(path: &std::path::Path, how: &str) {
+    let raw = Connection::open(path).unwrap();
+    raw.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TRIGGER verification_no_update;
+         DROP TRIGGER verification_no_delete;",
+    )
+    .unwrap();
+    match how {
+        "empty" => {
+            raw.execute_batch(
+                "DELETE FROM verifications;
+                 UPDATE engagements SET head_sequence=0, head_digest=NULL;",
+            )
+            .unwrap();
+        }
+        "corrupt" => {
+            raw.execute_batch(
+                "DELETE FROM verifications WHERE sequence=2;
+                 UPDATE verifications SET record_digest=lower(hex(randomblob(32))) WHERE sequence=3;",
+            )
+            .unwrap();
+        }
+        "head" => {
+            raw.execute_batch("UPDATE engagements SET head_digest=lower(hex(randomblob(32)));")
+                .unwrap();
+        }
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn rebuild_restores_a_damaged_index_to_the_known_good_copy() {
+    let good = index_fixture();
+    let good_db = Connection::open(&good.path).unwrap();
+    let want_index = index_state(&good_db);
+    let want_rest = untouched(&good_db);
+    let want_audit = table_rows(&good_db, "audit_events", "revision");
+    assert_eq!(want_index.0.len(), 3);
+    for how in ["empty", "corrupt", "head"] {
+        let (_copy, path) = copy_store(&good);
+        damage_index(&path, how);
+        {
+            let damaged = Connection::open(&path).unwrap();
+            assert_ne!(index_state(&damaged), want_index, "{how}");
+        }
+        let mut store = Store::open(&path).unwrap();
+        // The damage is visible as an integrity failure before the repair.
+        assert!(
+            matches!(
+                store.checkpoint(&good.engagement),
+                Err(StoreError::Integrity)
+            ) || how == "empty",
+            "{how}"
+        );
+        let rebuilt = store
+            .rebuild_verification_index(&good.engagement, good.reader())
+            .unwrap();
+        assert_eq!(rebuilt.records.len(), 3, "{how}");
+        assert_eq!(rebuilt.head.sequence, 3);
+        assert!(rebuilt.revision.is_some());
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        // Record IDs, heads and the index rows equal the known-good copy.
+        assert_eq!(index_state(&db), want_index, "{how}");
+        // Pending work, unknown effects, runs, leads and every intent and
+        // staged candidate are exactly as they were.
+        assert_eq!(untouched(&db), want_rest, "{how}");
+        // History is the known-good history plus the one repair event.
+        let audit = table_rows(&db, "audit_events", "revision");
+        assert_eq!(audit[..want_audit.len()], want_audit[..], "{how}");
+        assert_eq!(audit.len(), want_audit.len() + 1);
+        assert_eq!(audit.last().unwrap()[1], "repair.index");
+        // The immutability triggers are back and the chain reads as intact.
+        // (the damage had also removed two of them; the repair restores them)
+        let (_fresh_dir, fresh) = open();
+        assert_eq!(
+            super::repair::index_triggers(&db).unwrap(),
+            super::repair::index_triggers(&fresh.db).unwrap(),
+            "{how}"
+        );
+        assert!(db.execute("DELETE FROM verifications", []).is_err());
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.checkpoint(&good.engagement).unwrap().1.sequence,
+            3,
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn repeat_rebuild_writes_nothing_and_gives_the_same_index() {
+    let good = index_fixture();
+    let (_copy, path) = copy_store(&good);
+    damage_index(&path, "corrupt");
+    let mut store = Store::open(&path).unwrap();
+    let first = store
+        .rebuild_verification_index(&good.engagement, good.reader())
+        .unwrap();
+    let after_first = (index_state(&store.db), audit_state(&store));
+    let second = store
+        .rebuild_verification_index(&good.engagement, good.reader())
+        .unwrap();
+    assert_eq!(second.revision, None);
+    assert_eq!(second.rows_written, 0);
+    assert_eq!(second.records, first.records);
+    assert_eq!(second.head, first.head);
+    assert_eq!((index_state(&store.db), audit_state(&store)), after_first);
+    // An intact known-good index is never rewritten either.
+    let mut intact = Store::open(&good.path).unwrap();
+    let before = (index_state(&intact.db), audit_state(&intact));
+    assert_eq!(
+        intact
+            .rebuild_verification_index(&good.engagement, good.reader())
+            .unwrap()
+            .revision,
+        None
+    );
+    assert_eq!((index_state(&intact.db), audit_state(&intact)), before);
+}
+
+#[test]
+fn interrupted_rebuild_leaves_the_visible_index_and_is_retryable() {
+    let good = index_fixture();
+    let good_db = Connection::open(&good.path).unwrap();
+    let want = index_state(&good_db);
+    let (_copy, path) = copy_store(&good);
+    damage_index(&path, "empty");
+    let damaged = index_state(&Connection::open(&path).unwrap());
+    let rest = untouched(&Connection::open(&path).unwrap());
+    // Interrupt after every write statement of the transaction in turn.
+    for stop_at in 1..=5 {
+        let mut store = Store::open(&path).unwrap();
+        let audit = audit_state(&store);
+        let error = store
+            .rebuild_verification_index_with(&good.engagement, good.reader(), |step| {
+                if step == stop_at {
+                    Err(StoreError::Busy)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(error, RebuildError::Store(StoreError::Busy)));
+        // The visible index is exactly the pre-repair state, triggers
+        // included, and nothing else moved.
+        assert_eq!(index_state(&store.db), damaged, "stop {stop_at}");
+        assert_eq!(untouched(&store.db), rest);
+        assert_eq!(audit_state(&store), audit);
+        assert_eq!(super::repair::index_triggers(&store.db).unwrap().len(), 1);
+        drop(store);
+        // Retrying from the same chain completes.
+    }
+    // Interrupted while reading originals, too.
+    let mut store = Store::open(&path).unwrap();
+    let mut reads = 0;
+    let error = store
+        .rebuild_verification_index(&good.engagement, |id| {
+            reads += 1;
+            if reads == 2 {
+                Err(OriginalError::Unavailable)
+            } else {
+                good.originals
+                    .get(id)
+                    .cloned()
+                    .ok_or(OriginalError::Missing)
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(error, RebuildError::OriginalsUnavailable));
+    assert_eq!(index_state(&store.db), damaged);
+    store
+        .rebuild_verification_index(&good.engagement, good.reader())
+        .unwrap();
+    assert_eq!(index_state(&store.db), want);
+}
+
+#[test]
+fn broken_chain_or_missing_original_stays_an_integrity_failure() {
+    let good = index_fixture();
+    let first: ArtifactId = "art_index_one".parse().unwrap();
+    let second: ArtifactId = "art_index_two".parse().unwrap();
+
+    // A missing original: nothing is rewritten and the failure stays visible.
+    let (_copy, path) = copy_store(&good);
+    damage_index(&path, "corrupt");
+    let damaged = index_state(&Connection::open(&path).unwrap());
+    let mut store = Store::open(&path).unwrap();
+    let error = store
+        .rebuild_verification_index(&good.engagement, |id| {
+            if *id == second {
+                Err(OriginalError::Missing)
+            } else {
+                good.originals
+                    .get(id)
+                    .cloned()
+                    .ok_or(OriginalError::Missing)
+            }
+        })
+        .unwrap_err();
+    match error {
+        RebuildError::Chain(ChainFault::MissingOriginal {
+            sequence,
+            artifact_id,
+        }) => assert_eq!((sequence, artifact_id), (2, second.clone())),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(index_state(&store.db), damaged);
+    assert!(matches!(
+        store.checkpoint(&good.engagement),
+        Err(StoreError::Integrity)
+    ));
+
+    // An original whose bytes changed.
+    let mut tampered = good.originals.clone();
+    tampered.get_mut(&first).unwrap().push(b' ');
+    let error = store
+        .rebuild_verification_index(&good.engagement, |id| {
+            tampered.get(id).cloned().ok_or(OriginalError::Missing)
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RebuildError::Chain(ChainFault::RecordMismatch { sequence: 1 })
+    ));
+    // An original that still describes the same record, run and position but
+    // whose bytes differ: only its digest betrays it.
+    let mut edited = good.originals.clone();
+    let mut value = crate::canonical::parse(&edited[&first]).unwrap();
+    value["engagement_revision"] = serde_json::json!(2);
+    edited.insert(first.clone(), crate::canonical::to_vec(&value).unwrap());
+    let error = store
+        .rebuild_verification_index(&good.engagement, |id| {
+            edited.get(id).cloned().ok_or(OriginalError::Missing)
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RebuildError::Chain(ChainFault::RecordMismatch { sequence: 1 })
+    ));
+    // An original swapped for another record's valid bytes.
+    let mut swapped = good.originals.clone();
+    let other = swapped[&second].clone();
+    swapped.insert(first.clone(), other);
+    let error = store
+        .rebuild_verification_index(&good.engagement, |id| {
+            swapped.get(id).cloned().ok_or(OriginalError::Missing)
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RebuildError::Chain(ChainFault::RecordMismatch { sequence: 1 })
+    ));
+    assert_eq!(index_state(&store.db), damaged);
+    drop(store);
+
+    // A broken ledger link (the write-ahead intent names another predecessor).
+    let (_copy, path) = copy_store(&good);
+    let mut store = Store::open(&path).unwrap();
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER publication_intent_transition;
+         PRAGMA foreign_keys=OFF;",
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE publication_intents SET expected_digest=?1 WHERE expected_sequence=1 AND state='complete'",
+        [Sha256Digest::of(b"forged").as_str()],
+    )
+    .unwrap();
+    let before = index_state(&raw);
+    drop(raw);
+    // A fresh connection already refuses the forged ledger at open.
+    assert!(matches!(Store::open(&path), Err(StoreError::Integrity)));
+    let error = store
+        .rebuild_verification_index(&good.engagement, good.reader())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RebuildError::Chain(ChainFault::BrokenLink { sequence: 2 })
+    ));
+    assert_eq!(index_state(&store.db), before);
+    assert!(matches!(
+        store.checkpoint(&good.engagement),
+        Err(StoreError::Integrity)
+    ));
+
+    // A gap: a completed intent removed from the ledger.
+    let (_copy, path) = copy_store(&good);
+    let mut store = Store::open(&path).unwrap();
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TRIGGER publication_intent_no_delete;
+         DROP TRIGGER publication_candidate_no_delete;
+         DELETE FROM publication_candidates WHERE intent_id IN
+             (SELECT id FROM publication_intents WHERE expected_sequence=1 AND state='complete');
+         DELETE FROM publication_intents WHERE expected_sequence=1 AND state='complete';",
+    )
+    .unwrap();
+    drop(raw);
+    let error = store
+        .rebuild_verification_index(&good.engagement, good.reader())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RebuildError::Chain(ChainFault::Gap { sequence: 2 })
+    ));
+}
