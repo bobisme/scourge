@@ -42,6 +42,8 @@ enum Visit {
 
 /// Walk every reachable Artifact and Source, even beyond Investigation's
 /// bounded withdrawal report, using only records from the same snapshot.
+/// A completed walk reports the strongest withdrawal found. Callers that may
+/// not use withdrawn evidence turn it into `EvidenceError::Withdrawn`.
 pub(super) fn walk_lineage(
     id: &ArtifactId,
     root: &Value,
@@ -49,7 +51,7 @@ pub(super) fn walk_lineage(
     deadline: Instant,
     per_command: std::time::Duration,
     mut show: impl FnMut(&str, Instant) -> Result<Value>,
-) -> Result<()> {
+) -> Result<Option<Withdrawal>> {
     let root_ref: RecordRef = field(&root["record"], "header")?;
     if root_ref.id != id.as_str() || root_ref.revision == 0 {
         return Err(EvidenceError::LineageUnverified);
@@ -100,12 +102,7 @@ pub(super) fn walk_lineage(
         let (record, children) = lineage_record(reply, &edge.target.id).map_err(lineage_error)?;
         record.verify(&edge)?;
         match reported_withdrawal(reply).map_err(lineage_error)? {
-            Some(Withdrawal::Entire) => {
-                return Err(EvidenceError::Withdrawn {
-                    artifact: id.clone(),
-                    state: Withdrawal::Entire,
-                });
-            }
+            Some(Withdrawal::Entire) => return Ok(Some(Withdrawal::Entire)),
             Some(Withdrawal::Partial) => withdrawal = Some(Withdrawal::Partial),
             None => {}
         }
@@ -121,13 +118,7 @@ pub(super) fn walk_lineage(
     if Instant::now() >= deadline {
         return Err(EvidenceError::timeout());
     }
-    match withdrawal {
-        Some(state) => Err(EvidenceError::Withdrawn {
-            artifact: id.clone(),
-            state,
-        }),
-        None => Ok(()),
-    }
+    Ok(withdrawal)
 }
 
 impl CheckedRecord {

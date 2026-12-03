@@ -103,6 +103,24 @@ finalizing the interrupted capture are left to bn-2kqf.
 | INV-45 | Changed, expired and revoked pass | bn-t48j |
 | INV-48 | Report treatment | bn-1vw |
 
+## Retraction branch (M2.6.5, bn-g53f)
+
+The shipped Investigation 0.1.0 (source commit `6a0c5ed8`, executable SHA-256
+`c368ab4d8e05...d4fc`) has the retraction query. `schema --list` offers
+`artifact.withdraw`, `source.withdraw`, `observation.retract` and
+`assessment.retract`. `evidence read` and `show` report `evidentiary_use.state`
+(`in_use`, `partially_withdrawn` or `withdrawn`) for the artifact and its
+lineage, and keep the withdrawn bytes readable and labeled. The status function
+now has the branch (§5.1): a record that cites retracted evidence, or is
+itself withdrawn, is `stale`, so a lead resting on it is `needs_review` and
+names that record. It is not `integrity_failure`, because the bytes are
+present. The bridge adds `Evidence::read_labeled` for this and no other use;
+`read` and derivative input still refuse withdrawn evidence. Checks: the unit
+test `retracted_cited_evidence_makes_the_status_record_stale_not_broken` (a
+retracted flow original, experiment or the record itself) and, on the pinned
+binary, `withdrawal_refuses_direct_and_inherited_evidentiary_use`, which also
+asserts the labeled read for a direct, an inherited and an entire withdrawal.
+
 ## Fixtures
 
 | Plan IDs | Remaining gate | Bone |

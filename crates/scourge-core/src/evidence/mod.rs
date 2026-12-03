@@ -512,6 +512,30 @@ impl Evidence {
         self.read_with(id, |id| self.artifact_snapshot(id))
     }
 
+    /// Read retained bytes even when the artifact or an ancestor was withdrawn,
+    /// and say which. Investigation keeps withdrawn bytes readable and labeled.
+    /// This is for a status read that must report retracted evidence. Any other
+    /// use of the bytes still goes through `read`, which refuses them.
+    pub(crate) fn read_labeled_with(
+        &self,
+        id: &ArtifactId,
+        snapshot: impl FnOnce(&ArtifactId) -> Result<(Artifact, Value, Option<Withdrawal>)>,
+    ) -> Result<(Read, Option<Withdrawal>)> {
+        let (artifact, head, withdrawal) = snapshot(id)?;
+        let read = self.read_bytes(artifact, &head, None, false, true)?;
+        Ok((read, withdrawal))
+    }
+
+    pub fn read_labeled(&self, id: &ArtifactId) -> Result<(Read, Option<Withdrawal>)> {
+        self.read_labeled_with(id, |id| {
+            self.artifact_snapshot_labeled(
+                id,
+                Instant::now() + ARTIFACT_SNAPSHOT_TIMEOUT,
+                |id, until| self.show_until(id, until),
+            )
+        })
+    }
+
     fn read_with(
         &self,
         id: &ArtifactId,
@@ -529,19 +553,19 @@ impl Evidence {
             });
         }
         let (artifact, head) = artifact_snapshot(id)?;
-        self.read_bytes(artifact, &head, None, false)
+        self.read_bytes(artifact, &head, None, false, false)
     }
 
     pub fn read_range(&self, id: &ArtifactId, part: Range<usize>) -> Result<Read> {
         let (artifact, head) = self.artifact_snapshot(id)?;
-        self.read_bytes(artifact, &head, Some(part), false)
+        self.read_bytes(artifact, &head, Some(part), false, false)
     }
 
     /// Validate as strict JSON through Investigation and return the exact
     /// original spelling and whitespace instead of a reserialization.
     pub fn read_json(&self, id: &ArtifactId) -> Result<Read> {
         let (artifact, head) = self.artifact_snapshot(id)?;
-        self.read_bytes(artifact, &head, None, true)
+        self.read_bytes(artifact, &head, None, true, false)
     }
 
     /// Check the retained metadata before allocating or requesting bytes.
@@ -552,7 +576,7 @@ impl Evidence {
     ) -> Result<Read> {
         let (artifact, head) = self.artifact_snapshot(id)?;
         check(&artifact)?;
-        self.read_bytes(artifact, &head, None, false)
+        self.read_bytes(artifact, &head, None, false, false)
     }
 
     fn artifact_snapshot(&self, id: &ArtifactId) -> Result<(Artifact, Value)> {
@@ -571,14 +595,33 @@ impl Evidence {
         &self,
         id: &ArtifactId,
         deadline: Instant,
-        mut show: impl FnMut(&str, Instant) -> Result<Value>,
+        show: impl FnMut(&str, Instant) -> Result<Value>,
     ) -> Result<(Artifact, Value)> {
+        let (artifact, head, withdrawal) = self.artifact_snapshot_labeled(id, deadline, show)?;
+        match withdrawal {
+            None => Ok((artifact, head)),
+            Some(state) => Err(EvidenceError::Withdrawn {
+                artifact: id.clone(),
+                state,
+            }),
+        }
+    }
+
+    /// The same checked snapshot, with a withdrawal anywhere in the complete
+    /// current lineage reported instead of refused. Only a status read, which
+    /// must say that cited evidence was retracted, may use this.
+    fn artifact_snapshot_labeled(
+        &self,
+        id: &ArtifactId,
+        deadline: Instant,
+        mut show: impl FnMut(&str, Instant) -> Result<Value>,
+    ) -> Result<(Artifact, Value, Option<Withdrawal>)> {
         if !full_id(id.as_str(), "art_") {
             return Err(EvidenceError::InvalidInput);
         }
         let response = show(id.as_str(), self.backend.deadline().min(deadline))?;
         let head = snapshot(&response)?;
-        lineage::walk_lineage(
+        let withdrawal = lineage::walk_lineage(
             id,
             &response,
             &head,
@@ -616,6 +659,7 @@ impl Evidence {
                 lineage,
             },
             head,
+            withdrawal,
         ))
     }
 
@@ -625,6 +669,7 @@ impl Evidence {
         head: &Value,
         part: Option<Range<usize>>,
         json: bool,
+        labeled: bool,
     ) -> Result<Read> {
         if artifact.size_bytes > MAX_ARTIFACT_BYTES {
             return Err(EvidenceError::TooLarge);
@@ -632,12 +677,12 @@ impl Evidence {
         if json {
             let selector =
                 json!({"type": "json_pointer", "pointer": "", "parser": "serde_json-strict-v1"});
-            let reply = self
-                .select(&artifact, head, selector)
-                .map_err(|error| match error {
-                    EvidenceError::InvalidInput => EvidenceError::InvalidJson,
-                    error => error,
-                })?;
+            let reply =
+                self.select(&artifact, head, selector, labeled)
+                    .map_err(|error| match error {
+                        EvidenceError::InvalidInput => EvidenceError::InvalidJson,
+                        error => error,
+                    })?;
             matches_field(&reply, "availability", "json_value")?;
         }
         let whole = part.is_none();
@@ -650,7 +695,7 @@ impl Evidence {
         };
         let mut bytes = Vec::with_capacity(part.len());
         if whole && part.len() <= MAX_EXCERPT_BYTES {
-            let reply = self.select(&artifact, head, json!({"type": "whole"}))?;
+            let reply = self.select(&artifact, head, json!({"type": "whole"}), labeled)?;
             extend(&mut bytes, reply, part)?;
         } else {
             for start in (part.start..part.end).step_by(MAX_EXCERPT_BYTES) {
@@ -658,7 +703,7 @@ impl Evidence {
                 let selector = json!({"type": "byte_range", "start": start, "end": end});
                 extend(
                     &mut bytes,
-                    self.select(&artifact, head, selector)?,
+                    self.select(&artifact, head, selector, labeled)?,
                     start..end,
                 )?;
             }
@@ -669,7 +714,13 @@ impl Evidence {
         Ok(Read { artifact, bytes })
     }
 
-    fn select(&self, artifact: &Artifact, head: &Value, selector: Value) -> Result<Value> {
+    fn select(
+        &self,
+        artifact: &Artifact,
+        head: &Value,
+        selector: Value,
+        labeled: bool,
+    ) -> Result<Value> {
         let id = &artifact.reference.artifact_id;
         let request = json!({
             "schema_version": "inv.selector.v1",
@@ -692,7 +743,13 @@ impl Evidence {
         // `artifact_snapshot` already completed the whole-lineage check. This
         // bounded report can only add a refusal; the snapshot equality below
         // is what prevents a use-only change from slipping in afterwards.
-        require_use(id, &reply)?;
+        if labeled {
+            // Withdrawal is reported by the lineage walk. The reply must
+            // still carry a well-formed use state.
+            reported_withdrawal(&reply)?;
+        } else {
+            require_use(id, &reply)?;
+        }
         let read: RecordRef = field(&reply, "artifact")?;
         if read.id != id.as_str() || reply["selector"] != request {
             return Err(EvidenceError::Protocol);

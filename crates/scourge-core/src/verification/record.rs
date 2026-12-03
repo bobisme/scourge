@@ -18,7 +18,7 @@ use crate::{
     evidence::{
         Evidence, EvidenceError, ReadScope, RecordKind as EvidenceRecordKind, RecordRequest,
         VERIFICATION_TRANSFORMATION as RECORD_TRANSFORMATION,
-        VERIFICATION_TRANSFORMATION_VERSION as RECORD_TRANSFORMATION_VERSION,
+        VERIFICATION_TRANSFORMATION_VERSION as RECORD_TRANSFORMATION_VERSION, Withdrawal,
     },
     ids::{LeadId, PublicationIntentId, RunId, RunNonce, VerificationId, WireText},
     rounds::{AcquiredFlow, AcquiredRound, ExecutedRounds, PlantedCanary, RoundFlow},
@@ -410,6 +410,12 @@ trait RecordEvidence {
 
     fn store(&self, key: &str, bytes: &[u8], inputs: &[Artifact]) -> Result<Artifact, RecordError>;
     fn read(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError>;
+    /// Like `read`, but a withdrawn artifact, or one with a withdrawn ancestor,
+    /// still returns its retained bytes with the withdrawal named. Only status
+    /// capture uses this, to record that cited evidence was retracted.
+    fn read_labeled(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError> {
+        self.read(artifact)
+    }
     fn recover(&self, key: &str) -> Result<Option<Artifact>, RecordError>;
 
     fn read_scope<T>(
@@ -437,6 +443,8 @@ struct EvidenceRead {
     bytes: Vec<u8>,
     inputs: Vec<Artifact>,
     record_lineage: bool,
+    /// Set only by `read_labeled`; `read` refuses withdrawn evidence instead.
+    retracted: Option<Withdrawal>,
 }
 
 /// One item loaded from Investigation at a single evidence snapshot. The
@@ -448,6 +456,9 @@ struct SnapshotArtifact {
     bytes: Vec<u8>,
     inputs: Vec<Artifact>,
     record_lineage: bool,
+    /// Withdrawn at capture. Its bytes were kept for the status read, but no
+    /// other use of them is allowed.
+    retracted: Option<Withdrawal>,
 }
 
 /// Immutable retained material for offline re-evaluation.
@@ -574,7 +585,7 @@ fn capture_linked_with(
     }
     let mut predecessor = None;
     for (position, index) in chain.records().iter().enumerate() {
-        let retained = read_record(source, &index.record)?;
+        let (retained, retracted) = read_record_labeled(source, &index.record)?;
         let record = retained.record;
         let expected_sequence =
             u64::try_from(position).map_err(|_| RecordError::InvalidRecord)? + 1;
@@ -595,13 +606,14 @@ fn capture_linked_with(
             bytes: retained.bytes,
             inputs: retained.inputs.clone(),
             record_lineage: true,
+            retracted,
         });
         if &record.lead_id == lead {
             for input in retained.inputs {
                 if snapshot.artifacts.iter().any(|item| item.artifact == input) {
                     continue;
                 }
-                let read = match source.read(&input) {
+                let read = match source.read_labeled(&input) {
                     Ok(read) => read,
                     Err(
                         RecordError::MissingOriginal
@@ -617,6 +629,7 @@ fn capture_linked_with(
                     bytes: read.bytes,
                     inputs: read.inputs,
                     record_lineage: read.record_lineage,
+                    retracted: read.retracted,
                 });
             }
         }
@@ -649,10 +662,20 @@ impl RecordEvidence for EvidenceSnapshot {
         {
             return Err(RecordError::DigestMismatch);
         }
+        // Retracted evidence is never read as input. Its standing is decided
+        // from this refusal.
+        if let Some(state) = item.retracted {
+            return Err(EvidenceError::Withdrawn {
+                artifact: artifact.artifact_id.clone(),
+                state,
+            }
+            .into());
+        }
         Ok(EvidenceRead {
             bytes: item.bytes.clone(),
             inputs: item.inputs.clone(),
             record_lineage: item.record_lineage,
+            retracted: None,
         })
     }
 
@@ -694,6 +717,31 @@ impl<'a> LiveEvidence<'a> {
             evidence,
             scope: None,
         }
+    }
+
+    fn evidence_read(
+        &self,
+        artifact: &Artifact,
+        read: crate::evidence::Read,
+        retracted: Option<Withdrawal>,
+    ) -> Result<EvidenceRead, RecordError> {
+        if read.artifact.reference != *artifact {
+            return Err(RecordError::DigestMismatch);
+        }
+        Ok(EvidenceRead {
+            bytes: read.bytes,
+            inputs: read
+                .artifact
+                .lineage
+                .iter()
+                .map(|lineage| lineage.input.clone())
+                .collect(),
+            record_lineage: read.artifact.lineage.iter().all(|lineage| {
+                lineage.transformation == RECORD_TRANSFORMATION
+                    && lineage.version == RECORD_TRANSFORMATION_VERSION
+            }),
+            retracted,
+        })
     }
 }
 
@@ -743,6 +791,14 @@ impl RecordEvidence for LiveEvidence<'_> {
             .map_err(Into::into)
     }
 
+    fn read_labeled(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError> {
+        let (read, retracted) = match &self.scope {
+            Some(scope) => scope.read_labeled(&artifact.artifact_id),
+            None => self.evidence.read_labeled(&artifact.artifact_id),
+        }?;
+        self.evidence_read(artifact, read, retracted)
+    }
+
     fn read(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError> {
         // Keep the exact bounded bytes. Each consumer below applies its own
         // strict typed parser and, for records and experiments, canonical-byte
@@ -752,22 +808,7 @@ impl RecordEvidence for LiveEvidence<'_> {
             Some(scope) => scope.read(&artifact.artifact_id),
             None => self.evidence.read(&artifact.artifact_id),
         }?;
-        if read.artifact.reference != *artifact {
-            return Err(RecordError::DigestMismatch);
-        }
-        Ok(EvidenceRead {
-            bytes: read.bytes,
-            inputs: read
-                .artifact
-                .lineage
-                .iter()
-                .map(|lineage| lineage.input.clone())
-                .collect(),
-            record_lineage: read.artifact.lineage.iter().all(|lineage| {
-                lineage.transformation == RECORD_TRANSFORMATION
-                    && lineage.version == RECORD_TRANSFORMATION_VERSION
-            }),
-        })
+        self.evidence_read(artifact, read, None)
     }
 
     fn recover(&self, key: &str) -> Result<Option<Artifact>, RecordError> {
@@ -1536,6 +1577,20 @@ fn read_record(
     artifact: &Artifact,
 ) -> Result<RetainedRecord, RecordError> {
     let read = evidence.read(artifact)?;
+    parse_record(artifact, read)
+}
+
+/// Read a published record even if it, or evidence it cites, was retracted.
+fn read_record_labeled(
+    evidence: &impl RecordEvidence,
+    artifact: &Artifact,
+) -> Result<(RetainedRecord, Option<Withdrawal>), RecordError> {
+    let read = evidence.read_labeled(artifact)?;
+    let retracted = read.retracted;
+    Ok((parse_record(artifact, read)?, retracted))
+}
+
+fn parse_record(artifact: &Artifact, read: EvidenceRead) -> Result<RetainedRecord, RecordError> {
     if Sha256Digest::of(&read.bytes) != artifact.digest || !read.record_lineage {
         return Err(RecordError::DigestMismatch);
     }

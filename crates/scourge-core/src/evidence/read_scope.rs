@@ -4,7 +4,10 @@ use std::{cell::RefCell, collections::HashMap, time::Instant};
 
 use serde_json::Value;
 
-use super::{ARTIFACT_SNAPSHOT_TIMEOUT, Artifact, Evidence, EvidenceError, Read, Result, snapshot};
+use super::{
+    ARTIFACT_SNAPSHOT_TIMEOUT, Artifact, Evidence, EvidenceError, Read, Result, Withdrawal,
+    snapshot,
+};
 use crate::ids::ArtifactId;
 
 const MAX_CACHED_RECORDS: usize = 256;
@@ -30,6 +33,20 @@ impl<'a> ReadScope<'a> {
     pub(crate) fn read(&self, id: &ArtifactId) -> Result<Read> {
         self.evidence.read_with(id, |id| {
             self.artifact_snapshot_until(id, Instant::now() + ARTIFACT_SNAPSHOT_TIMEOUT)
+        })
+    }
+
+    pub(crate) fn read_labeled(&self, id: &ArtifactId) -> Result<(Read, Option<Withdrawal>)> {
+        self.evidence.read_labeled_with(id, |id| {
+            self.evidence.artifact_snapshot_labeled(
+                id,
+                Instant::now() + ARTIFACT_SNAPSHOT_TIMEOUT,
+                |id, until| {
+                    self.metadata
+                        .borrow_mut()
+                        .show(id, || self.evidence.show_until(id, until))
+                },
+            )
         })
     }
 

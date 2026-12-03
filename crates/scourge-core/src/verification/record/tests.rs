@@ -42,9 +42,30 @@ struct FakeEvidence {
     inputs: Arc<Mutex<HashMap<String, Vec<Artifact>>>>,
     receipts: Arc<Mutex<HashMap<String, Artifact>>>,
     fail_writes: Arc<AtomicBool>,
+    /// Artifacts withdrawn in the store. A descendant of one is withdrawn too,
+    /// as in Investigation, which labels the bytes and refuses their use.
+    withdrawn: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeEvidence {
+    fn withdraw(&self, artifact: &Artifact) {
+        self.withdrawn
+            .lock()
+            .unwrap()
+            .push(artifact.artifact_id.as_str().to_owned());
+    }
+
+    fn is_withdrawn(&self, id: &str) -> bool {
+        if self.withdrawn.lock().unwrap().iter().any(|item| item == id) {
+            return true;
+        }
+        let inputs = self.inputs.lock().unwrap().get(id).cloned();
+        inputs
+            .into_iter()
+            .flatten()
+            .any(|input| self.is_withdrawn(input.artifact_id.as_str()))
+    }
+
     fn insert(&self, id: &str, bytes: Vec<u8>) -> Artifact {
         let artifact = Artifact {
             artifact_id: id.parse().unwrap(),
@@ -114,6 +135,20 @@ impl RecordEvidence for FakeEvidence {
     }
 
     fn read(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError> {
+        if self.is_withdrawn(artifact.artifact_id.as_str()) {
+            return Err(EvidenceError::Withdrawn {
+                artifact: artifact.artifact_id.clone(),
+                state: Withdrawal::Entire,
+            }
+            .into());
+        }
+        self.read_labeled(artifact)
+    }
+
+    fn read_labeled(&self, artifact: &Artifact) -> Result<EvidenceRead, RecordError> {
+        let retracted = self
+            .is_withdrawn(artifact.artifact_id.as_str())
+            .then_some(Withdrawal::Entire);
         let bytes = self
             .bytes
             .lock()
@@ -132,6 +167,7 @@ impl RecordEvidence for FakeEvidence {
             bytes,
             inputs,
             record_lineage: true,
+            retracted,
         })
     }
 
@@ -2242,6 +2278,7 @@ fn immutable_snapshot_reevaluates_and_detects_missing_or_tampered_original() {
                 bytes: data.clone(),
                 inputs: inputs.get(id).unwrap().clone(),
                 record_lineage: true,
+                retracted: None,
             })
             .collect(),
     };
@@ -2298,6 +2335,7 @@ fn push_synthetic_record(
         bytes,
         inputs,
         record_lineage: true,
+        retracted: None,
     });
     snapshot.records.push((artifact, record));
 }
@@ -2858,6 +2896,7 @@ fn status_policy_admission_and_version_are_computed_without_a_new_run() {
                     bytes,
                     inputs: vec![],
                     record_lineage: true,
+                    retracted: None,
                 });
                 let mut record = published.stored.record.clone();
                 record.sequence = 2;
@@ -2973,6 +3012,87 @@ fn broken_real_chain_maps_through_status_capture_outcome() {
         .status,
         Status::IntegrityFailure
     );
+}
+
+#[test]
+fn retracted_cited_evidence_makes_the_status_record_stale_not_broken() {
+    use crate::verification::status::{
+        Applicability, Audience, RegistrySnapshot, Status, StatusComputer, StatusSnapshot,
+    };
+    let compute = |fixture: &Fixture, published: &PublishedVerification, chain: &_| {
+        let linked =
+            capture_linked_with(&fixture.evidence, chain, &published.stored.record.lead_id)
+                .unwrap();
+        let snapshot = StatusSnapshot::from_capture(Ok(linked)).unwrap();
+        StatusComputer::compute(
+            &published.stored.record.lead_id,
+            &snapshot,
+            Audience::Internal,
+            &RegistrySnapshot::compiled(),
+        )
+    };
+    // Each case withdraws one thing the record cites, in its own fixture.
+    for target in ["flow original", "experiment", "the record itself"] {
+        let fixture = fixture(F2Case::True);
+        let mut publication = publication_store(&fixture, OracleResult::True);
+        let published = evaluate_and_publish_with(
+            &fixture.evidence,
+            &mut publication.store,
+            fixture.acquisition(),
+            context(),
+        )
+        .unwrap();
+        let read = crate::store::read::ReadStore::open(&publication.path).unwrap();
+        let chain = read
+            .snapshot(|snapshot| {
+                snapshot
+                    .scope(fixture.engagement.clone())?
+                    .linked_chain(&published.stored.record.lead_id)
+            })
+            .unwrap();
+        let before = compute(&fixture, &published, &chain);
+        assert_eq!(before.status, Status::Verified, "{target}");
+        let withdrawn = match target {
+            "flow original" => fixture.retained[0].clone(),
+            "experiment" => fixture.experiment_artifact.clone(),
+            _ => published.stored.artifact.clone(),
+        };
+        fixture.evidence.withdraw(&withdrawn);
+        // The retained bytes are still there, so the capture succeeds and the
+        // record is stale: needs_review, with the record named, not integrity.
+        let after = compute(&fixture, &published, &chain);
+        assert_eq!(after.status, Status::NeedsReview, "{target}");
+        assert_eq!(
+            after.applicability,
+            Applicability::Unestablished,
+            "{target}"
+        );
+        assert_eq!(
+            after.status_record.as_ref(),
+            Some(&published.stored.record.record_id),
+            "{target}"
+        );
+        // Withdrawn evidence is never read as a use. A strict read refuses it.
+        assert!(matches!(
+            fixture.evidence.read(&withdrawn),
+            Err(RecordError::Evidence(EvidenceError::Withdrawn { .. }))
+        ));
+        // A withdrawn original is not a missing one: the standing list drops the
+        // record without calling the chain broken.
+        let linked =
+            capture_linked_with(&fixture.evidence, &chain, &published.stored.record.lead_id)
+                .unwrap();
+        assert!(standing_true_records_of(&linked).is_empty(), "{target}");
+    }
+}
+
+fn standing_true_records_of(
+    snapshot: &LinkedEvidenceSnapshot,
+) -> Vec<(crate::ids::VerificationId, crate::wire::Custody)> {
+    crate::verification::status::standing_true_records(
+        snapshot,
+        &crate::verification::status::RegistrySnapshot::compiled(),
+    )
 }
 
 #[test]

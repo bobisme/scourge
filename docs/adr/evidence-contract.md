@@ -103,6 +103,13 @@ and its current lineage. A partial or entire withdrawal denies a read or use
 as a derivative input. The bridge refuses missing or unknown use states and
 unqualified builds. M1.6 consumes the typed withdrawal result for finding
 status. Investigation still retains the original bytes.
+`Evidence::read_labeled` (M2.6.5) is the one read that returns a withdrawn
+artifact's retained bytes together with the withdrawal it found (partial or
+entire, direct or through lineage). It runs the same complete lineage walk and
+the same digest and snapshot checks. Status capture uses it so that a record
+citing retracted evidence is `stale` and `needs_review`, not an integrity
+failure. Snapshot reads of a retracted artifact still return `Withdrawn`, so
+the bytes never become input to an oracle or a derivative.
 
 That reported state is **bounded**: the pinned lineage walk visits at most 64
 current Artifacts and Sources (`source_ops.rs`, `MAX_LINEAGE`) and carries no

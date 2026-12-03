@@ -360,6 +360,20 @@ impl StatusComputer {
         };
         let s_experiment = match snapshot.experiment(s_artifact, s_record) {
             Ok(value) => value,
+            // Retracted evidence leaves the record stale. The frozen
+            // experiment cannot be compared, so nothing else is established.
+            Err(error) if is_retracted(&error) => {
+                return (
+                    Computed {
+                        status: Status::NeedsReview,
+                        applicability: Applicability::Unestablished,
+                        status_record: Some(s_record.record_id.clone()),
+                        deciding_record: Some(s_record.record_id.clone()),
+                        qualified: true,
+                    },
+                    None,
+                );
+            }
             Err(_) => return integrity(),
         };
         let Some(s_manifest) = snapshot
@@ -407,6 +421,9 @@ impl StatusComputer {
                             d = (artifact, record);
                         }
                     }
+                    // A retracted later failure cannot be compared with S. It
+                    // decides, so its own staleness leaves applicability open.
+                    Err(error) if is_retracted(&error) => d = (artifact, record),
                     Err(_) => return integrity(),
                     _ => {}
                 }
@@ -547,8 +564,19 @@ fn evidence_standing(
     match snapshot.reevaluate(artifact) {
         Ok(_) if !registry.revoked.contains(&record.oracle) => Some(true),
         Ok(_) | Err(RecordError::OracleUnavailable) => Some(false),
+        // The record, or evidence it cites, was retracted: it is stale, not
+        // broken. Investigation still holds the bytes, so nothing is missing.
+        Err(error) if is_retracted(&error) => Some(false),
         Err(_) => None,
     }
+}
+
+/// A read refused only because the evidence was withdrawn (plan section 5.1).
+fn is_retracted(error: &RecordError) -> bool {
+    matches!(
+        error,
+        RecordError::Evidence(crate::evidence::EvidenceError::Withdrawn { .. })
+    )
 }
 
 fn current_bindings_stand(

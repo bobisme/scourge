@@ -441,6 +441,18 @@ fn withdrawal_refuses_direct_and_inherited_evidentiary_use() {
             Err(EvidenceError::Withdrawn { state, .. }) if state == expected
         ));
     }
+    // A status read must see retracted evidence, not fail on it. The labeled
+    // read returns the retained bytes and names the withdrawal, directly and
+    // through lineage; the strict read above still refuses the same artifacts.
+    for (artifact, bytes, expected) in [
+        (&original, &b"capture"[..], Withdrawal::Partial),
+        (&redacted.reference, &b"derived"[..], Withdrawal::Partial),
+        (&other, &b"other"[..], Withdrawal::Entire),
+    ] {
+        let (read, state) = evidence.read_labeled(&artifact.artifact_id).unwrap();
+        assert_eq!(read.bytes, bytes);
+        assert_eq!(state, Some(expected));
+    }
     let native = fixture.native(
         &[
             "evidence",
