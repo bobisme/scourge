@@ -25,6 +25,17 @@ and "Remaining gate" in [m1-checks.md](m1-checks.md). The plan's package table
 M1.10 (bn-14c) and M1.11 (bn-3bh) run beside M2 and must close before M2.10
 starts.
 
+## Worker boundary (M2.4.3)
+
+`just worker-boundary-check` runs the worker boundary that `scourge status
+--details setup` prints for an isolated engagement: `scourge serve` with its
+relay, then the rootless, read-only, offline Podman command, against a
+loopback stand-in for the exploration proxy. It needs rootless Podman and the
+cached `docker.io/library/debian:13-slim` image, and no network. It is outside
+`just check`; the rendering tests in
+`crates/scourge/tests/worker_boundary_process.rs` are in it. See
+[the custody ADR](adr/custody-topology.md#worker-boundary).
+
 ## Crash matrix runner (M2.3)
 
 `just crash-matrix TEAPOT HALLPASS INVESTIGATION` runs every row of the plan

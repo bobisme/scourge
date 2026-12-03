@@ -18,14 +18,14 @@ use scourge_core::{
     teapot::native_session,
     template::{SlotKind, SlotName, SuppliedBy, Templates},
     wire::{
-        Action, ActionEffect, Advice, AdviceLevel, Diagnostic, ErrorCode, ResponseV1, Transport,
-        TransportKind,
+        Action, ActionEffect, Advice, AdviceLevel, Custody, Diagnostic, ErrorCode, ResponseV1,
+        Transport, TransportKind,
     },
     workspace::{BoundWorkspace, TrustedPrincipalSlot, WorkspaceError},
 };
 use serde_json::{Value, json};
 
-use crate::{Format, shell_quote, workspace_failure};
+use crate::{Format, boundary, shell_quote, workspace_failure};
 
 /// The static entry screen (plan §8.1). It lists only commands this build
 /// ships; a test checks it against [`workflow`] with the generic lead line.
@@ -197,6 +197,14 @@ pub(crate) fn lead_template(
     context: &Context,
     operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
 ) -> Value {
+    lead_template_with(context, operator, "teapot guide")
+}
+
+fn lead_template_with(
+    context: &Context,
+    operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
+    explore: &str,
+) -> Value {
     let mut words = vec!["lead".to_owned(), "add".to_owned(), "TEXT".to_owned()];
     words.extend(lead_template_words(operator));
     let argv = context
@@ -214,7 +222,7 @@ pub(crate) fn lead_template(
             "PROPERTY": "a name from setup.properties (scourge status --details setup)",
             "PRINCIPAL": "a name from setup.principals (scourge status --details setup)",
         },
-        "explore": "teapot guide",
+        "explore": explore,
         "then": "scourge verify LEAD --plan",
     });
     if !operator.is_empty() {
@@ -359,7 +367,19 @@ pub(crate) fn bound(
     let snapshot = load(workspace, &context, route.as_ref(), args);
     let verifier_bound = workspace.authority.verifier_runtime.contains_key(name);
     let operator = operator_slots(Some(workspace), name);
-    let explore = Explore::from_workspace(workspace, name, &draft);
+    // The engagement's required custody selects the tier. In the isolated
+    // tier the worker explores only through the relay (bn-13w6), so the
+    // bound engine's argv, which names its control socket, is never built.
+    let tier = if draft.settings().required_custody == Custody::Isolated {
+        let target = workspace
+            .authority
+            .verifier_runtime
+            .get(name)
+            .map(|runtime| runtime.origin.as_str().to_owned());
+        Tier::Isolated(boundary::setup(workspace, target.as_deref()))
+    } else {
+        Tier::Shared(Explore::from_workspace(workspace, name, &draft))
+    };
     let mut response = project(
         &context,
         args,
@@ -367,7 +387,7 @@ pub(crate) fn bound(
         route.as_ref(),
         verifier_bound,
         &operator,
-        explore.as_ref(),
+        &tier,
         snapshot,
     );
     if matches!(args.details, None | Some(Details::Setup))
@@ -442,6 +462,14 @@ fn choose_engagement(context: Context, workspace: &BoundWorkspace, args: &EntryA
     response.next.push(next);
     response.extensions.insert("caveats".into(), json!(caveats));
     response
+}
+
+/// How the selected engagement's worker explores.
+enum Tier {
+    /// Through the bound engine, when its Teapot project is bound.
+    Shared(Option<Explore>),
+    /// Through the relay only; the printed worker boundary setup.
+    Isolated(Value),
 }
 
 struct Route<'a> {
@@ -530,35 +558,56 @@ fn project(
     route: Option<&Route<'_>>,
     verifier_bound: bool,
     operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
-    explore: Option<&Explore>,
+    tier: &Tier,
     cached: Result<CachedStatus, ErrorCode>,
 ) -> ResponseV1 {
     let mut response = context.success("bound");
-    let mut caveats = vec![LEAD_CAVEAT, STATE_CAVEAT];
+    let isolated = matches!(tier, Tier::Isolated(_));
+    let mut caveats = vec![
+        LEAD_CAVEAT,
+        if isolated {
+            boundary::STATE_CAVEAT
+        } else {
+            STATE_CAVEAT
+        },
+    ];
     let mut next = action(context, &["status", "--details", "setup"]);
     let mut setup_complete = false;
     if args.details.is_none() {
         let words = lead_template_words(operator);
-        let orientation = match explore {
-            Some(_) => workflow_with(&words, EXPLORE_BOUND),
-            None => workflow(&words),
+        let orientation = match tier {
+            Tier::Isolated(_) => workflow_with(&words, boundary::EXPLORE),
+            Tier::Shared(Some(_)) => workflow_with(&words, EXPLORE_BOUND),
+            Tier::Shared(None) => workflow(&words),
         };
         response
             .extensions
             .insert("orientation".into(), orientation.into());
         response.extensions.insert("closing".into(), CLOSING.into());
     }
-    if let Some(explore) = explore
-        && args.details == Some(Details::Setup)
-    {
-        response.extensions.insert("explore".into(), explore.json());
+    if args.details == Some(Details::Setup) {
+        match tier {
+            Tier::Shared(Some(explore)) => {
+                response.extensions.insert("explore".into(), explore.json());
+            }
+            Tier::Isolated(setup) => {
+                response
+                    .extensions
+                    .insert("worker_boundary".into(), setup.clone());
+            }
+            Tier::Shared(None) => {}
+        }
     }
     if let Some(route) = route {
-        response.transport = Some(Transport {
-            kind: route.kind,
-            endpoint: route.endpoint.parse().expect("validated transport path"),
-            action: action(context, &["doctor"]),
-        });
+        // An isolated worker reaches nothing but the broker, so no other
+        // route, such as an instrument control socket, is named to it.
+        if !isolated || route.kind == TransportKind::Broker {
+            response.transport = Some(Transport {
+                kind: route.kind,
+                endpoint: route.endpoint.parse().expect("validated transport path"),
+                action: action(context, &["doctor"]),
+            });
+        }
     } else if !verifier_bound {
         // Neither a transport route nor a verifier runtime is bound, so live
         // verification cannot run here. Local lead and plan commands can.
@@ -660,9 +709,15 @@ fn project(
             }
             if setup_complete && snapshot.leads == 0 && response.diagnostics.is_empty() {
                 // With no lead to list, the next step is recording one.
-                response
-                    .extensions
-                    .insert("lead_template".into(), lead_template(context, operator));
+                let explore = if isolated {
+                    boundary::ROUTE
+                } else {
+                    "teapot guide"
+                };
+                response.extensions.insert(
+                    "lead_template".into(),
+                    lead_template_with(context, operator, explore),
+                );
                 next = action(&Context::default(), &["lead", "add", "--help"]);
             }
             if args.details.is_none() {
@@ -852,6 +907,12 @@ pub(crate) fn write_human(
     }
     if let Some(explore) = fields.get("explore") {
         detail.extend(render_explore(explore));
+    }
+    if let Some(setup) = fields.get("worker_boundary") {
+        detail.extend(boundary::render(setup, |words| match words.split_first() {
+            Some((label, args)) => render_command(label, args),
+            None => String::new(),
+        }));
     }
     if let Some(engagement) = &response.engagement {
         let name = visible(engagement.as_str());
@@ -1141,7 +1202,7 @@ mod tests {
             None,
             false,
             &BTreeMap::new(),
-            None,
+            &Tier::Shared(None),
             Ok(Default::default()),
         );
         assert_eq!(unbound.blockers, [ErrorCode::AuthorityRequired]);
@@ -1154,7 +1215,7 @@ mod tests {
             None,
             true,
             &BTreeMap::new(),
-            None,
+            &Tier::Shared(None),
             Ok(Default::default()),
         );
         assert!(bound.blockers.is_empty() && bound.advice.is_empty());

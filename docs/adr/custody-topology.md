@@ -72,6 +72,49 @@ broker handles at most 16 connections at once. The broker's admission step
 refuses a nested `serve`. The INV-39 refusals (bn-3qi8) belong at the same
 point.
 
+## Worker boundary
+
+M2.4.3 (bn-13w6) prints the worker boundary and never runs it (INV-43). The
+tier is the engagement's `required_custody`. For an `isolated` engagement,
+`scourge status --details setup` prints `worker_boundary`:
+
+- `serve`: `scourge serve --socket BROKER --relay RELAY --proxy
+  EXPLORATION_PROXY`. The broker also serves the relay, so a worker cannot
+  start one through the broker: the broker refuses a nested `serve`.
+- `worker`: `podman run --rm --pull=never --read-only --network=none
+  --cap-drop=all --security-opt=no-new-privileges --userns=keep-id
+  --pids-limit=256`, with read-only bind mounts of the `scourge` client
+  executable, the broker socket at `/run/scourge/broker.sock` and the relay
+  socket at `/run/scourge/relay.sock`, an empty tmpfs at the workspace path as
+  the working directory, `SCOURGE_BROKER_SOCKET=/run/scourge/broker.sock`,
+  then `IMAGE COMMAND`. With `keep-id` the worker runs as the operator's uid,
+  so the broker's and relay's `SO_PEERCRED` check admits it. The workspace
+  files are not mounted: the broker resolves the worker's directory on the
+  host.
+
+`BROKER` and `RELAY` come from the operator binding's `sockets.broker` and
+`sockets.relay`, else they stay placeholders. `EXPLORATION_PROXY` is always a
+placeholder: Scourge does not hold the exploration project. Each socket is
+mounted as a file, so restart the container after restarting the broker.
+
+The relay is the smallest forwarder that works. It copies bytes between its
+Unix socket and one loopback `HOST:PORT`, the exploration project's proxy
+listener, and parses nothing. Its socket follows the broker's rules (0600, an
+owner-only directory, peers with the broker's uid only). It handles at most 16
+connections, waits at most 5 seconds for the proxy to accept and closes a
+connection after 300 seconds without data. The worker sends absolute-form
+proxy requests through it, e.g. `curl --unix-socket /run/scourge/relay.sock
+--request-target URL URL`.
+
+In the isolated tier the entry screen, `status --details setup` and the
+managed block name only the relay and the proxy route. They print no bound
+engine argv, instrument control socket, project directory, verifier session or
+pass path, and the transport line names only a broker route.
+`just worker-boundary-check` runs the printed commands against a broker, its
+relay and a loopback proxy stand-in with rootless Podman. The worker explores
+through the relay, cannot see the control socket path, and cannot reach the
+proxy directly.
+
 ## Target isolation
 
 | Configuration | Record `target_isolation` | What supports the label |

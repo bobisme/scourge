@@ -22,6 +22,7 @@ mod entry;
 pub use entry::EntryArgs;
 use entry::ORIENTATION;
 
+mod boundary;
 mod broker;
 mod demo;
 mod doctor;
@@ -32,6 +33,7 @@ mod lead;
 mod managed_guide;
 mod next;
 mod read;
+mod relay;
 mod retest;
 mod run;
 mod verify;
@@ -132,7 +134,7 @@ pub enum Command {
     Retest(retest::RetestArgs),
     /// Serve the broker socket for an isolated worker.
     #[command(
-        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged."
+        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it."
     )]
     Serve(broker::ServeArgs),
 }
@@ -171,7 +173,7 @@ pub enum EngagementCommand {
 pub enum LeadCommand {
     /// Create one unverified lead in one call.
     #[command(
-        after_help = "Example:\n  scourge lead add \"what you saw\" --class web-authz/private-object-read \\\n      --property PROPERTY --slot other=PRINCIPAL [--slot owner=PRINCIPAL]\n\nscourge status --details setup lists the declared classes, properties and principals. Leave out a slot the verifier runtime binds (the demo binds owner); scourge status shows the lead line for this workspace. Explore the target with teapot first (teapot guide), only through the bound engine: scourge status --details setup prints the command. Then follow next: scourge verify LEAD --plan."
+        after_help = "Example:\n  scourge lead add \"what you saw\" --class web-authz/private-object-read \\\n      --property PROPERTY --slot other=PRINCIPAL [--slot owner=PRINCIPAL]\n\nscourge status --details setup lists the declared classes, properties and principals. Leave out a slot the verifier runtime binds (the demo binds owner); scourge status shows the lead line for this workspace. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan."
     )]
     Add(lead::LeadAddArgs),
     /// Append a lead revision.

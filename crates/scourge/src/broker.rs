@@ -64,6 +64,13 @@ pub struct ServeArgs {
     /// be closed to other users.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
+    /// Also serve the worker's exploration relay: a Unix socket forwarded to
+    /// --proxy. Same directory rules as --socket.
+    #[arg(long, value_name = "PATH", requires = "proxy")]
+    pub relay: Option<PathBuf>,
+    /// The exploration project's proxy listener, HOST:PORT on loopback.
+    #[arg(long, value_name = "HOST:PORT", requires = "relay")]
+    pub proxy: Option<String>,
 }
 
 /// One forwarded invocation. Every field is raw bytes so the broker sees
@@ -337,30 +344,60 @@ pub(crate) fn serve(context: Context, args: &ServeArgs, format: Format) -> Respo
     let Some(socket) = &args.socket else {
         return refuse(&context, ErrorCode::UsageError, "Provide --socket PATH.");
     };
-    let Some(endpoint) = socket
-        .to_str()
-        .filter(|_| socket.is_absolute())
-        .and_then(|path| path.parse::<WireText>().ok())
-    else {
-        return refuse(
-            &context,
-            ErrorCode::UsageError,
-            "The socket must be an absolute UTF-8 path.",
-        );
+    let endpoint = match socket_endpoint(socket) {
+        Ok(endpoint) => endpoint,
+        Err(message) => return refuse(&context, ErrorCode::UsageError, message),
     };
-    // sockaddr_un holds 108 bytes including the terminating NUL.
-    if endpoint.as_str().len() > 107 {
-        return refuse(
-            &context,
-            ErrorCode::UsageError,
-            "The socket path is longer than a Unix socket address allows.",
-        );
-    }
+    // The exploration relay (bn-13w6) is checked before anything is bound.
+    let relay = match (&args.relay, &args.proxy) {
+        (Some(relay), Some(proxy)) => {
+            let target = match crate::relay::check_target(proxy) {
+                Ok(target) => target,
+                Err(message) => return refuse(&context, ErrorCode::UsageError, message),
+            };
+            let relay_endpoint = match socket_endpoint(relay) {
+                Ok(endpoint) => endpoint,
+                Err(message) => return refuse(&context, ErrorCode::UsageError, message),
+            };
+            if relay == socket {
+                return refuse(
+                    &context,
+                    ErrorCode::UsageError,
+                    "The relay and broker sockets must differ.",
+                );
+            }
+            Some((relay, relay_endpoint, target))
+        }
+        _ => None,
+    };
     let listener = match bind(socket) {
         Ok(listener) => listener,
         Err(refusal) => return refuse(&context, refusal.0, refusal.1),
     };
+    let relayed = match relay {
+        Some((path, relay_endpoint, target)) => {
+            let started = bind(path).and_then(|relay| {
+                crate::relay::start(relay, target).map_err(|_| {
+                    (
+                        ErrorCode::DependencyUnavailable,
+                        "The relay could not be started.",
+                    )
+                })
+            });
+            if let Err(refusal) = started {
+                return refuse(&context, refusal.0, refusal.1);
+            }
+            Some((relay_endpoint, target))
+        }
+        None => None,
+    };
     let mut ready = context.success("serving");
+    if let Some((relay_endpoint, target)) = relayed {
+        ready.extensions.insert(
+            "relay".into(),
+            serde_json::json!({"socket": relay_endpoint, "proxy": target.to_string()}),
+        );
+    }
     ready.transport = Some(Transport {
         kind: TransportKind::Broker,
         endpoint,
@@ -373,16 +410,30 @@ pub(crate) fn serve(context: Context, args: &ServeArgs, format: Format) -> Respo
         let _ = emit_response(ready, format, &mut stdout, &mut io::stderr().lock());
         let _ = stdout.flush();
     }
-    accept(&listener);
+    accept(&listener, MAX_CONNECTIONS, handle);
     // Accepting failed for good. The ready envelope was the only output.
     std::process::exit(i32::from(ErrorCode::DependencyUnavailable.exit_code()));
+}
+
+/// An absolute UTF-8 socket path that fits a Unix socket address.
+fn socket_endpoint(socket: &Path) -> Result<WireText, &'static str> {
+    let endpoint = socket
+        .to_str()
+        .filter(|_| socket.is_absolute())
+        .and_then(|path| path.parse::<WireText>().ok())
+        .ok_or("The socket must be an absolute UTF-8 path.")?;
+    // sockaddr_un holds 108 bytes including the terminating NUL.
+    if endpoint.as_str().len() > 107 {
+        return Err("The socket path is longer than a Unix socket address allows.");
+    }
+    Ok(endpoint)
 }
 
 type Refusal = (ErrorCode, &'static str);
 
 /// Create the socket with owner-only permissions in a directory that only
 /// this account can change, replacing a stale socket that nobody serves.
-fn bind(socket: &Path) -> Result<UnixListener, Refusal> {
+pub(crate) fn bind(socket: &Path) -> Result<UnixListener, Refusal> {
     const UNSAFE_DIRECTORY: Refusal = (
         ErrorCode::CustodyUnavailable,
         "The socket directory must belong to this account and be closed to other users.",
@@ -459,7 +510,12 @@ fn bind(socket: &Path) -> Result<UnixListener, Refusal> {
     Ok(listener)
 }
 
-fn accept(listener: &UnixListener) {
+/// Accept connections and run `handle` on each, at most `limit` at once.
+pub(crate) fn accept(
+    listener: &UnixListener,
+    limit: usize,
+    handle: impl Fn(UnixStream) + Clone + Send + 'static,
+) {
     let slots = Arc::new((Mutex::new(0_usize), Condvar::new()));
     for stream in listener.incoming() {
         let stream = match stream {
@@ -474,7 +530,7 @@ fn accept(listener: &UnixListener) {
         {
             let (count, freed) = &*slots;
             let mut active = count.lock().unwrap_or_else(|poison| poison.into_inner());
-            while *active >= MAX_CONNECTIONS {
+            while *active >= limit {
                 active = freed
                     .wait(active)
                     .unwrap_or_else(|poison| poison.into_inner());
@@ -482,6 +538,7 @@ fn accept(listener: &UnixListener) {
             *active += 1;
         }
         let worker = Arc::clone(&slots);
+        let handle = handle.clone();
         let spawned = thread::Builder::new().spawn(move || {
             handle(stream);
             let (count, freed) = &*worker;
@@ -519,7 +576,7 @@ fn handle(mut stream: UnixStream) {
 /// The broker accepts requests only from its own account. A rootless worker
 /// container maps its user to the operator's account, so its peer credential
 /// matches; any other local account is refused even if it can reach the path.
-fn peer_is_owner(stream: &UnixStream) -> bool {
+pub(crate) fn peer_is_owner(stream: &UnixStream) -> bool {
     peer_allowed(
         rustix::net::sockopt::socket_peercred(stream)
             .ok()

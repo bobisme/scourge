@@ -13,6 +13,14 @@ test:
 broker-transport-check:
     SCOURGE_TEST_TRANSPORT=broker cargo test --locked -p scourge --test entry_process --test read_process --test workspace_process --test lead_process
 
+# Run the printed isolated-tier worker setup (bn-13w6): `scourge serve` with
+# its relay, then the printed rootless, read-only, offline Podman command. The
+# worker explores through the relay and cannot see the control socket. Needs
+# rootless Podman and the cached docker.io/library/debian:13-slim image; no
+# network. Not part of `check`; the rendering checks are.
+worker-boundary-check:
+    cargo test --locked -p scourge --test worker_boundary_process -- --ignored --exact worker_following_printed_setup_explores_through_relay_and_cannot_reach_control_socket --nocapture
+
 # Focused parser check: replay every checked-in corpus entry with its expected
 # outcome, then run the mutation witnesses. Also part of `just test`.
 parser-corpus-check:

@@ -15,7 +15,7 @@ use super::{
     Authority, BoundWorkspace, LIMIT, WorkspaceError, atomic_write_with, init_with_hook,
     nofollow_file, read_limited,
 };
-use crate::canonical::Sha256Digest;
+use crate::{canonical::Sha256Digest, engagement::EngagementDraft, wire::Custody};
 
 const FILE: &str = "AGENTS.md";
 const MARKER_PREFIX: &[u8] = b"scourge:managed-";
@@ -23,6 +23,10 @@ const START: &str = "<!-- scourge:managed-start -->\n";
 const END: &str = "<!-- scourge:managed-end -->\n";
 const DIGEST: &str = "<!-- scourge:managed-sha256 ";
 const BODY: &str = include_str!("managed-guide.md");
+/// The isolated-tier body (bn-13w6). It names only the relay socket mounted
+/// in the worker boundary and the exploration proxy behind it: no instrument
+/// control socket, verifier session or pass path.
+const ISOLATED_BODY: &str = include_str!("managed-guide-isolated.md");
 const PREVIOUS_DIGESTS: [&str; 2] = [
     "45bad5e7dc7b43ff6ecba5e66792d3ba2e5522ece706d8d83e5b29d061cb72ab",
     "406ff54eb55289c6560384611ae3518f0e9c6ff95586cb755b6569c67133cd29",
@@ -73,11 +77,39 @@ pub fn init(
     authority: Authority,
 ) -> Result<(BoundWorkspace, Result<Receipt, Error>), WorkspaceError> {
     let (bound, dir) = init_with_hook(root, state, name, declaration, authority, |_| Ok(()))?;
-    Ok((bound, install(&dir)))
+    Ok((bound, install_tier(&dir, declared_custody(declaration))))
+}
+
+/// The custody tier an engagement declaration requires. Init has already
+/// validated the declaration; an unparsable one keeps the shared body.
+fn declared_custody(declaration: &[u8]) -> Custody {
+    let draft = if declaration
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+        == Some(b'{')
+    {
+        EngagementDraft::parse_json(declaration)
+    } else {
+        EngagementDraft::parse_toml(declaration)
+    };
+    draft.map_or(Custody::Shared, |draft| draft.settings().required_custody)
+}
+
+/// The guide body for a custody tier.
+pub fn body(custody: Custody) -> &'static str {
+    match custody {
+        Custody::Isolated => ISOLATED_BODY,
+        Custody::Shared => BODY,
+    }
 }
 
 pub(super) fn install(dir: &File) -> Result<Receipt, Error> {
-    install_with(dir, &mut || Ok(()))
+    install_tier(dir, Custody::Shared)
+}
+
+fn install_tier(dir: &File, custody: Custody) -> Result<Receipt, Error> {
+    install_with(dir, custody, &mut || Ok(()))
 }
 
 /// Check whether a guide can be installed before starting tutorial services.
@@ -91,19 +123,21 @@ pub(super) fn check(dir: &File) -> Result<(), Error> {
     let stat = regular_file(&file)?;
     let bytes = read_limited(file.try_clone()?)?;
     ensure_current(dir, &file, &stat)?;
-    let (_, block) = guide_block();
+    let (_, block) = guide_block(Custody::Shared);
     replacement(&bytes, block.as_bytes())?;
     Ok(())
 }
 
-fn guide_block() -> (Sha256Digest, String) {
-    let digest = Sha256Digest::of(BODY.as_bytes());
-    let block = format!("{START}{DIGEST}{} -->\n{BODY}{END}", digest.as_str());
+fn guide_block(custody: Custody) -> (Sha256Digest, String) {
+    let body = body(custody);
+    let digest = Sha256Digest::of(body.as_bytes());
+    let block = format!("{START}{DIGEST}{} -->\n{body}{END}", digest.as_str());
     (digest, block)
 }
 
 fn install_with(
     dir: &File,
+    custody: Custody,
     before_revalidate: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<Receipt, Error> {
     match rfs::flock(dir, FlockOperation::NonBlockingLockExclusive) {
@@ -111,7 +145,7 @@ fn install_with(
         Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::Busy),
         Err(error) => return Err(io::Error::from(error).into()),
     }
-    let (digest, block) = guide_block();
+    let (digest, block) = guide_block(custody);
     for _ in 0..MAX_ATTEMPTS {
         match install_attempt(dir, block.as_bytes(), before_revalidate) {
             Ok(status) => return Ok(Receipt { status, digest }),
@@ -353,7 +387,11 @@ fn owned_block(bytes: &[u8], block: &[u8]) -> Result<Option<Range<usize>>, Error
         .and_then(|line| line.strip_suffix(b" -->\n"))
         .and_then(|digest| std::str::from_utf8(digest).ok())
         .ok_or(Error::Edited)?;
-    if !PREVIOUS_DIGESTS.contains(&digest_value)
+    // An untouched block of either tier's current body or a previous body is
+    // Scourge's to replace: a workspace may change tier.
+    let current = [BODY, ISOLATED_BODY].map(|body| Sha256Digest::of(body.as_bytes()));
+    if !(PREVIOUS_DIGESTS.contains(&digest_value)
+        || current.iter().any(|digest| digest.as_str() == digest_value))
         || Sha256Digest::of(&bytes[digest_start + digest.len()..end]).as_str() != digest_value
     {
         return Err(Error::Edited);
@@ -451,7 +489,7 @@ mod tests {
         fs::write(&guide, original).unwrap();
 
         let mut attempts = 0;
-        let receipt = install_with(&dir, &mut || {
+        let receipt = install_with(&dir, Custody::Shared, &mut || {
             attempts += 1;
             if attempts == 1 {
                 OpenOptions::new()
@@ -539,7 +577,7 @@ mod tests {
         assert_eq!(before_acl.is_some(), acl_supported);
 
         assert_eq!(install(&dir).unwrap().status, Status::Installed);
-        let (_, current) = guide_block();
+        let (_, current) = guide_block(Custody::Shared);
         assert_eq!(
             fs::read(&guide).unwrap(),
             [prefix.as_slice(), current.as_bytes(), suffix.as_slice()].concat()
@@ -553,7 +591,7 @@ mod tests {
 
     #[test]
     fn edited_or_unknown_owned_blocks_still_refuse_migration() {
-        let (_, current) = guide_block();
+        let (_, current) = guide_block(Custody::Shared);
         let edited = format!(
             "{START}{DIGEST}{} -->\n{PREVIOUS_BODY}edited\n{END}",
             PREVIOUS_DIGESTS[0]
@@ -572,5 +610,38 @@ mod tests {
             replacement(unknown.as_bytes(), current.as_bytes()),
             Err(Error::Edited)
         ));
+    }
+
+    #[test]
+    fn an_untouched_block_follows_the_workspace_tier_both_ways() {
+        let (_, shared) = guide_block(Custody::Shared);
+        let (_, isolated) = guide_block(Custody::Isolated);
+        let user = b"# User text\n\n".as_slice();
+        let start = [user, shared.as_bytes()].concat();
+        let switched = replacement(&start, isolated.as_bytes()).unwrap().unwrap();
+        assert_eq!(switched, [user, isolated.as_bytes()].concat());
+        let back = replacement(&switched, shared.as_bytes()).unwrap().unwrap();
+        assert_eq!(back, start);
+        // An edited isolated block is still the user's.
+        let edited = isolated.replace("relay socket", "relay");
+        assert!(matches!(
+            replacement(edited.as_bytes(), shared.as_bytes()),
+            Err(Error::Edited)
+        ));
+    }
+
+    #[test]
+    fn the_isolated_body_names_no_instrument_route() {
+        assert!(ISOLATED_BODY.contains("`/run/scourge/relay.sock`"));
+        for word in [
+            "teapot",
+            "Teapot",
+            "control",
+            "--details setup",
+            "session",
+            ".teapot",
+        ] {
+            assert!(!ISOLATED_BODY.contains(word), "{word}");
+        }
     }
 }
