@@ -308,6 +308,10 @@ pub struct RecordCheck {
     pub record_id: VerificationId,
     /// The recorded oracle, when the record itself is available.
     pub oracle: Option<VersionedDigest>,
+    /// The operator registry digest the record pins, when it was verified
+    /// through operator-declared entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator_registry_digest: Option<Sha256Digest>,
     pub reevaluation: Reevaluation,
     pub obligations: Vec<ObligationCheck>,
 }
@@ -717,6 +721,7 @@ impl<'a> Checker<'a> {
         RecordCheck {
             record_id: record_id.clone(),
             oracle: None,
+            operator_registry_digest: None,
             reevaluation: Reevaluation::NotRun,
             obligations: ALL_OBLIGATIONS
                 .iter()
@@ -796,6 +801,7 @@ impl<'a> Checker<'a> {
         RecordCheck {
             record_id: record.record_id.clone(),
             oracle: Some(record.oracle.clone()),
+            operator_registry_digest: record.operator_registry_digest.clone(),
             reevaluation,
             obligations,
         }

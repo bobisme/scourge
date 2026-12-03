@@ -75,6 +75,9 @@ pub struct VerificationContext {
     pub effects: Effect,
     pub instrument: Instrument,
     pub verifier: Verifier,
+    /// The binding's operator-entries digest when operator entries extended the compiled
+    /// table; absent from the record for built-in entries.
+    pub operator_registry_digest: Option<Sha256Digest>,
     pub started_at: Timestamp,
     pub finished_at: Timestamp,
 }
@@ -134,6 +137,7 @@ impl VerificationContext {
             effects: acquired.known_effects(),
             instrument: observed.start.observation.identity.clone(),
             verifier: observed.verifier.clone(),
+            operator_registry_digest: observed.operator_registry_digest.clone(),
             started_at: observed.started_at.clone(),
             finished_at: observed.finished_at.clone(),
         })
@@ -1020,6 +1024,7 @@ fn evaluate_and_prepare_with(
         instrument: context.instrument,
         verifier: context.verifier,
         retest: None,
+        operator_registry_digest: context.operator_registry_digest,
         limitations: oracle
             .known_misses()
             .iter()

@@ -1197,6 +1197,9 @@ fn project_recipe(experiment: &mut Value, plan: &RegisteredExecutionPlan) {
     );
     experiment["compiled_requests_per_round"] = json!(plan.requests_per_round);
     experiment["compiled_required_requests"] = json!(plan.required_requests);
+    if let Some(digest) = &plan.operator_registry_digest {
+        experiment["operator_registry_digest"] = json!(digest);
+    }
 }
 
 pub(crate) fn detail(
@@ -1739,6 +1742,7 @@ mod tests {
     fn plan_json_keeps_dispatch_action_counts_and_compiled_bounds() {
         let plan = RegisteredExecutionPlan {
             registry_digest: Sha256Digest::of(b"registry"),
+            operator_registry_digest: None,
             round_count: 2,
             dispatches: vec![
                 PlannedDispatch {

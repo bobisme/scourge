@@ -104,7 +104,7 @@ Per-record sections carry `record_id`.
 | Section | Field | Contents |
 | --- | --- | --- |
 | 1 | `claim` | `property` and `template` from the latest record, `observed` (per record: kind, result, exposure, fields crossed), and `not_tested`, the oracle's known misses. |
-| 2 | `versions` | Profile, template, oracle ID, version and digest, experiment digest, verifier and instrument versions and digests. |
+| 2 | `versions` | Profile, template, oracle ID, version and digest, experiment digest, verifier and instrument versions and digests, and `operator_registry_digest` for a record verified through operator-declared registry entries (absent for built-in entries). |
 | 3 | `target` | Target identity and strength, environment kind, observation window. |
 | 4 | `principals` | Each principal role with its instrument session names (credential references, never values), each record's policy rule, and the policy source. |
 | 5 | `experiment` | The experiment artifact, run ID, slots (digests, never values) and every flow and identity probe with its original, completeness and decoder. |

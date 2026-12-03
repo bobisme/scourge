@@ -313,6 +313,9 @@ pub(crate) const STATE_CHANGE_DISPATCHES: &[DispatchSpec] = &[
 pub(crate) struct RegisteredOperations {
     pub recipe: Recipe,
     pub registry_digest: Sha256Digest,
+    /// The binding's pinned operator-entries digest, only when operator
+    /// entries extend the compiled table. Built-in-only records carry none.
+    pub operator_registry_digest: Option<Sha256Digest>,
     pub owner_session: SessionName,
     pub other_session: SessionName,
     pub anonymous_session: SessionName,
@@ -416,6 +419,13 @@ impl Registry {
             identity_path,
             operator: operator.map(|operator| operator.digest.clone()),
         }
+    }
+
+    /// The digest of the operator entries pinned in the runtime binding, when
+    /// they extend the compiled table. This is the value `init --runtime`
+    /// reports; [`Self::digest`] folds it together with the compiled table.
+    pub fn operator_digest(&self) -> Option<Sha256Digest> {
+        self.operator.clone()
     }
 
     pub fn identity_path(&self) -> &str {
@@ -565,6 +575,7 @@ impl RegisteredOperations {
         Ok(Self {
             recipe,
             registry_digest: registry.digest(),
+            operator_registry_digest: registry.operator_digest(),
             owner_session: instrument_session(session(owner))?,
             other_session: instrument_session(session(other))?,
             anonymous_session: ANONYMOUS_SESSION

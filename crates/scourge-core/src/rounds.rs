@@ -303,6 +303,9 @@ pub struct VerificationMaterial {
     pub target_isolation: TargetIsolation,
     pub environment_kind: EnvironmentKind,
     pub enforcement: Enforcement,
+    /// The binding's operator-entries digest when operator entries extended the compiled
+    /// table for this run; `None` for built-in entries.
+    pub operator_registry_digest: Option<Sha256Digest>,
 }
 
 impl ExecutedRounds {
@@ -1785,6 +1788,7 @@ fn execute_live_inner(
             custody,
             target_isolation,
             environment_kind,
+            operator_registry_digest: operations.operator_registry_digest.clone(),
         },
         started_at,
         finished_at,
@@ -1985,6 +1989,7 @@ struct VerificationAuthority {
     custody: Custody,
     target_isolation: TargetIsolation,
     environment_kind: EnvironmentKind,
+    operator_registry_digest: Option<Sha256Digest>,
 }
 
 fn verification_material(
@@ -2023,6 +2028,7 @@ fn verification_material(
         target_isolation: authority.target_isolation,
         environment_kind: authority.environment_kind,
         enforcement,
+        operator_registry_digest: authority.operator_registry_digest,
     })
 }
 
@@ -4172,6 +4178,7 @@ mod tests {
                 custody: Custody::Shared,
                 target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
                 environment_kind: EnvironmentKind::Simulated,
+                operator_registry_digest: None,
             },
             started_at,
             finished_at,
@@ -4356,10 +4363,29 @@ mod tests {
         );
         let plan = crate::preflight::registered_execution_plan(&experiment, &manifest, 1).unwrap();
         assert_eq!(plan.registry_digest, operations.registry_digest);
+        // The binding's operator-entries digest is what a verification record
+        // and `verify --plan` report; built-in entries report none.
+        assert_eq!(
+            operations.operator_registry_digest.as_ref(),
+            Some(&operator.digest)
+        );
+        assert_ne!(
+            operations.operator_registry_digest,
+            Some(operations.registry_digest.clone())
+        );
+        assert_eq!(
+            plan.operator_registry_digest,
+            operations.operator_registry_digest
+        );
         // An admission frozen against other entries no longer matches.
         let compiled_plan = fixture();
         let compiled = RegisteredOperations::resolve(&compiled_plan.1, &compiled_plan.0).unwrap();
         assert_ne!(compiled.registry_digest, operations.registry_digest);
+        assert_eq!(compiled.operator_registry_digest, None);
+        let built_in_plan =
+            crate::preflight::registered_execution_plan(&compiled_plan.1, &compiled_plan.0, 1)
+                .unwrap();
+        assert_eq!(built_in_plan.operator_registry_digest, None);
     }
 
     #[test]

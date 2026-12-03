@@ -18,6 +18,8 @@ use scourge_core::{
 
 const RECORD: &[u8] =
     include_bytes!("../../../fixtures/contracts/scourge-v1/verification-record.json");
+const OPERATOR_RECORD: &[u8] =
+    include_bytes!("../../../fixtures/contracts/scourge-v1/verification-record-operator.json");
 const INTENT: &[u8] =
     include_bytes!("../../../fixtures/contracts/scourge-v1/publication-intent.json");
 const REQUEST: &[u8] = include_bytes!("../../../fixtures/contracts/scourge-v1/request-input.json");
@@ -127,6 +129,37 @@ fn optional_finding_caveats_are_compatible_across_the_extensible_v1_envelope() {
         wire::from_slice::<ResponseV1>(&canonical::to_vec(&nested_addition).unwrap()),
         Err(JsonError::InvalidShape)
     );
+}
+
+#[test]
+fn operator_registry_digest_is_optional_and_absent_for_built_in_records() {
+    let built_in: VerificationV1 = wire::from_slice(RECORD).unwrap();
+    assert!(built_in.operator_registry_digest.is_none());
+    let reencoded = wire::to_vec(&built_in).unwrap();
+    assert!(
+        !canonical::parse(&reencoded)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("operator_registry_digest")
+    );
+    let mut explicit_null = canonical::parse(RECORD).unwrap();
+    explicit_null["operator_registry_digest"] = Value::Null;
+    let explicit_null: VerificationV1 =
+        wire::from_slice(&canonical::to_vec(&explicit_null).unwrap()).unwrap();
+    assert!(explicit_null.operator_registry_digest.is_none());
+
+    let operator: VerificationV1 = round_trip(OPERATOR_RECORD);
+    assert_eq!(
+        operator
+            .operator_registry_digest
+            .as_ref()
+            .map(|digest| digest.as_str()),
+        Some("e".repeat(64).as_str())
+    );
+    let mut malformed = canonical::parse(OPERATOR_RECORD).unwrap();
+    malformed["operator_registry_digest"] = json!("not-a-digest");
+    assert!(wire::from_slice::<VerificationV1>(&canonical::to_vec(&malformed).unwrap()).is_err());
 }
 
 #[test]

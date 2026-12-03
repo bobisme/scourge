@@ -55,6 +55,20 @@ ACCOUNTS = {
 }
 
 
+def find_key(value, key):
+    """The first value stored under `key` anywhere in a JSON document."""
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            found = find_key(item, key)
+            if found is not None:
+                return found
+    return None
+
+
 def fail(message):
     sys.exit(f"operator-runtime-check: FAIL: {message}")
 
@@ -332,6 +346,14 @@ def main():
         show("lead add", lead)
         _, plan = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id, "--plan")
         show("verify --plan", plan)
+        found = find_key(plan, "operator_registry_digest")
+        if args.routed:
+            if found != pinned["digest"]:
+                fail(f"verify --plan shows operator registry digest {found!r}, binding pins "
+                     f"{pinned['digest']}")
+            print(f"verify --plan shows operator registry {found}")
+        elif found is not None:
+            fail(f"verify --plan shows an operator registry digest {found!r} for built-in entries")
         code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
                                 expect_ok=False)
         show("verify", verdict)

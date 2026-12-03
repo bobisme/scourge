@@ -318,7 +318,13 @@ class CrossLaneContracts(unittest.TestCase):
         record = read_json(EXAMPLES / "verification-record.json")
         validate_record(record)
         self.assertEqual((record["result"], record["effects"], record["cleanup"]), ("invalid", "observed", "unknown"))
-        for key in SHAPES["scourge.verification.v1"]:
+        operator = read_json(EXAMPLES / "verification-record-operator.json")
+        validate_record(operator)
+        self.assertEqual(operator["operator_registry_digest"], "e" * 64)
+        validate_record(dict(record, operator_registry_digest=None))
+        with self.assertRaises(ValueError):
+            validate_record(dict(record, operator_registry_digest="not-a-digest"))
+        for key in SHAPES["scourge.verification.v1"].keys() - OPTIONAL_FIELDS["scourge.verification.v1"]:
             changed = record.copy()
             del changed[key]
             with self.assertRaises(ValueError):

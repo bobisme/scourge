@@ -310,6 +310,9 @@ impl DeclaredPreflight<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredExecutionPlan {
     pub registry_digest: Sha256Digest,
+    /// The binding's operator-entries digest when they extend the registry;
+    /// `None` for built-in entries.
+    pub operator_registry_digest: Option<Sha256Digest>,
     pub round_count: u64,
     /// Ordered dispatches in each frozen round.
     pub dispatches: Vec<PlannedDispatch>,
@@ -1126,6 +1129,7 @@ pub fn registered_execution_plan(
     }
     Ok(RegisteredExecutionPlan {
         registry_digest: operations.registry_digest.clone(),
+        operator_registry_digest: operations.operator_registry_digest.clone(),
         round_count,
         dispatches: operations
             .recipe

@@ -729,6 +729,7 @@ pub(crate) fn versions_section(record: &VerificationV1) -> VersionsSection {
         experiment_digest: record.experiment_digest.clone(),
         verifier: record.verifier.clone(),
         instrument: record.instrument.clone(),
+        operator_registry_digest: record.operator_registry_digest.clone(),
     }
 }
 

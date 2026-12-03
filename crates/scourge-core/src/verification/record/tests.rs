@@ -1054,6 +1054,7 @@ fn context() -> VerificationContext {
             commit: None,
             binary_digest: Sha256Digest::of(b"test verifier"),
         },
+        operator_registry_digest: None,
         started_at: timestamp("2026-11-24T00:00:00Z"),
         finished_at: timestamp("2026-11-24T00:00:02Z"),
     }
@@ -1062,6 +1063,7 @@ fn context() -> VerificationContext {
 fn sealed_verification_material(
     capture: &crate::evidence::Finalized,
     manifest: &ManifestRevision,
+    operator_registry_digest: Option<Sha256Digest>,
 ) -> crate::rounds::VerificationMaterial {
     let observation = || {
         crate::teapot::InstrumentObservation::verification_fixture(
@@ -1089,11 +1091,46 @@ fn sealed_verification_material(
         target_isolation: TargetIsolation::SeparatePrincipals,
         environment_kind: EnvironmentKind::Simulated,
         enforcement: Enforcement::Unenforced,
+        operator_registry_digest,
     }
 }
 
 fn timestamp(value: &str) -> Timestamp {
     value.parse().unwrap()
+}
+
+#[test]
+fn a_record_carries_the_operator_registry_digest_only_when_operator_entries_were_used() {
+    let digest = Sha256Digest::of(b"pinned operator registry");
+    let fixture = fixture(F2Case::True);
+    let mut operator = context();
+    operator.operator_registry_digest = Some(digest.clone());
+    let stored =
+        evaluate_and_store_with(&fixture.evidence, fixture.acquisition(), operator).unwrap();
+    assert_eq!(stored.record.operator_registry_digest, Some(digest.clone()));
+    let bytes = wire::to_vec(&stored.record).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["operator_registry_digest"], serde_json::json!(digest));
+    assert_eq!(
+        read_record(&fixture.evidence, &stored.artifact)
+            .unwrap()
+            .record
+            .operator_registry_digest,
+        Some(digest)
+    );
+
+    let built_in = self::fixture(F2Case::True);
+    let stored =
+        evaluate_and_store_with(&built_in.evidence, built_in.acquisition(), context()).unwrap();
+    assert_eq!(stored.record.operator_registry_digest, None);
+    let value: serde_json::Value =
+        serde_json::from_slice(&wire::to_vec(&stored.record).unwrap()).unwrap();
+    assert!(
+        !value
+            .as_object()
+            .unwrap()
+            .contains_key("operator_registry_digest")
+    );
 }
 
 #[test]
@@ -1742,7 +1779,9 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
         .find_request(&scope, &run.request_key)
         .unwrap()
         .unwrap();
-    let verification = sealed_verification_material(&capture, &manifest);
+    let operator_digest = Sha256Digest::of(b"sealed operator registry");
+    let verification =
+        sealed_verification_material(&capture, &manifest, Some(operator_digest.clone()));
     let execution = ExecutedRounds::verification_fixture(crate::rounds::ExecutedRoundsFixture {
         acceptance,
         experiment: fixture.experiment,
@@ -1769,6 +1808,10 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
     assert_eq!(context.effects, Effect::Observed);
     assert_eq!(context.edit_surface_start.len(), 1);
     assert_eq!(context.edit_surface_end.len(), 1);
+    assert_eq!(
+        context.operator_registry_digest,
+        Some(operator_digest.clone())
+    );
     assert!(matches!(
         VerificationContext::from_execution(
             &execution,
@@ -1806,6 +1849,10 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
     assert_eq!(store.revision().unwrap(), before);
     let linked = evaluate_and_publish(&evidence, store, &execution, context).unwrap();
     assert_eq!(linked.stored.record.result, OracleResult::True);
+    assert_eq!(
+        linked.stored.record.operator_registry_digest,
+        Some(operator_digest)
+    );
     assert_eq!(linked.publication.index.sequence, 1);
     assert_eq!(store.revision().unwrap(), before + 3);
     let key = linked.publication.intent.intent_id.as_str();
@@ -4010,6 +4057,9 @@ pub(crate) fn genuine_record() -> GenuineRecord {
     let mut verification = stored.record;
     verification.record_id = format!("V-{TOKEN}").parse().unwrap();
     verification.run_nonce = TOKEN.parse().unwrap();
+    // A record verified through operator entries pins the registry digest;
+    // the exported fixture bundle shows it.
+    verification.operator_registry_digest = Some(Sha256Digest::of(b"genuine operator registry"));
     let record_bytes = wire::to_vec(&verification).unwrap();
     let lineage =
         fixture.evidence.inputs.lock().unwrap()[stored.artifact.artifact_id.as_str()].clone();

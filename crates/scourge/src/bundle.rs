@@ -154,6 +154,9 @@ pub(crate) fn write_human(
                 record.record_id,
                 record.reevaluation.replace('_', " ")
             )?;
+            if let Some(digest) = &record.operator_registry_digest {
+                writeln!(stdout, "{indent}{indent}operator registry  {digest}")?;
+            }
             for obligation in &record.obligations {
                 if obligation.inspectability == "checkable" {
                     writeln!(
@@ -252,6 +255,8 @@ struct Stated {
 struct Record {
     record_id: String,
     reevaluation: String,
+    #[serde(default)]
+    operator_registry_digest: Option<String>,
     obligations: Vec<Obligation>,
 }
 

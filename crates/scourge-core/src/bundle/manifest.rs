@@ -322,6 +322,10 @@ pub struct VersionsSection {
     pub experiment_digest: Sha256Digest,
     pub verifier: Verifier,
     pub instrument: Instrument,
+    /// The pinned operator registry digest, present only for a record
+    /// verified through operator-declared entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_registry_digest: Option<Sha256Digest>,
 }
 
 /// Section 3: target identity and strength, environment kind, observation window.

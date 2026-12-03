@@ -446,6 +446,66 @@ fn a_section_that_contradicts_its_record_fails_integrity() {
 }
 
 #[test]
+fn the_operator_registry_digest_is_a_checked_section_field() {
+    let bundle = complete();
+    let pinned = bundle
+        .genuine
+        .verification
+        .operator_registry_digest
+        .clone()
+        .expect("the genuine record pins an operator registry");
+    let manifest = manifest_of(&bundle.root);
+    assert_eq!(
+        manifest.findings[0].versions[0].operator_registry_digest,
+        Some(pinned.clone())
+    );
+    let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+    assert_eq!(failures(&report), []);
+    assert_eq!(
+        only_record(&report).operator_registry_digest,
+        Some(pinned.clone())
+    );
+
+    // Dropping or swapping the digest in the manifest contradicts the record.
+    for forged in [None, Some(Sha256Digest::of(b"another registry"))] {
+        let mut manifest = manifest_of(&bundle.root);
+        manifest.findings[0].versions[0].operator_registry_digest = forged;
+        write_manifest(&bundle.root, &manifest);
+        let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+        assert_eq!(
+            failures(&report),
+            [(
+                FailureKind::SectionMismatch,
+                bundle.genuine.verification.record_id.as_str().to_owned()
+            )]
+        );
+    }
+}
+
+#[test]
+fn a_built_in_record_has_no_operator_registry_digest_in_its_bundle() {
+    let bundle = export_genuine(&[], Freshness::Current, |record| {
+        assert!(
+            record
+                .as_object_mut()
+                .unwrap()
+                .remove("operator_registry_digest")
+                .is_some()
+        );
+    });
+    let manifest = manifest_of(&bundle.root);
+    assert_eq!(
+        manifest.findings[0].versions[0].operator_registry_digest,
+        None
+    );
+    let text = std::fs::read_to_string(bundle.root.join("manifest.json")).unwrap();
+    assert!(!text.contains("operator_registry_digest"));
+    let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+    assert_eq!(failures(&report), []);
+    assert_eq!(only_record(&report).operator_registry_digest, None);
+}
+
+#[test]
 fn the_historical_status_is_shown_at_its_named_snapshot() {
     let bundle = export_genuine(&[], Freshness::Historical, |_| {});
     let report = check(&bundle.root, &LocalOracles::installed()).unwrap();

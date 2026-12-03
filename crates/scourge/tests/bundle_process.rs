@@ -9,7 +9,8 @@ use std::{
     process::{Command, Output},
 };
 
-use serde_json::Value;
+use scourge_core::canonical::Sha256Digest;
+use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -89,6 +90,8 @@ fn a_recipient_checks_the_complete_bundle_without_a_workspace() {
     assert_eq!(check["provenance"]["reason"], "unsigned");
     let record = &check["findings"][0]["records"][0];
     assert_eq!(record["reevaluation"], "agreed");
+    let pinned = Sha256Digest::of(b"genuine operator registry");
+    assert_eq!(record["operator_registry_digest"], json!(pinned));
     assert!(
         record["obligations"]
             .as_array()
@@ -105,6 +108,10 @@ fn a_recipient_checks_the_complete_bundle_without_a_workspace() {
         .unwrap();
     assert!(text.status.success(), "{text:?}");
     let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains(&format!("operator registry  {}\n", pinned.as_str())),
+        "{text}"
+    );
     for line in [
         "integrity  passed\n",
         "provenance  unestablished  unsigned\n",
