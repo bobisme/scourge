@@ -63,7 +63,8 @@ impl ReadStore {
         self.snapshot(|snapshot| check_workspace(snapshot.db, workspace_id))
     }
 
-    /// Verify the complete one-engagement seed used by an idempotent demo
+    /// Verify the demo engagement's seed (exactly one row and revision for it;
+    /// engagements the operator added later are left alone) used by an idempotent demo
     /// publication. A named SQLite file is not adopted on owner metadata alone.
     pub(crate) fn verify_demo_seed(
         &self,
@@ -74,10 +75,19 @@ impl ReadStore {
     ) -> Result<()> {
         self.snapshot(|snapshot| {
             check_workspace(snapshot.db, workspace_id)?;
-            let engagements: i64 =
-                snapshot
-                    .db
-                    .query_row("SELECT count(*) FROM engagements", [], |row| row.get(0))?;
+            let present: i64 = snapshot.db.query_row(
+                "SELECT count(*) FROM engagements WHERE id=?1",
+                [engagement.as_str()],
+                |row| row.get(0),
+            )?;
+            // An engagement the operator added later carries a manifest
+            // revision; a bare row has no provenance and is not adopted.
+            let unmanifested: i64 = snapshot.db.query_row(
+                "SELECT count(*) FROM engagements WHERE NOT EXISTS \
+                 (SELECT 1 FROM engagement_revisions WHERE engagement_id=engagements.id)",
+                [],
+                |row| row.get(0),
+            )?;
             let revisions: i64 = snapshot.db.query_row(
                 "SELECT count(*) FROM engagement_revisions WHERE engagement_id=?1",
                 [engagement.as_str()],
@@ -98,7 +108,8 @@ impl ReadStore {
                 artifact.digest.as_str(),
                 pass.as_str(),
             );
-            if engagements != 1
+            if present != 1
+                || unmanifested != 0
                 || revisions != 1
                 || seed.as_ref().map(|(revision, id, digest, pass)| {
                     (*revision, id.as_str(), digest.as_str(), pass.as_str())

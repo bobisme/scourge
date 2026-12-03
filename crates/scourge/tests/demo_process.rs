@@ -1863,3 +1863,56 @@ fn added_engagement_shares_the_demo_runtime_and_the_demo_still_stops() {
     running.stop(&start["demo"]["stop_argv"]);
     assert_closed(address);
 }
+
+// bn-xfh8: demo, `engagement add`, then `demo PATH` again must not trip the
+// demo seed check on the added engagement row, and must leave it intact.
+// Run with `SCOURGE_TEAPOT_BIN=... SCOURGE_INVESTIGATION_BIN=... cargo test -p
+// scourge --test demo_process -- --ignored rerun_demo`.
+#[test]
+#[ignore = "requires the exact qualified native executables and disposable loopback sockets"]
+fn rerun_demo_after_engagement_add_keeps_the_added_engagement() {
+    let teapot = qualified_path("SCOURGE_TEAPOT_BIN");
+    let investigation = qualified_path("SCOURGE_INVESTIGATION_BIN");
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let demo = [
+        "--format",
+        "json",
+        "demo",
+        workspace,
+        "--teapot",
+        teapot.to_str().unwrap(),
+        "--investigation",
+        investigation.to_str().unwrap(),
+    ];
+    let start = fixture.run(&demo, 0);
+    let mut running = Running {
+        fixture: &fixture,
+        active: true,
+    };
+    let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/target/schema-examples/engagement.toml");
+    let copy = fixture.root.path().join("copy.toml");
+    fs::copy(&example, &copy).unwrap();
+    let added_args = [
+        "--json",
+        "--workspace",
+        workspace,
+        "engagement",
+        "add",
+        copy.to_str().unwrap(),
+        "--name",
+        "copy",
+    ];
+    fixture.run(&added_args, 0);
+
+    // Re-running the demo succeeds and keeps the demo ready.
+    let again = fixture.run(&demo, 0);
+    assert_eq!(again["result"], "demo-ready", "{again:#}");
+
+    // The added engagement is still bound and usable.
+    let checked = live_check(&fixture, workspace, "copy");
+    assert_eq!(checked["result"], "passed", "{checked:#}");
+
+    running.stop(&start["demo"]["stop_argv"]);
+}
