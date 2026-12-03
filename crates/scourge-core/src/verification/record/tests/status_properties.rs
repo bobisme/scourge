@@ -40,6 +40,10 @@ enum RunKind {
         baseline: &'static str,
         property: PropertyResult,
     },
+    /// A passing retest whose baseline record is not in the store (F-52).
+    RetestOfMissingBaseline {
+        baseline: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +278,46 @@ fn witnesses() -> impl IntoIterator<Item = (&'static str, Rule, Vec<Action>)> {
                     IntegrityFailure,
                     Unestablished,
                     Some(("positive", "fix")),
+                ),
+            ],
+        ),
+        (
+            "retest of a missing baseline",
+            OwnerOnly,
+            vec![
+                publish("positive", Positive),
+                publish(
+                    "fix",
+                    RetestOfMissingBaseline {
+                        baseline: "positive",
+                    },
+                ),
+                check(
+                    "F-52 baseline absent",
+                    IntegrityFailure,
+                    Unestablished,
+                    None,
+                ),
+            ],
+        ),
+        (
+            "newer true overtakes a passed retest",
+            OwnerOnly,
+            vec![
+                publish("positive", Positive),
+                publish("fix", retest("positive", NoViolationWithinTestedScope)),
+                check(
+                    "retest decides",
+                    Verified,
+                    FixedWithinTestedScope,
+                    Some(("positive", "fix")),
+                ),
+                publish("new", Positive),
+                check(
+                    "F-53 newer true",
+                    Verified,
+                    AsObserved,
+                    Some(("new", "new")),
                 ),
             ],
         ),
@@ -657,6 +701,23 @@ impl History {
                     intermittent_sampling: None,
                 });
             }
+            RunKind::RetestOfMissingBaseline { baseline } => {
+                let (artifact, baseline) = self.record(baseline);
+                record.kind = RecordKind::Retest;
+                for round in &mut record.rounds {
+                    round.phase = RoundPhase::RetestCandidate;
+                }
+                record.retest = Some(Retest {
+                    baseline_record: record_id("ghost"),
+                    baseline_digest: artifact.digest.clone(),
+                    mode: RetestMode::Sequential,
+                    property_result: PropertyResult::NoViolationWithinTestedScope,
+                    functional_result: FunctionalResult::PreservedWithinTestedScope,
+                    paired_baseline_target: None,
+                    intermittent_sampling: None,
+                });
+                let _ = baseline;
+            }
             _ => {}
         }
         prepared.bytes = wire::to_vec(record).unwrap();
@@ -859,8 +920,8 @@ fn generated_status_histories() {
             histories += 1;
         }
     }
-    assert_eq!(histories, 36);
-    assert_eq!(decisions, 112);
+    assert_eq!(histories, 44);
+    assert_eq!(decisions, 124);
     assert!(
         noise >= histories,
         "expected generated invalid records throughout the histories"

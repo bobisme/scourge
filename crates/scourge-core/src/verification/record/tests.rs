@@ -2867,6 +2867,14 @@ fn linked_snapshot_binds_exact_published_record_and_originals() {
     assert_eq!(computed.deciding_record.as_ref(), Some(&newer.record_id));
     synthetic.records[0].1.custody = Custody::Isolated;
     refresh_synthetic_record(&mut synthetic, 0);
+    // The retest still names its baseline by the baseline's new digest.
+    let baseline_digest = synthetic.records[0].0.digest.clone();
+    synthetic.records[1]
+        .1
+        .retest
+        .as_mut()
+        .unwrap()
+        .baseline_digest = baseline_digest;
     let third_retest = crate::verification::status::StatusComputer::compute_for_test(
         &published.stored.record.lead_id,
         &synthetic,

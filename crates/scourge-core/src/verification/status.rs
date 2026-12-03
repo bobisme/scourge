@@ -347,6 +347,20 @@ impl StatusComputer {
         }) {
             return integrity();
         }
+        // A retest names the record it retested and that record's digest. If
+        // the store no longer holds that exact record, the retest's originals
+        // are gone and it cannot read as a fix (INV-04, F-52).
+        if records.iter().any(|(_, r)| {
+            r.retest.as_ref().is_some_and(|retest| {
+                !records.iter().any(|(artifact, earlier)| {
+                    earlier.record_id == retest.baseline_record
+                        && earlier.sequence < r.sequence
+                        && artifact.digest == retest.baseline_digest
+                })
+            })
+        }) {
+            return integrity();
+        }
         let qualifies = |custody| audience == Audience::Internal || custody == Custody::Isolated;
         let s = records
             .iter()
