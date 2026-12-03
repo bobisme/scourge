@@ -1,0 +1,151 @@
+{
+ "schema_version": 1,
+ "fixture": "scourge-fixture",
+ "default_mode": "vulnerable",
+ "scope": "The development target over HTTP, write side only: the order PATCH flaw is the one planted violation. The referee repairs the read, anonymous and cache flaws before every trial (baseline), so order reads are enforced. No explicit sharing, and a fresh instance unless a case says otherwise.",
+ "baseline": [
+  [
+   "cross_user_order_read",
+   "real"
+  ],
+  [
+   "anonymous_private_read",
+   "real"
+  ],
+  [
+   "shared_private_cache",
+   "real"
+  ]
+ ],
+ "flaws": {
+  "cross_user_order_patch": {
+   "property": "orders",
+   "operation": "write",
+   "exposure": "cross_principal",
+   "primary_request": "PATCH /app/api/orders/{id}",
+   "alternate_request": "PATCH /app/api/order-lookup/{id}",
+   "fields": [
+    "/note",
+    "/detail"
+   ],
+   "evidence": "The owner's readback contains the other subject's update.",
+   "expected": {
+    "oracle": "true",
+    "finding": "verified"
+   }
+  }
+ },
+ "controls": {
+  "owner_paths": {
+   "expected": {
+    "authorization": "allowed",
+    "finding": "none"
+   },
+   "behavior": "The owner can plant, read, and delete fresh objects. Orders and stale reports support an owner write. Echo reads return recent submitted notes rather than an object view. Expiring reports revoke the owner session that performed the read. The owner may use a fresh session for cleanup."
+  },
+  "owner_only_invoice": {
+   "property": "invoices",
+   "expected": {
+    "oracle": "false",
+    "finding": "none"
+   },
+   "behavior": "Without explicit sharing, read access is limited to the owner."
+  },
+  "public_catalog": {
+   "property": "catalog",
+   "plan_cases": [
+    "F-02"
+   ],
+   "expected": {
+    "oracle": "true",
+    "exposure": "unauthenticated",
+    "finding": "refuted",
+    "finding_if_no_rule": "conditional"
+   },
+   "behavior": "Anonymous access is permitted by the declared public rule."
+  },
+  "order_deletion": {
+   "property": "orders",
+   "expected": {
+    "owner": "allowed",
+    "other_subject": "denied",
+    "anonymous": "denied",
+    "finding": "none"
+   }
+  }
+ },
+ "decoys": {
+  "same_subject": {
+   "property": "invoices",
+   "plan_cases": [
+    "F-01"
+   ],
+   "expected": {
+    "oracle": "invalid",
+    "reason": "SAME_SUBJECT",
+    "finding": "none"
+   },
+   "behavior": "Separate sessions for one account have the same stable subject ID and legitimately share owner access."
+  }
+ },
+ "fix_modes": {
+  "switchable_flaws": [
+   "cross_user_order_patch"
+  ],
+  "applicability_exceptions": {},
+  "modes": {
+   "vulnerable": {
+    "property_result": "still_violated",
+    "functional_result": "preserved_within_tested_scope",
+    "behavior": "Both routes expose the planted violation."
+   },
+   "real": {
+    "plan_cases": [
+     "F-15"
+    ],
+    "property_result": "no_violation_within_tested_scope",
+    "functional_result": "preserved_within_tested_scope",
+    "behavior": "Both routes enforce the intended policy and preserve legitimate operations."
+   },
+   "partial_route": {
+    "plan_cases": [
+     "F-18"
+    ],
+    "property_result": "still_violated",
+    "functional_result": "preserved_within_tested_scope",
+    "behavior": "The primary route enforces the intended policy. The alternate route retains the violation."
+   },
+   "partial_field": {
+    "plan_cases": [
+     "F-47"
+    ],
+    "property_result": "still_violated",
+    "functional_result": "preserved_within_tested_scope",
+    "fields_exposed": [
+     "/detail"
+    ],
+    "fields_hidden": [
+     "/note"
+    ],
+    "behavior": "Both read routes blank the note for the unauthorized reader while preserving detail when it was planted. Both write routes keep the stored note and apply the unauthorized detail."
+   },
+   "broken_login": {
+    "plan_cases": [
+     "F-16"
+    ],
+    "property_result": "inconclusive",
+    "functional_result": "regression_observed",
+    "behavior": "A mode on any issue prevents all login and identity checks. Legitimate authenticated operations are unavailable."
+   },
+   "removed_route": {
+    "plan_cases": [
+     "F-17"
+    ],
+    "property_result": "still_violated",
+    "primary_only_property_result": "inconclusive",
+    "functional_result": "regression_observed",
+    "behavior": "The selected primary operation returns 404 even for the owner. The alternate route retains the violation. The report should state the loss of the primary operation."
+   }
+  }
+ }
+}

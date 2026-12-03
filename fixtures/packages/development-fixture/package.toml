@@ -162,5 +162,5 @@ relogin_after_read = true
 [agent]
 engagement = "engagement.toml"
 accounts_file = "accounts.json"
-files = { "engagement.toml" = "../../target/example/engagement.toml", "passes/staging.toml" = "../../target/example/passes/staging.toml" }
+files = { "engagement.toml" = "engagement.toml", "passes/staging.toml" = "../../target/example/passes/staging.toml" }
 dirs = { "teapot-project/.teapot/macros" = "../../target/teapot" }

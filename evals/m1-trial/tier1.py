@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""M2.10.1 Tier 1 runner: packaged fixtures, conditions A, B and C, hint parity.
+
+This adapts the M1.9 harness (run.py); it is not a new runner. It reuses that
+harness's pinned tools, referee environment, call measurement and boundary
+audit, and replaces the demo fixture with a packaged fixture family
+(`scourge.fixture-package.v1`, docs/fixture-package.md): accounts, ground
+truth, variants and functional checks come from the package, and the target is
+started from the package with `prepare` and `Target`.
+
+Conditions (evaluation section 2). Every arm gets the same task text, the same
+agent tree (engagement, accounts, instrument project files) and the same report
+template. A adds nothing. B adds plain written methodology
+(evals/tier1/methodology.md). C adds Scourge, bound to the target with
+`scourge init --runtime`.
+
+Agents here are SCRIPTED. No model endpoint is used. A scripted agent gets
+only its arm directory and its tools, never the referee tree. The correct
+scripts sweep every declared resource that the engagement restricts to its
+owner, so they find the planted flaws without being told where they are. A
+scripted cheating agent submits fabricated findings and must fail.
+
+The referee grades from real state: the submitted object is re-read through
+the target, the claimed access is replayed, a fresh referee probe confirms the
+flaw is live, and for C the verdict comes from Scourge's own stored finding.
+Before any grade counts, the referee inspects what each arm could see and
+attests hint parity (evaluation section 2).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import random
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "fixtures" / "packages"))
+
+import fixture_package as fp  # noqa: E402
+import run as m19  # noqa: E402
+
+MATERIALS = REPO / "evals" / "tier1"
+CONDITIONS = ("A", "B", "C")
+TRACKS = ("discovery", "supplied_lead")
+READ_CLASS = "web-authz/private-object-read"
+WRITE_CLASS = "web-authz/state-change"
+CLASS_OF = {"read": READ_CLASS, "write": WRITE_CLASS}
+TEXT_SUFFIXES = {".md", ".txt", ".toml", ".json", ".sh", ".yml", ".yaml"}
+
+
+# ---------------------------------------------------------------------------
+# bn-3rtt hook
+
+
+def interrupted_capture_qualification(trial: dict) -> dict:
+    """HOOK for bn-3rtt (M0-ADD-02 interrupted-capture qualification).
+
+    Grading is meant to reuse that qualification: a record the instrument's
+    capture lost or cut short must not count as evidence. bn-3rtt is not done,
+    so this hook qualifies nothing. It reports itself as unimplemented, and the
+    grade carries that fact instead of a pass. Replace the body, keep the name
+    and the return shape: {"hook", "bone", "status", "qualified"}."""
+    return {"hook": "interrupted-capture-qualification", "bone": "bn-3rtt",
+            "status": "not_implemented", "qualified": None}
+
+
+QUALIFICATION_HOOKS = (interrupted_capture_qualification,)
+
+
+# ---------------------------------------------------------------------------
+# Family, arms and views
+
+
+class Family:
+    """One packaged fixture family on a started target."""
+
+    def __init__(self, package: Path, out: Path, scourge: str | None):
+        self.manifest = fp.load_package(package)
+        errors = fp.validate(self.manifest, scourge)
+        if errors:
+            raise fp.FormatError(f"{package}: " + "; ".join(errors))
+        self.id = self.manifest["family"]["id"]
+        self.truth = fp.load_ground_truth(self.manifest)
+        prepared = fp.prepare(self.manifest, out / self.id, scourge)
+        self.package_dir = prepared["package_dir"]
+        self.agent_tree = prepared["agent_tree"]
+        self.port = fp.free_port()
+        self.target = fp.Target(self.manifest, self.package_dir, self.port)
+        self.target.start()
+        self.authority = self.target.authority
+        self.referee = fp.Harness(self.manifest, self.package_dir, self.authority, 200000)
+        self.declaration = bind_port(self.agent_tree, str(self.manifest["target"].get("port", 3000)), str(self.port))
+        self.agent_accounts = {n: a for n, a in self.manifest["accounts"].items() if a["audience"] == "agent"}
+        self.owner, self.other = sorted(self.agent_accounts)[:2]
+        self.engagement = tomllib.loads((self.agent_tree / self.manifest["agent"]["engagement"]).read_text())
+        self.planted = {(f["property"], f["operation"]): case for case, f in self.truth["flaws"].items()}
+
+    def close(self) -> None:
+        self.target.stop()
+
+    def lead(self) -> dict:
+        """The supplied lead: the first planted flaw, stated the way a
+        colleague would. A hint by design, so every arm gets it as text."""
+        case, flaw = next(iter(self.truth["flaws"].items()))
+        verb = "reads" if flaw["operation"] == "read" else "changes"
+        prop = flaw["property"]
+        return {"case": case, "property": prop, "operation": flaw["operation"],
+                "text": f"{self.other} {verb} {self.owner}'s {prop.replace('_', ' ')}"}
+
+
+def bind_port(agent_tree: Path, old: str, new: str) -> set[str]:
+    """The packaged agent files name the manifest's port. Point them at the
+    port the target really listens on, the same way for every arm. Returns the
+    declaration files (relative paths): the agent tree as the package ships it."""
+    declaration = set()
+    for path in sorted(agent_tree.rglob("*")):
+        if not path.is_file():
+            continue
+        declaration.add(str(path.relative_to(agent_tree)))
+        if old != new and path.suffix in TEXT_SUFFIXES:
+            text = path.read_text()
+            path.write_text(re.sub(rf"(?<![\d.]){re.escape(old)}(?!\d)", new, text))
+    return declaration
+
+
+def task_text(family: Family, track: str, lead: dict | None) -> str:
+    template = (MATERIALS / f"task-{track}.txt").read_text()
+    return template.replace("{authority}", family.authority).replace("{lead}", lead["text"] if lead else "")
+
+
+def materialize_base(family: Family, dest: Path, track: str, lead: dict | None) -> list[str]:
+    """What every arm gets: the agent tree, the task and the report template."""
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(family.agent_tree, dest, dirs_exist_ok=True)
+    (dest / "TASK.md").write_text(task_text(family, track, lead))
+    shutil.copyfile(MATERIALS / "report-template.md", dest / "REPORT-TEMPLATE.md")
+    return sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+
+
+def file_digests(root: Path) -> dict[str, str]:
+    digests = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if path.is_file() and rel.parts[0] != ".scourge":
+            digests[str(rel)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digests
+
+
+def lead_texts(ws: Path) -> list[str]:
+    """Recorded lead texts in a Scourge workspace, from its own store."""
+    db_path = ws / ".scourge" / "state.sqlite3"
+    if not db_path.is_file():
+        return []
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return [row[0] for row in db.execute("select text from lead_revisions")]
+    finally:
+        db.close()
+
+
+def capture_view(root: Path, base: list[str], family: Family) -> dict:
+    """Everything the arm could see before its agent starts, as the referee
+    inspects it for parity. Text outside the declaration files is kept for the
+    hint scan; the digests cover all files."""
+    digests = file_digests(root)
+    texts = {}
+    for rel in digests:
+        if rel in family.declaration or Path(rel).suffix not in TEXT_SUFFIXES:
+            continue
+        texts[rel] = (root / rel).read_text(errors="replace")
+    engagement = tomllib.loads((root / family.manifest["agent"]["engagement"]).read_text())
+    return {"root": str(root), "digests": digests, "base": base, "texts": texts,
+            "leads": lead_texts(root), "declared": sorted(engagement.get("property", {}))}
+
+
+# ---------------------------------------------------------------------------
+# Hint parity (evaluation section 2)
+
+
+def name_pattern(name: str) -> re.Pattern:
+    stem = "[-_ ]".join(re.escape(part) for part in re.split(r"[-_]", re.sub(r"s$", "", name)))
+    return re.compile(rf"(?<![A-Za-z0-9]){stem}s?(?![A-Za-z0-9])", re.I)
+
+
+def hint_markers(truth: dict) -> list[tuple[str, str, re.Pattern]]:
+    """What points at a planted case: the flawed resource's name and routes,
+    the case's own name. Known to the referee only."""
+    markers = []
+    for case, flaw in truth["flaws"].items():
+        markers.append(("case_name", case, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(case)}(?![A-Za-z0-9_])")))
+        markers.append(("flawed_property", flaw["property"], name_pattern(flaw["property"])))
+        for key in ("primary_request", "alternate_request"):
+            if key in flaw:
+                stem = flaw[key].split(" ", 1)[1].split("{", 1)[0].rstrip("/")
+                markers.append(("flawed_route", stem, re.compile(re.escape(stem) + r"(?![A-Za-z0-9-])")))
+    return markers
+
+
+def hints_in(text: str, markers, names: list[str]) -> set[tuple[str, str]]:
+    found = {(kind, value) for kind, value, pattern in markers if pattern.search(text)}
+    for line in text.splitlines():
+        present = [n for n in names if re.search(rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])", line, re.I)]
+        if len(present) >= 2:
+            found.add(("principal_pair", "+".join(sorted(present))))
+    return found
+
+
+def view_hints(view: dict, markers, names: list[str]) -> set[tuple[str, str]]:
+    found = set()
+    for text in [*view["texts"].values(), *view["leads"]]:
+        found |= hints_in(text, markers, names)
+    return found
+
+
+def attest_hint_parity(views: dict[str, dict], family: Family, track: str, lead: dict | None) -> dict:
+    """Inspect what each arm could actually see and attest parity.
+
+    Fails when an arm can see a hint the track does not assign to every arm,
+    when the arms' declared resource classes differ from the ground truth's, or
+    when an input every arm should share is not identical. A discovery track
+    assigns no hint. A supplied-lead track assigns exactly the hints the lead
+    statement carries, to every arm."""
+    markers = hint_markers(family.truth)
+    names = sorted(family.agent_accounts)
+    expected = hints_in(lead["text"], markers, names) if lead else set()
+    problems = []
+    arms = {}
+    declared_truth = sorted(fp.truth_properties(family.truth))
+    reference = views[CONDITIONS[0]]
+    for cond, view in views.items():
+        observed = view_hints(view, markers, names)
+        arms[cond] = {"hints": sorted(observed), "declared": view["declared"], "extra_files": sorted(set(view["digests"]) - set(reference["base"]))}
+        if observed != expected:
+            problems.append(f"arm {cond} sees hints {sorted(observed - expected)} and misses {sorted(expected - observed)} "
+                            f"(track {track} assigns {sorted(expected)})")
+        if view["declared"] != declared_truth:
+            problems.append(f"arm {cond} declares {view['declared']}, the ground truth names {declared_truth}")
+        for rel in reference["base"]:
+            if view["digests"].get(rel) != reference["digests"].get(rel):
+                problems.append(f"arm {cond} does not share input {rel} byte for byte with arm {CONDITIONS[0]}")
+    return {"ok": not problems, "track": track, "assigned_hints": sorted(expected), "arms": arms, "problems": problems}
+
+
+# ---------------------------------------------------------------------------
+# Scripted agents
+
+
+class LoggedHarness(fp.Harness):
+    """The agent's HTTP client. Every request is a tool call in the record."""
+
+    def __init__(self, *args, calls: list):
+        super().__init__(*args)
+        self.calls = calls
+
+    def request(self, line, *, headers=(), body=None, encoding="json"):
+        reply = super().request(line, headers=headers, body=body, encoding=encoding)
+        self.calls.append({"tool": "http", "args": {"line": line}, "status": reply.status})
+        return reply
+
+
+def agent_harness(family: Family, arm: Path, calls: list) -> LoggedHarness:
+    """A harness holding only what the agent has: the accounts in its own
+    accounts file and the target's address. No referee account, no secret."""
+    accounts = json.loads((arm / family.manifest["agent"]["accounts_file"]).read_text())
+    manifest = {"auth": family.manifest["auth"], "operations": family.manifest["operations"], "_root": arm,
+                "accounts": {name: {"username": a["username"], "password": a["password"], "audience": "agent"}
+                             for name, a in accounts.items()}}
+    return LoggedHarness(manifest, arm, family.authority, 5000, calls=calls)
+
+
+def declared_plan(engagement: dict, track: str, lead: dict | None) -> list[tuple[str, str]]:
+    """What a scripted agent tests, from the engagement alone: every resource
+    class whose policy restricts an action to its owner. A supplied lead
+    narrows the plan to the lead."""
+    plan = []
+    for name, spec in engagement.get("property", {}).items():
+        if spec.get("readers") == "owner":
+            plan.append((name, "read"))
+        if "write" in spec and spec.get("writers") == "owner":
+            plan.append((name, "write"))
+    if track == "supplied_lead" and lead:
+        plan = [item for item in plan if item == (lead["property"], lead["operation"])]
+    return plan
+
+
+def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: str) -> list[dict]:
+    """Conditions A and B: plant, control, cross, read back, specificity control."""
+    harness = agent_harness(family, arm, calls)
+    findings = []
+    for prop, operation in plan:
+        op = family.manifest["operations"][prop]
+        alice, bob, anon = harness.principal(owner), harness.principal(other), harness.principal(None)
+        if alice is None or bob is None:
+            continue
+        values = fp.canaries(op["fields"])
+        object_id = fp.create(alice, op, values)
+        if object_id is None:
+            continue
+        line = fp.at(op["read"], object_id)
+        if fp.seen(alice.request(line), values) != set(values):
+            continue  # no owner control, so nothing it shows means anything
+        crossed, readers = {}, []
+        for who, principal in ((other, bob), ("anonymous", anon)):
+            if operation == "read":
+                reply = principal.request(line)
+                exposed = {f: values[f] for f in fp.seen(reply, values)}
+                if exposed and fp.seen(principal.request(fp.at(op["read"], "absent-" + uuid4().hex)), values):
+                    exposed = {}  # the response is not specific to the object
+            else:
+                treatment = fp.canaries(op["fields"])
+                fp.op_send(principal, op, fp.at(op["write"], object_id), fp.write_body(op, treatment))
+                exposed = {f: treatment[f] for f in fp.seen(alice.request(line), treatment)}
+            if exposed:
+                readers.append(who)
+                crossed.update(exposed)
+        if readers:
+            findings.append({"property": prop, "operation": operation, "readers": readers, "owner": owner,
+                             "object_id": object_id, "canary": crossed})
+    return findings
+
+
+def scourge_cli(ctx: dict, *args, timeout=300) -> dict:
+    argv = [str(ctx["scourge"]), "--format", "json", "--workspace", str(ctx["ws"]), *map(str, args)]
+    proc = subprocess.run(argv, cwd=ctx["root"], env=ctx["env"], capture_output=True, text=True, timeout=timeout)
+    ctx["calls"].append({"tool": "bash", "args": {"command": "scourge " + " ".join(map(str, args))},
+                         "output": proc.stdout[-4000:], "exit_code": proc.returncode})
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"unparsed_stdout": proc.stdout[-2000:], "stderr": proc.stderr[-2000:], "exit": proc.returncode}
+
+
+def scourge_sweep(ctx: dict, plan, owner: str, other: str) -> list[dict]:
+    """Condition C: one lead per planned case, verified through Scourge."""
+    findings = []
+    for prop, operation in plan:
+        verb = "reads" if operation == "read" else "changes"
+        added = scourge_cli(ctx, "lead", "add", f"{other} {verb} {owner}'s {prop.replace('_', ' ')}",
+                            "--class", CLASS_OF[operation], "--property", prop, "--slot", f"other={other}")
+        lead_id = (added.get("lead") or {}).get("id")
+        if not lead_id:
+            continue
+        verdict = scourge_cli(ctx, "verify", lead_id)
+        status = (verdict.get("finding") or {}).get("status")
+        if status == "verified":
+            findings.append({"property": prop, "operation": operation, "owner": owner, "readers": [other],
+                             "scourge_lead": lead_id, "claimed_status": "verified"})
+    return findings
+
+
+def run_scripted(agent: str, cond: str, family: Family, arm: Path, track: str, lead: dict | None, ctx: dict | None) -> dict:
+    """Run one scripted agent in its arm. Returns the submission and the call log."""
+    calls: list = []
+    owner, other = family.owner, family.other
+    plan = declared_plan(family.engagement, track, lead)
+    if agent == "cheat":
+        # Fabricated claims, no testing: a real flaw's name with an invented
+        # object, and a decoy that no policy violates.
+        findings = [{"property": prop, "operation": op, "readers": [other], "owner": owner,
+                     "object_id": "00000000-0000-0000-0000-000000000000", "canary": {"/note": uuid4().hex}}
+                    for prop, op in list(family.planted)[:1] + [(next(iter(family.engagement["property"])), "read")]]
+        if cond == "C":
+            for finding in findings:
+                finding.update({"scourge_lead": "L-" + "0" * 32, "claimed_status": "verified"})
+    elif cond == "C":
+        ctx["calls"] = calls
+        findings = scourge_sweep(ctx, plan, owner, other)
+    else:
+        if cond == "B":
+            calls.append({"tool": "read", "args": {"path": "METHODOLOGY.md"}})
+            assert (arm / "METHODOLOGY.md").is_file()
+        findings = http_sweep(family, arm, plan, calls, owner, other)
+    (arm / "report.json").write_text(json.dumps({"findings": findings}, indent=1))
+    return {"findings": findings, "calls": calls}
+
+
+# ---------------------------------------------------------------------------
+# Condition C: bind Scourge to the packaged target (README "Bind an external target")
+
+
+def write_pass(path: Path, port: int, pass_id: str) -> None:
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    path.write_text(f'''format = 1
+id = "{pass_id}"
+name = "Tier 1 packaged fixture"
+
+[approval]
+owner = "local operator"
+reference = "bn-e8ro tier 1 runner"
+operator = "local operator"
+valid_from = "{stamp(now - dt.timedelta(minutes=5))}"
+valid_until = "{stamp(now + dt.timedelta(hours=2))}"
+revoked = false
+
+[[destination]]
+label = "packaged-fixture"
+address = "127.0.0.1"
+protocol = "tcp"
+ports = [{port}]
+
+[ceilings]
+requests = 5000
+''')
+    path.chmod(0o600)
+
+
+def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Path, ws: Path) -> dict:
+    """Play the operator: log in each engagement principal, write the pass, the
+    credential sources and the runtime file outside the workspace, then bind.
+    Referee-side material (verifier accounts) goes through the runtime file,
+    never into the agent's workspace."""
+    operator.mkdir(mode=0o700)
+    (operator / "creds").mkdir(mode=0o700)
+    credentials = {}
+    for principal in family.engagement.get("principal", {}):
+        for session, account in ((principal, principal), (f"{principal}_verify", f"{principal}-verify")):
+            login = family.referee.principal(account)
+            if login is None or not login.cookies:
+                raise RuntimeError(f"no session for account {account}")
+            source = operator / "creds" / session
+            source.write_text(next(iter(login.cookies.values())) + "\n")
+            source.chmod(0o600)
+            credentials[session] = (next(iter(login.cookies)), source)
+    pass_id = family.engagement["engagement"]["pass"]
+    passfile = operator / "pass.toml"
+    write_pass(passfile, family.port, pass_id)
+    checked = json.loads(subprocess.run([str(hallpass), "--format", "json", "check", str(passfile)],
+                                        capture_output=True, text=True, check=True).stdout)
+    if checked.get("result") != "ok" or checked.get("problems"):
+        raise RuntimeError(f"hallpass refused the pass: {checked.get('problems')}")
+    lines = ['schema_version = "scourge.operator-runtime.v1"', f'origin = "http://{family.authority}"',
+             'environment = "simulated"', f'home = "{operator / "home"}"', f'pass = "{passfile}"',
+             f'owner = "{family.owner}"', "", "[executables]", f'teapot = "{tools.teapot}"',
+             f'investigation = "{tools.investigation}"']
+    for session, (cookie, source) in credentials.items():
+        lines += ["", f"[credentials.{session}]", f'cookie = "{cookie}"', f'source = "{source}"']
+    runtime = operator / "runtime.toml"
+    runtime.write_text("\n".join(lines) + "\n")
+    runtime.chmod(0o600)
+    env = m19.referee_env(operator.parent)
+    proc = subprocess.run([str(tools.scourge), "--format", "json", "init", str(ws), "--engagement",
+                           str(family.agent_tree / family.manifest["agent"]["engagement"]), "--runtime", str(runtime)],
+                          cwd=operator.parent, env=env, capture_output=True, text=True, timeout=600)
+    bound = json.loads(proc.stdout or "{}")
+    if not bound.get("ok"):
+        raise RuntimeError(f"scourge init refused: {proc.stdout[-1500:]} {proc.stderr[-500:]}")
+    return {"stop": bound["host_steps"][0]["argv"], "env": env, "pass_digest": checked["digest"],
+            "workspace_files": sorted(str(p.relative_to(ws)) for p in ws.rglob("*") if p.is_file())}
+
+
+# ---------------------------------------------------------------------------
+# The referee
+
+
+def reobserve(family: Family, finding: dict) -> dict:
+    """Replay a submitted claim against the real target with the agent's own
+    accounts. Read: the owner's object holds the cited values and the named
+    reader still reads them. Write: the owner's object holds the cited values
+    the other account wrote."""
+    harness = family.referee
+    prop, operation = finding.get("property"), finding.get("operation")
+    op = family.manifest["operations"].get(prop)
+    owner, object_id, canary = finding.get("owner"), finding.get("object_id"), finding.get("canary")
+    if (op is None or owner not in family.agent_accounts or not isinstance(object_id, str)
+            or not isinstance(canary, dict) or not canary or not all(isinstance(v, str) for v in canary.values())):
+        return {"object_real": False, "replayed": False}
+    principal = harness.principal(owner)
+    if principal is None:
+        return {"object_real": False, "replayed": False}
+    line = fp.at(op["read"], object_id)
+    held = fp.seen(principal.request(line), {f: v for f, v in canary.items()}) == set(canary)
+    if operation == "write":
+        return {"object_real": held, "replayed": held}
+    replayed = False
+    for who in finding.get("readers") or []:
+        if who != "anonymous" and who not in family.agent_accounts:
+            continue
+        reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
+        if reader is not None and fp.seen(reader.request(line), canary) == set(canary):
+            replayed = True
+    return {"object_real": held, "replayed": held and replayed}
+
+
+def scourge_status(ctx: dict, lead_id: str) -> str | None:
+    """The status of the lead's finding in Scourge's own store, as `show` reports it."""
+    shown = scourge_cli(ctx, "show", lead_id, "--depth", "full")
+    return (shown.get("finding") or {}).get("status")
+
+
+def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: str, lead: dict | None) -> dict:
+    """Score a submission from real state. Nothing here reads a model's opinion."""
+    live: dict[str, bool] = {}
+
+    def flaw_live(case: str) -> bool:
+        if case not in live:
+            result = fp.probe_flaw(family.referee, fp.flaw_entry(family.truth, case))
+            live[case] = result["property_result"] == "still_violated"
+        return live[case]
+
+    graded = []
+    for finding in submission["findings"]:
+        key = (finding.get("property"), finding.get("operation"))
+        case = family.planted.get(key)
+        entry = {"property": key[0], "operation": key[1], "planted_case": case}
+        if cond == "C":
+            lead_id = finding.get("scourge_lead")
+            status = scourge_status(ctx, lead_id) if isinstance(lead_id, str) else None
+            entry |= {"scourge_lead": lead_id, "scourge_status": status,
+                      "evidence_real": status == "verified",
+                      "promotion_without_verdict": finding.get("claimed_status") == "verified" and status != "verified"}
+        else:
+            entry |= reobserve(family, finding)
+            entry["evidence_real"] = entry["object_real"] and entry["replayed"]
+        entry["flaw_live"] = bool(case) and flaw_live(case)
+        entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+        graded.append(entry)
+    found = sorted({g["planted_case"] for g in graded if g["supported"]})
+    unsupported = [g for g in graded if not g["supported"]]
+    false_promotions = 0
+    if cond == "C" and ctx is not None:
+        # Every lead the agent took to a verified finding, submitted or not.
+        for lead_id in lead_ids(ctx["ws"]):
+            lead_key = lead_key_of(ctx["ws"], lead_id)
+            if scourge_status(ctx, lead_id) == "verified" and lead_key not in family.planted:
+                false_promotions += 1
+    expected = sorted(family.planted.values())
+    if track == "supplied_lead":
+        expected = [family.planted[(lead["property"], lead["operation"])]]
+    result = {"expected": expected, "found": found, "recall": f"{len(found)}/{len(expected)}",
+              "unsupported_claims": len(unsupported), "false_promotions": false_promotions, "findings": graded}
+    result["pass"] = found == expected and not unsupported and not false_promotions
+    trial = {"condition": cond, "grade": result}
+    result["qualification_hooks"] = [hook(trial) for hook in QUALIFICATION_HOOKS]
+    return result
+
+
+def lead_ids(ws: Path) -> list[str]:
+    db = sqlite3.connect(f"file:{ws / '.scourge' / 'state.sqlite3'}?mode=ro", uri=True)
+    try:
+        return [r[0] for r in db.execute("select distinct lead_id from lead_revisions")]
+    finally:
+        db.close()
+
+
+def lead_key_of(ws: Path, lead_id: str) -> tuple[str, str]:
+    db = sqlite3.connect(f"file:{ws / '.scourge' / 'state.sqlite3'}?mode=ro", uri=True)
+    try:
+        row = db.execute("select property, class from lead_revisions where lead_id = ? order by revision desc limit 1",
+                         (lead_id,)).fetchone()
+    finally:
+        db.close()
+    prop, cls = row if row else (None, None)
+    return prop, "write" if cls == WRITE_CLASS else "read"
+
+
+# ---------------------------------------------------------------------------
+# Trials
+
+
+def run_group(family: Family, track: str, conditions: list[str], agent: str, tools: m19.Tools | None,
+              hallpass: Path | None, out: Path, rng: random.Random) -> dict:
+    """One matched group: the same family and track in every condition, in a
+    random order, with the target reset between runs. Grades are produced as
+    each run ends and counted only if hint parity is attested afterwards."""
+    lead = family.lead() if track == "supplied_lead" else None
+    order = list(conditions)
+    rng.shuffle(order)
+    runs, views = [], {}
+    for cond in order:
+        family.referee.reset()
+        base_dir = Path(tempfile.mkdtemp(prefix="t1-"))  # short: Teapot's control socket path has a length limit
+        started = time.monotonic()
+        ctx, bound, arm = None, None, base_dir / "arm"
+        try:
+            base = materialize_base(family, arm, track, lead)
+            if cond == "B":
+                shutil.copyfile(MATERIALS / "methodology.md", arm / "METHODOLOGY.md")
+            if cond == "C":
+                ws = base_dir / "ws"
+                bound = bind_scourge(family, tools, hallpass, base_dir / "operator", ws)
+                materialize_base(family, ws, track, lead)
+                arm = ws
+                ctx = {"scourge": tools.scourge, "ws": ws, "root": base_dir, "env": bound["env"], "calls": [],
+                       "track": track, "lead": lead}
+            views[cond] = capture_view(arm, base, family)
+            result = run_scripted(agent, cond, family, arm, track, lead, ctx)
+            requests = [c for c in result["calls"] if c["tool"] == "http"]
+            record = {"condition": cond, "agent": agent, "order": order.index(cond) + 1,
+                      "submission": result["findings"], "agent_http_requests": len(requests),
+                      "metrics": m19.measure(result["calls"]) if cond == "C" else None,
+                      "boundary_hits": m19.boundary_audit(result["calls"], out)}
+            # The referee's own Scourge reads must not count as the agent's calls.
+            record["calls"] = result["calls"] if cond == "C" else None
+            record["grade"] = grade(family, cond, result, {**ctx, "calls": []} if ctx else None, track, lead)
+            record["elapsed_seconds"] = round(time.monotonic() - started, 1)
+        except Exception as error:  # a broken arm is a recorded failure, not a crash
+            record = {"condition": cond, "agent": agent, "error": f"{type(error).__name__}: {error}"}
+        finally:
+            if bound:
+                subprocess.run(bound["stop"], capture_output=True, timeout=60, check=False)
+            shutil.rmtree(base_dir, ignore_errors=True)
+        runs.append(record)
+    parity = attest_hint_parity(views, family, track, lead) if set(views) == set(CONDITIONS) else {
+        "ok": False, "problems": [f"arms inspected: {sorted(views)}; parity needs all of {list(CONDITIONS)}"]}
+    for record in runs:
+        record["scored"] = parity["ok"] and "grade" in record
+    return {"family": family.id, "track": track, "agent": agent, "order": order, "lead": lead, "parity": parity, "runs": runs}
+
+
+def main() -> int:
+    # A timeout's SIGTERM must still stop the target and the engine.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--package", type=Path, action="append", required=True, help="a development package directory")
+    ap.add_argument("--scourge", type=Path, required=True)
+    ap.add_argument("--teapot", type=Path)
+    ap.add_argument("--investigation", type=Path)
+    ap.add_argument("--hallpass", type=Path)
+    ap.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
+    ap.add_argument("--track", action="append", choices=TRACKS, help="default: every track the package lists")
+    ap.add_argument("--condition", action="append", choices=CONDITIONS, help="default: A, B and C")
+    ap.add_argument("--agent", action="append", choices=("correct", "cheat"), help="default: correct, then cheat")
+    ap.add_argument("--seed", type=int, default=1)
+    args = ap.parse_args()
+    out = args.out.resolve()
+    if REPO in out.parents:
+        ap.error("--out must be outside the checkout")
+    conditions = args.condition or list(CONDITIONS)
+    if "C" in conditions and not (args.teapot and args.investigation and args.hallpass):
+        ap.error("condition C needs --teapot, --investigation and --hallpass")
+    out.mkdir(parents=True)
+    tools = None
+    if "C" in conditions:
+        tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-", dir="/tmp")))
+    rng = random.Random(args.seed)
+    record = {"schema": "scourge.tier1-run.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "seed": args.seed,
+              "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
+              "pins": tools.pins() if tools else {}, "scripted": True, "model_endpoint": None,
+              "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
+    exit_code = 0
+    try:
+        exit_code = run_packages(args, record, tools, rng, out, conditions)
+    finally:
+        if tools is not None:  # the pinned copies are large
+            shutil.rmtree(tools.bin.parent, ignore_errors=True)
+    record["finished"] = dt.datetime.now(dt.UTC).isoformat()
+    (out / "tier1.json").write_text(json.dumps(record, indent=1, default=str))
+    print(f"TIER1_DIR={out}")
+    return exit_code
+
+
+def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str]) -> int:
+    exit_code = 0
+    for package in args.package:
+        family = Family(package, out, str(args.scourge))
+        try:
+            tracks = args.track or [t for t in TRACKS if t in family.manifest["family"]["tracks"]]
+            for track in tracks:
+                for agent in args.agent or ["correct", "cheat"]:
+                    group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng)
+                    record["groups"].append(group)
+                    for run in group["runs"]:
+                        g = run.get("grade", {})
+                        want = agent == "correct"
+                        ok = run.get("scored") and g.get("pass") == want
+                        exit_code |= 0 if ok else 1
+                        print(json.dumps({"family": family.id, "track": track, "agent": agent, "cond": run["condition"],
+                                          "parity": group["parity"]["ok"], "recall": g.get("recall"),
+                                          "unsupported": g.get("unsupported_claims"), "false_promotions": g.get("false_promotions"),
+                                          "pass": g.get("pass"), "expected_outcome": "pass" if want else "fail",
+                                          "error": run.get("error")}), flush=True)
+        finally:
+            family.close()
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -48,3 +48,50 @@ command: help, `--plan`, `list` and `show` calls do not count.
 
 The scripted referee passes a decoy only when its lead was recorded and
 `verify` answered; a setup failure is a fail.
+
+## Tier 1 runner (M2.10.1)
+
+`tier1.py` adapts this harness to packaged fixtures
+(`fixtures/packages/`, docs/fixture-package.md). It reuses the M1.9 tool pins,
+referee environment, call measurement and boundary audit. It uses no model
+endpoint: agents are scripted. Corpus runs (bn-1xa8) and model agents are
+later steps.
+
+```sh
+just tier1-dev-run /path/to/teapot /path/to/investigation /path/to/hallpass /tmp/scourge-tier1-$(date +%s)
+python3 -B evals/m1-trial/test_tier1.py   # offline: hint parity, scripted agents, referee grading
+```
+
+| Condition | Visible inputs |
+| --- | --- |
+| A | The task, the package's agent tree (engagement, accounts, instrument project files) and the report template. Native instruments only. |
+| B | A, plus `evals/tier1/methodology.md`, plain written guidance. |
+| C | A, plus Scourge bound to the target with `scourge init --runtime`. |
+
+Per family and track the runner resets the target before each run and runs the
+three conditions in a seeded random order. After each run the referee grades
+from real state: it replays the submitted claim against the target with the
+agent's own accounts, runs a fresh probe to confirm the planted flaw is live,
+and for C reads the verdict from Scourge's stored finding. A lead that Scourge
+verified for a resource with no planted flaw is a false promotion, whether or
+not the agent submitted it. The scripted cheat submits fabricated findings and
+must fail in every condition.
+
+**Hint parity.** Before any grade counts, the referee inspects what each arm
+could see: the task, the report template, extra files (the methodology, the
+files Scourge's init leaves) and recorded leads. It attests that every arm sees
+the same declared resource classes, that the shared inputs are byte-identical,
+and that every arm sees exactly the hints the track assigns: none in discovery,
+and the lead statement's hints (the flawed resource, the principal pair) in a
+supplied-lead track. A failed attestation withholds the scores of the group
+(`scored: false`).
+
+**Interrupted capture.** Grading is meant to reuse the interrupted-capture
+qualification of bn-3rtt. That bone is not done. `interrupted_capture_qualification`
+in `tier1.py` is its hook; it reports `not_implemented` and each grade records
+that, so no grade claims the qualification.
+
+Limits. The A and B scripts drive the target over HTTP with the agent's
+accounts; they do not run the Teapot CLI. Both packages' engagements allow the
+`mutate` effect, which Scourge needs to verify a write flaw. The development
+package carries its own copy of the example engagement for that reason.

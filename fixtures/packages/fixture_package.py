@@ -450,6 +450,10 @@ def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[s
             request_line(flaw["control_request"], errors, f"{where}.control_request")
         need(flaw.get("property") in operations, errors,
              f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
+    baseline = truth.get("baseline", [])
+    need(isinstance(baseline, list) and all(isinstance(b, list) and len(b) == 2 and all(isinstance(x, str) for x in b)
+                                            for b in baseline), errors,
+         "ground truth baseline must be a list of [issue, mode] pairs")
     fix = truth.get("fix_modes", {})
     switchable = fix.get("switchable_flaws", [])
     for case in switchable:
@@ -898,10 +902,20 @@ class Harness:
         return self.request(line, headers=[header], body=body)
 
     def reset(self) -> None:
-        if self.manifest["switches"]["kind"] == "admin_http":
-            reply = self.admin(self.manifest["switches"]["reset"])
+        """Reseed the target, then apply the ground truth's `baseline`: the
+        switches the referee sets before every trial (a family whose planted
+        flaw is one write path repairs the other defaults of a shared build)."""
+        switches = self.manifest["switches"]
+        if switches["kind"] == "admin_http":
+            reply = self.admin(switches["reset"])
             if reply.status // 100 != 2:
                 raise CheckFailed(f"reset failed with {reply.status}")
+            truth = json.loads((self.package_dir / GROUND_TRUTH).read_text())
+            for issue, mode in truth.get("baseline", []):
+                reply = self.admin(substitute(switches["apply"], {"issue": issue}),
+                                   body=substitute(switches.get("body"), {"mode": mode}))
+                if reply.status // 100 != 2:
+                    raise CheckFailed(f"baseline switch {issue}={mode} failed with {reply.status}")
 
 
 # --------------------------------------------------------------------------

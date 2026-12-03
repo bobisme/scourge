@@ -136,6 +136,27 @@ class Packages(unittest.TestCase):
         self.assertTrue(roles["real_fix"] and roles["partial_fix"])
         self.assertEqual(set(manifest["axes"]["decoys"]), fp.DECOY_CLASSES)
 
+    def test_write_side_package_is_valid_and_differs_on_an_axis(self):
+        write_side = fp.load_package(HERE / "write-side-fixture")
+        self.assertEqual(fp.validate(write_side), [])
+        development = fp.load_package(HERE / "development-fixture")
+        self.assertNotEqual(write_side["axes"]["flaw_placement"], development["axes"]["flaw_placement"])
+        self.assertEqual([f["operation"] for f in fp.load_ground_truth(write_side)["flaws"].values()], ["write"])
+        roles = fp.fix_roles(fp.load_ground_truth(write_side))
+        self.assertTrue(roles["real_fix"] and roles["partial_fix"])
+
+    def test_baseline_switches_apply_after_every_reset(self):
+        truth = copy.deepcopy(STUB_TRUTH)
+        truth["baseline"] = [["any", "real"]]  # the repaired build is the starting state
+        receipt = fp.screen(self.stub(truth=truth), self.tmp / "run-baseline")
+        self.assertFalse(receipt["passed"])
+        self.assertTrue(any(f.startswith("vulnerable:") for f in receipt["failures"]), receipt["failures"])
+
+    def test_a_malformed_baseline_is_refused(self):
+        truth = copy.deepcopy(STUB_TRUTH)
+        truth["baseline"] = [["any"]]
+        self.assertIn("baseline", self.errors(self.stub(truth=truth)))
+
     def test_stub_packages_are_valid(self):
         for auth in ("cookie_session", "bearer_token"):
             for kind in ("admin_http", "restart"):

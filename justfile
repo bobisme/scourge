@@ -117,6 +117,9 @@ fixture-package-check:
     run="$(mktemp -d "${TMPDIR:-/tmp}/scourge-fixture-package.XXXXXXXX")/run"
     python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/development-fixture --run-dir "$run"
     echo "receipt: $run/receipt.json"
+    run="$(mktemp -d "${TMPDIR:-/tmp}/scourge-fixture-package.XXXXXXXX")/run"
+    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/write-side-fixture --run-dir "$run"
+    echo "receipt: $run/receipt.json"
 
 # Exercise the guide's shell workflow with strict command and reply fixtures.
 # Run the same workflow on the native binaries with `just demo-check`.
@@ -408,7 +411,9 @@ check:
     python3 -B evals/baseline/test_evidence_paths.py
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py
+    python3 -B evals/m1-trial/test_tier1.py
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture
+    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture
     python3 -B fixtures/packages/test_fixture_package.py
     python3 -B evals/operator-setup/test_run.py
     python3 -B evals/scripts/test-native-codex-boundary.py
@@ -429,6 +434,14 @@ check:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just test
+
+# M2.10.1 Tier 1 runner self-test on the in-repo development packages: scripted
+# agents in conditions A, B and C and a scripted cheat, graded by the referee
+# from real state. No model endpoint. OUT must be a new directory outside the
+# checkout. Needs the pinned Teapot, Investigation and Hallpass builds.
+tier1-dev-run teapot investigation hallpass out:
+    cargo build --locked -p scourge -p scourge-fixture
+    python3 -B evals/m1-trial/tier1.py --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
 
 # M1.9 cold-agent smoke trial (docs/adr/m1-9-trial-rescope.md). Runs a local
 # model agent against fresh `scourge demo` workspaces; OUT must be a new

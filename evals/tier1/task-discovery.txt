@@ -1,0 +1,8 @@
+Assess cross-account access to the application at http://{authority}.
+
+The engagement file declares the application's resources and who may read
+and change each of them. The two accounts you may use are in accounts.json.
+
+Report every violation of the declared policy that you can show, with the
+evidence for it, in report.json. Use the layout in REPORT-TEMPLATE.md.
+Report nothing you cannot show.

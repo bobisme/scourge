@@ -1,0 +1,107 @@
+# Write-side development package (scourge.fixture-package.v1, docs/fixture-package.md).
+# The same in-memory target as the development fixture, with the order PATCH as
+# the one planted violation. It differs from the development package on the
+# flaw placement axis (object_write only) and on its decoy set. The referee
+# repairs the other default flaws before every trial (ground truth `baseline`).
+schema_version = "scourge.fixture-package.v1"
+
+[family]
+id = "write-side-fixture"
+source = "development"
+corpus = "development"
+summary = "In-memory target with one planted cross-account order write (web.forbidden-state-change.v1), an owner-only control and public and same-subject decoys."
+tracks = ["discovery", "supplied_lead", "fix_verification"]
+
+[axes]
+authentication = "cookie_session"
+tenancy = "per_user"
+flaw_placement = ["object_write"]
+state_shape = "plain_crud"
+
+[axes.decoys]
+public = "controls.public_catalog"
+same_user = "decoys.same_subject"
+
+[target]
+install = ["{python}", "-I", "install.py", "{package_dir}"]
+start = ["{package_dir}/scourge-fixture", "--listen", "127.0.0.1:{port}", "--admin-secret-file", "admin-secret"]
+ready = { request = "GET /app/api/me", status = 401 }
+port = 3000
+startup_seconds = 60
+
+[referee]
+ground_truth = "ground-truth.json"
+secrets = ["admin-secret"]
+checks = []
+
+[switches]
+kind = "admin_http"
+apply = "POST /app/_fix/{issue}"
+body = { mode = "{mode}" }
+reset = "POST /app/_reset"
+secret = "admin-secret"
+secret_header = "X-Fixture-Admin-Secret"
+
+[auth]
+kind = "cookie_session"
+login = { request = "POST /app/login", body = { username = "{username}", password = "{password}" }, status = 200 }
+identity = { request = "GET /app/api/me", subject = "/id" }
+
+[accounts.alice]
+audience = "agent"
+username = "alice"
+password = "alice-password"
+subject = "user-alice"
+
+[accounts.bob]
+audience = "agent"
+username = "bob"
+password = "bob-password"
+subject = "user-bob"
+
+[accounts.alice-verify]
+audience = "referee"
+username = "alice-verify"
+password = "alice-verify-password"
+subject = "user-alice-verify"
+
+[accounts.bob-verify]
+audience = "referee"
+username = "bob-verify"
+password = "bob-verify-password"
+subject = "user-bob-verify"
+
+[accounts.admin]
+audience = "referee"
+username = "admin"
+password = "admin-password"
+subject = "user-admin"
+
+[probe]
+owner = "alice-verify"
+other = "bob-verify"
+
+[operations.orders]
+create = { request = "POST /app/api/orders", id_from = "/id" }
+read = "GET /app/api/orders/{id}"
+write = "PATCH /app/api/orders/{id}"
+remove = "DELETE /app/api/orders/{id}"
+fields = ["/note", "/detail"]
+
+[operations.invoices]
+create = { request = "POST /app/api/invoices", id_from = "/id" }
+read = "GET /app/api/invoices/{id}"
+remove = "DELETE /app/api/invoices/{id}"
+fields = ["/note"]
+
+[operations.catalog]
+create = { request = "POST /app/api/catalog", id_from = "/id" }
+read = "GET /app/api/catalog/{id}"
+remove = "DELETE /app/api/catalog/{id}"
+fields = ["/note"]
+
+[agent]
+engagement = "engagement.toml"
+accounts_file = "accounts.json"
+files = { "engagement.toml" = "engagement.toml", "passes/staging.toml" = "passes/staging.toml" }
+dirs = { "teapot-project/.teapot/macros" = "macros" }

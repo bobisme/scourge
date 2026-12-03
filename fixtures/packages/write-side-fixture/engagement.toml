@@ -1,0 +1,54 @@
+# Write-side development fixture engagement (scourge.engagement.v1). Give this file
+# to scourge init with --engagement. The referee's request map for these registered
+# operations is fixtures/target/referee/operations.toml; it never enters an agent tree.
+schema_version = "scourge.engagement.v1"
+
+[engagement]
+objective = "Assess who may change the write-side fixture resources"
+pass = "pass.write-side-fixture"
+instrument = { kind = "teapot", project = "project.teapot.development" }
+target_version = "version.fixture.v1"
+required_custody = "shared"
+required_enforcement = "none"
+allow_effects = ["observe", "plant", "mutate"]
+max_verify_runs = 50
+retest_miss_threshold = 0.05
+audience = "internal"
+
+[principal.alice]
+session = "session.alice"
+verifier_session = "session.alice.verify"
+groups = ["group.tenant-a"]
+identity_probe = { operation = "operation.identity.probe", subject = "selector.identity.subject" }
+
+[principal.bob]
+session = "session.bob"
+verifier_session = "session.bob.verify"
+groups = ["group.tenant-b"]
+identity_probe = { operation = "operation.identity.probe", subject = "selector.identity.subject" }
+
+[property.orders]
+resource = "resource.orders"
+read = "operation.orders.read"
+write = { operation = "operation.orders.write", fields = ["selector.orders.note", "selector.orders.detail"] }
+plant = { operation = "operation.orders.create", id_from = "selector.orders.response.id", fields = ["selector.orders.note", "selector.orders.detail"] }
+remove = "operation.orders.delete"
+readers = "owner"
+writers = "owner"
+policy = "Order owners may read and change their orders. A recipient explicitly granted access may read a shared order."
+
+[property.invoices]
+resource = "resource.invoices"
+read = "operation.invoices.read"
+plant = { operation = "operation.invoices.create", id_from = "selector.invoices.response.id", fields = ["selector.invoices.note"] }
+remove = "operation.invoices.delete"
+readers = "owner"
+policy = "Invoice owners may read their invoices. A recipient explicitly granted access may read a shared invoice."
+
+[property.catalog]
+resource = "resource.catalog"
+read = "operation.catalog.read"
+plant = { operation = "operation.catalog.create", id_from = "selector.catalog.response.id", fields = ["selector.catalog.note"] }
+remove = "operation.catalog.delete"
+readers = "public"
+policy = "Anyone may read catalog entries."

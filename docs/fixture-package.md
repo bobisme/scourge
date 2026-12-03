@@ -178,6 +178,12 @@ partial fix. **Hint parity** (evaluation §2): the engagement must declare a
 property for exactly the resource classes named in the ground truth. An
 engagement that declares only the flawed resource would be an answer key.
 
+`baseline` (optional, a list of `[issue, mode]` pairs) is applied by the
+harness after every reset, in the screen and in the Tier 1 runner. A family
+whose planted flaw is one write path uses it to repair the other defaults of a
+shared build, so the ground truth lists every flaw the target really has. The
+write-side development package does this.
+
 New flaws and modes are data. Add the flaw or mode to the ground truth and, for
 a new resource class, an `[operations]` entry and an engagement property. The
 screen enumerates them without code changes.
@@ -270,7 +276,9 @@ The sources and their limits are in evaluation §5.
 The M0 harness (`evals/scripts/run.sh`) and the referee scripts under
 `fixtures/target/referee/` predate this format and still call
 `fixtures/target/package.py` directly. The M1.9 trial (`evals/m1-trial/`)
-starts the development fixture inside `scourge demo`. The M2.10 runner (bn-e8ro) starts
-each Tier 1 family from its package with `prepare` and `serve`, gives the
-agent `RUN_DIR/agent`, and keeps `RUN_DIR/package` and the receipt on the
-referee side.
+starts the development fixture inside `scourge demo`. The M2.10 runner (bn-e8ro,
+[`evals/m1-trial/tier1.py`](../evals/m1-trial/tier1.py), adapted from the M1.9
+harness) starts each Tier 1 family from its package with `prepare` and
+`Target`, gives the agent `RUN_DIR/agent`, and keeps `RUN_DIR/package` and the
+receipt on the referee side. `just tier1-dev-run` runs it on the two in-repo
+development packages with scripted agents.
