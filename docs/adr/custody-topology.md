@@ -42,6 +42,36 @@ The POST was sent once. That evidence covers the exercised commands and
 configurations. [Plan §7.2](../../notes/plan.md#72-the-instrument-contract)
 [Teapot channel observations](../teapot-channel-contracts.md)
 
+## Broker socket
+
+M2.4.1 (bn-2v48) builds the broker. The operator runs `scourge serve
+--socket PATH` outside the worker boundary. The broker owns the stores and
+the operator binding. It runs each forwarded command as a new `scourge`
+process with the broker's own environment. So the verifier and every native
+tool start outside the boundary. Only the caller's argv, directory, `FORMAT`,
+terminal flag and `AGENT` attribution cross the socket. The broker prints one
+ready response, with `transport.kind = "broker"`, and then serves until it
+is stopped.
+
+The worker's `scourge` is a client when `SCOURGE_BROKER_SOCKET` names the
+mounted socket. The operator's worker setup sets this variable (bn-13w6).
+Nothing in an inspected tree selects client mode. The client forwards every
+command and prints the broker's stdout, stderr and exit status unchanged. A
+client that cannot reach the broker gets `DEPENDENCY_UNAVAILABLE`, with
+nothing sent. The operator's repair, `scourge serve --socket PATH`, is in
+`transport.action` and `next`. If the connection ends after the request was
+sent, the client reports `EFFECT_UNKNOWN`.
+
+The broker creates the socket owner-only (0600). The socket must be in a
+directory that the broker's account owns and that other users cannot write.
+The broker accepts a peer only when `SO_PEERCRED` shows the broker's own uid.
+This is the uid that a rootless container's user maps to. A request is at
+most 1 MiB and must arrive within 10 seconds. Each relayed stream is at most
+8 MiB. The broker drains the rest and never kills a command mid-effect. The
+broker handles at most 16 connections at once. The broker's admission step
+refuses a nested `serve`. The INV-39 refusals (bn-3qi8) belong at the same
+point.
+
 ## Target isolation
 
 | Configuration | Record `target_isolation` | What supports the label |

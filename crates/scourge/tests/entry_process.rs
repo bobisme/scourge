@@ -35,6 +35,8 @@ use tempfile::TempDir;
 
 #[path = "fixtures/historical_run.rs"]
 mod historical_run;
+#[path = "support/transport.rs"]
+mod transport;
 
 const DECLARATION: &[u8] =
     include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
@@ -122,7 +124,7 @@ impl TestWorkspace {
             .env("PATH", &self.action_path)
             .env("HOME", &self.state)
             .env("XDG_STATE_HOME", &self.state)
-            .env("SCOURGE_ACTION_BINARY", env!("CARGO_BIN_EXE_scourge"))
+            .env("SCOURGE_ACTION_BINARY", transport::scourge())
             .env("SCOURGE_ACTION_TRACE", &trace)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -154,7 +156,7 @@ impl TestWorkspace {
 }
 
 fn launch(cwd: &Path, state: &Path, args: &[&str]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scourge"))
+    let mut child = Command::new(transport::scourge())
         .current_dir(cwd)
         .env_remove("FORMAT")
         .env("XDG_STATE_HOME", state)

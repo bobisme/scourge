@@ -2,9 +2,16 @@
 test:
     cargo test --workspace --all-targets --locked
     cargo test --workspace --doc --locked
+    just broker-transport-check
     python3 -B fixtures/contracts/evidence/run.py --self-test
     just oracle-guide-example-check
     @echo 'Fast suite excludes native M1 qualification and later milestones. See docs/m1-checks.md.'
+
+# Run the M1 process suites again through `scourge serve` and the socket
+# client (isolated custody, bn-2v48). response_process renders in-process and
+# spawns no CLI, so it has nothing to route. broker_process compares bytes.
+broker-transport-check:
+    SCOURGE_TEST_TRANSPORT=broker cargo test --locked -p scourge --test entry_process --test read_process --test workspace_process --test lead_process
 
 # Focused parser check: replay every checked-in corpus entry with its expected
 # outcome, then run the mutation witnesses. Also part of `just test`.

@@ -15,6 +15,8 @@ use std::{
 
 #[path = "fixtures/historical_run.rs"]
 mod historical_run;
+#[path = "support/transport.rs"]
+mod transport;
 
 const E: &[u8] = include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
 fn run(cwd: &Path, state: &Path, args: &[&str]) -> Output {
@@ -22,7 +24,7 @@ fn run(cwd: &Path, state: &Path, args: &[&str]) -> Output {
 }
 fn run_with_home(cwd: &Path, state: &Path, args: &[&str], home: &Path) -> Output {
     bounded(
-        Command::new(env!("CARGO_BIN_EXE_scourge"))
+        Command::new(transport::scourge())
             .current_dir(cwd)
             .env("XDG_STATE_HOME", state)
             .env("HOME", home)
@@ -190,7 +192,7 @@ fn guide_short_write_never_changes_existing_file_and_identical_retry_installs() 
                 "ulimit -f 129 || exit 125\ntrap '' XFSZ\nexec \"$@\"",
                 "limited-init",
             ])
-            .arg(env!("CARGO_BIN_EXE_scourge"))
+            .arg(transport::scourge())
             .args(&args),
     );
     let refused = json(limited, ErrorCode::DependencyUnavailable.exit_code().into());
@@ -326,7 +328,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
 
     let run = |args: &[&str]| {
         bounded(
-            Command::new(env!("CARGO_BIN_EXE_scourge"))
+            Command::new(transport::scourge())
                 .env_clear()
                 .env("XDG_STATE_HOME", &state)
                 .env("PATH", t.path())
@@ -719,7 +721,7 @@ fn hostile_nested_config_never_dispatches_or_reads_foreign_fifo() {
         (&["--json", "--workspace", ".", "status"][..], 3),
     ] {
         let out = bounded(
-            Command::new(env!("CARGO_BIN_EXE_scourge"))
+            Command::new(transport::scourge())
                 .current_dir(&nested)
                 .env("XDG_STATE_HOME", &state)
                 .env("HOME", t.path())

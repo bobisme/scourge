@@ -28,6 +28,8 @@ mod doctor;
 mod historical_run;
 #[path = "read_process/qualified.rs"]
 mod qualified;
+#[path = "support/transport.rs"]
+mod transport;
 #[path = "read_process/wal.rs"]
 mod wal;
 
@@ -475,7 +477,7 @@ fn run_recovery_commands(fixture: &Fixture) {
 }
 
 fn stock_command(cwd: &Path, state: &Path) -> Command {
-    let mut process = Command::new(env!("CARGO_BIN_EXE_scourge"));
+    let mut process = Command::new(transport::scourge());
     process
         .current_dir(cwd)
         .env("XDG_STATE_HOME", state)
@@ -1192,7 +1194,10 @@ fn no_native_reads(fixture: &Fixture) {
     let shm = fixture.path.with_file_name("state.sqlite3-shm");
     let shm_before = fs::read(&shm).unwrap();
     let evidence_before = fs::read(&original).unwrap();
-    let binary = Path::new(env!("CARGO_BIN_EXE_scourge"));
+    // The seccomp guard confines the handler process. Through the broker the
+    // handler is the broker's child running this same binary, while the client
+    // opens a socket by design, so the guard always wraps the binary itself.
+    let binary = transport::direct();
     let root = fixture.root.to_str().unwrap();
     let flow = format!("teapot:flow:{FLOW_ID}");
     for (args, projection, expected) in [

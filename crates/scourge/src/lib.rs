@@ -22,6 +22,7 @@ mod entry;
 pub use entry::EntryArgs;
 use entry::ORIENTATION;
 
+mod broker;
 mod demo;
 mod doctor;
 mod engagement_check;
@@ -33,6 +34,7 @@ mod read;
 mod retest;
 mod run;
 mod verify;
+pub use broker::{SOCKET_ENV as BROKER_SOCKET_ENV, client as broker_client};
 pub use demo::run_fixture_child_if_requested;
 pub use read::{BoundReads, Depth, ListArgs, ObjectId, dispatch_read, dispatch_read_at};
 
@@ -122,6 +124,11 @@ pub enum Command {
         after_help = "Example:\n  scourge retest \"finding:$lead_id\" --plan\n\nPlanning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. A live retest is planned for M2."
     )]
     Retest(retest::RetestArgs),
+    /// Serve the broker socket for an isolated worker.
+    #[command(
+        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged."
+    )]
+    Serve(broker::ServeArgs),
 }
 
 impl Default for Command {
@@ -223,6 +230,7 @@ impl Command {
             Self::Run { action: None } => "run",
             Self::Verify(_) => "verify",
             Self::Retest(_) => "retest",
+            Self::Serve(_) => "serve",
         }
     }
 }
@@ -361,6 +369,16 @@ fn help_footer() -> String {
         writeln!(help, "  {exit}  {label}").expect("write help to string");
     }
     help
+}
+
+/// The command an argv names, when it parses. Used for response context
+/// outside the normal dispatch, such as the broker and its client.
+fn command_name(argv: &[OsString]) -> Option<&'static str> {
+    let mut matches = Args::command().try_get_matches_from(argv).ok()?;
+    match Args::from_arg_matches_mut(&mut matches).ok()?.command? {
+        ParsedCommand::Dispatch(command) => Some(command.as_str()),
+        ParsedCommand::Help { .. } => None,
+    }
 }
 
 fn format_selection(args: &[OsString], env: Option<&OsStr>, terminal: bool) -> (Format, bool) {
@@ -667,6 +685,16 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Ok(state) => demo::start(context, args, &state),
             Err(_) => workspace_failure(&context, WorkspaceError::Unbound),
         };
+    }
+    if let Command::Serve(args) = &invocation.command {
+        if invocation.workspace.is_some() || invocation.engagement.is_some() {
+            return failure(
+                &context,
+                ErrorCode::UsageError,
+                "The broker takes no workspace or engagement selector.",
+            );
+        }
+        return broker::serve(context, args, invocation.format);
     }
     let state = match state_root(matches!(invocation.command, Command::Init { .. })) {
         Ok(path) => path,

@@ -15,6 +15,8 @@ use scourge_core::{
 };
 use serde_json::Value;
 use tempfile::TempDir;
+#[path = "support/transport.rs"]
+mod transport;
 
 const ENGAGEMENT: &[u8] =
     include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
@@ -126,7 +128,7 @@ exit 77
     }
 
     fn run(&self, args: &[&str], format: &str) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_scourge"));
+        let mut command = Command::new(transport::scourge());
         command
             .current_dir(self.temporary.path())
             .env("XDG_STATE_HOME", &self.state)
@@ -236,7 +238,7 @@ fn text_only_is_one_call_and_its_complete_scoped_next_argv_executes() {
     assert!(argv.windows(2).any(|pair| pair == ["--engagement", "demo"]));
     assert_eq!(&argv[argv.len() - 3..], ["verify", lead.as_str(), "--plan"]);
 
-    let next = Command::new(env!("CARGO_BIN_EXE_scourge"))
+    let next = Command::new(transport::scourge())
         .current_dir(world.temporary.path())
         .env("XDG_STATE_HOME", &world.state)
         .env_remove("FORMAT")
@@ -398,7 +400,7 @@ fn undeclared_property_and_principal_name_the_value_and_the_catalog() {
     assert_eq!(value["not_found"]["value"], "privates");
 
     // The following setup argv executes and lists the declared names.
-    let output = Command::new(env!("CARGO_BIN_EXE_scourge"))
+    let output = Command::new(transport::scourge())
         .current_dir(world.temporary.path())
         .env("XDG_STATE_HOME", &world.state)
         .env_remove("FORMAT")
@@ -636,7 +638,7 @@ fn fixed_slots_are_refused_before_teapot_and_history_is_attributed() {
         .iter()
         .map(|word| word.as_str())
         .collect::<Vec<_>>();
-    let planned = Command::new(env!("CARGO_BIN_EXE_scourge"))
+    let planned = Command::new(transport::scourge())
         .current_dir(world.temporary.path())
         .env("XDG_STATE_HOME", &world.state)
         .args(&argv[1..])
