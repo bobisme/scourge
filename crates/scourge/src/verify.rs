@@ -148,6 +148,22 @@ pub fn execute(
     };
     let resolution = match Templates::resolve(&claim, &manifest) {
         Ok(value) => value,
+        // Refused before any run is declared or any adapter is opened: the
+        // template needs an effect, such as `mutate`, that the engagement
+        // does not allow (plan §7.8).
+        Err(scourge_core::template::ResolveError::EffectNotAllowed { effect }) => {
+            let mut response = fail(
+                &context,
+                ErrorCode::ScopeRefused,
+                CommitStatus::NotCommitted,
+                Effect::None,
+                "The engagement does not allow an effect this experiment needs; nothing was sent.",
+            );
+            response
+                .extensions
+                .insert("effect_not_allowed".into(), json!(effect));
+            return response;
+        }
         Err(error) => {
             return fail(
                 &context,

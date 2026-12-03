@@ -80,7 +80,7 @@ fn qualified_lost_response_recovery_on_owned_loopback() {
 }
 
 fn declare(harness: &mut Harness, name: &str) -> FixtureCase {
-    harness.declare_case(name, "orders", "alice", "bob", json!({}))
+    harness.declare_case(name, super::READ_CLASS, "orders", "alice", "bob", json!({}))
 }
 
 fn failed_execution(

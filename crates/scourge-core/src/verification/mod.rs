@@ -1,6 +1,7 @@
 //! The trusted verifier's pure oracle library.
 //!
-//! This crate holds the frozen `web.private-object-read.v1` oracle: a pure,
+//! This crate holds the frozen `web.private-object-read.v1` oracle (and the
+//! second, `web.forbidden-state-change.v1`, in [`state_change`]): a pure,
 //! offline function over the verifier's own typed saved observations
 //! ([`oracle::evaluate`]), the bounded decoder that feeds it ([`decode`]), the
 //! compiled registration that pins it to
@@ -20,6 +21,7 @@ pub mod oracle;
 pub mod record;
 pub mod registry;
 pub mod scope;
+pub mod state_change;
 pub mod status;
 
 pub use decode::{
@@ -39,4 +41,43 @@ pub use record::{
     evaluate_and_store, evaluate_instrument, reconcile_publication,
 };
 pub use registry::{InvalidReason, ORACLE_CONTRACT_KEY, ORACLE_ID, ORACLE_VERSION};
+
+/// A frozen oracle this build evaluates, named by the exact identity,
+/// version and contract digest a frozen experiment or verification record
+/// carries. Anything else is not a compiled oracle and cannot be evaluated or
+/// read as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompiledOracle {
+    /// `web.private-object-read.v1`.
+    ObjectRead,
+    /// `web.forbidden-state-change.v1`.
+    StateChange,
+}
+
+impl CompiledOracle {
+    /// The compiled oracle with exactly this identity, version and digest.
+    pub fn of(id: &str, version: &str, digest: &crate::canonical::Sha256Digest) -> Option<Self> {
+        if id == registry::ORACLE_ID
+            && version == registry::ORACLE_VERSION
+            && *digest == registry::oracle_digest()
+        {
+            Some(Self::ObjectRead)
+        } else if id == state_change::registry::ORACLE_ID
+            && version == state_change::registry::ORACLE_VERSION
+            && *digest == state_change::registry::oracle_digest()
+        {
+            Some(Self::StateChange)
+        } else {
+            None
+        }
+    }
+
+    /// The published known misses every record of this oracle carries.
+    pub fn known_misses(self) -> &'static [&'static str] {
+        match self {
+            Self::ObjectRead => &registry::KNOWN_MISSES,
+            Self::StateChange => &state_change::registry::KNOWN_MISSES,
+        }
+    }
+}
 pub use scope::{ClaimClass, Dispatch, dispatch};

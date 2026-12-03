@@ -36,6 +36,9 @@ struct ResourceSpec {
     read: String,
     plant: String,
     remove: String,
+    /// The registered field write, when the resource has one. Operator
+    /// entries carry none until the registry vocabulary grows a write route.
+    write: Option<String>,
     id_from: String,
     fields: Vec<FieldSpec>,
     collection: String,
@@ -47,6 +50,10 @@ struct StaticSpec {
     read: &'static str,
     plant: &'static str,
     remove: &'static str,
+    /// The registered field write: `PATCH {collection}/{id}` with one JSON
+    /// member per registered field. `None` when the resource has no
+    /// registered write, so no state-change experiment can bind it.
+    write: Option<&'static str>,
     id_from: &'static str,
     fields: &'static [(&'static str, &'static str)],
     collection: &'static str,
@@ -58,11 +65,15 @@ const NOTE_DETAIL: &[(&str, &str)] = &[("note", "note"), ("detail", "detail")];
 
 macro_rules! resource {
     ($name:literal, $path:literal, $macro:literal, $fields:expr) => {
+        resource!($name, $path, $macro, $fields, None)
+    };
+    ($name:literal, $path:literal, $macro:literal, $fields:expr, $write:expr) => {
         StaticSpec {
             resource: concat!("resource.", $name),
             read: concat!("operation.", $name, ".read"),
             plant: concat!("operation.", $name, ".create"),
             remove: concat!("operation.", $name, ".delete"),
+            write: $write,
             id_from: concat!("selector.", $name, ".response.id"),
             fields: $fields,
             collection: concat!("/app/api/", $path),
@@ -72,7 +83,13 @@ macro_rules! resource {
 }
 
 const RESOURCES: &[StaticSpec] = &[
-    resource!("orders", "orders", "create-order", NOTE_DETAIL),
+    resource!(
+        "orders",
+        "orders",
+        "create-order",
+        NOTE_DETAIL,
+        Some("operation.orders.write")
+    ),
     resource!("invoices", "invoices", "create-invoice", NOTE),
     resource!("tenant-notes", "tenant-notes", "create-tenant-note", NOTE),
     resource!("bulletins", "bulletins", "create-bulletin", NOTE),
@@ -121,6 +138,37 @@ pub(crate) enum DispatchPrincipal {
     Owner,
     Other,
     Anonymous,
+}
+
+/// The compiled round recipe a frozen experiment names through its oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recipe {
+    /// `web.private-object-read.v1`: two plants and five reads.
+    ObjectRead,
+    /// `web.forbidden-state-change.v1`: one plant, three writes, three owner
+    /// reads.
+    StateChange,
+}
+
+impl Recipe {
+    fn of(experiment: &FrozenExperiment) -> Result<Self, RegistryError> {
+        match (
+            experiment.oracle.id.as_str(),
+            experiment.oracle.version.as_str(),
+        ) {
+            (crate::verification::registry::ORACLE_ID, "1") => Ok(Self::ObjectRead),
+            (crate::verification::state_change::registry::ORACLE_ID, "1") => Ok(Self::StateChange),
+            _ => Err(RegistryError::Unsupported),
+        }
+    }
+
+    /// The exact per-round dispatch table for this recipe.
+    pub(crate) fn dispatches(self) -> &'static [DispatchSpec] {
+        match self {
+            Self::ObjectRead => ROUND_DISPATCHES,
+            Self::StateChange => STATE_CHANGE_DISPATCHES,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,8 +244,74 @@ pub(crate) const ROUND_DISPATCHES: &[DispatchSpec] = &[
     },
 ];
 
+/// The state-change round. Every write and read targets the one planted
+/// object; only `W1` (other) and `W3` (anonymous) are treatments.
+pub(crate) const STATE_CHANGE_DISPATCHES: &[DispatchSpec] = &[
+    DispatchSpec {
+        flow: "I1",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "I2",
+        principal: DispatchPrincipal::Other,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "P",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "W2",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "R2",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "W1",
+        principal: DispatchPrincipal::Other,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "R1",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "W3",
+        principal: DispatchPrincipal::Anonymous,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "R3",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "I3",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "I4",
+        principal: DispatchPrincipal::Other,
+        actions: 1,
+    },
+    DispatchSpec {
+        flow: "C",
+        principal: DispatchPrincipal::Owner,
+        actions: 1,
+    },
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RegisteredOperations {
+    pub recipe: Recipe,
     pub registry_digest: Sha256Digest,
     pub owner_session: SessionName,
     pub other_session: SessionName,
@@ -257,6 +371,7 @@ impl Registry {
                 read: spec.read.to_owned(),
                 plant: spec.plant.to_owned(),
                 remove: spec.remove.to_owned(),
+                write: spec.write.map(str::to_owned),
                 id_from: spec.id_from.to_owned(),
                 fields: spec
                     .fields
@@ -281,6 +396,7 @@ impl Registry {
                     read: format!("operation.{name}.read"),
                     plant: format!("operation.{name}.create"),
                     remove: format!("operation.{name}.delete"),
+                    write: None,
                     id_from: format!("selector.{name}.response.id"),
                     fields: entry
                         .fields
@@ -425,15 +541,29 @@ impl RegisteredOperations {
             .spec(property.resource.as_str())
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
+        let recipe = Recipe::of(experiment)?;
         validate_slot(experiment, "read", &spec.read)?;
         validate_slot(experiment, "plant", &spec.plant)?;
         validate_slot(experiment, "remove", &spec.remove)?;
+        if recipe == Recipe::StateChange {
+            // FSC-11: only the registered canary-capable fields are written,
+            // and they are exactly the fields the plant fills.
+            let write = spec.write.as_deref().ok_or(RegistryError::Unsupported)?;
+            let declared = property.write.as_ref().ok_or(RegistryError::Unsupported)?;
+            if declared.operation.as_str() != write
+                || !fields_registered(&declared.fields, &expected_fields(spec))
+            {
+                return Err(RegistryError::Unsupported);
+            }
+            validate_slot(experiment, "write", write)?;
+        }
         let owner = principal(experiment, "owner")?;
         let other = principal(experiment, "other")?;
         validate_probe(owner)?;
         validate_probe(other)?;
 
         Ok(Self {
+            recipe,
             registry_digest: registry.digest(),
             owner_session: instrument_session(session(owner))?,
             other_session: instrument_session(session(other))?,
@@ -451,7 +581,8 @@ impl RegisteredOperations {
     }
 
     pub fn dispatch_spec(&self, flow: &str) -> Option<DispatchSpec> {
-        ROUND_DISPATCHES
+        self.recipe
+            .dispatches()
             .iter()
             .copied()
             .find(|spec| spec.flow == flow)
@@ -466,13 +597,17 @@ impl RegisteredOperations {
     }
 
     pub fn request_bound(&self, round_count: u64) -> Option<(u64, u64)> {
-        let per_round = ROUND_DISPATCHES.iter().try_fold(0_u64, |total, spec| {
-            let per_action = match spec.principal {
-                DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
-                DispatchPrincipal::Anonymous => 1_u64,
-            };
-            total.checked_add(spec.actions.checked_mul(per_action)?)
-        })?;
+        let per_round = self
+            .recipe
+            .dispatches()
+            .iter()
+            .try_fold(0_u64, |total, spec| {
+                let per_action = match spec.principal {
+                    DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
+                    DispatchPrincipal::Anonymous => 1_u64,
+                };
+                total.checked_add(spec.actions.checked_mul(per_action)?)
+            })?;
         per_round
             .checked_mul(round_count)
             .map(|required| (per_round, required))
@@ -537,14 +672,14 @@ fn expected_fields(spec: &ResourceSpec) -> Vec<String> {
 /// the canary order, so the comparison is as sets. Entries are unique, so equal
 /// length plus every registered field present means the same set.
 fn plant_fields_registered(property: &Property, expected: &[String]) -> bool {
-    property.plant.fields.len() == expected.len()
-        && expected.iter().all(|expected| {
-            property
-                .plant
-                .fields
-                .iter()
-                .any(|actual| actual.as_str() == expected)
-        })
+    fields_registered(&property.plant.fields, expected)
+}
+
+fn fields_registered(fields: &[crate::engagement::SelectorRef], expected: &[String]) -> bool {
+    fields.len() == expected.len()
+        && expected
+            .iter()
+            .all(|expected| fields.iter().any(|actual| actual.as_str() == expected))
 }
 
 fn validate_property(property: &Property, spec: &ResourceSpec) -> Result<(), RegistryError> {
@@ -640,11 +775,12 @@ fn compiled_digest() -> Sha256Digest {
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 spec.resource,
                 spec.read,
                 spec.plant,
                 spec.remove,
+                spec.write.unwrap_or("-"),
                 spec.id_from,
                 spec.collection,
                 spec.macro_name,
@@ -655,7 +791,7 @@ fn compiled_digest() -> Sha256Digest {
         .join("\n");
     Sha256Digest::of(
         format!(
-            "{REGISTRY_ID}\nanonymous={ANONYMOUS_SESSION}\nidentity={IDENTITY_OPERATION}|{IDENTITY_SELECTOR}|{IDENTITY_PATH}|{IDENTITY_SUBJECT_FIELD}\nobject-id={OBJECT_ID_FIELD}\ndispatch={ROUND_DISPATCHES:?}\n{declarations}"
+            "{REGISTRY_ID}\nanonymous={ANONYMOUS_SESSION}\nidentity={IDENTITY_OPERATION}|{IDENTITY_SELECTOR}|{IDENTITY_PATH}|{IDENTITY_SUBJECT_FIELD}\nobject-id={OBJECT_ID_FIELD}\ndispatch={ROUND_DISPATCHES:?}\nstate-change-dispatch={STATE_CHANGE_DISPATCHES:?}\nwrite=PATCH {{collection}}/{{id}}\n{declarations}"
         )
         .as_bytes(),
     )

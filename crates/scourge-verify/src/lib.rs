@@ -1,6 +1,7 @@
 //! The trusted verifier's pure oracle library.
 //!
-//! This crate holds the frozen `web.private-object-read.v1` oracle: a pure,
+//! This crate holds the frozen `web.private-object-read.v1` oracle and the
+//! frozen `web.forbidden-state-change.v1` oracle ([`state_change`]). The first is a pure,
 //! offline function over the verifier's own typed saved observations
 //! ([`oracle::evaluate`]), the bounded decoder that feeds it ([`decode`]), the
 //! compiled registration that pins it to
@@ -14,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub use scourge_core::verification::{
-    coherent_read, decode, observations, oracle, record, registry, scope, status,
+    coherent_read, decode, observations, oracle, record, registry, scope, state_change, status,
 };
 
 pub use decode::{

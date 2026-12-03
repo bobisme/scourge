@@ -27,7 +27,6 @@ use crate::{
     evidence::CaptureHandle,
     ids::{ArtifactId, EngagementId, LeadId, RequestKey, RunId, VerificationId, WireText},
     request::NormalizedInput,
-    verification::registry,
     wire::{Artifact, Cleanup, Completeness, Effect, RunState, RunSummary, Timestamp},
 };
 
@@ -1423,11 +1422,15 @@ impl Scope<'_> {
         {
             return Err(StoreError::Integrity);
         }
-        let expected_limitations = registry::KNOWN_MISSES;
-        if record.oracle.id.as_str() != registry::ORACLE_ID
-            || record.oracle.version.as_str() != registry::ORACLE_VERSION
-            || record.oracle.digest != registry::oracle_digest()
-            || record.limitations.len() != expected_limitations.len()
+        let Some(oracle) = crate::verification::CompiledOracle::of(
+            record.oracle.id.as_str(),
+            record.oracle.version.as_str(),
+            &record.oracle.digest,
+        ) else {
+            return Err(StoreError::Integrity);
+        };
+        let expected_limitations = oracle.known_misses();
+        if record.limitations.len() != expected_limitations.len()
             || !expected_limitations.iter().all(|expected| {
                 record
                     .limitations

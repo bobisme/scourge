@@ -1,4 +1,5 @@
-//! Effectful acquisition for the frozen private-object-read round.
+//! Effectful acquisition for the frozen private-object-read and
+//! forbidden-state-change rounds.
 //!
 //! The caller supplies no request grammar, observations, or verdict.  Request
 //! shapes come from the compiled operation registry after it binds the exact
@@ -19,7 +20,7 @@ use crate::{
     evidence::{Capture, CaptureHandle, Completion, Evidence, EvidenceError, Finalized},
     ids::{RequestKey, RunId, SessionName, WireText},
     operations::{
-        FieldSpec, IDENTITY_SUBJECT_FIELD, REGISTRY_ID, RegisteredOperations, RegistryError,
+        FieldSpec, IDENTITY_SUBJECT_FIELD, REGISTRY_ID, Recipe, RegisteredOperations, RegistryError,
     },
     preflight::{LiveAdmission, Prepared},
     store::{ExecutionStore, RunRecovery, Store, StoreError},
@@ -43,6 +44,11 @@ pub(crate) use dispatch_failure::DispatchFailure;
 use dispatch_failure::DispatchFailureAuthority;
 
 /// Frozen acquisition order from `scourge.oracle-specifications.v1`.
+///
+/// The first twelve are the private-object-read round. `W2` to `R3` are the
+/// flows only the state-change round has; its identity probes, plant and
+/// cleanup reuse `I1`, `I2`, `P`, `I3`, `I4` and `C`, which sit at the same
+/// round positions in both frozen orders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RoundFlow {
     I1,
@@ -57,6 +63,12 @@ pub enum RoundFlow {
     I3,
     I4,
     C,
+    W2,
+    R2,
+    W1,
+    R1,
+    W3,
+    R3,
 }
 
 impl RoundFlow {
@@ -70,6 +82,22 @@ impl RoundFlow {
         Self::F2,
         Self::F3,
         Self::F4,
+        Self::I3,
+        Self::I4,
+        Self::C,
+    ];
+
+    /// The frozen `web.forbidden-state-change.v1` acquisition order.
+    pub const STATE_CHANGE: [Self; 12] = [
+        Self::I1,
+        Self::I2,
+        Self::P,
+        Self::W2,
+        Self::R2,
+        Self::W1,
+        Self::R1,
+        Self::W3,
+        Self::R3,
         Self::I3,
         Self::I4,
         Self::C,
@@ -89,15 +117,48 @@ impl RoundFlow {
             Self::I3 => "I3",
             Self::I4 => "I4",
             Self::C => "C",
+            Self::W2 => "W2",
+            Self::R2 => "R2",
+            Self::W1 => "W1",
+            Self::R1 => "R1",
+            Self::W3 => "W3",
+            Self::R3 => "R3",
+        }
+    }
+
+    /// The flow with this frozen name in either round.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::REQUIRED
+            .into_iter()
+            .chain(Self::STATE_CHANGE)
+            .find(|flow| flow.as_str() == name)
+    }
+
+    /// The flow's position in its own frozen round. Both orders have twelve
+    /// flows and agree on every flow they share, so one step number names
+    /// one round position whichever recipe the run executes.
+    const fn round_index(self) -> u64 {
+        match self {
+            Self::I1 => 0,
+            Self::I2 => 1,
+            Self::P => 2,
+            Self::P2 | Self::W2 => 3,
+            Self::F0 | Self::R2 => 4,
+            Self::F1 | Self::W1 => 5,
+            Self::F2 | Self::R1 => 6,
+            Self::F3 | Self::W3 => 7,
+            Self::F4 | Self::R3 => 8,
+            Self::I3 => 9,
+            Self::I4 => 10,
+            Self::C => 11,
         }
     }
 
     pub(crate) fn step_number(self, round: u64) -> Option<u64> {
-        let index = Self::REQUIRED.iter().position(|flow| *flow == self)?;
         round
             .checked_sub(1)?
             .checked_mul(Self::REQUIRED.len() as u64)?
-            .checked_add(index as u64 + 1)
+            .checked_add(self.round_index() + 1)
     }
 }
 
@@ -175,8 +236,14 @@ pub struct AcquiredIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcquiredRound {
     pub number: u64,
+    /// The primary plant's canaries: the read round's primary object, or the
+    /// state-change round's V0 values.
     pub primary: Vec<PlantedCanary>,
+    /// The read round's control-object canaries; empty in a state-change round.
     pub control: Vec<PlantedCanary>,
+    /// The fresh values each state-change write sent (`W2` = V2, `W1` = V1,
+    /// `W3` = V3); empty in a read round.
+    pub writes: BTreeMap<RoundFlow, Vec<PlantedCanary>>,
     pub flows: Vec<AcquiredFlow>,
     pub identities: Vec<AcquiredIdentity>,
     /// Exact per-object cleanup authority and outcome for this round.
@@ -631,13 +698,32 @@ impl RequestAction {
         session: SessionName,
         canaries: &[PlantedCanary],
     ) -> Result<Self, RoundError> {
+        Self::fields(Method::Post, url, session, canaries)
+    }
+
+    /// The registered field write: `PATCH` of the object with one JSON member
+    /// per registered field.
+    pub(crate) fn write(
+        url: WireText,
+        session: SessionName,
+        canaries: &[PlantedCanary],
+    ) -> Result<Self, RoundError> {
+        Self::fields(Method::Patch, url, session, canaries)
+    }
+
+    fn fields(
+        method: Method,
+        url: WireText,
+        session: SessionName,
+        canaries: &[PlantedCanary],
+    ) -> Result<Self, RoundError> {
         let body = canaries
             .iter()
             .map(|planted| (planted.field.as_str(), planted.canary.as_str()))
             .collect::<BTreeMap<_, _>>();
         Ok(Self {
             kind: "send",
-            method: Method::Post,
+            method,
             url: url.as_str().to_owned(),
             session: session.as_str().to_owned(),
             headers: vec!["Content-Type: application/json".to_owned()],
@@ -2041,6 +2127,18 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
+    if operations.recipe == Recipe::StateChange {
+        return acquire_state_change_rounds(
+            store,
+            run,
+            operations,
+            origin,
+            round_count,
+            mint,
+            io,
+            state,
+        );
+    }
     let collection = origin.join(&operations.collection)?;
     let identity = origin.join(&operations.identity_path)?;
     let mut rounds = Vec::new();
@@ -2051,6 +2149,7 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             number: round,
             primary: primary.clone(),
             control: control.clone(),
+            writes: BTreeMap::new(),
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
@@ -2227,8 +2326,162 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             operations,
             round,
             origin,
-            primary_id.as_deref(),
-            control_id.as_deref(),
+            &[
+                (CleanupObjectRole::Primary, primary_id.as_deref()),
+                (CleanupObjectRole::Control, control_id.as_deref()),
+            ],
+            io,
+            state,
+        )?;
+        acquired.flows.extend(cleanup.flows);
+        acquired.cleanup = store
+            .recover_cleanup(run)?
+            .into_iter()
+            .filter(|cleanup| cleanup.round == round)
+            .collect();
+        acquisition?;
+        rounds.push(acquired);
+    }
+    Ok(rounds)
+}
+
+/// The frozen `web.forbidden-state-change.v1` round: identity probes; P owner
+/// creates the object with V0; W2/R2 owner control; W1 other writes V1, R1
+/// owner reads; W3 anonymous writes V3, R3 owner reads; identity probes;
+/// cleanup. Every write sends fresh values minted for this round only, and
+/// no status code is inspected: the oracle reads the owner's readbacks.
+#[allow(clippy::too_many_arguments)]
+fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
+    store: &mut ExecutionStore<'_>,
+    run: &RunId,
+    operations: &RegisteredOperations,
+    origin: &TargetOrigin,
+    round_count: u64,
+    mint: &mut CanaryMint<E>,
+    io: &mut I,
+    state: &mut AcquisitionState,
+) -> Result<Vec<AcquiredRound>, RoundError> {
+    let collection = origin.join(&operations.collection)?;
+    let identity = origin.join(&operations.identity_path)?;
+    let mut rounds = Vec::new();
+    for round in 1..=round_count {
+        let initial = plant_canaries(&operations.fields, mint)?;
+        let mut writes = BTreeMap::new();
+        for flow in [RoundFlow::W2, RoundFlow::W1, RoundFlow::W3] {
+            writes.insert(flow, plant_canaries(&operations.fields, mint)?);
+        }
+        let mut acquired = AcquiredRound {
+            number: round,
+            primary: initial.clone(),
+            control: Vec::new(),
+            writes: writes.clone(),
+            flows: Vec::new(),
+            identities: Vec::new(),
+            cleanup: Vec::new(),
+        };
+        for (contract, session) in [
+            (RoundFlow::I1, &operations.owner_session),
+            (RoundFlow::I2, &operations.other_session),
+        ] {
+            let probe = execute_step(
+                store,
+                run,
+                operations,
+                round,
+                contract,
+                vec![RequestAction::send(
+                    Method::Get,
+                    identity.clone(),
+                    session.clone(),
+                )],
+                io,
+                state,
+            )?;
+            record_identity(&mut acquired, contract, &probe.flows);
+            acquired.flows.extend(probe.flows);
+        }
+
+        let mut object = None;
+        let acquisition: Result<(), RoundError> = (|| {
+            let (id, flows) = plant_object(
+                store,
+                run,
+                operations,
+                round,
+                RoundFlow::P,
+                CleanupObjectRole::Primary,
+                RequestAction::plant(
+                    collection.clone(),
+                    operations.owner_session.clone(),
+                    &initial,
+                )?,
+                io,
+                state,
+            )?;
+            object = Some(id);
+            acquired.flows.extend(flows);
+            let url = object_url(
+                origin,
+                &operations.collection,
+                object.as_deref().ok_or(RoundError::ObjectNotEstablished)?,
+            )?;
+            for (contract, session) in [
+                (RoundFlow::W2, &operations.owner_session),
+                (RoundFlow::R2, &operations.owner_session),
+                (RoundFlow::W1, &operations.other_session),
+                (RoundFlow::R1, &operations.owner_session),
+                (RoundFlow::W3, &operations.anonymous_session),
+                (RoundFlow::R3, &operations.owner_session),
+            ] {
+                let action = match writes.get(&contract) {
+                    Some(values) => RequestAction::write(url.clone(), session.clone(), values)?,
+                    None => RequestAction::send(Method::Get, url.clone(), session.clone()),
+                };
+                acquired.flows.extend(
+                    execute_step(
+                        store,
+                        run,
+                        operations,
+                        round,
+                        contract,
+                        vec![action],
+                        io,
+                        state,
+                    )?
+                    .flows,
+                );
+            }
+            for (contract, session) in [
+                (RoundFlow::I3, &operations.owner_session),
+                (RoundFlow::I4, &operations.other_session),
+            ] {
+                let probe = execute_step(
+                    store,
+                    run,
+                    operations,
+                    round,
+                    contract,
+                    vec![RequestAction::send(
+                        Method::Get,
+                        identity.clone(),
+                        session.clone(),
+                    )],
+                    io,
+                    state,
+                )?;
+                record_identity(&mut acquired, contract, &probe.flows);
+                acquired.flows.extend(probe.flows);
+            }
+            Ok(())
+        })();
+
+        let cleanup = cleanup_objects(
+            store,
+            run,
+            operations,
+            round,
+            origin,
+            &[(CleanupObjectRole::Primary, object.as_deref())],
             io,
             state,
         )?;
@@ -2338,26 +2591,22 @@ fn cleanup_objects<I: RoundIo>(
     operations: &RegisteredOperations,
     round: u64,
     origin: &TargetOrigin,
-    primary: Option<&str>,
-    control: Option<&str>,
+    objects: &[(CleanupObjectRole, Option<&str>)],
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<StepExecution, RoundError> {
-    // A round with either uncertain plant response sends no DELETE at all.
+    // A round with any uncertain plant response sends no DELETE at all.
     // Any sibling whose creation was established remains explicitly owed.
-    if primary.is_none() || control.is_none() {
+    if objects.iter().any(|(_, id)| id.is_none()) {
         return Ok(StepExecution {
             flows: Vec::new(),
             actions: Vec::new(),
         });
     }
-    let eligible = [
-        (CleanupObjectRole::Primary, primary),
-        (CleanupObjectRole::Control, control),
-    ]
-    .into_iter()
-    .filter_map(|(object, id)| id.map(|id| (object, id)))
-    .collect::<Vec<_>>();
+    let eligible = objects
+        .iter()
+        .filter_map(|(object, id)| id.map(|id| (*object, id)))
+        .collect::<Vec<_>>();
     if eligible.is_empty() {
         return Ok(StepExecution {
             flows: Vec::new(),
@@ -3324,6 +3573,7 @@ mod tests {
             number: 1,
             primary: Vec::new(),
             control: Vec::new(),
+            writes: BTreeMap::new(),
             flows: vec![AcquiredFlow {
                 contract: RoundFlow::F2,
                 sequence: 1,
@@ -3401,6 +3651,7 @@ mod tests {
             number: 1,
             primary: Vec::new(),
             control: Vec::new(),
+            writes: BTreeMap::new(),
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),

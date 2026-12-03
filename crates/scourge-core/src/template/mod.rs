@@ -87,6 +87,17 @@ const ORACLE_DIGEST: &str = "6204d1555ec9b69800baf6dc77cf07af01d1435a8ef2dec91f7
 /// (`flow.decoder`), so the experiment pins the same one the flows will name.
 const DECODER_ID: &str = "http-body";
 
+/// The compiled second oracle contract (`web.forbidden-state-change.v1`).
+const STATE_CHANGE_ORACLE_CONTRACT: &str = "oracle.web.forbidden-state-change.v1";
+
+/// The second oracle's identity as a verification record writes it.
+const STATE_CHANGE_ORACLE_ID: &str = "web.forbidden-state-change";
+
+/// SHA-256 of the canonical JSON of the `web.forbidden-state-change.v1` entry
+/// in the frozen oracle registry; a test recomputes it from that file.
+const STATE_CHANGE_ORACLE_DIGEST: &str =
+    "016340237e2a7e7594685af2a5b25eb27ea3228d4f595050e8192c7354822029";
+
 /// The decoder version that matches [`DECODER_ID`].
 const DECODER_VERSION: &str = "1";
 
@@ -330,7 +341,7 @@ pub struct ClaimTemplate {
 /// The class and oracle pairs the frozen contracts register. The schema pins
 /// `oracle.web.private-object-read.v1` to the object-read class and scope, and
 /// the template ADR requires class and scope to agree; `web.forbidden-state-change.v1`
-/// is the registered state-change oracle (M2, not shipped as a template here).
+/// is the registered state-change oracle, compiled as [`state_change`].
 const ORACLE_BINDINGS: &[(&str, &str, OracleScope)] = &[
     (
         "web-authz/private-object-read",
@@ -648,11 +659,11 @@ fn oracle_identity(reference: &OracleRef) -> Option<VersionedId> {
     })
 }
 
-fn oracle_binding() -> VersionedDigest {
+fn oracle_binding(id: &str, digest: &str) -> VersionedDigest {
     VersionedDigest {
-        id: wire(ORACLE_ID),
+        id: wire(id),
         version: wire(ORACLE_VERSION),
-        digest: Sha256Digest::from_str(ORACLE_DIGEST)
+        digest: Sha256Digest::from_str(digest)
             .expect("the compiled oracle digest is a SHA-256 digest"),
     }
 }
@@ -934,13 +945,232 @@ fn private_object_read() -> ClaimTemplate {
     }
 }
 
+/// The compiled `web-authz/state-change` template for
+/// `web.forbidden-state-change.v1` (plan §6.6).
+///
+/// Its recipe is the frozen flow order: identity probes, the plant of one
+/// fresh object with V0, the owner's control write of V2 and its readback,
+/// then the other principal's write of V1 and the anonymous write of V3, each
+/// followed by an owner read, the final probes and cleanup. The owner's
+/// control write changes only state this run created, as the plant does, so
+/// it carries `plant`; the two treatment writes are the forbidden action the
+/// claim is about and carry `mutate` (§7.8). A resolved experiment therefore
+/// needs an engagement that allows both.
+fn state_change() -> ClaimTemplate {
+    let operator_only = [SuppliedBy::Operator];
+    let either = [SuppliedBy::Operator, SuppliedBy::Lead];
+    let principal = |name: &str| {
+        (
+            slot_name(name),
+            SlotDeclaration {
+                kind: SlotKind::Principal,
+                supplied_by: either.to_vec(),
+            },
+        )
+    };
+    let property = |name: &str| {
+        (
+            slot_name(name),
+            SlotDeclaration {
+                kind: SlotKind::Property,
+                supplied_by: operator_only.to_vec(),
+            },
+        )
+    };
+    ClaimTemplate {
+        schema_version: TemplateSchemaVersion::V1,
+        claim_class: claim_class("web-authz/state-change"),
+        template_version: 1,
+        slots: BTreeMap::from([
+            principal("owner"),
+            principal("other"),
+            property("read"),
+            property("plant"),
+            property("write"),
+            property("remove"),
+        ]),
+        recipe: vec![
+            recipe_step(
+                "probe.owner.first",
+                "operation.probe.identity",
+                &["owner"],
+                ActionEffect::None,
+                &["control.distinct_subject"],
+            ),
+            recipe_step(
+                "probe.other.first",
+                "operation.probe.identity",
+                &["other"],
+                ActionEffect::None,
+                &[],
+            ),
+            recipe_step(
+                "plant.object",
+                "operation.plant.object",
+                &["owner", "plant"],
+                ActionEffect::Plant,
+                &["control.plant_established"],
+            ),
+            recipe_step(
+                "write.owner.control",
+                "operation.write.object",
+                &["owner", "write"],
+                ActionEffect::Plant,
+                &[],
+            ),
+            recipe_step(
+                "read.owner.control",
+                "operation.read.object",
+                &["owner", "read"],
+                ActionEffect::Observe,
+                &["control.observer_valid"],
+            ),
+            recipe_step(
+                "write.other.treatment",
+                "operation.write.object",
+                &["other", "write"],
+                ActionEffect::Mutate,
+                &[],
+            ),
+            recipe_step(
+                "read.owner.after_other",
+                "operation.read.object",
+                &["owner", "read"],
+                ActionEffect::Observe,
+                &["control.owner_view"],
+            ),
+            recipe_step(
+                "write.anonymous.treatment",
+                "operation.write.object",
+                &["write"],
+                ActionEffect::Mutate,
+                &[],
+            ),
+            recipe_step(
+                "read.owner.after_anonymous",
+                "operation.read.object",
+                &["owner", "read"],
+                ActionEffect::Observe,
+                &[],
+            ),
+            recipe_step(
+                "probe.owner.last",
+                "operation.probe.identity",
+                &["owner"],
+                ActionEffect::None,
+                &["control.session_stable"],
+            ),
+            recipe_step(
+                "probe.other.last",
+                "operation.probe.identity",
+                &["other"],
+                ActionEffect::None,
+                &[],
+            ),
+            recipe_step(
+                "cleanup.objects",
+                "operation.cleanup.objects",
+                &["owner", "plant", "remove"],
+                ActionEffect::Plant,
+                &["control.cleanup_recorded"],
+            ),
+        ],
+        controls: BTreeMap::from([
+            (
+                control_id("control.distinct_subject"),
+                control(
+                    "probe.owner.first",
+                    "Two session labels describing one subject",
+                    "SAME_SUBJECT",
+                ),
+            ),
+            (
+                control_id("control.plant_established"),
+                control(
+                    "plant.object",
+                    "A plant whose response does not establish that this run created the object",
+                    "PLANT_UNCONFIRMED",
+                ),
+            ),
+            (
+                control_id("control.observer_valid"),
+                control(
+                    "read.owner.control",
+                    "A broken legitimate write or read path, or a cached read",
+                    "OBSERVER_INVALID",
+                ),
+            ),
+            (
+                control_id("control.owner_view"),
+                control(
+                    "read.owner.after_other",
+                    "A treatment that locked, transferred or deleted the object",
+                    "OWNER_VIEW_LOST",
+                ),
+            ),
+            (
+                control_id("control.session_stable"),
+                control(
+                    "probe.owner.last",
+                    "A subject or session that changed during the run",
+                    "SESSION_DRIFT",
+                ),
+            ),
+            (
+                control_id("control.cleanup_recorded"),
+                control(
+                    "cleanup.objects",
+                    "A removal the run cannot attribute to its own creation",
+                    "CLEANUP_UNCONFIRMED",
+                ),
+            ),
+        ]),
+        oracle: TemplateOracle {
+            id: oracle_ref(STATE_CHANGE_ORACLE_CONTRACT),
+            scope: OracleScope::StateChange,
+        },
+        cleanup: Cleanup {
+            step: step_id("cleanup.objects"),
+            evidence_required: prose(
+                "The plant response and the removal response for the object the run created",
+            ),
+        },
+        retest_variants: BTreeMap::from([
+            (
+                slot_name("security_property"),
+                RetestVariant {
+                    step: step_id("write.other.treatment"),
+                    result_dimension: RetestDimension::SecurityProperty,
+                },
+            ),
+            (
+                slot_name("legitimate_path"),
+                RetestVariant {
+                    step: step_id("write.owner.control"),
+                    result_dimension: RetestDimension::LegitimatePath,
+                },
+            ),
+        ]),
+    }
+}
+
 /// The compiled registry. A template is compiled data and typed code; there is
 /// no loader, expression language or plugin interface (§6.2).
 static REGISTRY: LazyLock<Vec<CompiledTemplate>> = LazyLock::new(|| {
-    let compiled =
-        CompiledTemplate::new(private_object_read(), oracle_binding(), decoder_binding())
-            .expect("the compiled claim-template registry is frozen and well formed");
-    let registry = vec![compiled];
+    let registry = vec![
+        CompiledTemplate::new(
+            private_object_read(),
+            oracle_binding(ORACLE_ID, ORACLE_DIGEST),
+            decoder_binding(),
+        )
+        .expect("the compiled claim-template registry is frozen and well formed"),
+        CompiledTemplate::new(
+            state_change(),
+            oracle_binding(STATE_CHANGE_ORACLE_ID, STATE_CHANGE_ORACLE_DIGEST),
+            decoder_binding(),
+        )
+        .expect("the compiled claim-template registry is frozen and well formed"),
+    ];
     validate_registry(&registry)
         .expect("the compiled claim-template registry is ordered and unique");
     registry

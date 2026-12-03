@@ -83,6 +83,68 @@ fn unsupported_and_fixed_slots_are_refused_before_authority_lookup() {
 }
 
 #[test]
+fn a_state_change_plan_names_mutate_and_binds_its_own_round() {
+    let mut input = lead();
+    input.class = Some("web-authz/state-change".parse().unwrap());
+    input.slots.insert("owner".parse().unwrap(), json!("alice"));
+    input.slots.insert("other".parse().unwrap(), json!("bob"));
+
+    // Withheld: every effect is still shown, and SCOPE_REFUSED blocks it.
+    let workspace = workspace_for(runtime_for(DECLARATION), DECLARATION);
+    let refused = project(&workspace, &input, &[]).unwrap();
+    assert_eq!(
+        refused.effects,
+        [
+            ActionEffect::Plant,
+            ActionEffect::Observe,
+            ActionEffect::Mutate
+        ]
+    );
+    assert_eq!(refused.blockers, [ErrorCode::ScopeRefused]);
+    assert!(refused.execution.is_none());
+
+    // Allowed: the plan binds the frozen state-change round, with the other
+    // principal's write at W1 and the anonymous write at W3.
+    let declaration = std::str::from_utf8(DECLARATION)
+        .unwrap()
+        .replace(
+            r#"allow_effects = ["observe", "plant"]"#,
+            r#"allow_effects = ["observe", "plant", "mutate"]"#,
+        )
+        .into_bytes();
+    let workspace = workspace_for(runtime_for(&declaration), &declaration);
+    let planned = project(&workspace, &input, &[]).unwrap();
+    assert!(!planned.blockers.contains(&ErrorCode::ScopeRefused));
+    let registered = planned.execution.unwrap().registered;
+    let dispatches = registered
+        .dispatches
+        .iter()
+        .map(|dispatch| (dispatch.flow, dispatch.principal))
+        .collect::<Vec<_>>();
+    use crate::preflight::PlannedPrincipal::{Anonymous, Other, Owner};
+    assert_eq!(
+        dispatches,
+        [
+            ("I1", Owner),
+            ("I2", Other),
+            ("P", Owner),
+            ("W2", Owner),
+            ("R2", Owner),
+            ("W1", Other),
+            ("R1", Owner),
+            ("W3", Anonymous),
+            ("R3", Owner),
+            ("I3", Owner),
+            ("I4", Other),
+            ("C", Owner),
+        ]
+    );
+    // Eleven authenticated dispatches at three requests each (request,
+    // login, retry) and one anonymous write.
+    assert_eq!(registered.requests_per_round, 34);
+}
+
+#[test]
 fn operator_slots_survive_incomplete_forms_and_conflict_with_hypotheses() {
     let mut binding = runtime_for(DECLARATION);
     operator_owner(&mut binding);

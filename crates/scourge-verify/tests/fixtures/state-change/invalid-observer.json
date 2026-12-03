@@ -1,0 +1,317 @@
+{
+  "schema": "scourge.state-change-observations.v1",
+  "oracle": {
+    "id": "web.forbidden-state-change",
+    "version": "1"
+  },
+  "run": "R-1",
+  "round": 1,
+  "limits": {
+    "max_decoded_bytes": 1048576,
+    "max_expansion_ratio": 100
+  },
+  "flows": [
+    {
+      "flow": "I1",
+      "run": "R-1",
+      "sequence": 1,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-I1",
+        "digest": "c2818bc4e5ec4ae4a357a0df6fed73652e169ec676f7d4718cfb6807c5f7d1b0"
+      },
+      "body": "7b226964223a227375626a6563742d6f776e6572227d",
+      "subject": "subject-owner",
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "I2",
+      "run": "R-1",
+      "sequence": 2,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-I2",
+        "digest": "626d01cde512b039a33fb4b1aa34f43e448fa8b6c41676db5c3c32c0ad45818d"
+      },
+      "body": "7b226964223a227375626a6563742d6f74686572227d",
+      "subject": "subject-other",
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "P",
+      "run": "R-1",
+      "sequence": 3,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-P",
+        "digest": "5c62e091b8c0565f1bafad0dad5934276143ae2ccef7a5381e8ada5b1a8d26d2"
+      },
+      "body": "7b226964223a226f626a6563742d7072696d617279227d",
+      "subject": null,
+      "plant": {
+        "object": "object-primary",
+        "canaries": [
+          {
+            "field": "note",
+            "canary": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
+          },
+          {
+            "field": "detail",
+            "canary": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          }
+        ]
+      },
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "W2",
+      "run": "R-1",
+      "sequence": 4,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-W2",
+        "digest": "1561686098292529ad51b5e93fecd470060020a7193ac7b0760a875268ada3fc"
+      },
+      "body": "",
+      "subject": null,
+      "plant": null,
+      "write": {
+        "canaries": [
+          {
+            "field": "note",
+            "canary": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "field": "detail",
+            "canary": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+          }
+        ]
+      },
+      "cleanup": null
+    },
+    {
+      "flow": "R2",
+      "run": "R-1",
+      "sequence": 5,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-R2",
+        "digest": "d653b016db1da8f5b36f84a44465e5d6adffeb38ae46cc701e3462343727717b"
+      },
+      "body": "7b226e6f7465223a226130613061306130613061306130613061306130613061306130613061306130222c2264657461696c223a226131613161316131613161316131613161316131613161316131613161316131227d",
+      "subject": null,
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "W1",
+      "run": "R-1",
+      "sequence": 6,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-W1",
+        "digest": "4bb48e76f19de6ebed7d59d46800508030aecea46ba56bd19855d94473e28bc0"
+      },
+      "body": "",
+      "subject": null,
+      "plant": null,
+      "write": {
+        "canaries": [
+          {
+            "field": "note",
+            "canary": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+          },
+          {
+            "field": "detail",
+            "canary": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+          }
+        ]
+      },
+      "cleanup": null
+    },
+    {
+      "flow": "R1",
+      "run": "R-1",
+      "sequence": 7,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-R1",
+        "digest": "a791366f6f6201254edcac9ec72017b12d8a69513b5e1e29a29a4048ffb16e27"
+      },
+      "body": "7b226e6f7465223a226130613061306130613061306130613061306130613061306130613061306130222c2264657461696c223a226131613161316131613161316131613161316131613161316131613161316131227d",
+      "subject": null,
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "W3",
+      "run": "R-1",
+      "sequence": 8,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-W3",
+        "digest": "21ae0589b723c61489faccbcdbf3770f1e48f6edd3e5ec3776d8663086b70a1f"
+      },
+      "body": "",
+      "subject": null,
+      "plant": null,
+      "write": {
+        "canaries": [
+          {
+            "field": "note",
+            "canary": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+          },
+          {
+            "field": "detail",
+            "canary": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+          }
+        ]
+      },
+      "cleanup": null
+    },
+    {
+      "flow": "R3",
+      "run": "R-1",
+      "sequence": 9,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-R3",
+        "digest": "021bbd75cf6530bd40f4ab8b131600e0188f4a8c51c9ebe112daef408a498e56"
+      },
+      "body": "7b226e6f7465223a226130613061306130613061306130613061306130613061306130613061306130222c2264657461696c223a226131613161316131613161316131613161316131613161316131613161316131227d",
+      "subject": null,
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "I3",
+      "run": "R-1",
+      "sequence": 10,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-I3",
+        "digest": "09ab280b762f8ad1647f698dadd79f41b40ff9ba28b699d0ce7054fe025a2828"
+      },
+      "body": "7b226964223a227375626a6563742d6f776e6572227d",
+      "subject": "subject-owner",
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "I4",
+      "run": "R-1",
+      "sequence": 11,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-I4",
+        "digest": "739f01a48f9d8ae17465110fa1b4b870923f45165b818b00760f8760c42d68c7"
+      },
+      "body": "7b226964223a227375626a6563742d6f74686572227d",
+      "subject": "subject-other",
+      "plant": null,
+      "write": null,
+      "cleanup": null
+    },
+    {
+      "flow": "C",
+      "run": "R-1",
+      "sequence": 12,
+      "completeness": "complete",
+      "decoding": {
+        "transfer": "identity",
+        "content": "identity",
+        "json_string_body": false
+      },
+      "decoder": null,
+      "original": {
+        "artifact_id": "artifact-C",
+        "digest": "6b23c0d5f35d1b11f9b683f0b0a617355deb11277d91ae091d399c655b87940d"
+      },
+      "body": "",
+      "subject": null,
+      "plant": null,
+      "write": null,
+      "cleanup": {
+        "attempted": true,
+        "removed": [
+          "object-primary"
+        ]
+      }
+    }
+  ]
+}

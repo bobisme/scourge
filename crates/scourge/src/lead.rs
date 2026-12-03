@@ -17,7 +17,7 @@ use scourge_core::{
         passive::{PassiveError, PassiveTeapot},
     },
     template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates},
-    verification::registry::{KNOWN_MISSES, ORACLE_GUIDE_PATH, ORACLE_ID, ORACLE_VERSION},
+    verification::{CompiledOracle, registry::ORACLE_GUIDE_PATH},
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
         ResponseV1, Timestamp,
@@ -316,7 +316,13 @@ pub fn add(
             Err(error) => return passive_failure(&context, workspace, error),
         };
         if class.is_none() {
-            let classes = Templates::registry();
+            // A captured safe read can only suggest a class whose treatments
+            // are reads; a state-change claim needs `mutate` and is chosen
+            // explicitly with --class.
+            let classes = Templates::registry()
+                .iter()
+                .filter(|template| !template.effect_profile().contains(&ActionEffect::Mutate))
+                .collect::<Vec<_>>();
             if classes.len() != 1 || !is_safe_read(hint.endpoint.as_str()) {
                 return fail(
                     &context,
@@ -768,6 +774,13 @@ pub fn plan(
         match result {
             Ok(plan) => {
                 let ready = plan.execution.is_some() && plan.blockers.is_empty();
+                // The verify action carries the strongest effect it can have:
+                // `mutate` for a state-change experiment, `plant` otherwise.
+                let effect = if plan.effects.contains(&ActionEffect::Mutate) {
+                    ActionEffect::Mutate
+                } else {
+                    ActionEffect::Plant
+                };
                 let disturbed = plan.sampling.as_ref().and_then(|sampling| {
                     (sampling.stage == SamplingStage::Pass
                         && sampling.failure.code == ErrorCode::DependencyUnavailable)
@@ -789,13 +802,20 @@ pub fn plan(
                 if ready && preview_slots.is_empty() {
                     response.next.push(
                         context.action(
-                            ActionEffect::Plant,
+                            effect,
                             ["verify", id.as_str(), "--rounds", &round_count.to_string()]
                                 .map(|value| wire(value).expect("verification argv")),
                         ),
                     );
                 }
-                project_oracle_guide(&mut experiment);
+                if let Some(template) = current
+                    .lead
+                    .class
+                    .as_ref()
+                    .and_then(|class| registered_template(class.as_str()).ok())
+                {
+                    project_oracle_guide(&mut experiment, template);
+                }
                 response.extensions.insert("experiment".into(), experiment);
                 return response;
             }
@@ -840,8 +860,8 @@ pub fn plan(
         .and_then(|class| registered_template(class.as_str()).ok());
     let operator = crate::entry::operator_slots(Some(workspace), engagement.as_str());
     let missing = missing_slots(&current.lead, &operator).unwrap_or_default();
-    if template.is_some() {
-        project_oracle_guide(&mut experiment);
+    if let Some(template) = template {
+        project_oracle_guide(&mut experiment, template);
     }
     let complete = missing.is_empty() && template.is_some();
     let mut response = context.success("planned");
@@ -1002,13 +1022,22 @@ fn operator_bound_refusal<'a>(
     Some(response)
 }
 
-fn project_oracle_guide(experiment: &mut Value) {
+/// Name the class's compiled oracle and its published known misses. Only
+/// the first oracle has a published guide so far.
+fn project_oracle_guide(
+    experiment: &mut Value,
+    template: &scourge_core::template::CompiledTemplate,
+) {
+    let oracle = &template.oracle;
     experiment["oracle"] = json!({
-        "id": ORACLE_ID,
-        "version": ORACLE_VERSION,
+        "id": oracle.id,
+        "version": oracle.version,
     });
-    experiment["oracle_guide"] = json!(ORACLE_GUIDE_PATH);
-    experiment["known_misses"] = json!(KNOWN_MISSES);
+    let compiled = CompiledOracle::of(oracle.id.as_str(), oracle.version.as_str(), &oracle.digest);
+    if compiled == Some(CompiledOracle::ObjectRead) {
+        experiment["oracle_guide"] = json!(ORACLE_GUIDE_PATH);
+    }
+    experiment["known_misses"] = json!(compiled.map(CompiledOracle::known_misses));
 }
 
 fn unavailable_oracle(context: &Context) -> ResponseV1 {
@@ -1268,9 +1297,10 @@ enum Unknown {
     Principal {
         slot: String,
         value: String,
-        /// The value spells "no credentials" for a class whose oracle
-        /// always runs anonymous treatments, so no principal is needed.
-        anonymous_tested: bool,
+        /// What the class's always-run anonymous treatment does, when the
+        /// value spells "no credentials" for such a class: no principal is
+        /// needed.
+        anonymous_tested: Option<&'static str>,
     },
 }
 
@@ -1285,10 +1315,15 @@ const ANONYMOUS_SPELLINGS: [&str; 7] = [
     "nobody",
 ];
 
-/// Classes whose oracle always runs anonymous treatments (the private-object
-/// read oracle reads the object with no credentials before and after the
-/// owner's read), so unauthenticated exposure needs no anonymous principal.
-const ANONYMOUS_TESTED_CLASSES: [&str; 1] = ["web-authz/private-object-read"];
+/// Classes whose oracle always runs anonymous treatments, with what that
+/// treatment does: the private-object-read oracle reads the object with no
+/// credentials before and after the owner's read, and the state-change oracle
+/// writes it with no credentials (W3). Unauthenticated exposure therefore
+/// needs no anonymous principal.
+const ANONYMOUS_TESTED_CLASSES: [(&str, &str); 2] = [
+    ("web-authz/private-object-read", "reads the object"),
+    ("web-authz/state-change", "writes to the object"),
+];
 
 impl From<ErrorCode> for BindingRefusal {
     fn from(code: ErrorCode) -> Self {
@@ -1350,8 +1385,12 @@ fn validate_binding(
                         slot: name.as_str().to_owned(),
                         value: value.to_owned(),
                         anonymous_tested: ANONYMOUS_TESTED_CLASSES
-                            .contains(&template.claim_class().as_str())
-                            && ANONYMOUS_SPELLINGS.contains(&value.to_ascii_lowercase().as_str()),
+                            .iter()
+                            .find(|(class, _)| *class == template.claim_class().as_str())
+                            .map(|(_, treatment)| *treatment)
+                            .filter(|_| {
+                                ANONYMOUS_SPELLINGS.contains(&value.to_ascii_lowercase().as_str())
+                            }),
                     }),
                 });
             };
@@ -1419,7 +1458,7 @@ fn binding_failure(
     response.extensions.insert("not_found".into(), detail);
     if let Unknown::Principal {
         slot,
-        anonymous_tested: true,
+        anonymous_tested: Some(treatment),
         ..
     } = &unknown
     {
@@ -1429,8 +1468,8 @@ fn binding_failure(
                 .parse()
                 .expect("valid advice type"),
             message: format!(
-                "No principal is needed for unauthenticated access: this class always reads \
-                 the object with no credentials as part of verify and reports that exposure as \
+                "No principal is needed for unauthenticated access: this class always {treatment} \
+                 with no credentials as part of verify and reports that exposure as \
                  unauthenticated. Set --slot {slot} to a declared principal other than the \
                  object's owner."
             )

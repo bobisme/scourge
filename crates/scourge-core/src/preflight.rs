@@ -18,8 +18,8 @@ use crate::{
     ids::{ArtifactId, SessionName, WireText},
     json_input::MAX_SAFE_INTEGER,
     operations::{
-        ANONYMOUS_SESSION, DispatchPrincipal, ROUND_DISPATCHES, RegisteredOperations,
-        RegistryError, instrument_session,
+        ANONYMOUS_SESSION, DispatchPrincipal, RegisteredOperations, RegistryError,
+        instrument_session,
     },
     request::NormalizedInput,
     rounds::TargetOrigin,
@@ -1127,7 +1127,9 @@ pub fn registered_execution_plan(
     Ok(RegisteredExecutionPlan {
         registry_digest: operations.registry_digest.clone(),
         round_count,
-        dispatches: ROUND_DISPATCHES
+        dispatches: operations
+            .recipe
+            .dispatches()
             .iter()
             .map(|spec| PlannedDispatch {
                 flow: spec.flow,

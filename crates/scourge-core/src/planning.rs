@@ -20,7 +20,7 @@ use crate::{
     },
     template::{
         Claim, ClaimClass, CompiledTemplate, EngagementPin, FrozenExperiment, MissingSlot,
-        Resolution, SlotBinding, SlotName, SlotValue, Templates,
+        Resolution, ResolveError, SlotBinding, SlotName, SlotValue, Templates,
     },
     wire::{
         AbsolutePath, ActionEffect, Custody, ErrorCode, Exposure, SlotSource, TargetIsolation,
@@ -161,7 +161,18 @@ pub fn bound_verification_plan(
         blockers: Vec::new(),
         sampling: None,
     };
-    match Templates::resolve(&claim, &manifest).map_err(|error| error.code())? {
+    let resolution = match Templates::resolve(&claim, &manifest) {
+        Ok(resolution) => resolution,
+        // The plan still states every effect the template needs, so an
+        // operator can see which one the engagement withholds (plan §7.8).
+        // Live verify refuses the same claim before declaring a run.
+        Err(ResolveError::EffectNotAllowed { .. }) => {
+            plan.blockers.push(ErrorCode::ScopeRefused);
+            return Ok(plan);
+        }
+        Err(error) => return Err(error.code()),
+    };
+    match resolution {
         Resolution::Incomplete(form) => {
             plan.slots = describe_slots(form.resolved, preview_slots, binding);
             plan.missing = form.missing;

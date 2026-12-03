@@ -300,7 +300,7 @@ fn state_change_resolution(claim: &Claim, methods: &Registry) -> Result<Resoluti
 #[test]
 fn the_compiled_registry_is_the_frozen_example() {
     let registry = Templates::registry();
-    assert_eq!(registry.len(), 1);
+    assert_eq!(registry.len(), 2);
     let compiled = &registry[0];
     let frozen: Value = frozen_document();
     let compiled: Value =
@@ -327,7 +327,112 @@ fn the_compiled_registry_is_the_frozen_example() {
             scope: OracleScope::ObjectRead,
         }
     );
-    assert!(Templates::template(&class(STATE_CHANGE)).is_none());
+    assert_eq!(registry[1].claim_class().as_str(), STATE_CHANGE);
+}
+
+#[test]
+fn the_compiled_state_change_template_binds_the_second_frozen_oracle() {
+    let compiled = Templates::template(&class(STATE_CHANGE)).expect("compiled");
+    let template = &compiled.template;
+    assert_eq!(
+        template.oracle,
+        TemplateOracle {
+            id: oracle_ref("oracle.web.forbidden-state-change.v1"),
+            scope: OracleScope::StateChange,
+        }
+    );
+    let oracles: Value = canonical::parse(ORACLE_REGISTRY).unwrap();
+    let entry = &oracles["oracles"]["web.forbidden-state-change.v1"];
+    assert_eq!(
+        compiled.oracle.digest,
+        Sha256Digest::of(&canonical::to_vec(entry).unwrap())
+    );
+    assert_eq!(compiled.oracle.id.as_str(), "web.forbidden-state-change");
+    // The recipe is the frozen flow order: control before both treatments.
+    let steps: Vec<(&str, ActionEffect)> = template
+        .recipe
+        .iter()
+        .map(|step| (step.id.as_str(), step.effect))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("probe.owner.first", ActionEffect::None),
+            ("probe.other.first", ActionEffect::None),
+            ("plant.object", ActionEffect::Plant),
+            ("write.owner.control", ActionEffect::Plant),
+            ("read.owner.control", ActionEffect::Observe),
+            ("write.other.treatment", ActionEffect::Mutate),
+            ("read.owner.after_other", ActionEffect::Observe),
+            ("write.anonymous.treatment", ActionEffect::Mutate),
+            ("read.owner.after_anonymous", ActionEffect::Observe),
+            ("probe.owner.last", ActionEffect::None),
+            ("probe.other.last", ActionEffect::None),
+            ("cleanup.objects", ActionEffect::Plant),
+        ]
+    );
+    assert_eq!(
+        compiled.effect_profile(),
+        [
+            ActionEffect::Plant,
+            ActionEffect::Observe,
+            ActionEffect::Mutate
+        ]
+    );
+    let codes: Vec<&str> = template
+        .controls
+        .values()
+        .map(|control| control.reason_code.as_str())
+        .collect();
+    assert!(codes.contains(&"OWNER_VIEW_LOST"));
+    assert!(codes.contains(&"OBSERVER_INVALID"));
+}
+
+#[test]
+fn a_state_change_claim_needs_an_engagement_that_allows_mutate() {
+    let claim = |engagement: &ManifestRevision| Claim {
+        class: class(STATE_CHANGE),
+        ..base_claim(engagement)
+    };
+    // The development engagement allows observe and plant only.
+    let engagement = manifest();
+    assert!(
+        !engagement
+            .settings()
+            .allow_effects
+            .contains(&ActionEffect::Mutate)
+    );
+    let error = resolve_error(&claim(&engagement), &engagement);
+    assert_eq!(
+        error,
+        ResolveError::EffectNotAllowed {
+            effect: ActionEffect::Mutate
+        }
+    );
+    assert_eq!(error.code(), ErrorCode::ScopeRefused);
+
+    let mut document: Value = canonical::parse(engagement.canonical_bytes()).unwrap();
+    let mut declaration = document["declaration"].take();
+    declaration["engagement"]["allow_effects"] = json!(["observe", "plant", "mutate"]);
+    let allowed =
+        accept(EngagementDraft::parse_json(&serde_json::to_vec(&declaration).unwrap()).unwrap());
+    let experiment = Templates::resolve(&claim(&allowed), &allowed)
+        .unwrap()
+        .ready()
+        .expect("a complete state-change claim resolves");
+    assert_eq!(
+        experiment.effects,
+        [
+            ActionEffect::Plant,
+            ActionEffect::Observe,
+            ActionEffect::Mutate
+        ]
+    );
+    assert_eq!(
+        experiment.slots[&slot("write")].value.as_str(),
+        "operation.orders.write"
+    );
+    assert_eq!(experiment.oracle.id.as_str(), "web.forbidden-state-change");
 }
 
 #[test]
@@ -1449,7 +1554,7 @@ fn a_class_with_no_compiled_template_is_oracle_unavailable() {
     assert_eq!(
         error,
         ResolveError::UnsupportedClass {
-            supported: vec![class(PRIVATE_OBJECT_READ)],
+            supported: vec![class(PRIVATE_OBJECT_READ), class(STATE_CHANGE)],
         }
     );
     assert_eq!(error.code(), ErrorCode::OracleUnavailable);

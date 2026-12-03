@@ -240,3 +240,56 @@ fn a_workspace_without_a_runtime_says_so_on_add() {
     assert_eq!(added["verifier_runtime"]["item"], "verifier_runtime");
     assert!(added["verifier_runtime"]["runtime_of"].is_null());
 }
+
+// bn-hnf5: a state-change experiment needs `mutate`. The development
+// engagement allows only observe and plant, so `verify --plan` names every
+// effect with SCOPE_REFUSED as its blocker, and live verify refuses before
+// any run, adapter or socket. Every runtime path here is `/never-open`, so
+// any attempt to reach the instrument would fail with a different code.
+#[test]
+fn a_state_change_lead_without_mutate_is_refused_before_any_traffic() {
+    let world = World::new();
+    let (ok, added) = world.json(&[
+        "--engagement",
+        "demo",
+        "lead",
+        "add",
+        "Another account can edit my order note",
+        "--class",
+        "web-authz/state-change",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob",
+    ]);
+    assert!(ok, "{added:#}");
+    let id = added["lead"]["id"].as_str().unwrap().to_owned();
+
+    let (ok, planned) = world.json(&["--engagement", "demo", "verify", &id, "--plan"]);
+    assert!(ok, "{planned:#}");
+    assert_eq!(
+        planned["experiment"]["effects"],
+        serde_json::json!(["plant", "observe", "mutate"]),
+        "{planned:#}"
+    );
+    assert_eq!(planned["blockers"], serde_json::json!(["SCOPE_REFUSED"]));
+    assert_eq!(planned["experiment"]["complete"], false);
+    assert!(
+        planned["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|action| !action["argv"]
+                .as_array()
+                .unwrap()
+                .contains(&"--rounds".into())),
+        "a refused plan offers no live verify: {planned:#}"
+    );
+
+    let (ok, refused) = world.json(&["--engagement", "demo", "verify", &id]);
+    assert!(!ok);
+    assert_eq!(refused["error"]["code"], "SCOPE_REFUSED", "{refused:#}");
+    assert_eq!(refused["effect_not_allowed"], "mutate");
+    assert_eq!(refused["effects"], "none");
+    assert!(refused["run_id"].is_null(), "{refused:#}");
+}

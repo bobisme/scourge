@@ -688,6 +688,12 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
                     true,
                 ),
             },
+            RoundFlow::W2
+            | RoundFlow::R2
+            | RoundFlow::W1
+            | RoundFlow::R1
+            | RoundFlow::W3
+            | RoundFlow::R3 => unreachable!("a read round has no state-change flows"),
         };
         let artifact = original.then(|| {
             let bytes = if matches!(case, F2Case::MalformedRetained) && contract == RoundFlow::F2 {
@@ -767,6 +773,7 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
             field: "label".to_owned().try_into().unwrap(),
             canary: Canary::parse(CONTROL).unwrap(),
         }],
+        writes: std::collections::BTreeMap::new(),
         flows,
         identities: vec![
             identity(RoundFlow::I1, "alice"),
@@ -964,17 +971,22 @@ fn missing_identity_subject_reevaluates_only_with_a_recorded_missing_digest() {
     };
     let missing = br#"{"error":"authentication_required"}"#;
     assert_eq!(
-        subject_from_body(missing, FlowId::I3, &original, Some(&recorded)).unwrap(),
+        subject_from_body(missing, RoundFlow::I3, &original, Some(&recorded)).unwrap(),
         None
     );
 
     assert!(matches!(
-        subject_from_body(br#"{"id":"alice"}"#, FlowId::I3, &original, Some(&recorded)),
+        subject_from_body(
+            br#"{"id":"alice"}"#,
+            RoundFlow::I3,
+            &original,
+            Some(&recorded)
+        ),
         Err(RecordError::DigestMismatch)
     ));
     recorded.subject_digest = Some(Sha256Digest::of(b"alice"));
     assert!(matches!(
-        subject_from_body(missing, FlowId::I3, &original, Some(&recorded)),
+        subject_from_body(missing, RoundFlow::I3, &original, Some(&recorded)),
         Err(RecordError::DigestMismatch)
     ));
 }

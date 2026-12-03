@@ -552,19 +552,28 @@ fn show(
                 "lead_id": record.lead,
                 "record_digest": record.digest,
             });
+            let oracle = match (
+                record.oracle_id.as_deref(),
+                record.oracle_version.as_deref(),
+                record.oracle_digest.as_ref(),
+            ) {
+                (Some(id), Some(version), Some(digest)) => {
+                    scourge_core::verification::CompiledOracle::of(id, version, digest)
+                }
+                _ => None,
+            };
             if depth == Depth::Full
-                && record.oracle_id.as_deref()
-                    == Some(scourge_core::verification::registry::ORACLE_ID)
-                && record.oracle_version.as_deref()
-                    == Some(scourge_core::verification::registry::ORACLE_VERSION)
-                && record.oracle_digest.as_ref()
-                    == Some(&scourge_core::verification::registry::oracle_digest())
+                && let Some(oracle) = oracle
             {
                 if let Some(limitations) = record.limitations {
                     details["known_misses"] = json!(limitations);
                 }
-                details["oracle_guide"] =
-                    json!(scourge_core::verification::registry::ORACLE_GUIDE_PATH);
+                // The state-change oracle guide is not published yet, so only
+                // the first oracle's record names one.
+                if oracle == scourge_core::verification::CompiledOracle::ObjectRead {
+                    details["oracle_guide"] =
+                        json!(scourge_core::verification::registry::ORACLE_GUIDE_PATH);
+                }
             }
             response.extensions.insert("record".into(), details);
         }

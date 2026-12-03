@@ -38,10 +38,13 @@ use crate::{
 };
 
 use crate::verification::{
-    CleanupDetail, ContentCoding, DecodeLimits, Decoding, Evaluation, FaultCause, FieldName,
-    FlowId, ObjectKey, OracleRef, PlantDetail, PlantedCanary as ObservationCanary, SavedFlow,
-    SavedObservations, Subject, Verdict, decode as decode_body, evaluate, registry, supervise,
+    CleanupDetail, CompiledOracle, ContentCoding, DecodeLimits, Decoding, Evaluation, FaultCause,
+    FieldName, FlowId, ObjectKey, OracleRef, PlantDetail, PlantedCanary as ObservationCanary,
+    SavedFlow, SavedObservations, Subject, Verdict, decode as decode_body, evaluate, registry,
+    supervise,
 };
+
+mod state_change;
 
 const PRIMARY_OBJECT: &str = "primary";
 const CONTROL_OBJECT: &str = "control";
@@ -933,12 +936,26 @@ fn evaluate_and_prepare_with(
     {
         return Err(RecordError::ForeignRunEvidence);
     }
-    validate_acquisition(&acquisition)?;
+    let oracle = validate_acquisition(&acquisition)?;
     let mut evaluated = Vec::with_capacity(acquisition.rounds.len());
     for round in acquisition.rounds {
-        let observations =
-            observations_from_acquired(acquisition.run, acquisition.experiment, round)?;
-        evaluated.push((round, evaluate(&observations)));
+        let evaluation = match oracle {
+            CompiledOracle::ObjectRead => evaluate(&observations_from_acquired(
+                acquisition.run,
+                acquisition.experiment,
+                round,
+            )?),
+            CompiledOracle::StateChange => {
+                state_change::without_detail(crate::verification::state_change::evaluate(
+                    &state_change::observations_from_acquired(
+                        acquisition.run,
+                        acquisition.experiment,
+                        round,
+                    )?,
+                ))
+            }
+        };
+        evaluated.push((round, evaluation));
     }
     if evaluated.is_empty() {
         return Err(RecordError::Schema);
@@ -959,7 +976,7 @@ fn evaluate_and_prepare_with(
         .ok_or(RecordError::PropertyUnavailable)?;
     let rounds = evaluated
         .into_iter()
-        .map(|(round, evaluation)| record_round(round, evaluation, acquisition.experiment))
+        .map(|(round, evaluation)| record_round(round, evaluation, acquisition.experiment, oracle))
         .collect::<Result<Vec<_>, _>>()?;
     let record = VerificationV1 {
         schema: VerificationV1Tag::VerificationV1,
@@ -1003,7 +1020,8 @@ fn evaluate_and_prepare_with(
         instrument: context.instrument,
         verifier: context.verifier,
         retest: None,
-        limitations: registry::KNOWN_MISSES
+        limitations: oracle
+            .known_misses()
             .iter()
             .map(|miss| wire_text(miss))
             .collect::<Result<_, _>>()?,
@@ -1232,13 +1250,8 @@ fn check_readable_inputs(
     Ok(())
 }
 
-fn validate_acquisition(acquisition: &Acquisition<'_>) -> Result<(), RecordError> {
-    if acquisition.experiment.oracle.id.as_str() != registry::ORACLE_ID
-        || acquisition.experiment.oracle.version.as_str() != registry::ORACLE_VERSION
-        || acquisition.experiment.oracle.digest != registry::oracle_digest()
-    {
-        return Err(RecordError::OracleUnavailable);
-    }
+fn validate_acquisition(acquisition: &Acquisition<'_>) -> Result<CompiledOracle, RecordError> {
+    let oracle = compiled_oracle(&acquisition.experiment.oracle)?;
     if acquisition.experiment_digest != &acquisition.experiment.freeze().map_err(schema)?.1 {
         return Err(RecordError::DigestMismatch);
     }
@@ -1250,13 +1263,25 @@ fn validate_acquisition(acquisition: &Acquisition<'_>) -> Result<(), RecordError
         }
     }
     for round in acquisition.rounds {
-        validate_round_cleanup(round)?;
+        validate_round_cleanup(round, oracle)?;
     }
-    Ok(())
+    Ok(oracle)
 }
 
-fn validate_round_cleanup(round: &AcquiredRound) -> Result<(), RecordError> {
-    if round.cleanup.len() != 2 {
+fn compiled_oracle(oracle: &crate::wire::VersionedDigest) -> Result<CompiledOracle, RecordError> {
+    CompiledOracle::of(oracle.id.as_str(), oracle.version.as_str(), &oracle.digest)
+        .ok_or(RecordError::OracleUnavailable)
+}
+
+/// Each round owes one cleanup per object it planted: the primary and the
+/// control object in a read round, the one planted object in a state-change
+/// round.
+fn validate_round_cleanup(
+    round: &AcquiredRound,
+    oracle: CompiledOracle,
+) -> Result<(), RecordError> {
+    let has_control = oracle == CompiledOracle::ObjectRead;
+    if round.cleanup.len() != 1 + usize::from(has_control) {
         return Err(RecordError::InvalidRecord);
     }
     let mut primary = false;
@@ -1281,7 +1306,7 @@ fn validate_round_cleanup(round: &AcquiredRound) -> Result<(), RecordError> {
         *seen = true;
         validate_cleanup_flows(cleanup, &mut acquired)?;
     }
-    if !primary || !control || acquired.iter().any(|(_, used)| !used) {
+    if !primary || control != has_control || acquired.iter().any(|(_, used)| !used) {
         return Err(RecordError::InvalidRecord);
     }
     Ok(())
@@ -1452,18 +1477,23 @@ fn record_round(
     acquired: &AcquiredRound,
     evaluation: Evaluation,
     experiment: &FrozenExperiment,
+    oracle: CompiledOracle,
 ) -> Result<Round, RecordError> {
     let mut canaries = Vec::new();
-    for (object, planted) in [
-        (PRIMARY_OBJECT, &acquired.primary),
-        (CONTROL_OBJECT, &acquired.control),
-    ] {
-        for value in planted {
-            canaries.push(RecordCanary {
-                object: wire_text(object)?,
-                field: wire_text(value.field.as_str())?,
-                digest: Sha256Digest::of(value.canary.as_str().as_bytes()),
-            });
+    if oracle == CompiledOracle::StateChange {
+        canaries = state_change::record_canaries(acquired)?;
+    } else {
+        for (object, planted) in [
+            (PRIMARY_OBJECT, &acquired.primary),
+            (CONTROL_OBJECT, &acquired.control),
+        ] {
+            for value in planted {
+                canaries.push(RecordCanary {
+                    object: wire_text(object)?,
+                    field: wire_text(value.field.as_str())?,
+                    digest: Sha256Digest::of(value.canary.as_str().as_bytes()),
+                });
+            }
         }
     }
     let selected = selected_acquired(&acquired.flows);
@@ -1492,7 +1522,14 @@ fn record_round(
             completeness: flow.reference.completeness,
             decoder: matches!(
                 flow.contract,
-                RoundFlow::F0 | RoundFlow::F1 | RoundFlow::F2 | RoundFlow::F3 | RoundFlow::F4
+                RoundFlow::F0
+                    | RoundFlow::F1
+                    | RoundFlow::F2
+                    | RoundFlow::F3
+                    | RoundFlow::F4
+                    | RoundFlow::R2
+                    | RoundFlow::R1
+                    | RoundFlow::R3
             )
             .then(|| experiment.decoder.identity.clone()),
         })
@@ -1667,12 +1704,7 @@ fn reevaluate_record(
     record: &VerificationV1,
     lineage_inputs: &[Artifact],
 ) -> Result<Reevaluation, RecordError> {
-    if record.oracle.id.as_str() != registry::ORACLE_ID
-        || record.oracle.version.as_str() != registry::ORACLE_VERSION
-        || record.oracle.digest != registry::oracle_digest()
-    {
-        return Err(RecordError::OracleUnavailable);
-    }
+    let oracle = compiled_oracle(&record.oracle)?;
     let experiment_reference = experiment_reference(record, lineage_inputs)?;
     let expected_inputs = record
         .lineage_inputs(experiment_reference)
@@ -1694,8 +1726,16 @@ fn reevaluate_record(
     );
     let mut evaluations = Vec::with_capacity(record.rounds.len());
     for round in &record.rounds {
-        let observations = observations_from_record(evidence, record, round, limits)?;
-        evaluations.push(evaluate(&observations));
+        evaluations.push(match oracle {
+            CompiledOracle::ObjectRead => {
+                evaluate(&observations_from_record(evidence, record, round, limits)?)
+            }
+            CompiledOracle::StateChange => {
+                state_change::without_detail(crate::verification::state_change::evaluate(
+                    &state_change::observations_from_record(evidence, record, round, limits)?,
+                ))
+            }
+        });
     }
     let summary = summarize(evaluations.iter());
     Ok(Reevaluation {
@@ -1780,7 +1820,7 @@ fn observations_from_record(
         let subject = if required.is_identity() {
             subject_from_body(
                 &response.body,
-                required,
+                round_flow(required),
                 reference,
                 identities.get(required.as_str()).copied(),
             )?
@@ -1935,12 +1975,12 @@ fn selected_record(flows: &[Flow]) -> BTreeMap<&str, (usize, &Flow)> {
 
 fn subject_from_body(
     body: &[u8],
-    flow: FlowId,
+    flow: RoundFlow,
     original: &Artifact,
     recorded: Option<&Identity>,
 ) -> Result<Option<Subject>, RecordError> {
     let recorded = recorded.ok_or(RecordError::InvalidRecord)?;
-    if recorded.principal.as_str() != principal(round_flow(flow))
+    if recorded.principal.as_str() != principal(flow)
         || recorded.original.as_ref() != Some(original)
     {
         return Err(RecordError::DigestMismatch);

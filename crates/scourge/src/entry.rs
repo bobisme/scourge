@@ -71,7 +71,7 @@ const UNREADABLE_STORE: &str =
 const UNCHECKED_TRANSPORT: &str = "Transport reachability is unestablished.";
 const UNREADABLE_OBSERVATIONS: &str = "Recorded transport observations are unavailable.";
 const SIZE: usize = 2048;
-const BRIEF_LABELS: usize = 4;
+const BRIEF_LABELS: usize = 3;
 const BRIEF_LABEL_BYTES: usize = 110;
 const DETAIL_LABELS: usize = 12;
 const DETAIL_LABEL_BYTES: usize = 360;
@@ -125,15 +125,24 @@ pub(crate) fn operator_slots(
 }
 
 /// The words after `scourge lead add TEXT`, with the class and lead-supplied
-/// slot names taken from the compiled template registry. Values stay
+/// slot names taken from the compiled template registry's read class. Values stay
 /// placeholders: the declared properties and principals are listed by
 /// `status --details setup`, and nothing here selects one. A slot the
 /// operator's runtime binds is left out, because a lead cannot supply it too.
 pub(crate) fn lead_template_words(
     operator: &BTreeMap<SlotName, TrustedPrincipalSlot>,
 ) -> Vec<String> {
-    let registry = Templates::registry();
-    let [template] = registry else {
+    // The suggested lead is the one class whose treatments only read; a
+    // state-change claim needs `mutate` and is chosen explicitly.
+    let registry = Templates::registry()
+        .iter()
+        .filter(|template| {
+            !template
+                .effect_profile()
+                .contains(&scourge_core::wire::ActionEffect::Mutate)
+        })
+        .collect::<Vec<_>>();
+    let [template] = registry.as_slice() else {
         return [
             "--class",
             "CLASS",
@@ -801,7 +810,31 @@ fn project(
     }
     response.extensions.insert("caveats".into(), json!(caveats));
     response.next.push(next);
+    if args.details.is_none() {
+        fit_brief(&mut response);
+    }
     response
+}
+
+/// INV-30: the brief entry, as JSON with its newline, fits in [`SIZE`].
+/// Setup names are its only open-ended part, so the last shown property,
+/// then principal, then class is counted as omitted until it fits.
+fn fit_brief(response: &mut ResponseV1) {
+    for (names, omitted) in [
+        ("properties", "properties_omitted"),
+        ("principals", "principals_omitted"),
+        ("classes", "classes_omitted"),
+    ] {
+        while scourge_core::wire::to_vec(&*response).map_or(0, |bytes| bytes.len() + 1) > SIZE {
+            let Some(setup) = response.extensions.get_mut("setup") else {
+                return;
+            };
+            if setup[names].as_array_mut().and_then(Vec::pop).is_none() {
+                break;
+            }
+            setup[omitted] = json!(setup[omitted].as_u64().unwrap_or(0) + 1);
+        }
+    }
 }
 
 fn record_teapot(

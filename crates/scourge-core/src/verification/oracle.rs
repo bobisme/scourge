@@ -211,8 +211,12 @@ pub struct CleanupRecord {
 }
 
 /// The oracle's answer for one round.
+///
+/// `C` is the evidence detail behind `EVIDENCE_INCOMPLETE`. Each oracle names
+/// its own flows, so each has its own detail type; the verdict fields are
+/// shared so one record shape carries either oracle's round.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evaluation {
+pub struct Evaluation<C = IncompleteCause> {
     /// `true`, `false`, `invalid` or `error`.
     pub result: Verdict,
     /// Present only for `true`.
@@ -227,7 +231,7 @@ pub struct Evaluation {
     /// `error`.
     pub reason_codes: Vec<ReasonCode>,
     /// Evidence detail behind `EVIDENCE_INCOMPLETE`.
-    pub evidence: Vec<IncompleteCause>,
+    pub evidence: Vec<C>,
     /// Cleanup, recorded separately.
     pub cleanup: CleanupRecord,
     /// The named decoders that were actually applied, in name order.
@@ -236,7 +240,7 @@ pub struct Evaluation {
     pub fault: Option<FaultCause>,
 }
 
-impl Evaluation {
+impl<C> Evaluation<C> {
     /// A pure `error` outcome. It is never `true` and never `false`.
     pub fn fault(cause: FaultCause) -> Self {
         Self {
@@ -293,7 +297,7 @@ pub fn evaluate(observations: &SavedObservations) -> Evaluation {
 /// A panic in the instrument or the oracle is `error`; it is never `true` and
 /// never `false` (F-14). This is public so a crash path can be exercised
 /// without making the oracle able to panic on valid evidence.
-pub fn supervise<F: FnOnce() -> Evaluation>(body: F) -> Evaluation {
+pub fn supervise<C, F: FnOnce() -> Evaluation<C>>(body: F) -> Evaluation<C> {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(evaluation) => evaluation,
         Err(_) => Evaluation::fault(FaultCause::OraclePanic),

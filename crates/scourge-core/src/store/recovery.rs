@@ -1496,10 +1496,7 @@ fn original_identity(
         return Err(StoreError::Conflict);
     }
     let round = round_number;
-    let contract = RoundFlow::REQUIRED
-        .iter()
-        .copied()
-        .find(|contract| contract.as_str() == name);
+    let contract = RoundFlow::named(name);
     if prefix != "round"
         || contract.and_then(|contract| contract.step_number(round)) != Some(step.number)
     {

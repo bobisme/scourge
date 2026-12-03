@@ -456,6 +456,77 @@ fn undeclared_property_and_principal_name_the_value_and_the_catalog() {
     );
 }
 
+// bn-hnf5: the state-change class is registered for leads, gets the same
+// anonymous advice (its oracle always writes with no credentials), and its
+// plan names the `mutate` effect and the second oracle's known misses.
+#[test]
+fn state_change_leads_are_registered_and_plan_the_mutate_effect() {
+    let world = World::local();
+    let (output, response, value) = world.json(&[
+        "lead",
+        "add",
+        "x",
+        "--class",
+        "web-authz/state-change",
+        "--property",
+        "orders",
+        "--slot",
+        "other=anonymous",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{value:#}");
+    assert_eq!(response.error.unwrap().code.as_str(), "OBJECT_NOT_FOUND");
+    assert_eq!(response.advice.len(), 2, "{value:#}");
+    assert_eq!(
+        response.advice[1].r#type.as_str(),
+        "anonymous-always-tested"
+    );
+    let anonymous = response.advice[1].message.as_str();
+    assert!(
+        anonymous.starts_with(
+            "No principal is needed for unauthenticated access: this class always writes to \
+             the object with no credentials"
+        ),
+        "{anonymous}"
+    );
+    assert!(anonymous.contains("Set --slot other to a declared principal"));
+
+    let (output, response, value) = world.json(&[
+        "lead",
+        "add",
+        "x",
+        "--class",
+        "web-authz/state-change",
+        "--property",
+        "orders",
+        "--slot",
+        "owner=alice",
+        "--slot",
+        "other=bob",
+    ]);
+    assert!(output.status.success(), "{value:#}");
+    assert_eq!(response.result.unwrap().as_str(), "lead-added");
+    let id = value["lead"]["id"].as_str().unwrap().to_owned();
+
+    let (output, _, planned) = world.json(&["verify", &id, "--plan"]);
+    assert!(output.status.success(), "{planned:#}");
+    let experiment = &planned["experiment"];
+    assert_eq!(experiment["complete"], true, "{planned:#}");
+    assert_eq!(
+        experiment["effects"],
+        serde_json::json!(["plant", "observe", "mutate"])
+    );
+    assert_eq!(
+        experiment["oracle"],
+        serde_json::json!({"id": "web.forbidden-state-change", "version": "1"})
+    );
+    assert_eq!(
+        experiment["known_misses"],
+        serde_json::json!(scourge_core::verification::state_change::registry::KNOWN_MISSES)
+    );
+    // The second oracle's guide is not published yet, so none is named.
+    assert!(experiment.get("oracle_guide").is_none(), "{planned:#}");
+}
+
 #[test]
 fn verify_refuses_unsupported_class_and_fixed_preview_before_any_adapter_or_receipt() {
     let world = World::teapot();

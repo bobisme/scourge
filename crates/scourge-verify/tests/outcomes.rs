@@ -155,7 +155,7 @@ fn error_when_the_saved_observations_declare_another_schema() {
 
 #[test]
 fn instrument_unavailability_is_error_not_a_verdict() {
-    let evaluation = Evaluation::fault(FaultCause::InstrumentUnavailable);
+    let evaluation: Evaluation = Evaluation::fault(FaultCause::InstrumentUnavailable);
 
     assert_eq!(evaluation.result, Verdict::Error);
     assert_eq!(evaluation.fault, Some(FaultCause::InstrumentUnavailable));
@@ -169,7 +169,7 @@ fn instrument_unavailability_is_error_not_a_verdict() {
 fn a_crash_in_the_oracle_body_is_error() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let evaluation = supervise(|| panic!("simulated oracle crash"));
+    let evaluation: Evaluation = supervise(|| panic!("simulated oracle crash"));
     std::panic::set_hook(previous);
 
     assert_eq!(evaluation.result, Verdict::Error);

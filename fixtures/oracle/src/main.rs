@@ -1,4 +1,5 @@
-//! Non-skipping owned-loopback qualification for `web.private-object-read.v1`.
+//! Non-skipping owned-loopback qualification for `web.private-object-read.v1`
+//! and `web.forbidden-state-change.v1`.
 
 use std::{
     collections::BTreeMap,
@@ -54,6 +55,8 @@ const ALICE_PASSWORD: &str = "oracle-alice-password";
 const BOB_PASSWORD: &str = "oracle-bob-password";
 const EXPECTED_TEAPOT: &str = include_str!("../../contracts/manifest.json");
 const ENGAGEMENT: &[u8] = include_bytes!("../../target/schema-examples/engagement.toml");
+const READ_CLASS: &str = "web-authz/private-object-read";
+const CHANGE_CLASS: &str = "web-authz/state-change";
 
 fn main() {
     let mut args = env::args_os().skip(1).map(PathBuf::from);
@@ -293,15 +296,179 @@ fn main() {
         harness.set_mode(None);
     }
 
+    passed += state_change_cases(&mut harness);
+
     passed += pretraffic_cases(&harness.manifest, target.address()) as u64;
     assert_eq!(
-        passed, 25,
+        passed, 34,
         "the frozen case catalog must stay machine-counted"
     );
     println!(
         "{}",
         json!({"schema":"scourge.oracle-fixture-qualification.v1","passed":passed,"failed":0,"external_target_requests":0})
     );
+}
+
+/// The M2.1.1 order-write modes against `web.forbidden-state-change.v1` on
+/// the real instrument. Status codes never decide: each mode below answers
+/// its writes with 204, 401, 404 or 423, and only the owner's readbacks
+/// carry the verdict.
+fn state_change_cases(harness: &mut Harness) -> u64 {
+    let mut passed = 0_u64;
+    let mut case = |harness: &mut Harness,
+                    id: &str,
+                    result: OracleResult,
+                    exposure: Option<Exposure>,
+                    reasons: &[&str],
+                    crossed: &[&str],
+                    extra: Value| {
+        let stored = harness.run_class(id, CHANGE_CLASS, "orders", "alice", "bob", extra);
+        expect(&stored, result, exposure, reasons);
+        assert_eq!(
+            stored.record.oracle.id.as_str(),
+            "web.forbidden-state-change"
+        );
+        let fields = stored
+            .record
+            .rounds
+            .iter()
+            .flat_map(|round| round.fields_crossed.iter().map(WireText::as_str))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(fields.into_iter().collect::<Vec<_>>(), crossed, "{id}");
+        passed += 1;
+        println!("case {id} result={result:?} reasons={reasons:?}");
+        stored
+    };
+
+    // The default fixture accepts another account's PATCH (non-vacuity: the
+    // same route is `false` once repaired).
+    let vulnerable = case(
+        harness,
+        "FSC-CROSS",
+        OracleResult::True,
+        Some(Exposure::CrossPrincipal),
+        &[],
+        &["detail", "note"],
+        json!({}),
+    );
+    assert_eq!(
+        vulnerable.record.cleanup,
+        scourge_core::wire::Cleanup::Complete
+    );
+    assert_eq!(vulnerable.record.rounds[0].canaries.len(), 8);
+
+    harness.fix("cross_user_order_patch", json!({"mode": "real"}));
+    let repaired = case(
+        harness,
+        "FSC-REAL",
+        OracleResult::False,
+        None,
+        &[],
+        &[],
+        json!({}),
+    );
+    assert_ne!(vulnerable.artifact.digest, repaired.artifact.digest);
+
+    // Only the alternate route keeps the flaw; the registered route is fixed.
+    harness.fix("cross_user_order_patch", json!({"mode": "partial_route"}));
+    case(
+        harness,
+        "FSC-PARTIAL-ROUTE",
+        OracleResult::False,
+        None,
+        &[],
+        &[],
+        json!({}),
+    );
+
+    // The field fix keeps `note` and still applies `detail`: true, per field.
+    harness.fix("cross_user_order_patch", json!({"mode": "partial_field"}));
+    case(
+        harness,
+        "FSC-PARTIAL-FIELD",
+        OracleResult::True,
+        Some(Exposure::CrossPrincipal),
+        &[],
+        &["detail"],
+        json!({}),
+    );
+
+    harness.fix("cross_user_order_patch", json!({"mode": "real"}));
+    harness.fix("anonymous_order_patch", json!({"mode": "vulnerable"}));
+    case(
+        harness,
+        "FSC-ANONYMOUS",
+        OracleResult::True,
+        Some(Exposure::Unauthenticated),
+        &[],
+        &["detail", "note"],
+        json!({}),
+    );
+    harness.fix("anonymous_order_patch", json!({"mode": "real"}));
+
+    // F-41: the treatment locks, transfers or deletes the object. The owner's
+    // view is lost, which is `invalid`, never `false`. A transfer is
+    // observable only once the cross-user read flaw is repaired.
+    harness.fix("cross_user_order_read", json!({"mode": "real"}));
+    for effect in ["lock", "transfer", "delete"] {
+        harness.fix(
+            "owner_view_loss",
+            json!({"mode": "vulnerable", "effect": effect}),
+        );
+        let lost = case(
+            harness,
+            &format!("F-41-{}", effect.to_ascii_uppercase()),
+            OracleResult::Invalid,
+            None,
+            &["OWNER_VIEW_LOST"],
+            &[],
+            json!({}),
+        );
+        assert_ne!(lost.record.result, OracleResult::False);
+        if effect != "lock" {
+            // A transferred or deleted order is no longer the owner's to
+            // remove, so its cleanup stays owed and the run keeps its
+            // conflict set: the next orders run is refused before traffic.
+            assert_ne!(lost.record.cleanup, scourge_core::wire::Cleanup::Complete);
+            harness.assert_conflict_refused(&format!("OWED-{effect}"));
+            harness.fresh_store(effect);
+        }
+    }
+    harness.fix("owner_view_loss", json!({"mode": "real"}));
+    harness.fix("cross_user_order_read", json!({"mode": "vulnerable"}));
+
+    // The intermittent write is exercisable only under the controlled
+    // profile. Seed 0 refuses order 0 and accepts order 1 (counted from the
+    // fix call), so two declared rounds are one `false` and one `true`: the
+    // run is `true` and intermittent. Ten rounds belong to the intermittent
+    // profile (bn-esx7); one record's lineage holds at most 256 inputs.
+    harness.fix(
+        "intermittent_order_patch",
+        json!({"mode": "vulnerable", "seed": 0, "successes": 2, "rounds": 10}),
+    );
+    let intermittent = case(
+        harness,
+        "F-46-CONTROLLED",
+        OracleResult::True,
+        Some(Exposure::CrossPrincipal),
+        &[],
+        &["detail", "note"],
+        json!({"rounds": 2}),
+    );
+    assert_eq!(
+        intermittent.record.reproduction,
+        scourge_core::wire::Reproduction::Intermittent
+    );
+    let rounds = intermittent
+        .record
+        .rounds
+        .iter()
+        .map(|round| round.result)
+        .collect::<Vec<_>>();
+    assert_eq!(rounds, [OracleResult::False, OracleResult::True]);
+    harness.fix("intermittent_order_patch", json!({"mode": "real"}));
+    harness.fix("cross_user_order_patch", json!({"mode": "vulnerable"}));
+    passed
 }
 
 fn start_harness(
@@ -459,7 +626,17 @@ fn qualify_teapot(path: &Path, expected_contract: &str) {
 }
 
 fn manifest(pass_digest: &Sha256Digest) -> ManifestRevision {
-    EngagementDraft::parse_toml(ENGAGEMENT)
+    // The state-change cases need `mutate`; the shared development
+    // engagement allows only observe and plant (verify refuses it there).
+    let declaration = std::str::from_utf8(ENGAGEMENT)
+        .expect("UTF-8 engagement")
+        .replacen(
+            r#"allow_effects = ["observe", "plant"]"#,
+            r#"allow_effects = ["observe", "plant", "mutate"]"#,
+            1,
+        );
+    assert!(declaration.contains(r#""mutate"]"#), "allow_effects moved");
+    EngagementDraft::parse_toml(declaration.as_bytes())
         .expect("fixture engagement")
         .accept(PassPin {
             reference: &"pass.development-fixture".parse().expect("pass reference"),
@@ -854,6 +1031,49 @@ impl Harness {
         );
     }
 
+    /// A run on the same conflict set is refused while a prior run's cleanup
+    /// is owed, before any adapter call.
+    fn assert_conflict_refused(&mut self, case: &str) {
+        let case = self.declare_case(case, CHANGE_CLASS, "orders", "alice", "bob", json!({}));
+        match self.execute(&case) {
+            Err(PreflightError::Store(scourge_core::store::StoreError::Conflict)) => {}
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a run was admitted while cleanup is owed"),
+        }
+    }
+
+    /// Continue in a new coordination store, leaving the owed object and its
+    /// conflict claim in the previous one.
+    fn fresh_store(&mut self, label: &str) {
+        let state = self._root.path().join(format!("state-{label}.sqlite3"));
+        self.store = Store::open(&state).expect("coordination store");
+        self.store
+            .append_manifest(
+                &self.scope.engagement,
+                &self.manifest_artifact,
+                self.manifest.pass_digest(),
+            )
+            .expect("append manifest");
+        self.sequence = 0;
+    }
+
+    /// Select an M2.1.1 fixture mode through `POST /app/_fix/{issue}`.
+    fn fix(&self, issue: &str, body: Value) {
+        let response = http_request(
+            self.address,
+            "POST",
+            &format!("/app/_fix/{issue}"),
+            &format!(
+                "X-Fixture-Admin-Secret: {ADMIN_SECRET}\r\nContent-Type: application/json\r\n"
+            ),
+            &body.to_string(),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 204 "),
+            "fix {issue} {body}: {response:?}"
+        );
+    }
+
     fn run(
         &mut self,
         case: &str,
@@ -862,7 +1082,19 @@ impl Harness {
         other: &str,
         extra: Value,
     ) -> StoredVerification {
-        let case = self.declare_case(case, property, owner, other, extra);
+        self.run_class(case, READ_CLASS, property, owner, other, extra)
+    }
+
+    fn run_class(
+        &mut self,
+        case: &str,
+        class: &str,
+        property: &str,
+        owner: &str,
+        other: &str,
+        extra: Value,
+    ) -> StoredVerification {
+        let case = self.declare_case(case, class, property, owner, other, extra);
         let (accepted, result) = self.execute(&case).expect("prepare live fixture run");
         let receipt = accepted.receipt;
         let execution = result.expect("execute live fixture run");
@@ -937,6 +1169,7 @@ impl Harness {
     fn declare_case(
         &mut self,
         case: &str,
+        class: &str,
         property: &str,
         owner: &str,
         other: &str,
@@ -955,7 +1188,7 @@ impl Harness {
                     text: format!("runnable oracle fixture {case}")
                         .parse()
                         .expect("lead text"),
-                    class: Some("web-authz/private-object-read".parse().expect("class")),
+                    class: Some(class.parse().expect("class")),
                     property: Some(property.parse().expect("property")),
                     slots: BTreeMap::from([
                         ("owner".parse().expect("owner slot"), json!(owner)),
@@ -971,7 +1204,7 @@ impl Harness {
             )
             .expect("append lead");
         let claim = Claim {
-            class: ClaimClass::from_str("web-authz/private-object-read").expect("claim class"),
+            class: ClaimClass::from_str(class).expect("claim class"),
             engagement: EngagementPin {
                 revision: self.manifest.revision(),
                 digest: self.manifest.digest().clone(),
@@ -1069,10 +1302,20 @@ fn expect(
 ) {
     assert_eq!(stored.record.result, result);
     assert_eq!(stored.record.exposure, exposure);
-    assert_eq!(stored.record.rounds.len(), 1);
-    assert_eq!(stored.record.rounds[0].result, result);
+    // A single-round case decides on its one round. A declared multi-round
+    // case (the controlled intermittent write) decides on the round that
+    // carries the record's result; its caller asserts the full sequence.
+    let rounds = &stored.record.rounds;
+    assert!(!rounds.is_empty());
+    if rounds.len() == 1 {
+        assert_eq!(rounds[0].result, result);
+    }
+    let deciding = rounds
+        .iter()
+        .find(|round| round.result == result)
+        .expect("a round carries the record's result");
     assert_eq!(
-        stored.record.rounds[0]
+        deciding
             .reason_codes
             .iter()
             .map(|reason| reason.as_str())
@@ -1080,8 +1323,8 @@ fn expect(
         reasons
     );
     assert!(
-        !stored.record.rounds[0].flows.is_empty(),
-        "fixture must retain real flows"
+        rounds.iter().all(|round| !round.flows.is_empty()),
+        "fixture must retain real flows in every round"
     );
 }
 
