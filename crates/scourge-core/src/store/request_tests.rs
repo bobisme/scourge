@@ -3271,6 +3271,58 @@ fn queued_cancel_outlasts_a_slow_reconciler_and_then_replays() {
     assert_eq!(replay.revision, reconciled.revision);
 }
 
+/// bn-2a7c: a reconciler descheduled inside its write transaction must not
+/// make a concurrent `run cancel` exhaust SQLite's busy timeout. Cancel takes
+/// the turn before its durable request, so it queues instead of failing Busy.
+#[test]
+fn cancel_queues_behind_a_reconciler_stalled_in_its_write_transaction() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "stalled-reconcile-transaction",
+    );
+    persist_partial_cleanup_flow(&mut store, &run.id);
+
+    // Stand in for a reconciler stalled mid-commit: its turn, its lease and
+    // an open write transaction on its own connection.
+    let locks = store.execution_locks().unwrap();
+    let turn = locks.await_reconcile_turn(&run.id).unwrap();
+    let lease = locks.acquire_recovery(&run.id).unwrap();
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+
+    let (ready, waiting) = mpsc::channel();
+    let path = dir.path().join("state.sqlite3");
+    let queued_scope = scope.clone();
+    let queued_run = run.id.clone();
+    let queued = thread::spawn(move || {
+        let mut store = Store::open(path).unwrap();
+        ready.send(()).unwrap();
+        store.cancel_run(&queued_scope, &queued_run, Duration::ZERO)
+    });
+    waiting.recv().unwrap();
+    // A deliberate hold past SQLite's busy timeout: before bn-2a7c the
+    // queued cancel's request write failed Busy here.
+    thread::sleep(BUSY_TIMEOUT * 2);
+    assert!(!queued.is_finished());
+    tx.rollback().unwrap();
+    drop(lease);
+    drop(turn);
+
+    let cancelled = queued.join().unwrap().unwrap();
+    assert!(cancelled.newly_requested);
+    assert_ne!(cancelled.termination, JobTermination::Running);
+    assert!(cancelled.reconciliation.unwrap().committed);
+}
+
 /// bn-1pn9: `run cancel` and `run reconcile` racing on one run both succeed;
 /// exactly one commits the reconciliation and the other replays it.
 #[test]

@@ -418,7 +418,10 @@ impl Store {
     /// execution writer, which never takes the turn, can still make the
     /// bounded lease wait end in `CONFLICTING_RUN`. A turn holder's waits are
     /// all bounded (`BUSY_TIMEOUT`, or a cancel's caller-supplied `wait`), so
-    /// the queue drains.
+    /// the queue drains. Every SQLite write these entries make for the run,
+    /// including cancel's durable request, happens under the turn, so they
+    /// never race one another on the database write lock; no write
+    /// transaction is open across Investigation or instrument calls.
     fn await_reconcile_turn(&self, run: &RunId) -> Result<crate::preflight::RunLease> {
         self.execution_locks()?
             .await_reconcile_turn(run)
@@ -501,10 +504,16 @@ impl Store {
         wait: Duration,
         authority: Option<&dyn RecoveryServices>,
     ) -> Result<RunCancellation> {
-        // The durable fence comes first so a live verifier stops at its next
-        // step boundary even while this cancel queues behind a reconciler.
-        let newly_requested = self.request_cancel(scope, run)?;
+        // The turn comes before the durable cancel request (bn-2a7c). Every
+        // reconcile-path write to this run then happens under the turn, so a
+        // reconciler that is descheduled inside its short write transaction
+        // makes this cancel queue on the turn (no deadline) instead of
+        // exhausting SQLite's busy timeout and failing `Busy`. The fence still
+        // lands before the bounded wait for a live verifier below; queuing
+        // can delay it only behind another turn holder, whose waits are all
+        // bounded, and a reconciler ahead of us finalizes the run anyway.
         let _turn = self.await_reconcile_turn(run)?;
+        let newly_requested = self.request_cancel(scope, run)?;
         let Some(_lease) = self.await_execution_lease(run, wait)? else {
             return Ok(RunCancellation {
                 newly_requested,
