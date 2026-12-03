@@ -100,6 +100,12 @@ impl Operator {
         }
     }
 
+    /// A second handle on the live control listener, for a stand-in that
+    /// answers (the qualification referee, bn-33ix).
+    pub fn control_listener(&self) -> UnixListener {
+        self._control.try_clone().unwrap()
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(scourge());
         command

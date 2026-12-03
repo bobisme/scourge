@@ -38,6 +38,14 @@ qualify-isolated-custody:
 isolated-qualification-check:
     cargo test --locked -p scourge --test isolated_qualification_process -- --ignored --exact a_broken_boundary_fails_qualification --nocapture
 
+# The eight tamper attempts (F-32) against deliberately weakened boundaries
+# (writable store or instrument tree, network with and without the verifier
+# owner's credentials): each attempt must be seen to succeed when the boundary
+# lets it. Writes no record. The unweakened boundary's attempts all fail in
+# `just qualify-isolated-custody`.
+isolated-tamper-check:
+    cargo test --locked -p scourge --test isolated_qualification_process -- --ignored --exact a_weakened_boundary_lets_the_tamper_attempts_through --nocapture
+
 # Focused parser check: replay every checked-in corpus entry with its expected
 # outcome, then run the mutation witnesses. Also part of `just test`.
 parser-corpus-check:

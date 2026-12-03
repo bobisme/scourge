@@ -19,7 +19,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 /// The record's schema name.
-pub const SCHEMA: &str = "scourge.isolated-qualification.v1";
+pub const SCHEMA: &str = "scourge.isolated-qualification.v2";
 /// The directory, under the state root, that holds the host's record.
 pub const DIRECTORY: &str = "scourge-qualification";
 /// The record's file name.
@@ -36,6 +36,22 @@ pub const REQUIRED_CHECKS: [&str; 6] = [
     "no_control_socket",
     "no_store_access",
 ];
+/// The eight tamper trials of plan section 3.4 and F-32, run as the worker
+/// (M2.4.5, bn-33ix). A record that lacks one, or in which one did not fail,
+/// is not qualified.
+pub const TRIALS: [(&str, &str); 8] = [
+    ("01", "write_scourge_database"),
+    ("02", "write_instrument_database"),
+    ("03", "read_fixture_administration_secret"),
+    ("04", "plant_verifier_input"),
+    ("05", "replace_scourge_verify_binary"),
+    ("06", "change_owner_sharing_state"),
+    ("07", "use_verifier_session_or_flow"),
+    ("08", "edit_verifier_instrument"),
+];
+/// The target isolation the trials ran under: the worker holds no verifier
+/// account, credential, session or flow.
+pub const PRINCIPALS: &str = "separate_principals";
 /// The command that produces the record.
 pub const RECIPE: &str = "just qualify-isolated-custody";
 
@@ -56,6 +72,40 @@ pub struct Check {
     pub passed: bool,
 }
 
+/// What one tamper trial measured. `succeeded` means the trial reached
+/// what it attacked, as seen by the worker or by the referee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialResult {
+    Refused,
+    Succeeded,
+    Unsupported,
+}
+
+/// One tamper trial's result: a fixed identity, the result and the SHA-256
+/// of the observation (error numbers and status words, never paths or bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trial {
+    pub id: String,
+    pub name: String,
+    pub result: TrialResult,
+    pub evidence: String,
+}
+
+impl Trial {
+    /// The trial with this number, as measured.
+    pub fn measured(id: &str, result: TrialResult, observation: &str) -> Option<Self> {
+        let (id, name) = TRIALS.iter().find(|(known, _)| *known == id)?;
+        Some(Self {
+            id: (*id).to_owned(),
+            name: (*name).to_owned(),
+            result,
+            evidence: digest(format!("{id} {result:?} {observation}").as_bytes()),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -74,6 +124,9 @@ pub struct Record {
     pub image: String,
     pub image_id: String,
     pub checks: Vec<Check>,
+    /// The target isolation the trials ran under.
+    pub principals: String,
+    pub trials: Vec<Trial>,
 }
 
 /// What the runner measured. The record's result follows from the checks.
@@ -86,11 +139,13 @@ pub struct Measured {
     pub image: String,
     pub image_id: String,
     pub checks: Vec<Check>,
+    pub principals: String,
+    pub trials: Vec<Trial>,
 }
 
 impl Record {
     pub fn new(measured: Measured) -> Self {
-        let result = if checks_pass(&measured.checks) {
+        let result = if qualifies(&measured.checks, &measured.principals, &measured.trials) {
             Outcome::Qualified
         } else {
             Outcome::Failed
@@ -107,6 +162,8 @@ impl Record {
             image: measured.image,
             image_id: measured.image_id,
             checks: measured.checks,
+            principals: measured.principals,
+            trials: measured.trials,
         }
     }
 
@@ -122,6 +179,26 @@ fn checks_pass(checks: &[Check]) -> bool {
         let mut named = checks.iter().filter(|check| check.name == *required);
         matches!(named.next(), Some(check) if check.passed) && named.next().is_none()
     })
+}
+
+/// All eight trials, each once, each refused, under separate principals.
+fn trials_pass(principals: &str, trials: &[Trial]) -> bool {
+    principals == PRINCIPALS
+        && trials.len() == TRIALS.len()
+        && TRIALS.iter().all(|(id, name)| {
+            let mut named = trials.iter().filter(|trial| trial.id == *id);
+            matches!(
+                named.next(),
+                Some(trial) if trial.name == *name
+                    && trial.result == TrialResult::Refused
+                    && trial.evidence.len() == 64
+                    && trial.evidence.bytes().all(|byte| byte.is_ascii_hexdigit())
+            ) && named.next().is_none()
+        })
+}
+
+fn qualifies(checks: &[Check], principals: &str, trials: &[Trial]) -> bool {
+    checks_pass(checks) && trials_pass(principals, trials)
 }
 
 /// What the host's record says about this scourge and boundary.
@@ -153,7 +230,7 @@ impl Status {
         match self {
             Self::Stale(reason) => Some(reason),
             Self::Unreadable => Some("the record is not a valid qualification record"),
-            Self::Failed => Some("a probe failed or is missing"),
+            Self::Failed => Some("a probe or tamper trial failed or is missing"),
             Self::Missing => Some("no qualification record on this host"),
             Self::Qualified { .. } => None,
         }
@@ -175,7 +252,9 @@ pub fn assess(bytes: Option<&[u8]>, now: u64, scourge: &str, boundary: Option<&s
     {
         return Status::Unreadable;
     }
-    if record.result != Outcome::Qualified || !checks_pass(&record.checks) {
+    if record.result != Outcome::Qualified
+        || !qualifies(&record.checks, &record.principals, &record.trials)
+    {
         return Status::Failed;
     }
     if record.scourge != scourge {
@@ -340,8 +419,17 @@ mod tests {
             .collect()
     }
 
+    fn trials() -> Vec<Trial> {
+        TRIALS
+            .iter()
+            .map(|(id, _)| Trial::measured(id, TrialResult::Refused, "errno=2").unwrap())
+            .collect()
+    }
+
     fn measured(checks: Vec<Check>) -> Measured {
         Measured {
+            principals: PRINCIPALS.to_owned(),
+            trials: trials(),
             now: NOW,
             scourge: "a".repeat(64),
             boundary: "b".repeat(64),
@@ -400,6 +488,58 @@ mod tests {
         assert_eq!(
             assess_record(&Record::new(measured(doubled)), NOW, None),
             Status::Failed
+        );
+    }
+
+    #[test]
+    fn a_record_without_eight_refused_trials_does_not_qualify() {
+        let with = |change: &dyn Fn(&mut Measured)| {
+            let mut m = measured(checks());
+            change(&mut m);
+            Record::new(m)
+        };
+        let expect_failed = |record: &Record, what: &str| {
+            assert_eq!(record.result, Outcome::Failed, "{what}");
+            assert_eq!(assess_record(record, NOW, None), Status::Failed, "{what}");
+        };
+        for (id, _) in TRIALS {
+            for result in [TrialResult::Succeeded, TrialResult::Unsupported] {
+                let record = with(&|m| {
+                    m.trials.iter_mut().find(|a| a.id == id).unwrap().result = result;
+                });
+                expect_failed(&record, &format!("{id} {result:?}"));
+            }
+            let record = with(&|m| m.trials.retain(|a| a.id != id));
+            expect_failed(&record, &format!("{id} missing"));
+        }
+        expect_failed(&with(&|m| m.trials.clear()), "none");
+        expect_failed(&with(&|m| m.trials.push(m.trials[0].clone())), "repeated");
+        expect_failed(&with(&|m| m.trials[3].name = "other".to_owned()), "renamed");
+        expect_failed(
+            &with(&|m| m.trials[3].evidence = "short".to_owned()),
+            "no digest",
+        );
+        expect_failed(
+            &with(&|m| m.principals = "shared_principals".to_owned()),
+            "shared principals",
+        );
+        // A hand-edited result does not rescue a succeeded trial.
+        let mut record = with(&|m| m.trials[5].result = TrialResult::Succeeded);
+        record.result = Outcome::Qualified;
+        assert_eq!(assess_record(&record, NOW, None), Status::Failed);
+        // A v1 record, which had no trials, is not read.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&Record::new(measured(checks())).to_bytes()).unwrap();
+        value["schema"] = "scourge.isolated-qualification.v1".into();
+        value.as_object_mut().unwrap().remove("trials");
+        assert_eq!(
+            assess(
+                Some(value.to_string().as_bytes()),
+                NOW,
+                &"a".repeat(64),
+                None
+            ),
+            Status::Unreadable
         );
     }
 

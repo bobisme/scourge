@@ -43,7 +43,10 @@ boundary from inside the worker (no network, read-only relay and root, no
 control socket, no store access) and writes the host's qualification record,
 results and digests only. `just isolated-qualification-check` runs boundaries
 with a defect and requires each to fail exactly its probe. Both need rootless
-Podman and the cached image, and are outside `just check`. The record
+Podman and the cached image, and are outside `just check`. M2.4.5 (bn-33ix)
+adds the eight tamper attempts to the same run and record, and `just
+isolated-tamper-check`, which weakens the boundary and requires the attempts
+it allows to be seen succeeding. The record
 validation and its reading by `status --details setup` and the custody badge
 are in `just check` (`crates/scourge/src/qualification.rs`,
 `crates/scourge/tests/isolated_qualification_process.rs`). See

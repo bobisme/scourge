@@ -1353,6 +1353,18 @@ mod tests {
             podman: "6.2.1".to_owned(),
             image: "image".to_owned(),
             image_id: "d".repeat(64),
+            principals: q::PRINCIPALS.to_owned(),
+            trials: q::TRIALS
+                .iter()
+                .map(|(id, _)| {
+                    let result = if passed {
+                        q::TrialResult::Refused
+                    } else {
+                        q::TrialResult::Succeeded
+                    };
+                    q::Trial::measured(id, result, "x").unwrap()
+                })
+                .collect(),
             checks: q::REQUIRED_CHECKS
                 .iter()
                 .map(|name| Check {
@@ -1363,6 +1375,17 @@ mod tests {
         };
         q::write(state.path(), &Record::new(measured(false))).unwrap();
         assert!(!isolated(&executable), "failed record");
+        // Every probe passing but one tamper trial succeeded, or missing.
+        for drop_it in [false, true] {
+            let mut tampered = measured(true);
+            if drop_it {
+                tampered.trials.pop();
+            } else {
+                tampered.trials[4].result = q::TrialResult::Succeeded;
+            }
+            q::write(state.path(), &Record::new(tampered)).unwrap();
+            assert!(!isolated(&executable), "trial record, drop {drop_it}");
+        }
         q::write(state.path(), &Record::new(measured(true))).unwrap();
         assert!(isolated(&executable));
         // Shared custody never reads the record.

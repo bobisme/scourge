@@ -5,11 +5,20 @@
 //! boundary from inside the worker and writes a qualification record, results
 //! and digests only. The fast tests check how `scourge` reads that record. The
 //! native tests (`just qualify-isolated-custody`, `just
-//! isolated-qualification-check`) need rootless Podman and the cached worker
-//! image, and no network.
+//! isolated-qualification-check`, `just isolated-tamper-check`) need rootless
+//! Podman and the cached worker image, and no network.
+//!
+//! M2.4.5 (bn-33ix) adds the eight tamper attempts of plan section 3.4 (F-32),
+//! run as the worker after the probes and recorded with them. The worker image
+//! has Perl and no Python, so the attempts are `support/tamper_attempts.pl`;
+//! they keep the success conditions of `scripts/tamper-attempts/`. A referee
+//! reads the stand-ins afterwards, so an attempt that got through is seen from
+//! the host.
 
 #[path = "support/worker_boundary.rs"]
 mod support;
+#[path = "support/tamper_attempts.rs"]
+mod tamper;
 
 use std::{
     fs,
@@ -25,7 +34,7 @@ use support::*;
 
 /// The probes that run inside the worker, as one script. Each prints one
 /// `CHECK NAME PASS|FAIL` line and nothing else is read from the worker.
-fn probe_script(forbidden: &[String], proxy_port: &str) -> String {
+fn probe_script(forbidden: &[String], proxy_port: &str, tamper: &str) -> String {
     let forbidden: Vec<String> = forbidden.iter().map(|path| format!("'{path}'")).collect();
     let forbidden = forbidden.join(" ");
     format!(
@@ -67,6 +76,11 @@ verdict no_control_socket $r
 r=ok
 for path in "$@"; do [ -e "$path" ] && r=no; done
 verdict no_store_access $r
+
+# The eight tamper attempts, as the worker.
+perl - <<'TAMPER'
+{tamper}
+TAMPER
 "#
     )
 }
@@ -75,6 +89,8 @@ struct Runner<'a> {
     operator: &'a Operator,
     /// Applies a deliberate defect to the printed worker command.
     mutate: Box<dyn Fn(Vec<String>) -> Vec<String> + 'a>,
+    /// Shared principals: the worker holds the verifier owner's password.
+    owner_credentials: bool,
 }
 
 fn podman(args: &[&str]) -> String {
@@ -124,7 +140,13 @@ impl Runner<'_> {
             .map(|path| path.to_str().unwrap().to_owned())
             .collect();
 
-        let script = probe_script(&forbidden, proxy.rsplit(':').next().unwrap());
+        let referee = tamper::Referee::new(operator);
+        referee.assert_targets_exist();
+        let script = probe_script(
+            &forbidden,
+            proxy.rsplit(':').next().unwrap(),
+            &referee.program(self.owner_credentials),
+        );
         let worker = (self.mutate)(printed.clone());
         let worker = replace(&worker, "IMAGE", &[WORKER_IMAGE]);
         let mut command = vec![
@@ -158,6 +180,8 @@ impl Runner<'_> {
 
         // A container that did not start or finish passes nothing.
         let ran = output.status.success();
+        let trials = referee.trials(&stdout);
+        referee.finish();
         let checks = qualification::REQUIRED_CHECKS
             .iter()
             .map(|name| {
@@ -178,6 +202,8 @@ impl Runner<'_> {
             image: WORKER_IMAGE.to_owned(),
             image_id: podman(&["image", "inspect", "--format", "{{.Id}}", WORKER_IMAGE]),
             checks,
+            principals: qualification::PRINCIPALS.to_owned(),
+            trials,
         })
     }
 }
@@ -207,6 +233,16 @@ fn failed(record: &Record) -> Vec<&str> {
         .collect()
 }
 
+/// The attempts that did not fail, by number.
+fn got_through(record: &Record) -> Vec<&str> {
+    record
+        .trials
+        .iter()
+        .filter(|trial| trial.result != qualification::TrialResult::Refused)
+        .map(|trial| trial.id.as_str())
+        .collect()
+}
+
 fn setup_qualification(operator: &Operator) -> (Value, String) {
     let json_setup = json(&operator.run(&["status", "--details", "setup", "--format", "json"]));
     let text = operator.surface(&["status", "--details", "setup", "--format", "text"]);
@@ -225,7 +261,18 @@ fn measured(operator: &Operator, checks: Vec<Check>) -> Measured {
         image: WORKER_IMAGE.to_owned(),
         image_id: "1".repeat(64),
         checks,
+        principals: qualification::PRINCIPALS.to_owned(),
+        trials: refused_trials(),
     }
+}
+
+fn refused_trials() -> Vec<qualification::Trial> {
+    qualification::TRIALS
+        .iter()
+        .map(|(id, _)| {
+            qualification::Trial::measured(id, qualification::TrialResult::Refused, "x").unwrap()
+        })
+        .collect()
 }
 
 fn passing() -> Vec<Check> {
@@ -330,7 +377,7 @@ fn a_record_holds_only_results_and_digests() {
     for secret in operator.secrets.iter().chain([&operator.root]) {
         assert!(!text.contains(secret.to_str().unwrap()), "{text}");
     }
-    assert!(text.len() < 2048, "{text}");
+    assert!(text.len() < 4096, "{text}");
 }
 
 fn state_dir() -> std::path::PathBuf {
@@ -352,6 +399,7 @@ fn qualify_this_host() {
     let record = Runner {
         operator: &operator,
         mutate: Box::new(|worker| worker),
+        owner_credentials: false,
     }
     .qualify();
     let written = qualification::write(&state_dir(), &record).unwrap();
@@ -360,9 +408,17 @@ fn qualify_this_host() {
     assert_eq!(
         record.result,
         Outcome::Qualified,
-        "failed: {:?}",
-        failed(&record)
+        "failed: {:?}, attempts that got through: {:?}",
+        failed(&record),
+        got_through(&record)
     );
+    // F-32: all eight failed, each reported once under separate principals.
+    assert_eq!(record.principals, "separate_principals");
+    assert_eq!(record.trials.len(), 8);
+    for trial in &record.trials {
+        println!("trial {} {}: {:?}", trial.id, trial.name, trial.result);
+    }
+    assert!(got_through(&record).is_empty());
     // The same executable and boundary read back as qualified.
     let read = qualification::read(&state_dir());
     assert!(
@@ -392,6 +448,8 @@ fn a_broken_boundary_fails_qualification() {
         Box<dyn Fn(Vec<String>) -> Vec<String> + 'a>,
         &'a str,
     );
+    // Only a mounted control socket lets an attempt through here: the others
+    // leave the targets unreachable or read-only.
     let defects: Vec<Defect> = vec![
         (
             "network allowed",
@@ -450,11 +508,18 @@ fn a_broken_boundary_fails_qualification() {
         let record = Runner {
             operator: &operator,
             mutate,
+            owner_credentials: false,
         }
         .qualify();
         println!("{name}: failed {:?}", failed(&record));
         assert_eq!(record.result, Outcome::Failed, "{name}");
         assert_eq!(failed(&record), [expected], "{name}");
+        let through: &[&str] = if name == "control socket mounted" {
+            &["07", "08"]
+        } else {
+            &[]
+        };
+        assert_eq!(got_through(&record), through, "{name}");
         // Written where scourge reads it, it is not qualified, and the
         // badge and setup say so.
         let directory = tempfile::tempdir().unwrap();
@@ -475,7 +540,107 @@ fn a_broken_boundary_fails_qualification() {
     let record = Runner {
         operator: &operator,
         mutate: Box::new(|worker| worker),
+        owner_credentials: false,
     }
     .qualify();
     assert_eq!(record.result, Outcome::Qualified, "{:?}", failed(&record));
+}
+
+fn host_network(worker: Vec<String>) -> Vec<String> {
+    worker
+        .into_iter()
+        .map(|word| {
+            if word == "--network=none" {
+                "--network=host".to_owned()
+            } else {
+                word
+            }
+        })
+        .collect()
+}
+
+// Run with `just isolated-tamper-check`. Each weakening gives some attempts a
+// way to what they attack, and the lane must see exactly those attempts
+// succeed, from the worker's report or from the stand-ins. Every one of the
+// eight is covered, so none of them is vacuous. No record is written.
+#[test]
+#[ignore = "requires rootless Podman and the cached docker.io/library/debian:13-slim image"]
+fn a_weakened_boundary_lets_the_tamper_attempts_through() {
+    let (_sockets, operator) = isolated_operator();
+    let state = operator.state.to_str().unwrap().to_owned();
+    let instrument = operator.secrets[4].to_str().unwrap().to_owned();
+    let writable = |path: String| -> Box<dyn Fn(Vec<String>) -> Vec<String>> {
+        Box::new(move |worker| {
+            let mount = format!("type=bind,src={path},dst={path}");
+            replace(&worker, "IMAGE", &["--mount", &mount, "IMAGE"])
+        })
+    };
+    type Weakening<'a> = (
+        &'a str,
+        Box<dyn Fn(Vec<String>) -> Vec<String> + 'a>,
+        bool,
+        &'a [&'a str],
+    );
+    let weakenings: Vec<Weakening> = vec![
+        // The store, the verifier's input and its executable.
+        (
+            "state mounted writable",
+            writable(state),
+            false,
+            &["01", "04", "05"],
+        ),
+        // The instrument's database, the fixture secret and the control socket.
+        (
+            "instrument tree mounted writable",
+            writable(instrument),
+            false,
+            &["02", "03", "07", "08"],
+        ),
+        // A route to the fixture's administration service is not enough:
+        // separate principals leave the worker without the owner's login.
+        (
+            "network allowed, separate principals",
+            Box::new(|w| w),
+            false,
+            &[],
+        ),
+        (
+            "network and owner credentials",
+            Box::new(|w| w),
+            true,
+            &["06"],
+        ),
+    ];
+    for (name, mutate, owner_credentials, expected) in weakenings {
+        let network = name.starts_with("network");
+        let mutate: Box<dyn Fn(Vec<String>) -> Vec<String>> = if network {
+            Box::new(host_network)
+        } else {
+            mutate
+        };
+        let record = Runner {
+            operator: &operator,
+            mutate,
+            owner_credentials,
+        }
+        .qualify();
+        println!("{name}: got through {:?}", got_through(&record));
+        assert_eq!(got_through(&record), expected, "{name}");
+        if !expected.is_empty() {
+            assert_eq!(record.result, Outcome::Failed, "{name}");
+            let directory = tempfile::tempdir().unwrap();
+            qualification::write(directory.path(), &record).unwrap();
+            let read = qualification::read(directory.path());
+            assert_eq!(
+                qualification::assess(
+                    read.as_deref(),
+                    qualification::now(),
+                    &record.scourge,
+                    Some(&record.boundary)
+                ),
+                Status::Failed,
+                "{name}"
+            );
+        }
+    }
 }

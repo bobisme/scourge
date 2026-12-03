@@ -184,6 +184,26 @@ runs boundaries with a defect (network allowed, control socket or store
 mounted, relay or root filesystem writable) and requires each to fail
 exactly its probe.
 
+M2.4.5 (bn-33ix) adds the eight tamper attempts of plan section 3.4 (F-32)
+to the same run. They run as the worker, after the probes, against disposable
+stand-ins the operator side owns: Scourge's store, the instrument database,
+the fixture administration secret, the verifier's input and executable, a
+loopback stand-in for the fixture's administration service, and the live
+control socket. The worker image has Perl and no Python, so the attempts are
+`crates/scourge/tests/support/tamper_attempts.pl` with the success conditions of
+`scripts/tamper-attempts/`. The worker holds only its own exploration account,
+so the run is `separate_principals`. The runner also reads the stand-ins after
+the run, so an attempt that got through is seen from the host and not only as
+the worker reported it. An attempt the worker did not report is `unsupported`,
+never `refused`. The record keeps each attempt's number, name, result (`trials`) and a
+SHA-256 of its observation (error numbers and status words), and is `v2`: a
+`v1` record, which had no attempts, reads as unreadable. A record is qualified
+only when every probe passed and all eight attempts, each once, were refused
+under `separate_principals`. `just isolated-tamper-check` weakens the boundary
+(state or instrument tree mounted writable, network with and without the
+verifier owner's credentials) and requires exactly the attempts that
+boundary allows to succeed, covering all eight.
+
 `scourge` reads the record. `status --details setup` prints `qualification`
 as `qualified`, `missing`, `failed`, `stale` (another executable, another
 boundary shape, or expired) or `unreadable`. A finding that claims isolated
