@@ -3324,7 +3324,12 @@ fn coherent_finding_projects_only_the_qualified_private_read_caveat() {
         let chain = reader
             .snapshot(|store| store.scope(fixture.engagement.clone())?.linked_chain(lead))
             .unwrap();
-        let linked = capture_linked_with(&fixture.evidence, &chain, lead).unwrap();
+        let mut linked = capture_linked_with(&fixture.evidence, &chain, lead).unwrap();
+        // Another lead's record on the same chain is not this lead's record.
+        let mut foreign = published.stored.record.clone();
+        foreign.lead_id = "L-another-lead".parse().unwrap();
+        foreign.record_id = "V-another-lead".parse().unwrap();
+        push_synthetic_record(&mut linked, "another-lead-record", foreign, Vec::new());
         let projected = read_with(
             &reader,
             &fixture.engagement,
@@ -3338,6 +3343,8 @@ fn coherent_finding_projects_only_the_qualified_private_read_caveat() {
         assert_eq!(projected.freshness, Freshness::Current);
         assert!(projected.finding.is_some());
         assert_eq!(projected.after_owner_read, Some(expected));
+        // An export reads the lead's own chain records again by ID.
+        assert_eq!(projected.records, vec![published.stored.artifact.clone()]);
     }
 
     let fixture = fixture(F2Case::False);

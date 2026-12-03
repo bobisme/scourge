@@ -1102,6 +1102,7 @@ mod tests {
             standing_true: Vec::new(),
             events: Vec::new(),
             lead_revision: Some(5),
+            records: Vec::new(),
             finding: Some(finding.clone()),
             after_owner_read: Some(true),
         };

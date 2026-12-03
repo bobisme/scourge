@@ -1,0 +1,616 @@
+//! Export assembly over a labeled in-memory evidence double. The native
+//! Investigation path is `tests/evidence.rs`
+//! (`bundle_export_reads_by_id_and_records_redaction_lineage`).
+
+use std::{cell::RefCell, collections::BTreeMap, path::Path};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::{
+    domain::LeadEventKind,
+    evidence::Lineage,
+    verification::{
+        coherent_read::registry_version,
+        status::{Applicability, LastOutcome, LeadState, Status},
+    },
+    wire::Checkpoint,
+};
+
+const SECRET: &str = "seeded-secret-b9Qx41Lw";
+const RECORD_FIXTURE: &[u8] =
+    include_bytes!("../../../../fixtures/contracts/scourge-v1/verification-record.json");
+const EXPERIMENT_FIXTURE: &[u8] =
+    include_bytes!("../../../../fixtures/contracts/bundle/frozen-experiment.json");
+
+/// Labeled in-memory evidence double: read by ID and derivative recording only.
+#[derive(Default)]
+struct DoubleEvidence {
+    artifacts: RefCell<BTreeMap<ArtifactId, (evidence::Artifact, Vec<u8>)>>,
+    reads: RefCell<Vec<ArtifactId>>,
+    derivatives: RefCell<Vec<ArtifactId>>,
+}
+
+fn identity() -> InvestigationIdentity {
+    InvestigationIdentity {
+        version: "investigation 0.1.0".into(),
+        source_commit: "6a0c5ed843d0f4870910d3a926298890290c916e".into(),
+        binary_sha256: Sha256Digest::of(b"double"),
+    }
+}
+
+impl DoubleEvidence {
+    fn insert(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        inputs: &[Artifact],
+        transformation: &str,
+    ) -> Artifact {
+        let reference = Artifact {
+            artifact_id: id.parse().unwrap(),
+            digest: Sha256Digest::of(bytes),
+        };
+        let artifact = evidence::Artifact {
+            reference: reference.clone(),
+            revision: 1,
+            size_bytes: bytes.len(),
+            source_id: format!("src-{id}"),
+            lineage: inputs
+                .iter()
+                .map(|input| Lineage {
+                    input: input.clone(),
+                    revision: 1,
+                    transformation: transformation.into(),
+                    version: "1".into(),
+                })
+                .collect(),
+        };
+        self.artifacts
+            .borrow_mut()
+            .insert(reference.artifact_id.clone(), (artifact, bytes.to_vec()));
+        reference
+    }
+
+    fn bytes(&self, id: &ArtifactId) -> Vec<u8> {
+        self.artifacts.borrow()[id].1.clone()
+    }
+}
+
+impl Source for DoubleEvidence {
+    fn identity(&self) -> &InvestigationIdentity {
+        static IDENTITY: std::sync::LazyLock<InvestigationIdentity> =
+            std::sync::LazyLock::new(identity);
+        &IDENTITY
+    }
+
+    fn read(&self, id: &ArtifactId) -> Result<evidence::Read, EvidenceError> {
+        self.reads.borrow_mut().push(id.clone());
+        let (artifact, bytes) = self
+            .artifacts
+            .borrow()
+            .get(id)
+            .cloned()
+            .ok_or(EvidenceError::Missing)?;
+        Ok(evidence::Read { artifact, bytes })
+    }
+
+    fn record_redaction(
+        &self,
+        original: &Artifact,
+        bytes: &[u8],
+    ) -> Result<evidence::Artifact, EvidenceError> {
+        let id = format!("derived-{}", self.derivatives.borrow().len());
+        let reference = self.insert(
+            &id,
+            bytes,
+            std::slice::from_ref(original),
+            REDACTION_TRANSFORMATION,
+        );
+        let mut artifacts = self.artifacts.borrow_mut();
+        let (artifact, _) = artifacts.get_mut(&reference.artifact_id).unwrap();
+        artifact.lineage[0].version = REDACTION_VERSION.into();
+        self.derivatives
+            .borrow_mut()
+            .push(reference.artifact_id.clone());
+        Ok(artifact.clone())
+    }
+}
+
+struct Fixture {
+    store: DoubleEvidence,
+    originals: BTreeMap<String, Artifact>,
+    experiment: Artifact,
+}
+
+impl Fixture {
+    /// Retain one original per artifact the fixture record cites. The flow
+    /// response carries the seeded secret, as a real body might.
+    fn new() -> Self {
+        let store = DoubleEvidence::default();
+        let experiment = store.insert("experiment", EXPERIMENT_FIXTURE, &[], "capture");
+        let mut originals = BTreeMap::new();
+        for id in cited_ids() {
+            let bytes = if id == "flow-17" {
+                format!("HTTP/1.1 200 OK\r\nset-cookie: sid={SECRET}\r\n\r\n{{\"label\":\"x\"}}")
+            } else {
+                format!("original {id}")
+            };
+            originals.insert(
+                id.clone(),
+                store.insert(&id, bytes.as_bytes(), &[], "capture"),
+            );
+        }
+        Self {
+            store,
+            originals,
+            experiment,
+        }
+    }
+
+    fn record(&self, record_id: &str, custody: &str) -> Artifact {
+        let bytes = record_bytes(record_id, custody, &self.experiment, &self.originals);
+        let record: VerificationV1 = wire::from_slice(&bytes).unwrap();
+        let inputs = record.lineage_inputs(&self.experiment).unwrap();
+        self.store
+            .insert(&format!("record-{record_id}"), &bytes, &inputs, "evaluate")
+    }
+}
+
+fn cited_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    visit(
+        &mut serde_json::from_slice(RECORD_FIXTURE).unwrap(),
+        &mut |object| {
+            let id = object["artifact_id"].as_str().unwrap().to_owned();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        },
+    );
+    ids
+}
+
+fn visit(value: &mut Value, each: &mut impl FnMut(&mut serde_json::Map<String, Value>)) {
+    match value {
+        Value::Object(object) if object.contains_key("artifact_id") => each(object),
+        Value::Object(object) => object.values_mut().for_each(|value| visit(value, each)),
+        Value::Array(values) => values.iter_mut().for_each(|value| visit(value, each)),
+        _ => {}
+    }
+}
+
+/// The frozen contract fixture, rebound to retained originals.
+fn record_bytes(
+    record_id: &str,
+    custody: &str,
+    experiment: &Artifact,
+    originals: &BTreeMap<String, Artifact>,
+) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(RECORD_FIXTURE).unwrap();
+    visit(&mut value, &mut |object| {
+        let original = &originals[object["artifact_id"].as_str().unwrap()];
+        *object = serde_json::to_value(original)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+    });
+    value["record_id"] = json!(record_id);
+    value["custody"] = json!(custody);
+    value["experiment_digest"] = json!(experiment.digest);
+    wire::to_vec(&wire::from_slice::<VerificationV1>(&serde_json::to_vec(&value).unwrap()).unwrap())
+        .unwrap()
+}
+
+fn snapshot_name() -> SnapshotName {
+    SnapshotName {
+        coordination_revision: 7,
+        chain: Checkpoint {
+            engagement: "orders-api".parse().unwrap(),
+            sequence: 2,
+            record_digest: Some(Sha256Digest::of(b"head")),
+        },
+        evidence: json!({"head": 9}),
+        registry_version: registry_version(),
+    }
+}
+
+fn read(records: Vec<Artifact>, status: Status) -> CoherentRead {
+    CoherentRead {
+        name: snapshot_name(),
+        freshness: Freshness::Current,
+        computed: Computed {
+            status,
+            applicability: Applicability::AsObserved,
+            status_record: Some("V-isolated".parse().unwrap()),
+            deciding_record: Some("V-isolated".parse().unwrap()),
+            qualified: true,
+        },
+        standing_true: Vec::new(),
+        events: vec![LeadEvent {
+            lead_id: "L-1".parse().unwrap(),
+            lead_revision: 3,
+            kind: LeadEventKind::Objection,
+            actor: "reviewer".to_owned().try_into().unwrap(),
+            reason: format!("session {SECRET} was reused").try_into().unwrap(),
+            evidence: Vec::new(),
+            recorded_at: "2026-11-24T10:00:00Z".parse().unwrap(),
+        }],
+        lead_revision: Some(3),
+        records,
+        finding: None,
+        after_owner_read: None,
+    }
+}
+
+fn options(omit: &[Channel]) -> ExportOptions {
+    ExportOptions {
+        secrets: vec![Secret::new(SECRET).unwrap()],
+        omit: omit.iter().copied().collect(),
+    }
+}
+
+/// Every relative path and every byte under the bundle root.
+fn bundle_contents(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if path.is_dir() {
+                found.push((relative, Vec::new()));
+                pending.push(path);
+            } else {
+                found.push((relative, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+fn assert_clear(root: &Path) {
+    let redactor = Redactor::new(vec![Secret::new(SECRET).unwrap()]);
+    let contents = bundle_contents(root);
+    assert!(contents.len() > 3);
+    for (path, bytes) in contents {
+        assert!(!redactor.found_in(path.as_bytes()), "secret in a path");
+        assert!(!redactor.found_in(&bytes), "secret in {path}");
+    }
+}
+
+#[test]
+fn every_promised_file_resolves_and_tiers_survive_for_a_third_party() {
+    let fixture = Fixture::new();
+    let shared = fixture.record("V-shared", "shared");
+    let isolated = fixture.record("V-isolated", "isolated");
+    let mut selection = Selection::new(Audience::ThirdParty);
+    selection
+        .push(
+            "L-1".parse().unwrap(),
+            read(vec![shared.clone(), isolated.clone()], Status::Verified),
+        )
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("bundle");
+    let exported = export_with(&fixture.store, &selection, &options(&[]), &destination).unwrap();
+    let manifest = &exported.manifest;
+
+    // The manifest on disk is the canonical encoding of the returned one.
+    let on_disk = fs::read(destination.join(MANIFEST_PATH)).unwrap();
+    assert_eq!(Sha256Digest::of(&on_disk), exported.manifest_digest);
+    assert_eq!(
+        &wire::from_slice::<BundleManifestV1>(&on_disk).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        canonical::to_vec(&canonical::parse(&on_disk).unwrap()).unwrap(),
+        on_disk
+    );
+
+    // Every promised file resolves to its digest, and the path names it.
+    for file in &manifest.files {
+        let bytes = fs::read(destination.join(&file.path)).unwrap();
+        assert_eq!(file.path, format!("files/sha256/{}", file.digest.as_str()));
+        assert_eq!(Sha256Digest::of(&bytes), file.digest);
+        assert_eq!(file.artifact.digest, file.digest);
+        assert_eq!(bytes.len() as u64, file.size_bytes);
+        if file.form == Form::Original {
+            assert_eq!(bytes, fixture.store.bytes(&file.artifact.artifact_id));
+        }
+    }
+
+    // Every cited artifact was read by ID and is accounted for exactly once:
+    // as an original file or as a declared omission.
+    let mut cited: Vec<_> = fixture.originals.values().cloned().collect();
+    cited.extend([fixture.experiment.clone(), shared.clone(), isolated.clone()]);
+    let reads = fixture.store.reads.borrow();
+    for artifact in &cited {
+        assert!(reads.contains(&artifact.artifact_id));
+        let as_file = manifest
+            .files
+            .iter()
+            .filter(|file| file.form == Form::Original && file.artifact == *artifact)
+            .count();
+        let as_omission = manifest
+            .omissions
+            .iter()
+            .any(|omission| omission.artifacts.contains(artifact));
+        assert_eq!(as_file + usize::from(as_omission), 1, "{artifact:?}");
+    }
+
+    // The exported records are the originals, so each keeps its acquired tier,
+    // and the custody section neither raises nor drops a tier.
+    for (reference, tier, qualifies) in [
+        (&shared, Custody::Shared, false),
+        (&isolated, Custody::Isolated, true),
+    ] {
+        let file = manifest
+            .files
+            .iter()
+            .find(|file| file.artifact == *reference)
+            .unwrap();
+        assert_eq!(file.form, Form::Original);
+        let record: VerificationV1 =
+            wire::from_slice(&fs::read(destination.join(&file.path)).unwrap()).unwrap();
+        assert_eq!(record.custody, tier);
+        let section = manifest.findings[0]
+            .custody
+            .iter()
+            .find(|section| section.record_id == record.record_id)
+            .unwrap();
+        assert_eq!(
+            (section.custody, section.qualifies_for_audience),
+            (tier, qualifies)
+        );
+    }
+    assert_eq!(manifest.audience, manifest::Audience::ThirdParty);
+    assert_eq!(
+        manifest.findings[0].status.status,
+        manifest::Status::Verified
+    );
+    assert_eq!(manifest.findings[0].records.len(), 2);
+
+    // The Investigation version and the snapshot are named.
+    let identity = identity();
+    assert_eq!(manifest.investigation.version, identity.version);
+    assert_eq!(manifest.investigation.source_commit, identity.source_commit);
+    assert_eq!(manifest.investigation.binary_sha256, identity.binary_sha256);
+    assert_eq!(manifest.investigation.read_interface, READ_INTERFACE);
+    assert_eq!(manifest.snapshot.chain, snapshot_name().chain);
+    assert_eq!(manifest.snapshot.coordination_revision, 7);
+    assert_eq!(manifest.checking.checkpoint, snapshot_name().chain);
+}
+
+#[test]
+fn seeded_secret_appears_nowhere_and_the_original_keeps_its_digest() {
+    let fixture = Fixture::new();
+    let record = fixture.record("V-isolated", "isolated");
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("bundle");
+    let exported = export_with(&fixture.store, &selection, &options(&[]), &destination).unwrap();
+    assert_clear(&destination);
+
+    // The flow original held the secret: only a derivative ships, with its own
+    // digest and lineage, and the omission names channel and obligations.
+    let original = &fixture.originals["flow-17"];
+    let derived = exported
+        .manifest
+        .files
+        .iter()
+        .find(|file| file.form == Form::Redacted)
+        .unwrap();
+    assert_ne!(derived.digest, original.digest);
+    assert_eq!(
+        derived.derived_from,
+        Some(Derivation {
+            original: original.clone(),
+            transformation: REDACTION_TRANSFORMATION.into(),
+            version: REDACTION_VERSION.into(),
+        })
+    );
+    assert_eq!(derived.channels, vec![Channel::Flow]);
+    let stored = fixture.store.read(&derived.artifact.artifact_id).unwrap();
+    assert_eq!(stored.artifact.lineage[0].input, *original);
+    assert_eq!(
+        exported.manifest.omissions,
+        vec![Omission {
+            channel: Channel::Flow,
+            reason: OmissionReason::Redacted,
+            artifacts: vec![original.clone()],
+            obligations: Channel::Flow.obligations().to_vec(),
+        }]
+    );
+    assert!(
+        String::from_utf8(fs::read(destination.join(&derived.path)).unwrap())
+            .unwrap()
+            .contains(PLACEHOLDER)
+    );
+
+    // The objection's free text is redacted in the manifest, not dropped.
+    let event = &exported.manifest.findings[0].challenges.lead_events[0];
+    assert_eq!(
+        event.reason.as_str(),
+        format!("session {PLACEHOLDER} was reused")
+    );
+
+    // The original is untouched and still resolves to its original digest.
+    let retained = fixture.store.read(&original.artifact_id).unwrap();
+    assert_eq!(retained.artifact.reference, *original);
+    assert_eq!(Sha256Digest::of(&retained.bytes), original.digest);
+    assert!(String::from_utf8(retained.bytes).unwrap().contains(SECRET));
+
+    // Without the declaration the same export ships the secret, so the
+    // assertions above are not vacuous.
+    let unredacted = directory.path().join("unredacted");
+    export_with(
+        &fixture.store,
+        &selection,
+        &ExportOptions::default(),
+        &unredacted,
+    )
+    .unwrap();
+    let redactor = Redactor::new(vec![Secret::new(SECRET).unwrap()]);
+    assert!(
+        bundle_contents(&unredacted)
+            .iter()
+            .any(|(_, bytes)| redactor.found_in(bytes))
+    );
+}
+
+#[test]
+fn an_omitted_channel_is_declared_with_its_obligations_and_not_read() {
+    let fixture = Fixture::new();
+    let record = fixture.record("V-shared", "shared");
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push(
+            "L-1".parse().unwrap(),
+            read(
+                vec![record],
+                Status::Lead {
+                    state: LeadState::Open,
+                    last: LastOutcome::Invalid,
+                },
+            ),
+        )
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("bundle");
+    let exported = export_with(
+        &fixture.store,
+        &selection,
+        &options(&[Channel::Flow, Channel::Accounting]),
+        &destination,
+    )
+    .unwrap();
+    assert_clear(&destination);
+    let manifest = exported.manifest;
+    assert!(fixture.store.derivatives.borrow().is_empty());
+    assert!(
+        manifest
+            .files
+            .iter()
+            .all(|file| !file.channels.contains(&Channel::Flow)
+                && !file.channels.contains(&Channel::Accounting))
+    );
+    let flow = manifest
+        .omissions
+        .iter()
+        .find(|omission| omission.channel == Channel::Flow)
+        .unwrap();
+    assert_eq!(flow.reason, OmissionReason::Excluded);
+    assert_eq!(flow.artifacts, vec![fixture.originals["flow-17"].clone()]);
+    assert_eq!(flow.obligations, Channel::Flow.obligations());
+    assert!(
+        !fixture
+            .store
+            .reads
+            .borrow()
+            .contains(&fixture.originals["flow-17"].artifact_id)
+    );
+    let status = &manifest.findings[0].status;
+    assert_eq!(
+        (status.status, status.lead_state, status.last_outcome),
+        (
+            manifest::Status::Lead,
+            Some(manifest::LeadState::Open),
+            Some(manifest::LastOutcome::Invalid)
+        )
+    );
+}
+
+#[test]
+fn a_changed_original_mixed_snapshot_or_existing_destination_writes_nothing() {
+    let fixture = Fixture::new();
+    let record = fixture.record("V-shared", "shared");
+    let directory = tempfile::tempdir().unwrap();
+
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push(
+            "L-1".parse().unwrap(),
+            read(vec![record.clone()], Status::Verified),
+        )
+        .unwrap();
+    let mut other = read(Vec::new(), Status::Verified);
+    other.name.coordination_revision += 1;
+    assert!(matches!(
+        selection.push("L-2".parse().unwrap(), other),
+        Err(ExportError::MixedSnapshot)
+    ));
+    assert!(matches!(
+        selection.push("L-1".parse().unwrap(), read(Vec::new(), Status::Verified)),
+        Err(ExportError::DuplicateLead)
+    ));
+
+    let existing = directory.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    assert!(matches!(
+        export_with(&fixture.store, &selection, &options(&[]), &existing),
+        Err(ExportError::Destination)
+    ));
+
+    // A retained original whose bytes no longer match its reference.
+    let changed = fixture.originals["flow-16"].clone();
+    fixture
+        .store
+        .artifacts
+        .borrow_mut()
+        .get_mut(&changed.artifact_id)
+        .unwrap()
+        .1 = b"altered".to_vec();
+    let destination = directory.path().join("bundle");
+    let error = export_with(&fixture.store, &selection, &options(&[]), &destination).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::IntegrityFailure);
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+    assert!(matches!(
+        export_with(
+            &fixture.store,
+            &Selection::new(Audience::Internal),
+            &options(&[]),
+            &destination
+        ),
+        Err(ExportError::EmptySelection)
+    ));
+}
+
+#[test]
+fn redaction_covers_encoded_spellings_and_refuses_weak_secrets() {
+    let redactor = Redactor::new(vec![Secret::new("p@ss w\"rd/1").unwrap()]);
+    for spelling in [
+        &b"a p@ss w\"rd/1 b"[..],
+        b"a=p%40ss%20w%22rd%2F1&",
+        b"a=p%40ss%20w%22rd%2f1&",
+        br#"{"v":"p@ss w\"rd/1"}"#,
+    ] {
+        let redacted = redactor.redact(spelling).unwrap().unwrap();
+        assert!(!redactor.found_in(&redacted));
+        assert!(
+            redacted
+                .windows(PLACEHOLDER.len())
+                .any(|window| window == PLACEHOLDER.as_bytes())
+        );
+    }
+    assert!(redactor.redact(b"nothing here").unwrap().is_none());
+    assert!(matches!(
+        Secret::new("short"),
+        Err(ExportError::InvalidSecret)
+    ));
+    assert!(matches!(
+        Secret::new("REDACTED"),
+        Err(ExportError::InvalidSecret)
+    ));
+    assert_eq!(format!("{:?}", Secret::new(SECRET).unwrap()), "Secret(..)");
+}

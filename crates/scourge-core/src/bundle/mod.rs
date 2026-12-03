@@ -1,0 +1,888 @@
+//! Reproduction bundle export (plan §10.1).
+//!
+//! A bundle is Scourge's own manifest over artifacts read by ID from the
+//! evidence store at a named snapshot. It uses Investigation's shipped read
+//! and record interface and never its export operation (§9.2).
+//!
+//! Layout, from the bundle root:
+//!
+//! ```text
+//! manifest.json            scourge.bundle-manifest.v1, canonical JSON
+//! files/sha256/<digest>    one file per distinct exported byte string
+//! ```
+//!
+//! Every exported path is derived from a digest, so no path carries record
+//! content. An original that holds a declared secret is never exported: the
+//! evidence store records a redacted derivative with its own digest and
+//! lineage, that derivative ships, and the manifest declares the original's
+//! channel omitted with the obligations it affects (INV-23, INV-27).
+
+pub mod manifest;
+mod redact;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Write as _,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+};
+
+use serde_json::Value;
+
+pub use manifest::{BundleManifestV1, Channel, Obligation, OmissionReason};
+pub use redact::{MIN_SECRET_BYTES, PLACEHOLDER, Redactor, Secret};
+
+use crate::{
+    canonical::{self, JsonError, Sha256Digest},
+    domain::LeadEvent,
+    evidence::{self, Evidence, EvidenceError, InvestigationIdentity, RecordKind, RecordRequest},
+    ids::{ArtifactId, LeadId},
+    template::FrozenExperiment,
+    verification::{
+        coherent_read::{CoherentRead, Freshness, SnapshotName},
+        status::{self, Audience, Computed},
+    },
+    wire::{self, Artifact, Custody, ErrorCode, PolicySource, VerificationV1, Window},
+};
+
+use manifest::{
+    ChallengesSection, Checking, ClaimSection, CustodySection, Derivation, ExperimentSection,
+    FileEntry, FindingSections, Form, InvestigationVersion, ObservedConsequence, Omission,
+    OracleSection, PrincipalRole, PrincipalsSection, Producer, RecordEffects, RecordPolicy,
+    RedactionPolicy, RoundFlows, RoundResult, Snapshot, StatusAtSnapshot, TargetSection,
+    VersionsSection,
+};
+
+/// File name of the manifest at the bundle root.
+pub const MANIFEST_PATH: &str = "manifest.json";
+/// Directory of content-addressed files, relative to the bundle root.
+pub const FILES_DIR: &str = "files/sha256";
+/// Lineage transformation recorded on each redacted derivative.
+pub const REDACTION_TRANSFORMATION: &str = "scourge bundle redaction";
+/// Lineage version recorded on each redacted derivative.
+pub const REDACTION_VERSION: &str = "scourge.bundle-redaction.v1";
+/// How each export reads evidence: by full artifact ID through `inv.selector.v1`.
+pub const READ_INTERFACE: &str = "inv.selector.v1 evidence read by artifact ID";
+
+const SHARED_LIMIT: &str = "shared custody: the agent and the verifier shared a Unix account; \
+    the chain detects accidents and casual edits and does not stop a determined same-account \
+    forger (plan §3.4, §9.3)";
+const ISOLATED_LIMIT: &str = "isolated custody: the stores, instrument project and verifier \
+    were outside the agent's boundary for this run (plan §3.4)";
+const INVALIDATED_BY: [&str; 4] = [
+    "an admitted policy rule that allows the access the record observed",
+    "a re-evaluation of the retained originals that disagrees with the record",
+    "a promised original that is missing or does not match its digest",
+    "a record that is not on the engagement's chain at the named checkpoint",
+];
+const INSTRUCTIONS: [&str; 5] = [
+    "Run nothing from this bundle and contact nothing while checking it.",
+    "For each entry in files, hash the bytes at path with SHA-256; the result must equal digest and the last path component.",
+    "A file with form original is the exact evidence-store artifact it names; a redacted file is a derivative that never satisfies an obligation.",
+    "An obligation listed under omissions cannot be re-checked from this bundle; that is not an integrity failure.",
+    "Re-evaluate a record only with a locally installed oracle of the recorded id, version and digest.",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("the export selection is empty")]
+    EmptySelection,
+    #[error("the export selection names a lead twice")]
+    DuplicateLead,
+    #[error("the export selection mixes reads from different snapshots")]
+    MixedSnapshot,
+    #[error("a declared secret is shorter than {MIN_SECRET_BYTES} bytes or spells the placeholder")]
+    InvalidSecret,
+    #[error("a declared secret remained after redaction")]
+    SecretRemains,
+    #[error("an exported record does not match its snapshot reference")]
+    RecordMismatch,
+    #[error("a record cites an artifact outside the known evidence channels")]
+    UnclassifiedArtifact,
+    #[error("the bundle destination already exists or its parent is missing")]
+    Destination,
+    #[error(transparent)]
+    Evidence(#[from] EvidenceError),
+    #[error("structured export data did not encode: {0}")]
+    Json(#[from] JsonError),
+    #[error("bundle I/O failed ({0})")]
+    Io(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for ExportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl ExportError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::EmptySelection
+            | Self::DuplicateLead
+            | Self::InvalidSecret
+            | Self::Destination => ErrorCode::UsageError,
+            Self::MixedSnapshot => ErrorCode::CapabilityUnavailable,
+            Self::SecretRemains | Self::RecordMismatch | Self::UnclassifiedArtifact => {
+                ErrorCode::IntegrityFailure
+            }
+            Self::Evidence(error) => error.code(),
+            Self::Json(_) => ErrorCode::IntegrityFailure,
+            Self::Io(_) => ErrorCode::DependencyUnavailable,
+        }
+    }
+}
+
+/// What to leave out and what must never appear.
+#[derive(Clone, Debug, Default)]
+pub struct ExportOptions {
+    /// Values that appear in no exported byte, path or manifest field.
+    pub secrets: Vec<Secret>,
+    /// Channels left out entirely; each is declared with its obligations.
+    pub omit: BTreeSet<Channel>,
+}
+
+/// One lead read at the bundle's named snapshot.
+#[derive(Debug)]
+struct SelectedFinding {
+    lead: LeadId,
+    computed: Computed,
+    policy_source: Option<PolicySource>,
+    records: Vec<Artifact>,
+    events: Vec<LeadEvent>,
+}
+
+/// The leads a bundle exports, all read at one named snapshot for one audience.
+#[derive(Debug)]
+pub struct Selection {
+    audience: Audience,
+    name: Option<SnapshotName>,
+    freshness: Freshness,
+    findings: Vec<SelectedFinding>,
+}
+
+impl Selection {
+    pub fn new(audience: Audience) -> Self {
+        Self {
+            audience,
+            name: None,
+            freshness: Freshness::Current,
+            findings: Vec::new(),
+        }
+    }
+
+    /// Add a lead from a coherent read made for this selection's audience.
+    /// Every read must name the same snapshot; a mixed set is refused.
+    pub fn push(&mut self, lead: LeadId, read: CoherentRead) -> Result<(), ExportError> {
+        if self.findings.iter().any(|finding| finding.lead == lead) {
+            return Err(ExportError::DuplicateLead);
+        }
+        match &self.name {
+            Some(name) if *name != read.name => return Err(ExportError::MixedSnapshot),
+            Some(_) => {}
+            None => self.name = Some(read.name.clone()),
+        }
+        if read.freshness == Freshness::Historical {
+            self.freshness = Freshness::Historical;
+        }
+        self.findings.push(SelectedFinding {
+            lead,
+            computed: read.computed,
+            policy_source: read.finding.and_then(|finding| finding.policy_source),
+            records: read.records,
+            events: read.events,
+        });
+        Ok(())
+    }
+}
+
+/// The written bundle.
+#[derive(Debug)]
+pub struct Exported {
+    pub path: PathBuf,
+    pub manifest: BundleManifestV1,
+    pub manifest_digest: Sha256Digest,
+}
+
+/// The evidence operations an export uses: read by ID, and record a redacted
+/// derivative with lineage. Implemented by the qualified Investigation bridge.
+pub(crate) trait Source {
+    fn identity(&self) -> &InvestigationIdentity;
+    fn read(&self, id: &ArtifactId) -> Result<evidence::Read, EvidenceError>;
+    fn record_redaction(
+        &self,
+        original: &Artifact,
+        bytes: &[u8],
+    ) -> Result<evidence::Artifact, EvidenceError>;
+}
+
+impl Source for Evidence {
+    fn identity(&self) -> &InvestigationIdentity {
+        self.investigation()
+    }
+
+    fn read(&self, id: &ArtifactId) -> Result<evidence::Read, EvidenceError> {
+        Evidence::read(self, id)
+    }
+
+    fn record_redaction(
+        &self,
+        original: &Artifact,
+        bytes: &[u8],
+    ) -> Result<evidence::Artifact, EvidenceError> {
+        // The key binds the original and the exact derivative bytes, so a
+        // repeated export returns the same derivative and a different one
+        // cannot reuse it.
+        let key = format!(
+            "bundle-redaction/{}/{}",
+            original.artifact_id.as_str(),
+            Sha256Digest::of(bytes).as_str()
+        );
+        self.record(RecordRequest {
+            key: &key,
+            kind: RecordKind::Redaction,
+            bytes,
+            inputs: std::slice::from_ref(original),
+            transformation: REDACTION_TRANSFORMATION,
+            version: REDACTION_VERSION,
+        })
+    }
+}
+
+/// Assemble and write a bundle at `destination`, which must not exist.
+pub fn export(
+    evidence: &Evidence,
+    selection: &Selection,
+    options: &ExportOptions,
+    destination: &Path,
+) -> Result<Exported, ExportError> {
+    export_with(evidence, selection, options, destination)
+}
+
+pub(crate) fn export_with(
+    source: &impl Source,
+    selection: &Selection,
+    options: &ExportOptions,
+    destination: &Path,
+) -> Result<Exported, ExportError> {
+    // Refuse an unusable destination before reading or recording anything.
+    destination_parent(destination)?;
+    let assembled = assemble(source, selection, options)?;
+    write_bundle(destination, &assembled.manifest_bytes, &assembled.files)?;
+    Ok(Exported {
+        path: destination.to_path_buf(),
+        manifest_digest: Sha256Digest::of(&assembled.manifest_bytes),
+        manifest: assembled.manifest,
+    })
+}
+
+struct Assembled {
+    manifest: BundleManifestV1,
+    manifest_bytes: Vec<u8>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+/// A record read again by ID, with the artifacts it cites.
+struct ExportedRecord {
+    record: VerificationV1,
+    experiment: Artifact,
+    principals: Vec<PrincipalRole>,
+}
+
+fn assemble(
+    source: &impl Source,
+    selection: &Selection,
+    options: &ExportOptions,
+) -> Result<Assembled, ExportError> {
+    let name = selection.name.as_ref().ok_or(ExportError::EmptySelection)?;
+    let redactor = Redactor::new(options.secrets.clone());
+    // Every cited artifact, the channels that cite it, and bytes already read.
+    let mut cited: BTreeMap<ArtifactId, (Artifact, BTreeSet<Channel>)> = BTreeMap::new();
+    let mut retained: BTreeMap<ArtifactId, Vec<u8>> = BTreeMap::new();
+    let mut cite = |artifact: &Artifact, channel: Channel| -> Result<(), ExportError> {
+        let entry = cited
+            .entry(artifact.artifact_id.clone())
+            .or_insert_with(|| (artifact.clone(), BTreeSet::new()));
+        if entry.0 != *artifact {
+            return Err(ExportError::RecordMismatch);
+        }
+        entry.1.insert(channel);
+        Ok(())
+    };
+
+    let mut findings = Vec::with_capacity(selection.findings.len());
+    for finding in &selection.findings {
+        let mut records = Vec::with_capacity(finding.records.len());
+        for reference in &finding.records {
+            let read = read_exact(source, reference)?;
+            let record: VerificationV1 =
+                wire::from_slice(&read.bytes).map_err(|_| ExportError::RecordMismatch)?;
+            if record.lead_id != finding.lead || record.engagement != name.chain.engagement {
+                return Err(ExportError::RecordMismatch);
+            }
+            cite(reference, Channel::VerificationRecord)?;
+            for (artifact, channel) in record_citations(&record)? {
+                cite(&artifact, channel)?;
+            }
+            let mut experiments = read
+                .artifact
+                .lineage
+                .iter()
+                .filter(|link| link.input.digest == record.experiment_digest);
+            let experiment = experiments
+                .next()
+                .ok_or(ExportError::RecordMismatch)?
+                .input
+                .clone();
+            if experiments.next().is_some() {
+                return Err(ExportError::RecordMismatch);
+            }
+            cite(&experiment, Channel::Experiment)?;
+            let experiment_read = read_exact(source, &experiment)?;
+            let frozen =
+                FrozenExperiment::from_canonical_bytes(&experiment_read.bytes, &experiment.digest)?;
+            let principals = frozen
+                .principals
+                .into_iter()
+                .map(|(role, bound)| PrincipalRole {
+                    record_id: record.record_id.clone(),
+                    role,
+                    principal: bound.principal,
+                    session: bound.session,
+                    verifier_session: bound.verifier_session,
+                    groups: bound.groups,
+                })
+                .collect();
+            retained.insert(reference.artifact_id.clone(), read.bytes);
+            retained.insert(experiment.artifact_id.clone(), experiment_read.bytes);
+            records.push(ExportedRecord {
+                record,
+                experiment,
+                principals,
+            });
+        }
+        findings.push(finding_sections(finding, records, selection.audience));
+    }
+
+    let mut files = BTreeMap::new();
+    let mut entries = Vec::new();
+    let mut omitted: BTreeMap<(Channel, OmissionReason), Vec<Artifact>> = BTreeMap::new();
+    for (id, (artifact, channels)) in &cited {
+        if channels
+            .iter()
+            .any(|channel| options.omit.contains(channel))
+        {
+            for channel in channels {
+                omitted
+                    .entry((*channel, OmissionReason::Excluded))
+                    .or_default()
+                    .push(artifact.clone());
+            }
+            continue;
+        }
+        let bytes = match retained.remove(id) {
+            Some(bytes) => bytes,
+            None => read_exact(source, artifact)?.bytes,
+        };
+        let channels: Vec<Channel> = channels.iter().copied().collect();
+        let entry = match redactor.redact(&bytes)? {
+            None => file_entry(artifact.clone(), Form::Original, &channels, None, bytes),
+            Some(redacted) => {
+                let derivative = source.record_redaction(artifact, &redacted)?;
+                if derivative.reference.digest != Sha256Digest::of(&redacted)
+                    || derivative.lineage.len() != 1
+                    || derivative.lineage[0].input != *artifact
+                {
+                    return Err(EvidenceError::Integrity.into());
+                }
+                for channel in &channels {
+                    omitted
+                        .entry((*channel, OmissionReason::Redacted))
+                        .or_default()
+                        .push(artifact.clone());
+                }
+                let derivation = Derivation {
+                    original: artifact.clone(),
+                    transformation: derivative.lineage[0].transformation.clone(),
+                    version: derivative.lineage[0].version.clone(),
+                };
+                file_entry(
+                    derivative.reference,
+                    Form::Redacted,
+                    &channels,
+                    Some(derivation),
+                    redacted,
+                )
+            }
+        };
+        let (entry, bytes) = entry;
+        files.insert(entry.path.clone(), bytes);
+        entries.push(entry);
+    }
+
+    let identity = source.identity();
+    let manifest = BundleManifestV1 {
+        schema: manifest::Schema::BundleManifestV1,
+        producer: Producer {
+            name: "scourge".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        investigation: InvestigationVersion {
+            version: identity.version.clone(),
+            source_commit: identity.source_commit.clone(),
+            binary_sha256: identity.binary_sha256.clone(),
+            read_interface: READ_INTERFACE.into(),
+        },
+        snapshot: Snapshot {
+            coordination_revision: name.coordination_revision,
+            chain: name.chain.clone(),
+            evidence: name.evidence.clone(),
+            registry_version: name.registry_version.clone(),
+            freshness: match selection.freshness {
+                Freshness::Current => manifest::Freshness::Current,
+                Freshness::Historical => manifest::Freshness::Historical,
+            },
+        },
+        audience: match selection.audience {
+            Audience::Internal => manifest::Audience::Internal,
+            Audience::ThirdParty => manifest::Audience::ThirdParty,
+        },
+        redaction: RedactionPolicy {
+            version: REDACTION_VERSION.into(),
+            placeholder: PLACEHOLDER.into(),
+            forms: redact::FORMS.iter().map(|form| (*form).into()).collect(),
+        },
+        files: entries,
+        omissions: omitted
+            .into_iter()
+            .map(|((channel, reason), artifacts)| Omission {
+                channel,
+                reason,
+                artifacts,
+                obligations: channel.obligations().to_vec(),
+            })
+            .collect(),
+        findings,
+        checking: Checking {
+            checkpoint: name.chain.clone(),
+            schemas: vec![
+                manifest::SCHEMA.into(),
+                "scourge.verification.v1".into(),
+                "scourge.accounting.v1".into(),
+            ],
+            layout: format!("{FILES_DIR}/<sha256 of the file's bytes>"),
+            instructions: INSTRUCTIONS.iter().map(|line| (*line).into()).collect(),
+        },
+    };
+
+    // Free text in the manifest (event reasons, target strings, record text)
+    // goes through the same redactor as the files.
+    let mut value = serde_json::to_value(&manifest).map_err(|_| JsonError::Serialize)?;
+    redact_strings(&mut value, &redactor)?;
+    let manifest: BundleManifestV1 = canonical::decode(value.clone())?;
+    let manifest_bytes = canonical::encode(&value, None)?;
+
+    // Fail closed: nothing that carries a declared secret leaves this function.
+    if redactor.found_in(&manifest_bytes)
+        || files
+            .iter()
+            .any(|(path, bytes)| redactor.found_in(path.as_bytes()) || redactor.found_in(bytes))
+    {
+        return Err(ExportError::SecretRemains);
+    }
+    Ok(Assembled {
+        manifest,
+        manifest_bytes,
+        files,
+    })
+}
+
+fn read_exact(source: &impl Source, reference: &Artifact) -> Result<evidence::Read, ExportError> {
+    let read = source.read(&reference.artifact_id)?;
+    if read.artifact.reference != *reference || Sha256Digest::of(&read.bytes) != reference.digest {
+        return Err(EvidenceError::Integrity.into());
+    }
+    Ok(read)
+}
+
+fn file_entry(
+    artifact: Artifact,
+    form: Form,
+    channels: &[Channel],
+    derived_from: Option<Derivation>,
+    bytes: Vec<u8>,
+) -> (FileEntry, Vec<u8>) {
+    let digest = artifact.digest.clone();
+    (
+        FileEntry {
+            path: format!("{FILES_DIR}/{}", digest.as_str()),
+            digest,
+            size_bytes: bytes.len() as u64,
+            artifact,
+            form,
+            channels: channels.to_vec(),
+            derived_from,
+        },
+        bytes,
+    )
+}
+
+/// Classify every artifact a record cites by the field that cites it.
+fn record_citations(record: &VerificationV1) -> Result<Vec<(Artifact, Channel)>, ExportError> {
+    let value = serde_json::to_value(record).map_err(|_| JsonError::Serialize)?;
+    let Value::Object(fields) = value else {
+        return Err(ExportError::RecordMismatch);
+    };
+    let mut citations = Vec::new();
+    for (field, value) in &fields {
+        let mut found = Vec::new();
+        collect(value, &[], &mut found)?;
+        for (path, artifact) in found {
+            let channel = match (field.as_str(), path.as_slice()) {
+                ("rounds", ["flows", ..]) => Channel::Flow,
+                ("rounds", ["identities", ..]) => Channel::IdentityProbe,
+                ("target" | "retest", _) => Channel::TargetIdentity,
+                ("edit_surface_start" | "edit_surface_end", _) => Channel::EditSurface,
+                ("accounting", _) => Channel::Accounting,
+                _ => return Err(ExportError::UnclassifiedArtifact),
+            };
+            citations.push((artifact, channel));
+        }
+    }
+    Ok(citations)
+}
+
+fn collect<'a>(
+    value: &'a Value,
+    path: &[&'a str],
+    found: &mut Vec<(Vec<&'a str>, Artifact)>,
+) -> Result<(), ExportError> {
+    match value {
+        Value::Object(object) if object.contains_key("artifact_id") => {
+            found.push((path.to_vec(), canonical::decode(value.clone())?));
+        }
+        Value::Object(object) => {
+            for (key, value) in object {
+                let mut nested = path.to_vec();
+                nested.push(key);
+                collect(value, &nested, found)?;
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect(value, path, found)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn redact_strings(value: &mut Value, redactor: &Redactor) -> Result<(), ExportError> {
+    match value {
+        Value::String(text) => {
+            if let Some(redacted) = redactor.redact_text(text)? {
+                *text = redacted;
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_strings(value, redactor)?;
+            }
+        }
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                redact_strings(value, redactor)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn finding_sections(
+    finding: &SelectedFinding,
+    records: Vec<ExportedRecord>,
+    audience: Audience,
+) -> FindingSections {
+    let (status, lead_state, last_outcome) = status_labels(finding.computed.status);
+    let last = records.last().map(|exported| &exported.record);
+    let mut not_tested = Vec::new();
+    for exported in &records {
+        for miss in &exported.record.limitations {
+            if !not_tested.contains(miss) {
+                not_tested.push(miss.clone());
+            }
+        }
+    }
+    FindingSections {
+        lead_id: finding.lead.clone(),
+        status: StatusAtSnapshot {
+            status,
+            lead_state,
+            last_outcome,
+            applicability: applicability(finding.computed.applicability),
+            status_record: finding.computed.status_record.clone(),
+            deciding_record: finding.computed.deciding_record.clone(),
+            qualified: finding.computed.qualified,
+            policy_source: finding.policy_source,
+        },
+        records: records
+            .iter()
+            .map(|exported| exported.record.record_id.clone())
+            .collect(),
+        claim: ClaimSection {
+            property: last.map(|record| record.property.clone()),
+            template: last.map(|record| record.template.clone()),
+            observed: records
+                .iter()
+                .map(|ExportedRecord { record, .. }| ObservedConsequence {
+                    record_id: record.record_id.clone(),
+                    kind: record.kind,
+                    result: record.result,
+                    exposure: record.exposure,
+                    fields_crossed: record
+                        .rounds
+                        .iter()
+                        .flat_map(|round| round.fields_crossed.iter().cloned())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                })
+                .collect(),
+            not_tested,
+        },
+        versions: records
+            .iter()
+            .map(|ExportedRecord { record, .. }| VersionsSection {
+                record_id: record.record_id.clone(),
+                profile: record.profile,
+                template: record.template.clone(),
+                oracle: record.oracle.clone(),
+                experiment_digest: record.experiment_digest.clone(),
+                verifier: record.verifier.clone(),
+                instrument: record.instrument.clone(),
+            })
+            .collect(),
+        target: records
+            .iter()
+            .map(|ExportedRecord { record, .. }| TargetSection {
+                record_id: record.record_id.clone(),
+                target: record.target.clone(),
+                environment_kind: record.environment_kind,
+                window: Window {
+                    start: record.started_at.clone(),
+                    end: record.finished_at.clone(),
+                },
+            })
+            .collect(),
+        principals: PrincipalsSection {
+            principals: records
+                .iter()
+                .flat_map(|exported| exported.principals.iter().cloned())
+                .collect(),
+            policy_rules: records
+                .iter()
+                .map(|ExportedRecord { record, .. }| RecordPolicy {
+                    record_id: record.record_id.clone(),
+                    policy_rule: record.policy_rule.clone(),
+                })
+                .collect(),
+            policy_source: finding.policy_source,
+        },
+        experiment: records
+            .iter()
+            .map(|exported| ExperimentSection {
+                record_id: exported.record.record_id.clone(),
+                run_id: exported.record.run_id.clone(),
+                experiment: exported.experiment.clone(),
+                slots: exported.record.slots.clone(),
+                rounds: exported
+                    .record
+                    .rounds
+                    .iter()
+                    .map(|round| RoundFlows {
+                        number: round.number,
+                        phase: round.phase,
+                        flows: round.flows.clone(),
+                        identities: round.identities.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        custody: records
+            .iter()
+            .map(|ExportedRecord { record, .. }| CustodySection {
+                record_id: record.record_id.clone(),
+                custody: record.custody,
+                qualifies_for_audience: audience == Audience::Internal
+                    || record.custody == Custody::Isolated,
+                target_isolation: record.target_isolation,
+                enforcement: record.enforcement,
+                destination_time_enforced: record.destination_time_enforced,
+                request_ceiling_enforced: record.request_ceiling_enforced,
+                accounting: record.accounting.clone(),
+                edit_surface_start: record.edit_surface_start.clone(),
+                edit_surface_end: record.edit_surface_end.clone(),
+                limits: vec![
+                    match record.custody {
+                        Custody::Shared => SHARED_LIMIT,
+                        Custody::Isolated => ISOLATED_LIMIT,
+                    }
+                    .into(),
+                ],
+            })
+            .collect(),
+        oracle: records
+            .iter()
+            .map(|ExportedRecord { record, .. }| OracleSection {
+                record_id: record.record_id.clone(),
+                result: record.result,
+                reproduction: record.reproduction,
+                rounds: record
+                    .rounds
+                    .iter()
+                    .map(|round| RoundResult {
+                        number: round.number,
+                        phase: round.phase,
+                        result: round.result,
+                        exposure: round.exposure,
+                        after_owner_read: round.after_owner_read,
+                        reason_codes: round.reason_codes.clone(),
+                    })
+                    .collect(),
+                known_misses: record.limitations.clone(),
+            })
+            .collect(),
+        challenges: ChallengesSection {
+            lead_events: finding.events.clone(),
+            effects: records
+                .iter()
+                .map(|ExportedRecord { record, .. }| RecordEffects {
+                    record_id: record.record_id.clone(),
+                    effects: record.effects,
+                    cleanup: record.cleanup,
+                })
+                .collect(),
+            invalidated_by: INVALIDATED_BY.iter().map(|line| (*line).into()).collect(),
+        },
+    }
+}
+
+fn status_labels(
+    status: status::Status,
+) -> (
+    manifest::Status,
+    Option<manifest::LeadState>,
+    Option<manifest::LastOutcome>,
+) {
+    use manifest::Status as Label;
+    match status {
+        status::Status::IntegrityFailure => (Label::IntegrityFailure, None, None),
+        status::Status::Refuted => (Label::Refuted, None, None),
+        status::Status::NeedsReview => (Label::NeedsReview, None, None),
+        status::Status::Disputed => (Label::Disputed, None, None),
+        status::Status::Conditional => (Label::Conditional, None, None),
+        status::Status::Verified => (Label::Verified, None, None),
+        status::Status::Lead { state, last } => (
+            Label::Lead,
+            Some(match state {
+                status::LeadState::Open => manifest::LeadState::Open,
+                status::LeadState::Withdrawn => manifest::LeadState::Withdrawn,
+                status::LeadState::Duplicate => manifest::LeadState::Duplicate,
+                status::LeadState::Deferred => manifest::LeadState::Deferred,
+                status::LeadState::Blocked => manifest::LeadState::Blocked,
+            }),
+            Some(match last {
+                status::LastOutcome::None => manifest::LastOutcome::None,
+                status::LastOutcome::False => manifest::LastOutcome::False,
+                status::LastOutcome::Invalid => manifest::LastOutcome::Invalid,
+            }),
+        ),
+    }
+}
+
+fn applicability(value: status::Applicability) -> wire::Applicability {
+    match value {
+        status::Applicability::AsObserved => wire::Applicability::AsObserved,
+        status::Applicability::StillViolated => wire::Applicability::StillViolated,
+        status::Applicability::FixedWithinTestedScope => {
+            wire::Applicability::FixedWithinTestedScope
+        }
+        status::Applicability::Unestablished => wire::Applicability::Unestablished,
+    }
+}
+
+fn destination_parent(destination: &Path) -> Result<(&Path, &std::ffi::OsStr), ExportError> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = destination.file_name().ok_or(ExportError::Destination)?;
+    if !parent.is_dir() || fs::symlink_metadata(destination).is_ok() {
+        return Err(ExportError::Destination);
+    }
+    Ok((parent, name))
+}
+
+/// Write every file into a private staging directory beside the destination,
+/// flush it, then rename it into place without replacing anything (§9.1).
+fn write_bundle(
+    destination: &Path,
+    manifest: &[u8],
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), ExportError> {
+    let (parent, name) = destination_parent(destination)?;
+    let staging = parent.join(format!(
+        ".{}.partial-{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let result = (|| -> Result<(), ExportError> {
+        let files_dir = staging.join(FILES_DIR);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&files_dir)?;
+        for (path, bytes) in files {
+            write_new(&staging.join(path), bytes)?;
+        }
+        write_new(&staging.join(MANIFEST_PATH), manifest)?;
+        for directory in [files_dir.as_path(), &staging.join("files"), &staging] {
+            File::open(directory)?.sync_all()?;
+        }
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &staging,
+            rustix::fs::CWD,
+            destination,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| match error {
+            rustix::io::Errno::EXIST => ExportError::Destination,
+            error => std::io::Error::from(error).into(),
+        })?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

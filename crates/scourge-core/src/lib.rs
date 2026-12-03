@@ -1,5 +1,6 @@
 //! Scourge domain values and frozen JSON contracts.
 
+pub mod bundle;
 pub mod canonical;
 mod declaration;
 pub mod domain;

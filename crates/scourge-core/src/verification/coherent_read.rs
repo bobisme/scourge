@@ -15,7 +15,8 @@ use crate::{
         read::{LinkedChain, ReadStore},
     },
     wire::{
-        Applicability, Checkpoint, Custody, ErrorCode, FindingStatus, FindingSummary, OracleResult,
+        Applicability, Artifact, Checkpoint, Custody, ErrorCode, FindingStatus, FindingSummary,
+        OracleResult,
     },
     workspace::VerifierEvidence,
 };
@@ -45,6 +46,9 @@ pub struct CoherentRead {
     pub standing_true: Vec<StandingRecord>,
     pub events: Vec<LeadEvent>,
     pub lead_revision: Option<u64>,
+    /// The lead's own records on the chain at this snapshot, in sequence
+    /// order. An export reads each one again by ID (plan §10.1).
+    pub records: Vec<Artifact>,
     /// A fully qualified projection, present only for a current coherent read.
     pub finding: Option<FindingSummary>,
     /// The typed caveat for the projected finding's exact status record.
@@ -64,6 +68,7 @@ struct Projection {
     standing_true: Vec<StandingRecord>,
     events: Vec<LeadEvent>,
     lead_revision: Option<u64>,
+    records: Vec<Artifact>,
     finding: Option<FindingSummary>,
     after_owner_read: Option<bool>,
 }
@@ -228,6 +233,7 @@ pub(crate) fn read_with(
         standing_true: projection.standing_true,
         events: projection.events,
         lead_revision: projection.lead_revision,
+        records: projection.records,
         finding: if freshness == Freshness::Current {
             projection.finding
         } else {
@@ -318,6 +324,12 @@ fn project(
         standing_true,
         events: captured.events().to_vec(),
         lead_revision: captured.bindings().last().map(|binding| binding.revision),
+        records: captured
+            .records()
+            .iter()
+            .filter(|(_, record)| &record.lead_id == lead)
+            .map(|(artifact, _)| artifact.clone())
+            .collect(),
         finding,
         after_owner_read,
     }

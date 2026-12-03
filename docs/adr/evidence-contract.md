@@ -188,3 +188,15 @@ the inherited pipes open until the deadline, stdout and stderr overflow after
 the leader's status was observed, the redaction and length bound of the
 diagnostic, and descriptor release across repeated failing calls. A live
 backend exit that the pinned binary cannot reproduce is not claimed here.
+
+## M2.5.2 Bundle export
+
+A reproduction bundle uses only this bridge's `read` and `record`. It reads
+each cited artifact by full ID, checks its digest against the snapshot
+reference, and records each redacted derivative as a `Redaction` artifact whose
+single lineage input is the original. It calls no Investigation export
+operation (W11). The manifest records the Investigation version, source commit
+and executable digest that served the reads. The format is
+[`scourge.bundle-manifest.v1`](../bundle-manifest.md). The native witness,
+`bundle_export_reads_by_id_and_records_redaction_lineage`, runs in
+`just evidence-bridge-check`.
