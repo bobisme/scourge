@@ -150,6 +150,19 @@ class Packages(unittest.TestCase):
         del truth["fix_modes"]["modes"]["real"]
         self.assertIn("needs a real fix", self.errors(self.stub(truth=truth)))
 
+    def test_switchable_flaws_resolve_from_flaws_or_selectable_flaws(self):
+        truth = copy.deepcopy(STUB_TRUTH)
+        truth["fix_modes"]["switchable_flaws"].append("anonymous_note_patch")
+        self.assertIn("switchable_flaws must name", self.errors(self.stub(truth=truth)))
+        shutil.rmtree(self.tmp / "pkg-cookie_session-admin_http")
+        truth["selectable_flaws"] = {"anonymous_note_patch": {
+            "property": "notes", "operation": "write", "exposure": "unauthenticated",
+            "primary_request": "PATCH /notes/{id}", "default_mode": "real",
+            "expected": {"oracle": "true", "finding": "verified"}}}
+        self.assertNotIn("switchable_flaws must name", self.errors(self.stub(truth=truth)))
+        self.assertEqual(fp.flaw_entry(truth, "anonymous_note_patch")["operation"], "write")
+        self.assertEqual(fp.flaw_entry(truth, "cross_user_note_read")["operation"], "read")
+
     def test_cve_family_is_never_discovery(self):
         manifest = self.stub()
         manifest["family"]["source"] = "cve"

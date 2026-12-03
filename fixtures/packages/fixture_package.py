@@ -339,8 +339,18 @@ def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[s
              f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
     fix = truth.get("fix_modes", {})
     switchable = fix.get("switchable_flaws", [])
-    need(bool(switchable) and set(switchable) <= set(truth.get("flaws", {})), errors,
-         "fix_modes.switchable_flaws must name at least one flaw")
+    for case in switchable:
+        flaw = truth.get("selectable_flaws", {}).get(case)
+        if case in truth.get("flaws", {}) or flaw is None:
+            continue
+        where = f"ground truth selectable_flaws.{case}"
+        need(flaw.get("operation") in OPERATIONS, errors, f"{where}.operation must be read or write")
+        request_line(flaw.get("primary_request"), errors, f"{where}.primary_request")
+        need(flaw.get("property") in operations, errors,
+             f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
+    known = set(truth.get("flaws", {})) | set(truth.get("selectable_flaws", {}))
+    need(bool(switchable) and set(switchable) <= known, errors,
+         "fix_modes.switchable_flaws must name at least one flaw from flaws or selectable_flaws")
     modes = fix.get("modes", {})
     for mode, entry in modes.items():
         need(entry.get("property_result") in PROPERTY_RESULTS, errors, f"fix_modes.modes.{mode}.property_result")
@@ -861,6 +871,12 @@ def compare(expected: dict, observed: dict, functional: str, label: str, failure
             failures.append(f"{label}: {key} expected {expected.get(key)!r}, observed {actual!r}")
 
 
+def flaw_entry(truth: dict, case: str) -> dict:
+    """A switchable flaw is on by default (`flaws`) or armed only by its
+    switch (`selectable_flaws`, off in the default mode)."""
+    return truth.get("flaws", {}).get(case) or truth["selectable_flaws"][case]
+
+
 def screen_variants(manifest: dict, package_dir: Path, budget: int) -> dict:
     """Probe every flaw in the default mode and every switchable flaw in every
     mode the ground truth declares. Returns per-case observations and failures."""
@@ -905,7 +921,7 @@ def screen_variants(manifest: dict, package_dir: Path, budget: int) -> dict:
                               body=substitute(manifest["switches"].get("body"), {"mode": mode}))
             cases = [issue] if issue is not None else list(truth["flaws"])
             for case in cases:
-                result = probe_flaw(harness, truth["flaws"][case])
+                result = probe_flaw(harness, flaw_entry(truth, case))
                 observed[f"{label}:{case}" if issue is None else label] = {**result, "functional": functional}
                 compare(fix["modes"][mode], result, fresult, f"{mode}:{case}", failures)
             if fresult != "preserved_within_tested_scope" and fix["modes"][mode]["functional_result"] == "preserved_within_tested_scope":
