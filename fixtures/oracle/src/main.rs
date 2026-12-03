@@ -33,6 +33,7 @@ use scourge_core::{
         Claim, ClaimClass, EngagementPin, Method, OperationMethods, ResolveError, SlotName,
         SlotValue, Templates, guard_lead_read,
     },
+    verification::status::policy_allows,
     wire::{
         AbsolutePath, Completeness, EnvironmentKind, ErrorCode, Exposure, OracleResult, RunState,
     },
@@ -300,7 +301,7 @@ fn main() {
 
     passed += pretraffic_cases(&harness.manifest, target.address()) as u64;
     assert_eq!(
-        passed, 35,
+        passed, 37,
         "the frozen case catalog must stay machine-counted"
     );
     println!(
@@ -525,7 +526,64 @@ fn state_change_cases(harness: &mut Harness) -> u64 {
     println!("case F-46-INTERMITTENT k={true_rounds} n=3");
     harness.fix("intermittent_order_patch", json!({"mode": "real"}));
     harness.fix("cross_user_order_patch", json!({"mode": "vulnerable"}));
+    passed += writers_decide_state_change(&vulnerable);
     passed
+}
+
+/// bn-39ws: a true state-change observation is judged by the property's
+/// writers, never its readers. The recorded FSC-CROSS run is the observation;
+/// an `orders` property that world-readers may read but only its owner may
+/// write must leave it verified (policy denies the write), while a writers
+/// rule that admits the actor refutes it. Under the readers rule the same
+/// observation would read refuted, which is the bug.
+fn writers_decide_state_change(observed: &StoredVerification) -> u64 {
+    assert_eq!(observed.record.result, OracleResult::True);
+    assert_eq!(observed.record.exposure, Some(Exposure::CrossPrincipal));
+    let judge = |readers: &str, writers: &str| {
+        let declaration = std::str::from_utf8(ENGAGEMENT)
+            .expect("UTF-8 engagement")
+            .replacen(
+                r#"allow_effects = ["observe", "plant"]"#,
+                r#"allow_effects = ["observe", "plant", "mutate"]"#,
+                1,
+            )
+            .replacen(
+                "readers = \"owner\"\nwriters = \"owner\"\n",
+                &format!("readers = \"{readers}\"\nwriters = \"{writers}\"\n"),
+                1,
+            );
+        let manifest = EngagementDraft::parse_toml(declaration.as_bytes())
+            .expect("variant engagement")
+            .accept(PassPin {
+                reference: &"pass.development-fixture".parse().expect("pass reference"),
+                digest: &Sha256Digest::of(b"variant"),
+            })
+            .expect("accepted variant engagement");
+        let claim = Claim {
+            class: ClaimClass::from_str(CHANGE_CLASS).expect("claim class"),
+            engagement: EngagementPin {
+                revision: manifest.revision(),
+                digest: manifest.digest().clone(),
+            },
+            lead: "L-fsc-cross".parse().expect("lead ID"),
+            property: Some("orders".parse().expect("property")),
+            lead_slots: vec![slot("owner", "alice"), slot("other", "bob")],
+            overrides: Vec::new(),
+        };
+        let experiment = Templates::resolve(&claim, &manifest)
+            .expect("resolve variant claim")
+            .ready()
+            .expect("complete variant claim");
+        policy_allows(&manifest, &experiment, Exposure::CrossPrincipal)
+    };
+    // World-readable, owner-writable: the write is forbidden, so the true
+    // result stays verified (Some(false) is "policy denies", never refuted).
+    assert_eq!(judge("public", "owner"), Some(false));
+    println!("case FSC-WORLD-READABLE result=True policy=writers-deny status=verified");
+    // A writers rule that admits the actor refutes the same observation.
+    assert_eq!(judge("owner", "authenticated"), Some(true));
+    println!("case FSC-WRITERS-ADMIT result=True policy=writers-allow status=refuted");
+    2
 }
 
 fn start_harness(

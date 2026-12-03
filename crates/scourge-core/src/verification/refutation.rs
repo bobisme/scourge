@@ -79,6 +79,8 @@ impl Outcome {
 pub struct Basis<'a> {
     pub property: &'a Label,
     pub exposure: Exposure,
+    /// The access the claim's oracle calls a violation.
+    pub access: Access,
     pub owner: &'a Label,
     /// The authenticated non-owner, present only for a cross-principal claim.
     pub actor: Option<&'a Label>,
@@ -104,7 +106,7 @@ pub fn judge(basis: &Basis<'_>, policy: Option<&ManifestRevision>) -> Outcome {
             property: basis.property,
             resource: &property.resource,
             target_version: manifest.target_version(),
-            access: Access::Read,
+            access: basis.access,
             owner: basis.owner,
             actor: basis.actor,
         },
@@ -170,6 +172,7 @@ mod tests {
         Basis {
             property,
             exposure: Exposure::CrossPrincipal,
+            access: Access::Read,
             owner,
             actor: Some(actor),
             claim_revision: claim,
@@ -236,5 +239,35 @@ mod tests {
             ),
             Outcome::Unresolved(Gap::Rule)
         );
+    }
+
+    fn orders_with(readers: &str, writers: &str) -> ManifestRevision {
+        let declaration = DECLARATION.replacen(
+            "readers = \"owner\"\nwriters = \"owner\"",
+            &format!("readers = \"{readers}\"\nwriters = \"{writers}\""),
+            1,
+        );
+        revise(&declaration, None)
+    }
+
+    #[test]
+    fn a_state_change_claim_is_judged_by_writers_not_readers() {
+        let (orders, alice, bob) = (label("orders"), label("alice"), label("bob"));
+        let write = |manifest: &ManifestRevision| {
+            let mut basis = basis(&orders, &alice, &bob, 1, 1);
+            basis.access = Access::for_claim_class("web-authz/state-change");
+            judge(&basis, Some(manifest))
+        };
+        // Readers allow the actor, writers do not: the write is forbidden.
+        let readable = orders_with("authenticated", "owner");
+        assert_eq!(write(&readable), Outcome::PolicyDenies);
+        // The same claim read as an object read would wrongly refute.
+        assert_eq!(
+            judge(&basis(&orders, &alice, &bob, 1, 1), Some(&readable)),
+            Outcome::Refuted
+        );
+        // Writers allow the actor: the claim is refuted.
+        let writable = orders_with("owner", "authenticated");
+        assert_eq!(write(&writable), Outcome::Refuted);
     }
 }

@@ -7,6 +7,7 @@ use crate::{
     canonical::Sha256Digest,
     declaration::{self, issue, optional, optional_object, string_enum},
     engagement::{AccessAudience, Label, ManifestRevision, Prose, ResourceRef, VersionRef},
+    template::{ClaimClass, OracleScope, Templates},
     wire::{Custody, Exposure, Timestamp, deserialize_object},
 };
 
@@ -287,6 +288,32 @@ pub enum Access {
     Write,
 }
 
+impl Access {
+    /// The one place a claim's access is decided. A state-change oracle calls
+    /// a write the violation, so the policy's writers rule governs it; every
+    /// other registered scope observes a read.
+    pub fn for_scope(scope: OracleScope) -> Self {
+        match scope {
+            OracleScope::StateChange => Self::Write,
+            OracleScope::ObjectRead
+            | OracleScope::CollectionDisclosure
+            | OracleScope::Existence => Self::Read,
+        }
+    }
+
+    /// The access for a claim class. A class no template registers has no
+    /// oracle scope, so it keeps the read rule it always had.
+    pub fn for_claim_class(class: &str) -> Self {
+        class
+            .parse::<ClaimClass>()
+            .ok()
+            .and_then(|class| Templates::template(&class))
+            .map_or(Self::Read, |compiled| {
+                Self::for_scope(compiled.template.oracle.scope)
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allowed,
@@ -382,5 +409,27 @@ impl Policy {
             _ => return NoRule,
         };
         if allowed { Allowed } else { Denied }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_class_maps_to_the_access_its_oracle_calls_a_violation() {
+        assert_eq!(
+            Access::for_claim_class("web-authz/state-change"),
+            Access::Write
+        );
+        for class in [
+            "web-authz/private-object-read",
+            "web-authz/collection-disclosure",
+            "web-authz/existence",
+            "web-authz/unregistered",
+            "",
+        ] {
+            assert_eq!(Access::for_claim_class(class), Access::Read, "{class}");
+        }
     }
 }

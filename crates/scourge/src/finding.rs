@@ -14,6 +14,7 @@ use scourge_core::{
     domain::LeadEventKind,
     engagement::{Label, ManifestRevision},
     ids::{EngagementId, LeadId, WireText},
+    policy::Access,
     response::Context,
     store::{StoreError, read::ManifestIndex},
     verification::{
@@ -317,6 +318,13 @@ fn refute(
         &Basis {
             property: &property,
             exposure,
+            access: Access::for_claim_class(
+                detail
+                    .lead
+                    .class
+                    .as_ref()
+                    .map_or("", |class| class.as_str()),
+            ),
             owner: &owner,
             actor: other.as_ref(),
             claim_revision: args.revision,

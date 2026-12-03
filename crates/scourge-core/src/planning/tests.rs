@@ -250,6 +250,111 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
     );
 }
 
+#[test]
+fn a_state_change_plan_takes_its_ceiling_from_writers_not_readers() {
+    let mut input = lead();
+    input.class = Some("web-authz/state-change".parse().unwrap());
+    input.slots.insert("other".parse().unwrap(), json!("bob"));
+    let base = std::str::from_utf8(DECLARATION).unwrap().replace(
+        r#"allow_effects = ["observe", "plant"]"#,
+        r#"allow_effects = ["observe", "plant", "mutate"]"#,
+    );
+    for (readers, writers, audience, cross_principal) in [
+        (
+            "authenticated",
+            "owner",
+            AccessAudience::Owner,
+            PositiveStatus::Verified,
+        ),
+        (
+            "owner",
+            "authenticated",
+            AccessAudience::Authenticated,
+            PositiveStatus::Refuted,
+        ),
+    ] {
+        let declaration = base.replacen(
+            "readers = \"owner\"\nwriters = \"owner\"\n",
+            &format!("readers = \"{readers}\"\nwriters = \"{writers}\"\n"),
+            1,
+        );
+        let mut binding = runtime_for(declaration.as_bytes());
+        operator_owner(&mut binding);
+        let workspace = workspace_for(binding, declaration.as_bytes());
+        let execution = project(&workspace, &input, &[]).unwrap().execution.unwrap();
+        assert_eq!(execution.policy_ceiling.cross_principal, cross_principal);
+        // The declared audience shown is the one that governs the claim.
+        assert_eq!(
+            execution.declared_readers,
+            Some(audience),
+            "{readers}/{writers}"
+        );
+    }
+}
+
+/// The status read judges a recorded state-change run under the same access
+/// as the plan: writers, not readers.
+#[test]
+fn status_policy_for_a_state_change_run_reads_writers_not_readers() {
+    use crate::{
+        template::{Resolution, Templates},
+        verification::status::policy_allows,
+        wire::Exposure,
+    };
+    let base = std::str::from_utf8(DECLARATION).unwrap().replace(
+        r#"allow_effects = ["observe", "plant"]"#,
+        r#"allow_effects = ["observe", "plant", "mutate"]"#,
+    );
+    for (class, readers, writers, allowed) in [
+        (
+            "web-authz/state-change",
+            "authenticated",
+            "owner",
+            Some(false),
+        ),
+        (
+            "web-authz/state-change",
+            "owner",
+            "authenticated",
+            Some(true),
+        ),
+        (
+            "web-authz/private-object-read",
+            "authenticated",
+            "owner",
+            Some(true),
+        ),
+        (
+            "web-authz/private-object-read",
+            "owner",
+            "authenticated",
+            Some(false),
+        ),
+    ] {
+        let declaration = base.replacen(
+            "readers = \"owner\"\nwriters = \"owner\"\n",
+            &format!("readers = \"{readers}\"\nwriters = \"{writers}\"\n"),
+            1,
+        );
+        let mut binding = runtime_for(declaration.as_bytes());
+        operator_owner(&mut binding);
+        let workspace = workspace_for(binding, declaration.as_bytes());
+        let mut input = lead();
+        input.class = Some(class.parse().unwrap());
+        input.slots.insert("other".parse().unwrap(), json!("bob"));
+        let (manifest, claim) =
+            verification_claim(&workspace, &"one".parse().unwrap(), &input, &[]).unwrap();
+        let Ok(Resolution::Ready(experiment)) = Templates::resolve(&claim, &manifest) else {
+            panic!("the claim resolves");
+        };
+        assert_eq!(
+            policy_allows(&manifest, &experiment, Exposure::CrossPrincipal),
+            allowed,
+            "{class} {readers}/{writers}"
+        );
+    }
+}
+
 /// F-40: the plan shows the target isolation the run will record. Without a
 /// verifier session the verifier logs in with the worker's accounts, and the
 /// binding's `separate_principals_unconfined` does not carry over.

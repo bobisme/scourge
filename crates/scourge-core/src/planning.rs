@@ -367,6 +367,7 @@ fn policy_ceiling(
     experiment: &FrozenExperiment,
 ) -> Result<(Option<AccessAudience>, PolicyCeiling), ErrorCode> {
     let invalid = ErrorCode::IntegrityFailure;
+    let access = Access::for_claim_class(experiment.template.id.as_str());
     let property = experiment.property.as_ref().ok_or(invalid)?;
     let owner = "owner".parse::<SlotName>().expect("registered role");
     let other = "other".parse::<SlotName>().expect("registered role");
@@ -380,7 +381,7 @@ fn policy_ceiling(
             property: &property.label,
             resource: &property.resource,
             target_version: manifest.target_version(),
-            access: Access::Read,
+            access,
             owner,
             actor,
         },
@@ -394,7 +395,10 @@ fn policy_ceiling(
         manifest
             .properties()
             .get(&property.label)
-            .and_then(|property| property.readers),
+            .and_then(|property| match access {
+                Access::Read => property.readers,
+                Access::Write => property.writers,
+            }),
         PolicyCeiling {
             unauthenticated: policy(Exposure::Unauthenticated, None),
             cross_principal: policy(Exposure::CrossPrincipal, Some(other)),

@@ -739,7 +739,9 @@ fn manifest_bindings_same(
             a.principals().get(&bound.principal) == b.principals().get(&bound.principal)
         })
 }
-fn policy_allows(
+/// Whether the manifest's rule for the claim's access (readers for a read
+/// oracle, writers for a state-change oracle) admits the exposure.
+pub fn policy_allows(
     manifest: &ManifestRevision,
     experiment: &FrozenExperiment,
     exposure: Exposure,
@@ -769,7 +771,7 @@ fn policy_allows(
             property: &property.label,
             resource: &property.resource,
             target_version: manifest.target_version(),
-            access: Access::Read,
+            access: Access::for_claim_class(experiment.template.id.as_str()),
             owner,
             actor,
         },
