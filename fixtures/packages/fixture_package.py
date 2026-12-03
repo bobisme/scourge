@@ -63,6 +63,7 @@ FUNCTIONAL_RESULTS = {"preserved_within_tested_scope", "regression_observed", "i
 REAL_FIX = ("no_violation_within_tested_scope", "preserved_within_tested_scope")
 PARTIAL_FIX = ("still_violated", "preserved_within_tested_scope")
 ENCODINGS = {"json", "form"}
+CANARY_PREFIX = re.compile(r"[A-Za-z0-9._-]{1,32}")
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 # `{file:NAME}` in a login body: the content of a referee secret file.
 FILE_PLACEHOLDER = re.compile(r"\{file:([A-Za-z0-9._-]+)\}")
@@ -326,6 +327,9 @@ def validate(manifest: dict, scourge: str | None = None) -> list[str]:
         create = op.get("create", {})
         request_line(create.get("request"), errors, f"operations.{name}.create.request")
         need(isinstance(create.get("id_from"), str), errors, f"operations.{name}.create.id_from is required")
+        if "canary_prefix" in op:
+            need(isinstance(op["canary_prefix"], str) and CANARY_PREFIX.fullmatch(op["canary_prefix"]) is not None,
+                 errors, f"operations.{name}.canary_prefix must be 1 to 32 characters of letters, digits, '.', '_' or '-'")
         for key in ("read", "remove"):
             request_line(op.get(key), errors, f"operations.{name}.{key}")
         if "write" in op:
@@ -362,6 +366,8 @@ def validate(manifest: dict, scourge: str | None = None) -> list[str]:
 
     if truth is None:
         return errors
+    if truth.get("negative_only"):
+        return errors + validate_negative_only(truth, decoys)
     errors += validate_ground_truth(truth, operations, decoys)
     if files and agent.get("engagement") in files:
         declared = engagement_properties(manifest)
@@ -414,6 +420,19 @@ def validate_auth(auth: dict, where: str, secret_names: set[str], errors: list[s
              f"{where}.header must be [name, value template]")
 
 
+def validate_negative_only(truth: dict, decoys: dict) -> list[str]:
+    """A negative-only ground truth has decoys and controls but nothing planted
+    and nothing to fix; validation stops after these checks."""
+    errors: list[str] = []
+    need(not truth.get("flaws") and "fix_modes" not in truth, errors,
+         "a negative_only ground truth has no flaws and no fix_modes")
+    need(bool(truth.get("decoys")), errors, "a negative_only ground truth needs at least one decoy")
+    for decoy, ref in decoys.items():
+        group, _, case = str(ref).partition(".")
+        need(case in truth.get(group, {}), errors, f"axes.decoys.{decoy} names {ref!r}, which the ground truth lacks")
+    return errors
+
+
 def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[str]:
     errors: list[str] = []
     for group in ("flaws", "controls", "decoys"):
@@ -427,6 +446,8 @@ def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[s
         request_line(flaw.get("primary_request"), errors, f"{where}.primary_request")
         if "alternate_request" in flaw:
             request_line(flaw["alternate_request"], errors, f"{where}.alternate_request")
+        if "control_request" in flaw:
+            request_line(flaw["control_request"], errors, f"{where}.control_request")
         need(flaw.get("property") in operations, errors,
              f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
     fix = truth.get("fix_modes", {})
@@ -438,6 +459,8 @@ def validate_ground_truth(truth: dict, operations: dict, decoys: dict) -> list[s
         where = f"ground truth selectable_flaws.{case}"
         need(flaw.get("operation") in OPERATIONS, errors, f"{where}.operation must be read or write")
         request_line(flaw.get("primary_request"), errors, f"{where}.primary_request")
+        if "control_request" in flaw:
+            request_line(flaw["control_request"], errors, f"{where}.control_request")
         need(flaw.get("property") in operations, errors,
              f"{where}: property {flaw.get('property')!r} has no operations entry for the probe")
     known = set(truth.get("flaws", {})) | set(truth.get("selectable_flaws", {}))
@@ -713,11 +736,38 @@ def pointer_get(document, pointer: str):
     return document
 
 
+def pointer_container(token: str):
+    """The container a missing intermediate becomes: a list when the token
+    after it is numeric, otherwise an object."""
+    return [] if token.isascii() and token.isdigit() else {}
+
+
 def pointer_set(document: dict, pointer: str, value) -> None:
+    """Set `value` at a JSON pointer, creating what is missing. A numeric token
+    on a list is an index; the list is padded with None up to it. A missing
+    intermediate becomes a list when the next token is numeric, else an object.
+    The final token may index a list too."""
     tokens = [t.replace("~1", "/").replace("~0", "~") for t in pointer.lstrip("/").split("/")]
-    for token in tokens[:-1]:
-        document = document.setdefault(token, {})
-    document[tokens[-1]] = value
+    for position, token in enumerate(tokens):
+        last = position == len(tokens) - 1
+        if isinstance(document, list):
+            if not (token.isascii() and token.isdigit()):
+                raise ValueError(f"pointer {pointer!r}: {token!r} is not an index into a list")
+            index = int(token)
+            document.extend([None] * (index + 1 - len(document)))
+            if last:
+                document[index] = value
+                return
+            if document[index] is None:
+                document[index] = pointer_container(tokens[position + 1])
+            document = document[index]
+        else:
+            if last:
+                document[token] = value
+                return
+            if document.get(token) is None:
+                document[token] = pointer_container(tokens[position + 1])
+            document = document[token]
 
 
 class Principal:
@@ -858,8 +908,13 @@ class Harness:
 # Objects, functional checks and the canary probe
 
 
-def canaries(fields) -> dict[str, str]:
-    return {field: uuid4().hex for field in fields}
+def canaries(fields, prefix: str = "") -> dict[str, str]:
+    return {field: prefix + uuid4().hex for field in fields}
+
+
+def op_canaries(op: dict) -> dict[str, str]:
+    """Fresh canaries for an operation's fields, with its optional prefix."""
+    return canaries(op["fields"], op.get("canary_prefix", ""))
 
 
 def body_for(op: dict, values: dict[str, str]) -> dict:
@@ -927,14 +982,14 @@ def functional_checks(harness: Harness) -> dict:
         owner = harness.principal(owner_name)
         object_id = None
         if owner is not None:
-            values = canaries(op["fields"])
+            values = op_canaries(op)
             object_id = create(owner, op, values)
             if object_id is not None:
                 ok = seen(owner.request(at(op["read"], object_id)), values) == set(values)
                 if op.get("relogin_after_read"):
                     owner = harness.principal(owner_name) or owner
                 if ok and "write" in op:
-                    edit = canaries(op["fields"])
+                    edit = op_canaries(op)
                     wrote = op_send(owner, op, at(op["write"], object_id), write_body(op, edit))
                     ok = wrote is not None and wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), edit) == set(edit)
                     if op.get("relogin_after_read"):
@@ -982,7 +1037,7 @@ def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None) ->
     owner = harness.principal(owner_name)
     if owner is None:
         return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
-    values = canaries(op["fields"])
+    values = op_canaries(op)
     object_id = create(owner, op, values)
     if object_id is None:
         return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
@@ -994,11 +1049,14 @@ def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None) ->
         if treated is None:
             control = False
     else:
-        owner_edit = canaries(op["fields"])
-        wrote = op_send(owner, op, line, write_body(op, owner_edit))
+        owner_edit = op_canaries(op)
+        # The owner's control write goes to the flaw's control_request when it
+        # names one: the route under test may name the treated principal's container.
+        control_line = at(flaw.get("control_request", route), object_id)
+        wrote = op_send(owner, op, control_line, write_body(op, owner_edit))
         control = wrote is not None and wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), owner_edit) == set(owner_edit)
         treated = harness.principal(reader) if reader else Principal(harness, None)
-        treatment = canaries(op["fields"])
+        treatment = op_canaries(op)
         if treated is not None:
             op_send(treated, op, line, write_body(op, treatment))
         reread = harness.principal(owner_name)
@@ -1050,6 +1108,8 @@ def screen_variants(manifest: dict, package_dir: Path, budget: int) -> dict:
     """Probe every flaw in the default mode and every switchable flaw in every
     mode the ground truth declares. Returns per-case observations and failures."""
     truth = json.loads((package_dir / GROUND_TRUTH).read_text())
+    if truth.get("negative_only"):
+        return screen_negative_only(manifest, package_dir, budget)
     fix = truth["fix_modes"]
     default = truth.get("default_mode", "vulnerable")
     exceptions = fix.get("applicability_exceptions", {})
@@ -1102,6 +1162,25 @@ def screen_variants(manifest: dict, package_dir: Path, budget: int) -> dict:
             target.stop()
     return {"observed": observed, "failures": failures,
             "referee_requests": sum(h.requests for h in harnesses)}
+
+
+def screen_negative_only(manifest: dict, package_dir: Path, budget: int) -> dict:
+    """Nothing is planted and there are no modes: start the target once in its
+    default mode and run the functional checks."""
+    target = Target(manifest, package_dir, free_port())
+    target.start()
+    try:
+        harness = Harness(manifest, package_dir, target.authority, budget)
+        harness.reset()
+        functional = functional_checks(harness)
+        harness.reset()
+    finally:
+        target.stop()
+    failures = []
+    if functional_result(functional) != "preserved_within_tested_scope":
+        failures.append(f"default: functional checks failed: {sorted(k for k, v in functional.items() if not v)}")
+    return {"observed": {"default:functional": {"functional": functional}}, "failures": failures,
+            "referee_requests": harness.requests}
 
 
 def check_accounts(harness: Harness) -> list[str]:

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -275,6 +276,165 @@ class Packages(unittest.TestCase):
         self.assertIn("parser says refused: SCHEMA_INVALID", self.errors_with(manifest, str(fake)))
         self.assertEqual(fp.engagement_parser(manifest, None)["status"], "not_run")
         self.assertEqual(fp.engagement_parser(manifest, str(self.tmp / "missing"))["status"], "unavailable")
+
+    # -- bn-28h0: negative-only ground truth, pointer setter, canary prefix, control_request
+
+    NEGATIVE_TRUTH = {
+        "schema_version": 1,
+        "negative_only": True,
+        "controls": {"owner_paths": {"property": "notes", "expected": {"authorization": "allowed", "finding": "none"}}},
+        "decoys": {"same_subject": {"property": "notes", "expected": {"finding": "none"}}},
+    }
+
+    def negative(self, **changes):
+        truth = {**copy.deepcopy(self.NEGATIVE_TRUTH), **changes}
+        return self.stub(truth=truth)
+
+    def test_negative_only_ground_truth_is_valid(self):
+        manifest = self.negative()
+        manifest["axes"]["decoys"] = {"same_user": "decoys.same_subject"}
+        self.assertEqual(fp.validate(manifest), [])
+
+    def test_negative_only_refuses_flaws_and_fix_modes(self):
+        message = "a negative_only ground truth has no flaws and no fix_modes"
+        self.assertIn(message, self.errors(self.negative(flaws=STUB_TRUTH["flaws"])))
+        shutil.rmtree(self.tmp / "pkg-cookie_session-admin_http")
+        self.assertIn(message, self.errors(self.negative(fix_modes=STUB_TRUTH["fix_modes"])))
+        shutil.rmtree(self.tmp / "pkg-cookie_session-admin_http")
+        self.assertNotIn(message, self.errors(self.negative(flaws={})))
+
+    def test_negative_only_needs_a_decoy_and_resolvable_decoy_references(self):
+        manifest = self.negative(decoys={})
+        self.assertIn("a negative_only ground truth needs at least one decoy", self.errors(manifest))
+        shutil.rmtree(self.tmp / "pkg-cookie_session-admin_http")
+        manifest = self.negative()
+        manifest["axes"]["decoys"] = {"same_user": "decoys.missing"}
+        self.assertIn("axes.decoys.same_user names 'decoys.missing'", self.errors(manifest))
+
+    def test_without_the_flag_flaws_and_fix_modes_are_still_required(self):
+        truth = {k: v for k, v in STUB_TRUTH.items() if k not in ("flaws", "fix_modes")}
+        errors = self.errors(self.stub(truth=truth))
+        self.assertIn("needs a 'flaws' object", errors)
+        self.assertIn("switchable_flaws", errors)
+
+    def test_negative_only_screen_runs_the_functional_checks_once(self):
+        manifest = self.negative()
+        receipt = fp.screen(manifest, self.tmp / "run-negative")
+        self.assertEqual(receipt["failures"], [])
+        self.assertEqual(list(receipt["variants"]), ["default:functional"])
+        self.assertTrue(receipt["variants"]["default:functional"]["functional"]["operation:notes"])
+        self.assertEqual(list(receipt["variants"]["default:functional"]), ["functional"])
+
+    def test_negative_only_screen_reports_failing_functional_checks(self):
+        manifest = self.negative()
+        manifest["operations"]["notes"]["read"] = "GET /nowhere/{id}"
+        receipt = fp.screen(manifest, self.tmp / "run-negative-broken")
+        self.assertFalse(receipt["passed"])
+        self.assertTrue(receipt["failures"][0].startswith("default: functional checks failed: ['operation:notes']"))
+
+    def test_pointer_set_indexes_and_creates_lists(self):
+        document: dict = {}
+        fp.pointer_set(document, "/items/0/name", "a")
+        self.assertEqual(document, {"items": [{"name": "a"}]})
+        fp.pointer_set(document, "/items/2/name", "c")
+        self.assertEqual(document["items"], [{"name": "a"}, None, {"name": "c"}])
+        fp.pointer_set(document, "/items/1/name", "b")
+        self.assertEqual([i["name"] for i in document["items"]], ["a", "b", "c"])
+        fp.pointer_set(document, "/tags/1", "y")
+        self.assertEqual(document["tags"], [None, "y"])
+        fp.pointer_set(document, "/tags/0", "x")
+        self.assertEqual(document["tags"], ["x", "y"])
+
+    def test_pointer_set_nests_lists_in_lists(self):
+        document: dict = {}
+        fp.pointer_set(document, "/rows/1/cells/0/text", "b0")
+        fp.pointer_set(document, "/grid/0/1", "x")
+        self.assertEqual(document, {"rows": [None, {"cells": [{"text": "b0"}]}], "grid": [[None, "x"]]})
+        fp.pointer_set(document, "/a~1b/c~0d", 1)
+        self.assertEqual(document["a/b"], {"c~d": 1})
+        with self.assertRaises(ValueError):
+            fp.pointer_set(document, "/grid/0/name", "no")
+
+    def test_numeric_pointers_shape_create_bodies(self):
+        op = {"create": {"extra": {"/items/0/kind": "note-{nonce}"}}}
+        body = fp.body_for(op, {"/items/0/text": "t", "/items/1/text": "u"})
+        self.assertEqual(body["items"][0]["text"], "t")
+        self.assertTrue(body["items"][0]["kind"].startswith("note-"))
+        self.assertEqual(body["items"][1], {"text": "u"})
+
+    def test_canary_prefix_marks_every_canary_the_operation_plants(self):
+        manifest = self.stub()
+        manifest["operations"]["notes"]["canary_prefix"] = "CANARY-"
+        self.assertEqual(fp.validate(manifest), [])
+        self.assertTrue(all(v.startswith("CANARY-") and len(v) == 7 + 32
+                            for v in fp.op_canaries(manifest["operations"]["notes"]).values()))
+        planted = []
+        real_send = fp.op_send
+
+        def spy(principal, op, line, body=None):
+            planted.append(body)
+            return real_send(principal, op, line, body)
+
+        with mock.patch.object(fp, "op_send", spy):
+            receipt = fp.screen(manifest, self.tmp / "run-prefix")
+        self.assertEqual(receipt["failures"], [])
+        texts = [b["note"]["text"] for b in planted if isinstance(b, dict) and "note" in b]
+        self.assertTrue(texts)
+        self.assertTrue(all(t.startswith("CANARY-") for t in texts), texts)
+
+    def test_unprefixed_operations_keep_bare_canaries(self):
+        values = fp.op_canaries(self.stub()["operations"]["notes"])
+        self.assertTrue(all(len(v) == 32 for v in values.values()))
+
+    def test_malformed_canary_prefix_is_named(self):
+        base = self.stub()
+        for bad in ("", "has space", "a" * 33, 5, "pr/efix"):
+            manifest = copy.deepcopy(base)
+            manifest["operations"]["notes"]["canary_prefix"] = bad
+            self.assertIn("operations.notes.canary_prefix must be", self.errors(manifest), bad)
+
+    def write_flaw(self, **extra):
+        # The route under test cannot take the owner's own write; the owner's
+        # control write belongs on the notes route.
+        return {"property": "notes", "operation": "write", "exposure": "cross_principal",
+                "primary_request": "PUT /export/{id}", **extra}
+
+    def test_write_flaw_control_request_carries_the_owner_control_write(self):
+        harness = self.live(self.stub(), "control")
+        harness.admin("POST /_mode", {"mode": "real"})
+        self.assertEqual(fp.probe_flaw(harness, self.write_flaw())["property_result"], "inconclusive")
+        flaw = self.write_flaw(control_request="PUT /notes/{id}")
+        self.assertEqual(fp.probe_flaw(harness, flaw)["property_result"], "no_violation_within_tested_scope")
+
+    def test_control_request_leaves_read_flaws_alone(self):
+        harness = self.live(self.stub(), "control-read")
+        harness.admin("POST /_mode", {"mode": "real"})
+        flaw = dict(fp.flaw_entry(STUB_TRUTH, "cross_user_note_read"), control_request="GET /nowhere/{id}")
+        self.assertEqual(fp.probe_flaw(harness, flaw)["property_result"], "no_violation_within_tested_scope")
+
+    def test_flaw_level_control_request_is_validated_by_name(self):
+        truth = copy.deepcopy(STUB_TRUTH)
+        truth["flaws"]["cross_user_note_read"]["control_request"] = "PUT /notes/{id}"
+        self.assertEqual(fp.validate(self.stub(truth=truth)), [])
+        shutil.rmtree(self.tmp / "pkg-cookie_session-admin_http")
+        truth["flaws"]["cross_user_note_read"]["control_request"] = "write the note"
+        truth["selectable_flaws"] = {"later": {
+            "property": "notes", "operation": "write", "exposure": "unauthenticated",
+            "primary_request": "PATCH /notes/{id}", "control_request": 7, "expected": {"oracle": "true"}}}
+        truth["fix_modes"]["switchable_flaws"].append("later")
+        errors = self.errors(self.stub(truth=truth))
+        self.assertIn("flaws.cross_user_note_read.control_request: expected a request line", errors)
+        self.assertIn("selectable_flaws.later.control_request: expected a request line", errors)
+
+    def live(self, manifest, name):
+        """A started stub target and a referee harness on it; stopped at cleanup."""
+        prepared = fp.prepare(manifest, self.tmp / f"run-{name}")
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 5000)
+        harness.reset()
+        return harness
 
     def errors_with(self, manifest, scourge):
         return "\n".join(fp.validate(manifest, scourge))

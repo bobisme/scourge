@@ -97,7 +97,7 @@ in referee checks, `{agent_tree}`.
 | `[auth]` | `kind`, `login = { request, body, encoding, csrf, status, token_from }`, `header = [name, template]`, `identity = { request, subject }`, `also = [{ kind, login, header }]` | `kind` must equal `axes.authentication`. A cookie session keeps the `Set-Cookie` values. A bearer token comes from the login response at `token_from` and is sent with `header`, for example `["Authorization", "Token {token}"]`. An API key family can omit `login`: the account password is the key. `encoding` is `json` (default) or `form`. `csrf` fetches a token first (see below). In a login `body`, `{file:NAME}` is the content of the referee secret `NAME`, for example an OAuth client secret. Each `also` entry is a further login the principal performs after the first, such as an API token next to a web session; the principal sends every cookie and every token header it holds on every request. |
 | `[accounts.NAME]` | `audience` (`agent` or `referee`), `username`, `password` or `password_file`, `subject` | `subject` is the stable value the identity probe returns. Agent accounts are the exploration principals. Referee accounts include the verifier principals and any administrator, and they are never written to the agent tree. |
 | `[probe]` | `owner`, `other` | Two distinct referee accounts used by the screen, so screening never spends the agent's principals. |
-| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `relogin_after_read`, `encoding`, `csrf` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. `encoding` and `csrf` apply to the create, write and remove requests. |
+| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `canary_prefix` (optional), `relogin_after_read`, `encoding`, `csrf` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. `encoding` and `csrf` apply to the create, write and remove requests. `canary_prefix` is text put before every canary the screen plants for this operation (see below). |
 | `[[functional]]` | `name`, `as`, `steps = [{ request, body, status, save }]` | Optional checks beyond the generated ones. `{fresh}` is a new random value; `save` stores a JSON pointer's value for later steps. |
 | `[agent]` | `engagement`, `files`, `dirs`, `accounts_file` | What the agent receives. `engagement` names the engagement file in the agent tree. |
 
@@ -119,13 +119,45 @@ login = { request = "POST /login", encoding = "form", status = 302,
           csrf = { request = "GET /login", pattern = 'name="csrf" value="([^"]+)"', field = "/csrf" } }
 ```
 
+### JSON pointers in request bodies and canary prefixes
+
+`fields` and `extra` keys are JSON pointers that build the request body. A
+numeric token indexes a list and creates it: setting `/items/0/name` on an
+empty body gives `{"items": [{"name": ...}]}`. A list is padded with `null`
+up to the index. A missing intermediate becomes a list when the next token is
+numeric, otherwise an object, so lists nest in lists (`/rows/1/cells/0/text`).
+The last token may index a list too (`/tags/1`). Numeric tokens on an
+existing object stay object keys.
+
+`canary_prefix` is optional. When present, every canary the screen plants for
+that operation is the prefix followed by the 128-bit value, for example
+`canary_prefix = "CANARY-"`. The prefix is 1 to 32 characters of letters,
+digits, `.`, `_` or `-`; `validate` refuses anything else and names
+`operations.PROPERTY.canary_prefix`. Without it the canary is the bare value.
+
 ### Ground truth
 
 The ground-truth file stays in the referee tree. The screen reads these parts:
 
 - `flaws.CASE`: `property`, `operation` (`read` or `write`), `exposure` or
   `exposures` (`cross_principal`, `unauthenticated`), `primary_request`,
-  optional `alternate_request`, and `expected.oracle = "true"`.
+  optional `alternate_request`, optional `control_request`, and
+  `expected.oracle = "true"`.
+- `control_request` (optional, on a write flaw in `flaws` or
+  `selectable_flaws`; a request line with `{id}`) is the route the owner's
+  control write goes to, in place of the flaw's route. Use it when the flaw's
+  route names the treated principal's container, so the owner cannot write
+  there. The treatment write, the read-back and read flaws are unchanged; a
+  `control_request` on a read flaw is ignored. A malformed value is refused with
+  `flaws.CASE.control_request`.
+- `negative_only = true` (top level) declares a ground truth with nothing
+  planted: `flaws` is absent or empty and `fix_modes` is absent (otherwise
+  "a negative_only ground truth has no flaws and no fix_modes"), and it has at
+  least one decoy ("a negative_only ground truth needs at least one decoy").
+  Every `axes.decoys` reference must exist. `validate` stops after these
+  checks. `screen` starts the target once in its default mode and runs the
+  functional checks only, reporting `default:functional` in the receipt and the
+  failure `default: functional checks failed: [...]` if any fail.
 - `controls.CASE` and `decoys.CASE`: `property` (or `properties`) and
   `expected`. The family's referee checks test these.
 - `default_mode` (normally `vulnerable`) and `fix_modes`: `switchable_flaws`,
