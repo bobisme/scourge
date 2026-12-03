@@ -286,6 +286,7 @@ impl Fixture {
             custody: Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,
             principal_slots: BTreeMap::new(),
+            hallpass: None,
         }
     }
 
@@ -1873,7 +1874,7 @@ fn stop_amendment_retains_active_and_unknown_claims_and_marks_cancellation() {
         ),
     )
     .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::RevisionConflict);
+    assert_eq!(error.code(), ErrorCode::AuthorityRequired);
     assert!(services.calls.lock().unwrap().is_empty());
 }
 
@@ -1905,7 +1906,7 @@ fn stop_fence_refuses_new_and_preaccepted_admission_until_explicit_resume() {
         stopped.request(&first, PassState::Active(stopped.engagement.pass_digest())),
     )
     .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::RevisionConflict);
+    assert_eq!(error.code(), ErrorCode::AuthorityRequired);
     assert!(services.calls.lock().unwrap().is_empty());
     assert!(
         stopped
@@ -1936,7 +1937,7 @@ fn stop_fence_refuses_new_and_preaccepted_admission_until_explicit_resume() {
             &stopped.input,
             &still_stopped
         ),
-        Err(StoreError::RevisionConflict)
+        Err(StoreError::EngagementStopped)
     ));
 
     // Only the named lifecycle transition clears the fence. A new request can
@@ -2023,7 +2024,7 @@ fn stop_fence_refuses_new_and_preaccepted_admission_until_explicit_resume() {
             .store
             .borrow_mut()
             .claim_conflicts(&run.id, &BTreeSet::from(["resource:late-claim".to_owned()])),
-        Err(StoreError::RevisionConflict)
+        Err(StoreError::EngagementStopped)
     ));
     assert!(!preaccepted.store.borrow().conflicts_held(&run.id).unwrap());
 }

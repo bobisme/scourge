@@ -143,6 +143,7 @@ fn pass_gate_uses_the_current_adapter_verdict_for_the_pinned_reference() {
         (PassState::Changed, PassRefusal::Changed),
         (PassState::Expired, PassRefusal::Expired),
         (PassState::Revoked, PassRefusal::Revoked),
+        (PassState::NotYetValid, PassRefusal::NotYetValid),
     ] {
         assert_eq!(manifest.check_new_run(&reference, state), Err(refusal));
     }

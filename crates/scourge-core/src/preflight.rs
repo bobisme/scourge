@@ -768,9 +768,12 @@ impl PreflightError {
             Self::Resolve(error) => error.code(),
             Self::MissingSlots(_) => ErrorCode::SlotsIncomplete,
             Self::Pass(PassRefusal::WrongReference) => ErrorCode::ScopeRefused,
-            Self::Pass(PassRefusal::Changed | PassRefusal::Expired | PassRefusal::Revoked) => {
-                ErrorCode::AuthorityRequired
-            }
+            Self::Pass(
+                PassRefusal::Changed
+                | PassRefusal::Expired
+                | PassRefusal::Revoked
+                | PassRefusal::NotYetValid,
+            ) => ErrorCode::AuthorityRequired,
             Self::Lock(error) => error.code(),
             Self::Gate(error) => error.code(),
             Self::Accounting(error) => error.error().code(),

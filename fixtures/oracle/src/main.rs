@@ -413,6 +413,7 @@ fn open_harness(
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,
         principal_slots: BTreeMap::new(),
+        hallpass: None,
     };
 
     Harness::new(

@@ -11,6 +11,7 @@ pub mod evidence;
 #[cfg(feature = "fault-injection")]
 pub mod fault;
 pub mod flock;
+pub mod hallpass;
 pub mod ids;
 mod json_input;
 mod operations;

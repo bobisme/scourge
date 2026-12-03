@@ -31,7 +31,7 @@ use crate::{
         CleanupObjectOutcome, CleanupObjectRole, CleanupOwnership, LeadEvent, LeadEventKind,
         LeadRevision, Run, RunCleanup, RunStep, VerificationIndex,
     },
-    engagement::ManifestRevision,
+    engagement::{ManifestRevision, PassRefusal},
     evidence::{CaptureHandle, Original},
     ids::{ArtifactId, EngagementId, LeadId, PublicationIntentId, RequestKey, RunId, WireText},
     preflight::{ExecutionAuthority, RunLease, RunLocks, ValidatedDeclaration},
@@ -85,6 +85,9 @@ pub(crate) const FIXTURE_EVIDENCE_CASE: &str = "case_scourge_test";
 const ACQUIRED_PUBLICATION_INTENT: &str = "publication.acquired.intent";
 const REQUEST_ACCEPT: &str = "request.accept";
 const VERIFY_REQUEST_ACCEPT: &str = "request.verify.accept";
+/// Audit operation prefix for a verification refused for its pass before
+/// any run row; the pass state follows the last dot.
+pub const VERIFY_PASS_REFUSED: &str = "verify.pass_refused";
 /// The canonical command path an `engagement check` request key binds.
 pub const ENGAGEMENT_CHECK_COMMAND: &str = "engagement check";
 
@@ -122,6 +125,17 @@ fn initialization_lock(
     }
 }
 
+/// The outcome of [`Store::stop_engagement`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngagementStop {
+    /// The engagement revision that carries the stop.
+    pub revision: u64,
+    /// This call wrote the stop; false when the engagement was already stopped.
+    pub newly_stopped: bool,
+    /// Runs whose cancellation the caller requests and observes.
+    pub runs: Vec<RunId>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("coordination database operation failed")]
@@ -138,6 +152,8 @@ pub enum StoreError {
     Conflict,
     #[error("cancellation of this run was requested; no new step may start")]
     CancelRequested,
+    #[error("the engagement is stopped; no new run may start")]
+    EngagementStopped,
     #[error("the publication checkpoint moved before the record could be linked")]
     HeadMoved,
     #[error("coordination metadata is locked by another writer")]
@@ -210,6 +226,7 @@ impl StoreError {
             Self::RevisionConflict => ErrorCode::RevisionConflict,
             Self::VerifyBudgetRefused => ErrorCode::BudgetRefused,
             Self::RecordedLead => ErrorCode::AuthorityRequired,
+            Self::EngagementStopped => ErrorCode::AuthorityRequired,
             Self::Conflict | Self::CancelRequested | Self::HeadMoved | Self::Busy => {
                 ErrorCode::ConflictingRun
             }
@@ -774,6 +791,105 @@ impl Store {
         pass: &Sha256Digest,
     ) -> Result<u64> {
         self.append_manifest_inner(id, manifest, pass, EngagementTransition::Resume)
+    }
+
+    /// Refuse with [`StoreError::EngagementStopped`] when the engagement is
+    /// stopped. A cheap early answer only: run acceptance checks it again in
+    /// its own transaction.
+    pub fn ensure_accepting(&self, id: &EngagementId) -> Result<()> {
+        ensure_engagement_accepting(&self.db, id)
+    }
+
+    /// Record that a new verification of `lead` was refused for its pass
+    /// before any run row existed (INV-45). The refusal writes no run and
+    /// claims no conflict, so the lead can be verified again once the pass
+    /// is right; this audit event is its durable trace. Returns its revision.
+    pub fn record_pass_refusal(&mut self, lead: &LeadId, refusal: PassRefusal) -> Result<u64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        commit(
+            tx,
+            &format!("{VERIFY_PASS_REFUSED}.{}", refusal.state()),
+            lead.as_str(),
+        )
+    }
+
+    /// `scourge engagement stop` (plan §7.1): the durable stop fence on the
+    /// engagement's current manifest and pass, appended as a stop revision.
+    /// From this commit on, no new run of the engagement is accepted and an
+    /// accepted run that has not started cannot claim or start. A started run
+    /// keeps its conflicts and is flagged `cancel_requested`, which refuses
+    /// its next step intent. An already stopped engagement keeps its stop
+    /// revision; the call then only re-applies the cancellation flags.
+    ///
+    /// Every run that is not finalized is flagged `cancel_requested` too.
+    /// The returned runs are every run of the engagement that is not
+    /// finalized or still owns conflicts. The caller requests and observes
+    /// their cancellation; this method sends nothing.
+    pub fn stop_engagement(&mut self, id: &EngagementId) -> Result<EngagementStop> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stopped: Option<i64> = tx
+            .query_row(
+                "SELECT stopped_revision FROM engagement_stops WHERE engagement_id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut runs = BTreeSet::new();
+        for owner in engagement_conflict_owners(&tx, id)? {
+            if conflict_owner_unstarted(&tx, &owner)? {
+                release_conflict_rows(&tx, &owner)?;
+            } else {
+                mark_cancel_requested(&tx, &owner)?;
+            }
+            runs.insert(owner);
+        }
+        {
+            let mut statement = tx.prepare(
+                "SELECT id FROM runs WHERE engagement_id=? AND state<>'finalized' ORDER BY id",
+            )?;
+            for row in statement.query_map([id.as_str()], |row| row.get::<_, String>(0))? {
+                let run = RunId::try_from(row?).map_err(|_| StoreError::Integrity)?;
+                // A run that holds no claim can still be mid-flight; its
+                // next step intent is refused from this commit on.
+                mark_cancel_requested(&tx, &run)?;
+                runs.insert(run);
+            }
+        }
+        let (revision, newly_stopped) = match stopped {
+            Some(revision) => (unsigned(revision)?, false),
+            None => {
+                let head: Option<i64> = tx.query_row(
+                    "SELECT MAX(revision) FROM engagement_revisions WHERE engagement_id=?",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if head.is_none() {
+                    return Err(StoreError::Conflict);
+                }
+                one(tx.execute(
+                    "INSERT INTO engagement_revisions
+                     SELECT engagement_id, revision + 1, manifest_artifact_id, manifest_digest, pass_digest
+                     FROM engagement_revisions WHERE engagement_id=?1 AND revision=?2",
+                    params![id.as_str(), head],
+                )?)?;
+                let revision = head.unwrap_or_default() + 1;
+                one(tx.execute(
+                    "INSERT INTO engagement_stops (engagement_id, stopped_revision) VALUES (?, ?)",
+                    params![id.as_str(), revision],
+                )?)?;
+                (unsigned(revision)?, true)
+            }
+        };
+        commit(tx, "engagement.stop", id.as_str())?;
+        Ok(EngagementStop {
+            revision,
+            newly_stopped,
+            runs: runs.into_iter().collect(),
+        })
     }
 
     fn append_manifest_inner(
@@ -3163,7 +3279,7 @@ fn ensure_engagement_accepting(db: &Connection, engagement: &EngagementId) -> Re
         "SELECT 1 FROM engagement_stops WHERE engagement_id=?",
         [engagement.as_str()],
     )? {
-        Err(StoreError::RevisionConflict)
+        Err(StoreError::EngagementStopped)
     } else {
         Ok(())
     }
@@ -3343,7 +3459,10 @@ fn accepted_run_admission(tx: &Transaction<'_>, run: &RunId) -> Result<(String, 
     let Some((state, step_count, accepted_revision, current_revision, stopped)) = accepted else {
         return Err(StoreError::Conflict);
     };
-    if accepted_revision != current_revision || stopped != 0 {
+    if stopped != 0 {
+        return Err(StoreError::EngagementStopped);
+    }
+    if accepted_revision != current_revision {
         return Err(StoreError::RevisionConflict);
     }
     ensure_keyed_execution_eligible(tx, run)?;

@@ -4026,6 +4026,7 @@ requests = 100
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,
         principal_slots: BTreeMap::new(),
+        hallpass: None,
     };
     let services = LiveServices::new(&teapot, &evidence, &runtime).unwrap();
     let pass_absolute = path(&pass_file);

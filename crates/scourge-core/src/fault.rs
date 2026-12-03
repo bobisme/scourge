@@ -70,6 +70,20 @@ pub const CANCEL_WINDOW: &str = "cancel-window";
 /// Pauses, which `scripts/cancel-check.py` drives. Not crash-matrix rows.
 pub const PAUSES: [&str; 1] = [CANCEL_WINDOW];
 
+/// The environment variable that shortens the demo pass's approval window to
+/// this many seconds, so `scripts/pass-check.py` can watch the pinned pass
+/// expire with its bytes unchanged (INV-45). Not a §7.5 row.
+pub const PASS_WINDOW: &str = "SCOURGE_FAULT_PASS_WINDOW";
+
+/// The shortened demo pass window, if the runner set one.
+pub fn pass_window() -> Option<u16> {
+    std::env::var(PASS_WINDOW)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|seconds| *seconds > 0)
+}
+
 /// Kill this process at `point` reached at `site` if the runner selected it.
 pub fn reach(point: &'static str, site: &str) {
     assert!(POINTS.contains(&point), "unregistered fault point {point}");

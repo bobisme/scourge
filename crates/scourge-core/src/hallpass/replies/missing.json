@@ -1,0 +1,1 @@
+{"advice":[],"command":"status","error":{"code":"io","ledger":null,"line":null,"message":"/operator/pass.toml: no such file; check the path","recording":null,"seq":null},"file":"/operator/pass.toml","problems":[],"result":"error","warnings":[]}

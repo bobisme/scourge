@@ -85,6 +85,7 @@ fn bind(
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,
         principal_slots: Default::default(),
+        hallpass: None,
     };
     let state = root.join("state");
     fs::create_dir(&state).unwrap();

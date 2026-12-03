@@ -200,6 +200,18 @@ pub struct VerifierRuntimeAuthority {
     /// Target-account isolation established independently of runtime identity.
     pub target_isolation: crate::wire::TargetIsolation,
     pub principal_slots: BTreeMap<crate::template::SlotName, TrustedPrincipalSlot>,
+    /// The operator's pinned Hallpass, which observes the pass before each
+    /// run (plan §7.1, INV-45). Absent in a runtime bound without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hallpass: Option<HallpassAuthority>,
+}
+
+/// An operator-admitted Hallpass executable and the digest it must keep.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HallpassAuthority {
+    pub executable: PathBuf,
+    pub sha256: Sha256Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -351,6 +363,7 @@ fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
         .chain(binding.teapot.state_home.iter())
         .chain(binding.teapot.cache_home.iter())
         .chain(binding.teapot.runtime_dir.iter())
+        .chain(binding.hallpass.iter().map(|hallpass| &hallpass.executable))
         .all(|path| {
             path.is_absolute()
                 && !path
@@ -2279,6 +2292,7 @@ pub(crate) mod runtime_authority_tests {
             custody: crate::wire::Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,
             principal_slots: BTreeMap::new(),
+            hallpass: None,
         }
     }
 

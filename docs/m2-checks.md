@@ -166,6 +166,53 @@ checked-in `fixtures/contracts/bundle/complete` under the Linux network,
 process and watched-path guard; the `bundle_manifest` fuzz corpus replays in
 `fuzz/tests/corpus_replay.rs`. The clean-machine recipient run is bn-1td.
 
+## Pass lifecycle and engagement stop
+
+A changed, expired or revoked pass stops new runs (bn-t48j, plan §7.1,
+INV-45). A runtime may bind the pinned Hallpass (`scourge demo --hallpass
+PATH`; the SHA-256 must be `ac84e8d44a53...`, built by
+`scripts/build-hallpass-pin.py`). Before any instrument is opened, `verify`
+runs `hallpass --format json status PASS` in the bound Teapot's directory
+environment and compares the reported digest and window with the pin. A
+different digest is `changed` (`revoked` when the new bytes record the
+revocation), the pinned bytes past their window are `expired`, and a pass not
+yet open is `not_yet_valid`. Each refuses with `AUTHORITY_REQUIRED`, a
+`pass` object naming the state and effects `none`, before the run row, as the
+run cap and an engagement stop refuse: no run and no conflict exist, so the
+same lead verifies again once the pass is restored. The refusal is a store
+audit event (`verify.pass_refused.<state>` on the lead, revision in
+`pass.audit_revision`).
+An unreadable reply or a changed Hallpass executable refuses with
+`DEPENDENCY_UNAVAILABLE` or `INTEGRITY_FAILURE`. A runtime without Hallpass
+keeps the instrument's own pass view at its gate as the only check.
+
+`scourge engagement stop [--wait SECS]` is the operator's stop. One store
+transaction appends a stop revision on the current manifest and pass, sets the
+durable fence that refuses every new run with `AUTHORITY_REQUIRED` before a run
+row exists, and flags every unfinished run `cancel_requested`. Each such run
+is then cancelled through the `run cancel` path, and `stop.runs` reports the
+termination observed for each (`stopped`, `running` or `unknown`). A running
+or unknown result is an error (`CONFLICTING_RUN`, `EFFECT_UNKNOWN`) with the
+stop committed. A repeated stop keeps the stop revision. There is no resume
+command yet; the store's resume transition is unused by the CLI.
+
+`just pass-check TEAPOT HALLPASS INVESTIGATION` runs the qualification lane on
+the development fixture with the crash matrix's pins and instrumented build.
+`changed` verifies once under the pinned pass, edits the pass, checks that
+the next verify is refused with pass state `changed` and no run, then
+restores the pinned bytes and checks that the same lead verifies again. `revoked`
+sets `revoked = true`. `expired` writes the demo pass with a 30-second window
+(`SCOURGE_FAULT_PASS_WINDOW`, instrumented build only), waits until real
+Hallpass reports it expired with its bytes unchanged, and checks the refusal.
+`engagement-stop` holds a live verifier at `cancel-window@round.1.P`, runs
+`engagement stop`, checks that a new verify is refused at once while the stop
+waits, continues the verifier, and checks that it is refused its next step and
+that the stop reports the run `stopped`. The runner prints one line per case
+and one `scourge.pass-check.v1` summary. The fast suite covers each refusal
+with recorded Hallpass replies (`hallpass::tests`), a stand-in Hallpass
+(`tests/pass_process.rs`) and the store
+(`engagement_stop_refuses_new_runs_and_requests_cancellation_of_the_active_one`).
+
 ## Proof obligations
 
 | Obligation | Later gate in m1-checks | Bone |
@@ -199,7 +246,7 @@ process and watched-path guard; the `bundle_manifest` fuzz corpus replays in
 | INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |
 | INV-38 | Isolated custody and scored-harness preflight | bn-3pfw, bn-sdz3 |
 | INV-39 | Broker refuses worker admissions; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |
-| INV-45 | Changed, expired and revoked pass | bn-t48j |
+| INV-45 | Changed, expired and revoked pass: `just pass-check` | bn-t48j |
 | INV-48 | Report treatment | bn-1vw |
 
 ## Retraction branch (M2.6.5, bn-g53f)

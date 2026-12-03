@@ -29,6 +29,7 @@ mod demo;
 mod doctor;
 mod engagement_check;
 mod engagement_draft;
+mod engagement_stop;
 mod finding;
 mod lead;
 mod managed_guide;
@@ -180,6 +181,10 @@ pub enum EngagementCommand {
     /// Draft an engagement from the instrument's capture. Sends no traffic.
     #[command(after_help = engagement_draft::AFTER_HELP)]
     Draft(engagement_draft::DraftArgs),
+    /// Stop the engagement: refuse new runs at once and request cancellation
+    /// of the active one.
+    #[command(after_help = engagement_stop::AFTER_HELP)]
+    Stop(engagement_stop::StopArgs),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -224,6 +229,9 @@ impl Command {
             Self::Engagement {
                 action: Some(EngagementCommand::Draft(_)),
             } => "engagement draft",
+            Self::Engagement {
+                action: Some(EngagementCommand::Stop(_)),
+            } => "engagement stop",
             Self::Engagement { action: None } => "engagement",
             Self::Lead {
                 action: Some(LeadCommand::Add(_)),
@@ -1034,6 +1042,20 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
         };
         return next::dispatch(context, &selected, engagement);
+    }
+    if let Command::Engagement {
+        action: Some(EngagementCommand::Stop(args)),
+    } = &invocation.command
+    {
+        return match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok((name, _)) => match name.parse() {
+                Ok(engagement) => engagement_stop::execute(context, &selected, engagement, args),
+                Err(_) => workspace_failure(&context, WorkspaceError::InvalidEngagement),
+            },
+            Err(error) => workspace_failure(&context, error),
+        };
     }
     if let Command::Verify(args) = &invocation.command {
         let (name, declaration) = match selected

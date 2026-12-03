@@ -2468,6 +2468,77 @@ fn cancel_while_a_verifier_holds_the_run_reports_running_and_reconciles_nothing(
     assert_eq!(after.reconciliation.unwrap().effects, Effect::Observed);
 }
 
+/// `scourge engagement stop` (plan §7.1): the stop is durable at once. A new
+/// run is refused with a typed authority error before any row exists; the
+/// live run is flagged for cancellation, refused its next step, and observed
+/// stopped through the `run cancel` path once its verifier lets go.
+#[test]
+fn engagement_stop_refuses_new_runs_and_requests_cancellation_of_the_active_one() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, _) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "active");
+    let mut step = recovery_step(&Sha256Digest::of(b"answered"));
+    store.record_step(&run.id, &step).unwrap();
+    observed_flow_outcome(&mut step);
+    store.record_step(&run.id, &step).unwrap();
+    let live = store.acquire_execution_lease(&run.id).unwrap();
+    let before = row_counts(&store).0;
+
+    let stop = store.stop_engagement(&scope.engagement).unwrap();
+    assert!(stop.newly_stopped);
+    assert_eq!(stop.runs, std::slice::from_ref(&run.id));
+    assert!(
+        store
+            .recover_run(&run.id)
+            .unwrap()
+            .flags
+            .contains(&RunFlag::CancelRequested),
+        "the stop transaction itself requests cancellation"
+    );
+
+    // A new run is refused at once, before any row exists.
+    let claim = verification_claim(&lead, &manifest);
+    let refused = admit_verification(
+        &mut store,
+        &scope,
+        &verify_input(lead.as_str()),
+        &verification_run(&scope.engagement, &claim, &manifest),
+        &claim,
+        &manifest,
+        &artifact,
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::AuthorityRequired);
+    assert_eq!(row_counts(&store).0, before, "no run row was written");
+
+    // The live verifier is refused its next step intent.
+    let mut next = recovery_step(&Sha256Digest::of(b"next"));
+    next.number = 2;
+    assert!(matches!(
+        store.record_step(&run.id, &next),
+        Err(StoreError::CancelRequested)
+    ));
+
+    // Cancellation is observed through the bn-20fg path, never assumed.
+    let running = store
+        .cancel_run(&scope, &run.id, Duration::from_millis(20))
+        .unwrap();
+    assert!(!running.newly_requested, "the stop already requested it");
+    assert_eq!(running.termination, JobTermination::Running);
+    drop(live);
+    let stopped = store.cancel_run(&scope, &run.id, Duration::ZERO).unwrap();
+    assert_eq!(stopped.termination, JobTermination::Stopped);
+    assert_eq!(stopped.run.state, RunState::Finalized);
+
+    // A second stop keeps the stop revision and finds nothing active.
+    let again = store.stop_engagement(&scope.engagement).unwrap();
+    assert!(!again.newly_stopped);
+    assert_eq!(again.revision, stop.revision);
+    assert!(again.runs.is_empty());
+}
+
 fn refusal_lookup_bytes(reference: &str, engine: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "lookup": {
@@ -4650,4 +4721,34 @@ fn cancel_of_a_killed_run_records_the_recovery_query_once() {
     assert!(!again.committed);
     assert_eq!(again.query, Some(query));
     assert!(later.calls().is_empty());
+}
+
+/// INV-45: a verification refused for its pass leaves no run and no
+/// conflict, only an audit event naming the lead and the pass state.
+#[test]
+fn a_pass_refusal_is_an_audit_event_with_no_run_or_conflict() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, _, _) = seed_recoverable_verification(&mut store, &scope);
+    let before = row_counts(&store);
+    let revision = store
+        .record_pass_refusal(&lead, PassRefusal::Expired)
+        .unwrap();
+    assert_eq!(store.revision().unwrap(), revision);
+    let (operation, subject): (String, String) = store
+        .db
+        .query_row(
+            "SELECT operation, subject FROM audit_events WHERE revision=?",
+            params![integer(revision).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(operation, "verify.pass_refused.expired");
+    assert_eq!(subject, lead.as_str());
+    assert_eq!(row_counts(&store), before, "no run or request key");
+    let conflicts: i64 = store
+        .db
+        .query_row("SELECT count(*) FROM run_conflicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(conflicts, 0);
 }

@@ -93,6 +93,7 @@ fn runtime() -> VerifierRuntimeAuthority {
             },
         )]
         .into(),
+        hallpass: None,
     }
 }
 

@@ -11,7 +11,7 @@ mod flow;
 #[cfg(feature = "hostile-input")]
 pub mod hostile;
 pub mod passive;
-mod process;
+pub(crate) mod process;
 mod schema;
 mod send;
 #[cfg(all(test, target_os = "linux"))]

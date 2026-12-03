@@ -167,6 +167,16 @@ crash-matrix teapot hallpass investigation:
 cancel-check teapot investigation:
     python3 -B scripts/cancel-check.py --teapot "$1" --investigation "$2"
 
+# Qualify the pass lifecycle and engagement stop (M2.7.1, INV-45) on the
+# development fixture with the pinned Teapot, Hallpass and Investigation and
+# the same instrumented build: a changed, a revoked and an expired pass each
+# stop a new run, and an engagement stop refuses new runs at once and observes
+# the active run stopped through `run cancel`. Not part of `check`. See
+# docs/m2-checks.md.
+[positional-arguments]
+pass-check teapot hallpass investigation:
+    python3 -B scripts/pass-check.py --teapot "$1" --hallpass "$2" --investigation "$3"
+
 # Exercise the dry harness and live-hook preflight without a model.
 eval-check:
     evals/scripts/selftest.sh

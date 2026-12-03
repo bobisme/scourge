@@ -7,6 +7,7 @@ use scourge_core::{
     domain::Run,
     engagement::PassState,
     evidence::CaptureHandle,
+    hallpass::Hallpass,
     ids::{EngagementId, LeadId, RequestKey},
     planning::verification_claim,
     preflight::{
@@ -319,6 +320,58 @@ pub fn execute(
             }
         }
     }
+    // INV-45: the operator's pinned Hallpass observes the pass before the
+    // run row, as the run cap and an engagement stop refuse: a changed,
+    // expired, revoked or not yet valid pass leaves no run and no conflict,
+    // so the lead can be verified again once the pass is right. The refusal
+    // is recorded as a store audit event. Without a bound Hallpass, the
+    // instrument's own view of the pass at its gate is the only check.
+    // A stopped engagement refuses first, without asking Hallpass.
+    if let Err(StoreError::EngagementStopped) = store.ensure_accepting(&engagement) {
+        return engagement_stopped(&context);
+    }
+    let pass_state = match Hallpass::from_runtime(runtime)
+        .map(|hallpass| hallpass.observe(&runtime.pass.path, manifest.pass_digest()))
+    {
+        None => PassState::Active(manifest.pass_digest()),
+        Some(Ok(observation)) => {
+            let state = observation.state(manifest.pass_digest());
+            if let Err(refusal) = manifest.check_new_run(&manifest.settings().pass_ref, state) {
+                let audit = store.record_pass_refusal(&args.lead, refusal).ok();
+                let mut response = fail(
+                    &context,
+                    PreflightError::Pass(refusal).code(),
+                    CommitStatus::NotCommitted,
+                    Effect::None,
+                    "The pinned pass no longer authorizes a new run; no run was created and nothing was sent.",
+                );
+                response.extensions.insert(
+                    "pass".into(),
+                    json!({
+                        "observed_by": "hallpass",
+                        "state": refusal.state(),
+                        "audit_revision": audit,
+                    }),
+                );
+                return response;
+            }
+            state
+        }
+        Some(Err(error)) => {
+            let mut response = fail(
+                &context,
+                error.code(),
+                CommitStatus::NotCommitted,
+                Effect::None,
+                "Hallpass could not observe the pinned pass; no run was created and nothing was sent.",
+            );
+            response.extensions.insert(
+                "pass".into(),
+                json!({"observed_by": "hallpass", "state": null}),
+            );
+            return response;
+        }
+    };
     // §7.5 "before the run row": nothing durable names this request yet.
     #[cfg(feature = "fault-injection")]
     scourge_core::fault::reach(scourge_core::fault::BEFORE_RUN_ROW, "verify");
@@ -326,6 +379,9 @@ pub fn execute(
         Ok(value) => value,
         Err(PreflightError::Store(StoreError::VerifyBudgetRefused)) => {
             return verify_run_cap(&context, manifest.settings().max_verify_runs);
+        }
+        Err(PreflightError::Store(StoreError::EngagementStopped)) => {
+            return engagement_stopped(&context);
         }
         Err(error) => {
             return fail(
@@ -400,7 +456,7 @@ pub fn execute(
             &services,
             PreflightPass {
                 pass_reference: &manifest.settings().pass_ref,
-                pass_state: PassState::Active(manifest.pass_digest()),
+                pass_state,
                 pass_file: &pass_file,
             },
         ))
@@ -578,6 +634,16 @@ fn result_label(finding: Option<&scourge_core::wire::FindingSummary>) -> &'stati
 /// the declaring transaction, before any run row, adapter or send, so nothing
 /// was committed or sent. The advice names the cap apart from the pass's
 /// request ceiling, which shares the code.
+fn engagement_stopped(context: &Context) -> ResponseV1 {
+    fail(
+        context,
+        ErrorCode::AuthorityRequired,
+        CommitStatus::NotCommitted,
+        Effect::None,
+        "The engagement is stopped; no new run is accepted and nothing was sent.",
+    )
+}
+
 fn verify_run_cap(context: &Context, cap: Option<u64>) -> ResponseV1 {
     let mut response = fail(
         context,

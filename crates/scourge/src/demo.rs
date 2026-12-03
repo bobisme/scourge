@@ -14,8 +14,10 @@ use std::{
 
 use clap::Args;
 use scourge_core::{
+    canonical::Sha256Digest,
     engagement::{EngagementDraft, ManifestRevision, PassPin, RequiredEnforcement},
     evidence::{Completion, Evidence, EvidenceError},
+    hallpass,
     ids::RunId,
     response::Context,
     rounds::TargetOrigin,
@@ -25,8 +27,9 @@ use scourge_core::{
         TargetIsolation,
     },
     workspace::{
-        self, Authority, InvestigationAuthority, ManifestArtifactKind, ManifestArtifactPin,
-        ManifestAuthority, PassAuthority, TrustedPrincipalSlot, VerifierRuntimeAuthority,
+        self, Authority, HallpassAuthority, InvestigationAuthority, ManifestArtifactKind,
+        ManifestArtifactPin, ManifestAuthority, PassAuthority, TrustedPrincipalSlot,
+        VerifierRuntimeAuthority,
     },
 };
 use serde_json::json;
@@ -53,6 +56,10 @@ pub struct DemoArgs {
     /// Exact qualified Investigation executable. Defaults to an absolute PATH lookup.
     #[arg(long, value_name = "PATH", conflicts_with = "stop")]
     pub investigation: Option<PathBuf>,
+    /// Pinned Hallpass executable. When given, every live run first asks it
+    /// whether the pinned pass still authorizes new runs.
+    #[arg(long, value_name = "PATH", conflicts_with = "stop")]
+    pub hallpass: Option<PathBuf>,
     /// Install the Scourge-managed AGENTS.md block. Pass false for the
     /// executable cold-start cell.
     #[arg(
@@ -203,6 +210,22 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
             "Provide the exact qualified Investigation executable with --investigation PATH.",
         );
     };
+    let hallpass = match args.hallpass.as_deref() {
+        None => None,
+        Some(path) => {
+            let Some(bytes) = locate(Some(path), "hallpass", &root)
+                .and_then(|path| fs::read(path).ok())
+                .filter(|bytes| Sha256Digest::of(bytes).as_str() == hallpass::PINNED_SHA256)
+            else {
+                return refuse(
+                    &context,
+                    ErrorCode::DependencyUnavailable,
+                    "Provide the pinned Hallpass executable with --hallpass PATH, or leave it out.",
+                );
+            };
+            Some(bytes)
+        }
+    };
     if workspace::create_demo_root(&root)
         .and_then(|()| fs::create_dir_all(state))
         .is_err()
@@ -261,7 +284,7 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
     }
     let Prepared {
         supervisor,
-        authority,
+        mut authority,
         control,
     } = match prepare(
         &home,
@@ -275,6 +298,20 @@ pub(crate) fn start(context: Context, args: &DemoArgs, state: &Path) -> Response
         Ok(value) => value,
         Err(error) => return error.response(&context),
     };
+    // The pinned Hallpass observes the pass before each run (INV-45).
+    if let Some(bytes) = &hallpass {
+        let Ok(admitted) = provision_hallpass(&home, bytes) else {
+            return startup_failure(
+                &context,
+                &reservation,
+                ErrorCode::DependencyUnavailable,
+                "Could not stage the pinned Hallpass executable.",
+            );
+        };
+        for runtime in authority.verifier_runtime.values_mut() {
+            runtime.hallpass = Some(admitted.clone());
+        }
+    }
     if let Err(error) = reservation.prepare(ENGAGEMENT, DECLARATION, authority) {
         return startup_failure(
             &context,
@@ -740,8 +777,14 @@ fn prepare(
     instrument
         .stage(teapot)
         .map_err(|_| SetupFailure::Stage("Could not stage the qualified Teapot executable."))?;
+    #[cfg(feature = "fault-injection")]
+    let pass_until = scourge_core::fault::pass_window().map_or(expires, |seconds| {
+        expires.min(OffsetDateTime::now_utc() + time::Duration::seconds(seconds.into()))
+    });
+    #[cfg(not(feature = "fault-injection"))]
+    let pass_until = expires;
     let pass_digest = instrument
-        .configure(fixture.address, expires, &fixture.cookies)
+        .configure(fixture.address, pass_until, &fixture.cookies)
         .map_err(|_| SetupFailure::Stage("Could not configure the local Teapot project."))?;
     let origin = TargetOrigin::parse(&format!("http://{}", fixture.address))
         .map_err(|_| process::invalid())?;
@@ -851,6 +894,21 @@ pub(crate) fn provision_investigation(
     Ok(authority)
 }
 
+fn provision_hallpass(home: &Path, binary: &[u8]) -> io::Result<HallpassAuthority> {
+    let authority = HallpassAuthority {
+        executable: home.join("hallpass"),
+        sha256: Sha256Digest::of(binary),
+    };
+    let mut executable = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o500)
+        .open(&authority.executable)?;
+    executable.write_all(binary)?;
+    executable.sync_all()?;
+    Ok(authority)
+}
+
 pub(crate) fn retain_manifest(
     evidence: &Evidence,
     manifest: &ManifestRevision,
@@ -948,6 +1006,7 @@ pub(crate) fn bound_runtime(
             .map(|slot| ("owner".parse().expect("owner slot"), slot))
             .into_iter()
             .collect(),
+        hallpass: None,
     }
 }
 
@@ -1100,6 +1159,7 @@ mod tests {
             custody: Custody::Shared,
             target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
             principal_slots: Default::default(),
+            hallpass: None,
         };
         let authority = Authority {
             verifier_runtime: [(ENGAGEMENT.to_owned(), runtime)].into(),

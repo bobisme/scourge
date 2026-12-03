@@ -530,6 +530,7 @@ exit 99
                 custody: Custody::Shared,
                 target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
                 principal_slots: Default::default(),
+                hallpass: None,
             };
             let state = base.join("state");
             fs::create_dir(&state).unwrap();

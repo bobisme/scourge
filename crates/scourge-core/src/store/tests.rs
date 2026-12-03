@@ -3938,11 +3938,15 @@ fn migration_v10_direct_start_refuses_after_ordinary_and_stop_amendments() {
         )
         .unwrap();
 
+    assert!(matches!(
+        store.record_step(&ordinary.id, &legacy_step(Effect::Unknown)),
+        Err(StoreError::RevisionConflict)
+    ));
+    assert!(matches!(
+        store.record_step(&stopped.id, &legacy_step(Effect::Unknown)),
+        Err(StoreError::EngagementStopped)
+    ));
     for run in [&ordinary, &stopped] {
-        assert!(matches!(
-            store.record_step(&run.id, &legacy_step(Effect::Unknown)),
-            Err(StoreError::RevisionConflict)
-        ));
         assert!(!store.conflicts_held(&run.id).unwrap());
     }
 }

@@ -9,21 +9,21 @@ use super::{OutputStream, TransportFailure};
 #[cfg(target_os = "linux")]
 use std::process::ExitStatus;
 
-pub(super) const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     stdout: super::MAX_SUBPROCESS_STREAM_BYTES,
     stderr: super::MAX_SUBPROCESS_STREAM_BYTES,
     deadline: super::SUBPROCESS_DEADLINE,
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct Limits {
-    pub(super) stdout: usize,
-    pub(super) stderr: usize,
-    pub(super) deadline: Duration,
+pub(crate) struct Limits {
+    pub(crate) stdout: usize,
+    pub(crate) stderr: usize,
+    pub(crate) deadline: Duration,
 }
 
 #[derive(Debug)]
-pub(super) enum RunError {
+pub(crate) enum RunError {
     Spawn(io::ErrorKind),
     #[cfg(target_os = "linux")]
     Capture {
@@ -33,13 +33,13 @@ pub(super) enum RunError {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn run(_: &mut Command, limits: Limits) -> Result<Output, RunError> {
+pub(crate) fn run(_: &mut Command, limits: Limits) -> Result<Output, RunError> {
     let _ = (limits.stdout, limits.stderr, limits.deadline);
     Err(RunError::Spawn(io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::run;
+pub(crate) use linux::run;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -59,7 +59,7 @@ mod linux {
 
     use super::*;
 
-    pub(in super::super) fn run(command: &mut Command, limits: Limits) -> Result<Output, RunError> {
+    pub(crate) fn run(command: &mut Command, limits: Limits) -> Result<Output, RunError> {
         let deadline = Instant::now() + limits.deadline;
         let child =
             spawn(&mut *command, deadline).map_err(|error| RunError::Spawn(error.kind()))?;

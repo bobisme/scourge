@@ -317,6 +317,8 @@ pub enum PassState<'a> {
     Changed,
     Expired,
     Revoked,
+    /// The approval window has not opened yet.
+    NotYetValid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -329,6 +331,21 @@ pub enum PassRefusal {
     Expired,
     #[error("engagement.pass: pinned pass was revoked")]
     Revoked,
+    #[error("engagement.pass: pinned pass window has not opened")]
+    NotYetValid,
+}
+
+impl PassRefusal {
+    /// The stable name of the pass state that refused the run.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::WrongReference => "wrong_reference",
+            Self::Changed => "changed",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::NotYetValid => "not_yet_valid",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -486,6 +503,7 @@ impl ManifestRevision {
             PassState::Active(_) | PassState::Changed => Err(PassRefusal::Changed),
             PassState::Expired => Err(PassRefusal::Expired),
             PassState::Revoked => Err(PassRefusal::Revoked),
+            PassState::NotYetValid => Err(PassRefusal::NotYetValid),
         }
     }
 }
