@@ -72,6 +72,9 @@ async fn fix_modes_are_secret_only_and_exercise_each_flaw_over_http() {
             "cross_user_order_patch",
             "anonymous_private_read",
             "shared_private_cache",
+            "anonymous_order_patch",
+            "owner_view_loss",
+            "intermittent_order_patch",
         ] {
             assert_eq!(fix(issue, "real", &alice), 403);
             assert_eq!(fix(issue, "real", &admin), 403);
@@ -189,6 +192,13 @@ async fn fix_modes_are_secret_only_and_exercise_each_flaw_over_http() {
                 let (_, _, body) = request(addr, method, &path, attacker, payload);
                 assert!(!body.contains("canary-one"));
                 assert!(body.contains("canary-two"));
+            } else {
+                // The field fix guards `note` and still accepts `detail`.
+                assert_eq!(fix(issue, "partial_field", secret), 204);
+                let edit = r#"{"note":"field-one","detail":"field-two"}"#;
+                assert_eq!(request(addr, method, &path, attacker, edit).0, 204);
+                let (_, _, body) = request(addr, "GET", &path, &alice, "");
+                assert!(!body.contains("field-one") && body.contains("field-two"));
             }
             assert_eq!(fix(issue, "removed_route", secret), 204);
             assert_eq!(request(addr, method, &path, &alice, payload).0, 404);

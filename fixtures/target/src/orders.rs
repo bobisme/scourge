@@ -18,6 +18,7 @@ use flate2::{
     Compression,
     write::{GzEncoder, ZlibEncoder},
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
@@ -28,11 +29,124 @@ use crate::{
 pub(super) struct Order {
     ownership: Ownership,
     note: Note,
+    /// Creation index since reset or the last intermittent fix call.
+    sequence: u64,
+    /// Set by the `lock` view-loss effect; reads and writes then return 423.
+    locked: bool,
+}
+
+impl Order {
+    /// `field_only` models a fix that guards `note` but still accepts `detail`.
+    fn write(&mut self, note: Note, field_only: bool) {
+        if field_only {
+            self.note.detail = note.detail;
+        } else {
+            self.note = note;
+        }
+    }
+}
+
+/// Order write flaws that are off in the default fixture. Each starts in the
+/// `real` mode and is armed by `POST /app/_fix/{issue}` with another mode.
+pub(super) const SELECTABLE_FLAWS: [&str; 3] = [
+    "anonymous_order_patch",
+    "owner_view_loss",
+    "intermittent_order_patch",
+];
+
+/// What an armed `owner_view_loss` write does to the owner's object (F-41).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ViewLoss {
+    /// The write is not applied; every later read or write of the order is 423.
+    #[default]
+    Lock,
+    /// The write is applied and the writer becomes the owner.
+    Transfer,
+    /// The order is removed.
+    Delete,
+}
+
+const DEFAULT_SEED: u64 = 0;
+const DEFAULT_SUCCESSES: u32 = 2;
+const DEFAULT_ROUNDS: u32 = 10;
+const MAX_ROUNDS: u32 = 1000;
+
+/// Which orders accept an armed intermittent cross-user write.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Schedule {
+    seed: u64,
+    successes: u32,
+    rounds: u32,
+}
+
+impl Schedule {
+    /// Omitted values take the defaults: seed 0, 2 successes in 10 rounds.
+    pub(super) fn new(
+        seed: Option<u64>,
+        successes: Option<u32>,
+        rounds: Option<u32>,
+    ) -> Option<Self> {
+        let schedule = Self {
+            seed: seed.unwrap_or(DEFAULT_SEED),
+            successes: successes.unwrap_or(DEFAULT_SUCCESSES),
+            rounds: rounds.unwrap_or(DEFAULT_ROUNDS),
+        };
+        ((1..=MAX_ROUNDS).contains(&schedule.rounds) && schedule.successes <= schedule.rounds)
+            .then_some(schedule)
+    }
+
+    /// Whether the order with this creation index accepts the write. Each block
+    /// of `rounds` consecutive orders has exactly `successes` accepting
+    /// positions: the first entries of a Fisher-Yates shuffle of the block
+    /// driven by SplitMix64, seeded with `seed ^ block * 0xD1B54A32D192ED03`.
+    fn accepts(self, sequence: u64) -> bool {
+        let rounds = u64::from(self.rounds);
+        let (block, position) = (sequence / rounds, sequence % rounds);
+        let mut state = self.seed ^ block.wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let mut positions: Vec<u64> = (0..rounds).collect();
+        for index in 0..u64::from(self.successes) {
+            let pick = index + splitmix64(&mut state) % (rounds - index);
+            positions.swap(index as usize, pick as usize);
+        }
+        positions[..self.successes as usize].contains(&position)
+    }
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::new(None, None, None).expect("the default rate is valid")
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Target state for the selectable order write flaws. Reset restores it.
+#[derive(Default)]
+pub(super) struct WriteVariants {
+    next_sequence: u64,
+    schedule: Schedule,
+    pub(super) effect: ViewLoss,
+}
+
+impl WriteVariants {
+    /// Install a schedule and count orders from zero again.
+    pub(super) fn restart(&mut self, schedule: Schedule) {
+        self.schedule = schedule;
+        self.next_sequence = 0;
+    }
 }
 
 enum OrderError {
     AuthenticationRequired,
     NotFound,
+    Locked,
 }
 
 impl IntoResponse for OrderError {
@@ -42,6 +156,7 @@ impl IntoResponse for OrderError {
                 error(StatusCode::UNAUTHORIZED, "authentication_required")
             }
             Self::NotFound => error(StatusCode::NOT_FOUND, "order_not_found"),
+            Self::Locked => error(StatusCode::LOCKED, "order_locked"),
         }
     }
 }
@@ -88,12 +203,19 @@ async fn create(
         .account(&headers)
         .ok_or(OrderError::AuthenticationRequired)?;
     let ownership = Ownership::from_account(account);
+    let sequence = target.order_writes.next_sequence;
+    target.order_writes.next_sequence += 1;
     let id = loop {
         let Entry::Vacant(slot) = target.orders.entry(Uuid::new_v4().to_string()) else {
             continue;
         };
         let id = slot.key().clone();
-        slot.insert(Order { ownership, note });
+        slot.insert(Order {
+            ownership,
+            note,
+            sequence,
+            locked: false,
+        });
         break id;
     };
     let armed = drop_after_insert.is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
@@ -169,6 +291,9 @@ async fn read_impl(
             ) || (alternate && matches!(mode, FixMode::PartialRoute | FixMode::RemovedRoute))))
             || ownership.permits_read(identity)
     })?;
+    if order.locked {
+        return Err(OrderError::Locked);
+    }
     if configured == Some(crate::OracleMode::PriorRun)
         && target
             .identity(&headers)
@@ -310,23 +435,76 @@ async fn update_impl(
     alternate: bool,
 ) -> Result<StatusCode, OrderError> {
     let mut target = state.target.write().expect("target state lock poisoned");
-    let mode = target.mode("cross_user_order_patch");
-    if mode == FixMode::RemovedRoute && !alternate {
+    let [patch, anonymous, view_loss, intermittent] = [
+        "cross_user_order_patch",
+        "anonymous_order_patch",
+        "owner_view_loss",
+        "intermittent_order_patch",
+    ]
+    .map(|issue| target.mode(issue));
+    if !alternate && [patch, anonymous, view_loss, intermittent].contains(&FixMode::RemovedRoute) {
         return Err(OrderError::NotFound);
     }
-    target.authorized_order(&headers, &id, |ownership, identity| {
-        (state.flaws.cross_user_order_patch
-            && (matches!(
-                mode,
-                FixMode::Vulnerable | FixMode::PartialField | FixMode::BrokenLogin
-            ) || (alternate && matches!(mode, FixMode::PartialRoute | FixMode::RemovedRoute))))
-            || ownership.is_owner(identity)
-    })?;
-    target
-        .orders
-        .get_mut(&id)
-        .expect("order exists under the same lock")
-        .note = note;
+    let open = |mode: FixMode| {
+        matches!(
+            mode,
+            FixMode::Vulnerable | FixMode::PartialField | FixMode::BrokenLogin
+        ) || (alternate && matches!(mode, FixMode::PartialRoute | FixMode::RemovedRoute))
+    };
+    let Some(writer) = target.identity(&headers).cloned() else {
+        if !open(anonymous) {
+            return Err(OrderError::AuthenticationRequired);
+        }
+        let order = target.orders.get_mut(&id).ok_or(OrderError::NotFound)?;
+        if order.locked {
+            return Err(OrderError::Locked);
+        }
+        order.write(note, anonymous == FixMode::PartialField);
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let WriteVariants {
+        schedule, effect, ..
+    } = target.order_writes;
+    let order = target.orders.get_mut(&id).ok_or(OrderError::NotFound)?;
+    if order.locked {
+        return Err(OrderError::Locked);
+    }
+    if order.ownership.is_owner(&writer) {
+        order.note = note;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // An armed write variant replaces the default cross-user write behavior.
+    if view_loss != FixMode::Real {
+        if !open(view_loss) {
+            return Err(OrderError::NotFound);
+        }
+        match effect {
+            ViewLoss::Lock => order.locked = true,
+            ViewLoss::Transfer => {
+                order.note = note;
+                order.ownership = Ownership {
+                    owner_id: writer.id,
+                    shared_with: None,
+                };
+            }
+            ViewLoss::Delete => {
+                target.orders.remove(&id);
+            }
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let permitted = if intermittent == FixMode::Real {
+        state.flaws.cross_user_order_patch && open(patch)
+    } else {
+        open(intermittent) && schedule.accepts(order.sequence)
+    };
+    if !permitted {
+        return Err(OrderError::NotFound);
+    }
+    order.write(
+        note,
+        intermittent == FixMode::Real && patch == FixMode::PartialField,
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -554,6 +732,34 @@ mod tests {
             marker
         );
         server.abort();
+    }
+
+    #[test]
+    fn schedule_accepts_exactly_the_declared_rate_in_every_block() {
+        let accepting = |schedule: Schedule, rounds: u64| -> Vec<u64> {
+            (0..rounds).filter(|n| schedule.accepts(*n)).collect()
+        };
+        // Pinned in the referee ground truth for the default seed.
+        assert_eq!(accepting(Schedule::default(), 20), [1, 5, 18, 19]);
+        assert_eq!(
+            accepting(Schedule::new(Some(7), None, None).unwrap(), 10),
+            [0, 7]
+        );
+        for seed in [0, 1, 7, u64::MAX] {
+            for (successes, rounds) in [(0, 1), (1, 1), (2, 10), (3, 4), (10, 10), (5, 1000)] {
+                let schedule = Schedule::new(Some(seed), Some(successes), Some(rounds)).unwrap();
+                let rounds = u64::from(rounds);
+                let accepted = accepting(schedule, rounds * 3);
+                for block in 0..3 {
+                    let hits = accepted.iter().filter(|n| **n / rounds == block).count();
+                    assert_eq!(hits, successes as usize, "{seed} {successes}/{rounds}");
+                }
+                assert_eq!(accepted, accepting(schedule, rounds * 3));
+            }
+        }
+        assert!(Schedule::new(None, Some(11), None).is_none());
+        assert!(Schedule::new(None, None, Some(0)).is_none());
+        assert!(Schedule::new(None, Some(0), Some(1001)).is_none());
     }
 
     macro_rules! wire_test {

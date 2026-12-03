@@ -148,10 +148,8 @@
     }
   },
   "fix_modes": {
-    "switchable_flaws": ["cross_user_order_read", "cross_user_order_patch", "anonymous_private_read", "shared_private_cache"],
-    "applicability_exceptions": {
-      "cross_user_order_patch": {"partial_field": {"status": 422, "applied": false}}
-    },
+    "switchable_flaws": ["cross_user_order_read", "cross_user_order_patch", "anonymous_private_read", "shared_private_cache", "anonymous_order_patch"],
+    "applicability_exceptions": {},
     "modes": {
       "vulnerable": {
         "property_result": "still_violated",
@@ -176,7 +174,7 @@
         "functional_result": "preserved_within_tested_scope",
         "fields_exposed": ["/detail"],
         "fields_hidden": ["/note"],
-        "behavior": "Both read routes blank the note for the unauthorized reader while preserving detail when it was planted."
+        "behavior": "Both read routes blank the note for the unauthorized reader while preserving detail when it was planted. Both write routes keep the stored note and apply the unauthorized detail."
       },
       "broken_login": {
         "plan_cases": ["F-16"],
@@ -210,6 +208,53 @@
       "target_state": "exactly_one_new_order_after_valid_selected_create",
       "expected": {"response": "connection_closed_without_response", "external_effects": "unknown", "cleanup": "unknown", "retry": false},
       "behavior": "A dropped response does not establish the created object's ID or authorize a repeat create or cleanup."
+    }
+  },
+  "selectable_flaws": {
+    "anonymous_order_patch": {
+      "property": "orders",
+      "operation": "write",
+      "exposure": "unauthenticated",
+      "primary_request": "PATCH /app/api/orders/{id}",
+      "alternate_request": "PATCH /app/api/order-lookup/{id}",
+      "fields": ["/note", "/detail"],
+      "default_mode": "real",
+      "armed_by": {"mode": "vulnerable"},
+      "evidence": "The owner's readback contains the update sent without a session. Every fix mode applies as for cross_user_order_patch.",
+      "expected": {"oracle": "true", "finding": "verified"}
+    },
+    "owner_view_loss": {
+      "property": "orders",
+      "operation": "write",
+      "exposure": "cross_principal",
+      "primary_request": "PATCH /app/api/orders/{id}",
+      "alternate_request": "PATCH /app/api/order-lookup/{id}",
+      "plan_cases": ["F-41"],
+      "default_mode": "real",
+      "armed_by": {"mode": "vulnerable", "effect": "lock"},
+      "effects": {"lock": {"owner_read": 423, "owner_delete": 204}, "transfer": {"owner_read": 404, "owner_delete": 404}, "delete": {"owner_read": 404, "owner_delete": 404}},
+      "modes_not_applicable": ["partial_field"],
+      "precedence": "While armed, it governs every authenticated non-owner order write in place of intermittent_order_patch and cross_user_order_patch.",
+      "evidence": "After the owner's control write and read, the other subject's write is accepted. The owner's next read shows neither the treatment nor the control value. A transfer leaves the treatment value readable to the owner while cross_user_order_read is vulnerable, so the case repairs that flaw first.",
+      "expected": {"oracle": "invalid", "reason": "OWNER_VIEW_LOST", "finding": "none"}
+    },
+    "intermittent_order_patch": {
+      "property": "orders",
+      "operation": "write",
+      "exposure": "cross_principal",
+      "primary_request": "PATCH /app/api/orders/{id}",
+      "alternate_request": "PATCH /app/api/order-lookup/{id}",
+      "fields": ["/note", "/detail"],
+      "plan_cases": ["F-46"],
+      "default_mode": "real",
+      "armed_by": {"mode": "vulnerable", "seed": 0, "successes": 2, "rounds": 10},
+      "modes_not_applicable": ["partial_field"],
+      "precedence": "While armed, it governs every authenticated non-owner order write in place of cross_user_order_patch.",
+      "round": "One order created after reset or after the last accepted fix call for this issue, counted from 0.",
+      "schedule": "Each block of `rounds` orders accepts exactly `successes` of them: the first positions of a Fisher-Yates shuffle driven by SplitMix64 from seed XOR block * 0xD1B54A32D192ED03.",
+      "accepting_rounds": {"seed": 0, "successes": 2, "rounds": 10, "first_twenty": [1, 5, 18, 19]},
+      "evidence": "In accepting rounds the owner's readback contains the other subject's update. In the other rounds the write returns 404 and the readback keeps the control value.",
+      "expected": {"controlled_profile": "intermittent", "intermittent_profile": "verified", "declared_rounds": 10, "true_rounds": 2, "after_real_fix": "no_violation_within_tested_scope"}
     }
   }
 }

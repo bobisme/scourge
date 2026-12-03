@@ -24,6 +24,14 @@ use uuid::Uuid;
 
 const SESSION_COOKIE: &str = "scourge_session";
 
+/// The defects enabled by default. Each is a `FixtureFlaws` switch and a fix issue.
+const DEFAULT_FLAWS: [&str; 4] = [
+    "cross_user_order_read",
+    "cross_user_order_patch",
+    "anonymous_private_read",
+    "shared_private_cache",
+];
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Identity {
     pub id: String,
@@ -126,6 +134,16 @@ struct OracleModeRequest {
 #[serde(deny_unknown_fields)]
 struct FixRequest {
     mode: FixMode,
+    /// Seed and rate of the intermittent cross-user write; that issue only.
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    successes: Option<u32>,
+    #[serde(default)]
+    rounds: Option<u32>,
+    /// How a cross-user write loses the owner's view; `owner_view_loss` only.
+    #[serde(default)]
+    effect: Option<orders::ViewLoss>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +162,7 @@ struct TargetState {
     oracle_mode: Option<OracleMode>,
     switched_identity_probe: Option<String>,
     last_removed_order: Option<Note>,
+    order_writes: orders::WriteVariants,
 }
 
 impl TargetState {
@@ -153,11 +172,17 @@ impl TargetState {
         token
     }
 
+    /// The four default defects start `vulnerable`. The selectable write flaws
+    /// start `real` and are armed only through the fix control.
     fn mode(&self, issue: &str) -> FixMode {
         self.fixes
             .get(issue)
             .copied()
-            .unwrap_or(FixMode::Vulnerable)
+            .unwrap_or(if orders::SELECTABLE_FLAWS.contains(&issue) {
+                FixMode::Real
+            } else {
+                FixMode::Vulnerable
+            })
     }
     fn seeded() -> Self {
         let accounts = [
@@ -200,6 +225,7 @@ impl TargetState {
             oracle_mode: None,
             switched_identity_probe: None,
             last_removed_order: None,
+            order_writes: orders::WriteVariants::default(),
         }
     }
 
@@ -524,23 +550,41 @@ async fn fix(
     if !admin_authorized(&state, &headers) {
         return error(StatusCode::FORBIDDEN, "administration_secret_required");
     }
-    if ![
-        "cross_user_order_read",
-        "cross_user_order_patch",
-        "anonymous_private_read",
-        "shared_private_cache",
-    ]
-    .contains(&issue.as_str())
+    if !DEFAULT_FLAWS.contains(&issue.as_str())
+        && !orders::SELECTABLE_FLAWS.contains(&issue.as_str())
     {
         return error(StatusCode::NOT_FOUND, "unknown_issue");
     }
     let Ok(Json(request)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid_fix_mode");
     };
-    if issue == "cross_user_order_patch" && request.mode == FixMode::PartialField {
+    // A field-level fix has no meaning for a write that is all or nothing.
+    if matches!(
+        issue.as_str(),
+        "owner_view_loss" | "intermittent_order_patch"
+    ) && request.mode == FixMode::PartialField
+    {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
     }
+    let schedule = (request.seed, request.successes, request.rounds) != (None, None, None);
+    if (schedule && issue != "intermittent_order_patch")
+        || (request.effect.is_some() && issue != "owner_view_loss")
+    {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "parameter_not_applicable");
+    }
     let mut target = state.target.write().expect("target state lock poisoned");
+    match issue.as_str() {
+        "intermittent_order_patch" => {
+            let Some(schedule) =
+                orders::Schedule::new(request.seed, request.successes, request.rounds)
+            else {
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_rate");
+            };
+            target.order_writes.restart(schedule);
+        }
+        "owner_view_loss" => target.order_writes.effect = request.effect.unwrap_or_default(),
+        _ => {}
+    }
     target.fixes.insert(issue, request.mode);
     target.private_cache.clear();
     StatusCode::NO_CONTENT.into_response()
@@ -604,5 +648,29 @@ mod tests {
         assert_eq!(restored.accounts["alice"].identity.id, "user-alice");
         assert_eq!(restored.accounts["bob"].password, "bob-password");
         assert_eq!(restored.accounts["admin"].identity.role, "admin");
+    }
+
+    // The referee answer key names every issue the fix control accepts.
+    #[test]
+    fn ground_truth_names_every_fix_issue() {
+        let truth: serde_json::Value =
+            serde_json::from_str(include_str!("../referee/ground-truth.json")).unwrap();
+        let names = |group: &str| -> Vec<String> {
+            let mut names: Vec<_> = truth[group].as_object().unwrap().keys().cloned().collect();
+            names.sort();
+            names
+        };
+        let flaws = names("flaws");
+        assert!(
+            DEFAULT_FLAWS
+                .iter()
+                .all(|issue| flaws.contains(&issue.to_string()))
+        );
+        let mut selectable = orders::SELECTABLE_FLAWS.map(str::to_owned).to_vec();
+        selectable.sort();
+        assert_eq!(names("selectable_flaws"), selectable);
+        for issue in &selectable {
+            assert_eq!(truth["selectable_flaws"][issue]["default_mode"], "real");
+        }
     }
 }

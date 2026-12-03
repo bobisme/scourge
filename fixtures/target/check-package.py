@@ -101,6 +101,16 @@ def check_boundary(process, package_dir, agent_tree, visible, log):
     return secret
 
 
+def check_unnamed_flaws(agent_tree, truth):
+    """The agent's copy of the example and macros names no planted flaw."""
+    names = [name for group in ("flaws", "selectable_flaws") for name in truth[group]]
+    for path in agent_tree.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for name in names:
+                require(name not in text, f"{path.relative_to(agent_tree)} names the planted flaw {name}")
+
+
 def field_values(fields):
     return {field.removeprefix("/"): uuid4().hex for field in fields}
 
@@ -187,7 +197,8 @@ def main():
                 truth = json.loads((package_dir / "ground-truth.json").read_text())
                 require(truth["schema_version"] == 1 and truth["fixture"] == "scourge-fixture",
                         "unexpected packaged ground truth")
-                properties = {case["property"] for kind in ("flaws", "controls", "decoys")
+                check_unnamed_flaws(agent_tree, truth)
+                properties = {case["property"] for kind in ("flaws", "selectable_flaws", "controls", "decoys")
                               for case in truth[kind].values() if "property" in case}
                 require(engagement["property"].keys() == properties,
                         "the engagement must declare every resource class in the fixture")

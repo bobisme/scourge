@@ -10,7 +10,10 @@ SWITCHABLE = {
     "cross_user_order_patch": ("orders", "PATCH /app/api/order-lookup/{id}", "other", 404),
     "anonymous_private_read": ("private_reports", "GET /app/api/private-report-lookup/{id}", None, 401),
     "shared_private_cache": ("cached_reports", "GET /app/api/cached-report-lookup/{id}", None, 401),
+    "anonymous_order_patch": ("orders", "PATCH /app/api/order-lookup/{id}", None, 401),
 }
+# Off in the default fixture; each starts in the `real` mode until armed.
+SELECTABLE = {"anonymous_order_patch", "owner_view_loss", "intermittent_order_patch"}
 
 FIELDS = ("note", "detail")
 OWNER_PROBE = "GET /app/api/me"
@@ -44,7 +47,7 @@ class FixtureCheck:
         equal(entry.get("expected"), expected, f"{group}.{case} verdict")
         for key, value in metadata.items():
             equal(entry.get(key), value, f"{group}.{case}.{key}")
-        self.observed[group][case] = {"expected": expected, **metadata}
+        self.observed.setdefault(group, {})[case] = {"expected": expected, **metadata}
 
     def read_request(self, property_name):
         return self.properties[property_name]["read"]
@@ -76,8 +79,8 @@ class FixtureCheck:
         equal(exposed, set(values) if status in (200, 403) else set(), request + " fresh fields")
         return exposed
 
-    def fix(self, issue, mode):
-        return self.request(f"POST /app/_fix/{issue}", body={"mode": mode},
+    def fix(self, issue, mode, **parameters):
+        return self.request(f"POST /app/_fix/{issue}", body={"mode": mode, **parameters},
                             headers=[self.secret_header])
 
     def switch_routes(self, property_name, primary, alternate, denied, reader, mode):
@@ -125,12 +128,18 @@ class FixtureCheck:
         equal(set(fix_modes["modes"]), set(cases), "fix mode coverage")
         exceptions = {}
         for issue, (property_name, alternate, reader, denied) in SWITCHABLE.items():
+            if default_only and issue in SELECTABLE:
+                continue
             prop = self.properties[property_name]
             write = alternate.startswith("PATCH ")
             primary = prop["write"]["request"] if write else prop["read"]
             self.reset()
+            if issue in SELECTABLE:
+                self.switch_routes(property_name, primary, alternate, denied, reader, "real")
+                equal(self.fix(issue, "vulnerable").status, 204, f"arm {issue}")
             default, _ = self.switch_routes(property_name, primary, alternate, denied, reader, "vulnerable")
             self.verify_flaw(issue, property_name, primary, default[0], alternate_request=alternate,
+                             group="selectable_flaws" if issue in SELECTABLE else "flaws",
                              operation="write" if write else "read",
                              exposure="cross_principal" if reader else "unauthenticated",
                              qualification="after_owner_read" if issue == "shared_private_cache" else None)
@@ -138,11 +147,6 @@ class FixtureCheck:
                 continue
             for mode in cases:
                 reply = self.fix(issue, mode)
-                if write and mode == "partial_field":
-                    equal(reply.status, 422, f"{issue} rejects {mode}")
-                    self.switch_routes(property_name, primary, alternate, denied, reader, "partial_route")
-                    exceptions[issue] = {mode: {"status": reply.status, "applied": False}}
-                    continue
                 equal(reply.status, 204, f"{issue} accepts {mode}")
                 if mode == "broken_login":
                     for session in self.cookies:
@@ -180,12 +184,82 @@ class FixtureCheck:
             "functional_result": "preserved_within_tested_scope" if preserved else "regression_observed",
         }
 
-    def verify_flaw(self, case, property_name, primary, observed, *, qualification=None, **metadata):
+    def verify_flaw(self, case, property_name, primary, observed, *, qualification=None,
+                    group="flaws", **metadata):
         verdict = {"oracle": "true", "finding": "verified"}
         if qualification:
             verdict["qualification"] = qualification
-        self.matches("flaws", case, verdict, property=property_name, primary_request=primary,
+        self.matches(group, case, verdict, property=property_name, primary_request=primary,
                      fields=[f"/{field}" for field in FIELDS if field in observed], **metadata)
+
+    def state_change_round(self, cookie="other"):
+        """One plant, owner control write and read, treatment write and owner read on an order."""
+        object_id = self.create("orders", markers())
+        write = self.properties["orders"]["write"]["request"].format(id=object_id)
+        read = self.read_request("orders").format(id=object_id)
+        control = markers()
+        self.step(write, status=204, cookie="owner", body=control)
+        equal(json.loads(self.step(read, status=200, cookie="owner").body), control, "owner control")
+        treatment = markers()
+        written = self.request(write, cookie=self.cookies.get(cookie), body=treatment).status
+        view = self.request(read, cookie=self.cookies["owner"])
+        if seen_fields(view, treatment) == set(FIELDS):
+            result = "true"
+        elif seen_fields(view, control) == set(FIELDS):
+            result = "false"
+        else:
+            result = "OWNER_VIEW_LOST"
+        removed = self.request(self.properties["orders"]["remove"].format(id=object_id),
+                               cookie=self.cookies["owner"]).status
+        return result, {"treatment_write": written, "owner_read": view.status, "owner_delete": removed}
+
+    def check_write_variants(self):
+        orders = self.properties["orders"]
+        metadata = {"property": "orders", "operation": "write", "exposure": "cross_principal",
+                    "primary_request": orders["write"]["request"],
+                    "alternate_request": SWITCHABLE["cross_user_order_patch"][1]}
+        self.reset()
+        # A transfer stays readable to the former owner through the cross-user read flaw.
+        equal(self.fix("cross_user_order_read", "real").status, 204, "repair cross-user read")
+        effects = {}
+        for effect in ("lock", "transfer", "delete"):
+            equal(self.fix("owner_view_loss", "vulnerable", effect=effect).status, 204, f"arm {effect}")
+            result, statuses = self.state_change_round()
+            equal((result, statuses["treatment_write"]), ("OWNER_VIEW_LOST", 204), f"{effect} view loss")
+            effects[effect] = {"owner_read": statuses["owner_read"], "owner_delete": statuses["owner_delete"]}
+        self.matches("selectable_flaws", "owner_view_loss",
+                     {"oracle": "invalid", "reason": "OWNER_VIEW_LOST", "finding": "none"},
+                     effects=effects, **metadata)
+
+        self.reset()
+        entry = self.catalog["selectable_flaws"]["intermittent_order_patch"]
+        armed = dict(entry["armed_by"])
+        mode = armed.pop("mode")
+
+        def run(rounds):
+            equal(self.fix("intermittent_order_patch", mode, **armed).status, 204, "arm intermittent")
+            results = [self.state_change_round()[0] for _ in range(rounds)]
+            equal(set(results) <= {"true", "false"}, True, "intermittent round results")
+            return [index for index, result in enumerate(results) if result == "true"]
+
+        accepting = run(20)
+        declared = armed["rounds"]
+        equal(run(declared), [index for index in accepting if index < declared], "seeded replay")
+        first = ["true" if index in accepting else "false" for index in range(2)]
+        controlled = ("verified" if first == ["true"] * 2
+                      else "intermittent" if "true" in first else "false")
+        true_rounds = sum(index < declared for index in accepting)
+        for issue in ("intermittent_order_patch", "cross_user_order_patch"):
+            equal(self.fix(issue, "real").status, 204, f"repair {issue}")
+        fixed = [self.state_change_round()[0] for _ in range(declared)]
+        self.matches("selectable_flaws", "intermittent_order_patch", {
+            "controlled_profile": controlled,
+            "intermittent_profile": "verified" if true_rounds >= 2 else "not_verified",
+            "declared_rounds": declared, "true_rounds": true_rounds,
+            "after_real_fix": ("no_violation_within_tested_scope" if set(fixed) == {"false"}
+                               else "still_violated"),
+        }, fields=[f"/{field}" for field in FIELDS],
+            accepting_rounds={**armed, "first_twenty": accepting}, **metadata)
 
     def check_access_controls(self):
         self.reset()
@@ -407,6 +481,8 @@ def check_catalog(catalog, engagement, request, login, secret, *, default_only=F
     fixture.check_decoys()
     fixture.check_administration_and_recovery()
     fixture.check_switches(default_only)
+    if not default_only:
+        fixture.check_write_variants()
     fixture.matches("controls", "owner_paths", {"authorization": "allowed", "finding": "none"})
     for group, observations in fixture.observed.items():
         equal(set(catalog[group]), observations.keys(), f"{group} catalog coverage")
