@@ -1088,6 +1088,7 @@ pub(crate) fn custody_badge(
     custody: Custody,
     isolation: TargetIsolation,
     qualified: bool,
+    rounds: Option<(u64, u64)>,
 ) -> String {
     let mut badge = match custody {
         Custody::Shared => "shared custody",
@@ -1098,7 +1099,12 @@ pub(crate) fn custody_badge(
     }
     .to_owned();
     if status == FindingStatus::Verified {
-        badge.insert_str(0, "Verified by controlled execution · ");
+        // The intermittent profile never claims reliable exploitation (§5.3).
+        let lead = match rounds {
+            Some((k, n)) => format!("Verified intermittent behavior, {k} of {n} rounds · "),
+            None => "Verified by controlled execution · ".to_owned(),
+        };
+        badge.insert_str(0, &lead);
     }
     if let Some(isolation) = match isolation {
         TargetIsolation::SeparatePrincipals => None,
@@ -1119,11 +1125,13 @@ fn write_finding(
     format: Format,
     stream: &mut impl Write,
 ) -> io::Result<()> {
+    let rounds = summary.true_rounds.zip(summary.declared_rounds);
     let badge = custody_badge(
         summary.status,
         summary.custody,
         summary.target_isolation,
         qualified,
+        rounds,
     );
     let finding = json!(summary);
     let field = |name| finding[name].as_str().unwrap_or("-");
@@ -1287,7 +1295,10 @@ mod tests {
                 "shared custody · shared principals",
             ),
         ] {
-            assert_eq!(custody_badge(status, custody, isolation, true), expected);
+            assert_eq!(
+                custody_badge(status, custody, isolation, true, None),
+                expected
+            );
         }
 
         // Without a qualification record the tier is not claimed.
@@ -1296,7 +1307,8 @@ mod tests {
                 Verified,
                 Custody::Isolated,
                 TargetIsolation::SeparatePrincipals,
-                false
+                false,
+                None
             ),
             "Verified by controlled execution · isolated custody (unqualified)"
         );
@@ -1305,7 +1317,8 @@ mod tests {
                 Verified,
                 Custody::Shared,
                 TargetIsolation::SharedPrincipals,
-                false
+                false,
+                None
             ),
             "Verified by controlled execution · shared custody · shared principals"
         );
@@ -1398,6 +1411,32 @@ mod tests {
         std::fs::write(&executable, b"another build").unwrap();
         assert!(!isolated(&executable), "changed executable");
         assert!(!qualified_in(None, &executable, Custody::Isolated));
+    }
+
+    #[test]
+    fn an_intermittent_verified_badge_says_k_of_n_and_never_claims_reliability() {
+        use FindingStatus::*;
+        assert_eq!(
+            custody_badge(
+                Verified,
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipals,
+                true,
+                Some((2, 10))
+            ),
+            "Verified intermittent behavior, 2 of 10 rounds · shared custody"
+        );
+        // Not verified: no verified lead, whatever the tally.
+        assert_eq!(
+            custody_badge(
+                NeedsReview,
+                Custody::Shared,
+                TargetIsolation::SeparatePrincipals,
+                true,
+                Some((2, 10))
+            ),
+            "shared custody"
+        );
     }
 
     #[test]

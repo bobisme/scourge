@@ -322,3 +322,30 @@ fn only_canonical_stored_bytes_are_trusted_as_the_accepted_request() {
         Err(JsonError::InvalidShape)
     );
 }
+
+#[test]
+fn the_declared_profile_is_part_of_the_request_and_the_controlled_default_is_absent() {
+    let controlled = bytes("verify", json!({ "lead_id": "L-1", "rounds": 10 }));
+    let intermittent = bytes(
+        "verify",
+        json!({ "lead_id": "L-1", "rounds": 10, "profile": "runtime-intermittent.v1" }),
+    );
+    // Earlier request keys keep their bytes: no profile member by default.
+    assert!(
+        !String::from_utf8(controlled.clone())
+            .unwrap()
+            .contains("profile")
+    );
+    assert_ne!(controlled, intermittent);
+    assert!(
+        String::from_utf8(intermittent)
+            .unwrap()
+            .contains("\"profile\":\"runtime-intermittent.v1\"")
+    );
+    // An unknown profile is not a request.
+    assert!(
+        Invocation::new("verify", json!({ "lead_id": "L-1", "profile": "loose" }))
+            .normalize()
+            .is_err()
+    );
+}

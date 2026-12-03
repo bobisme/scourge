@@ -303,6 +303,15 @@ fn project(
             status::Applicability::Unestablished => Applicability::Unestablished,
         };
         let after_owner_read = finding_after_owner_read(status, record);
+        // k of n for the intermittent profile only (plan §5.3).
+        let tally = (record.profile == crate::wire::Profile::RuntimeIntermittentV1).then(|| {
+            let true_rounds = record
+                .rounds
+                .iter()
+                .filter(|round| round.result == crate::wire::OracleResult::True)
+                .count() as u64;
+            (true_rounds, record.rounds.len() as u64)
+        });
         Some((
             FindingSummary {
                 id: lead.clone(),
@@ -324,6 +333,8 @@ fn project(
                 policy_source,
                 status_record: computed.status_record.clone(),
                 deciding_record: computed.deciding_record.clone(),
+                true_rounds: tally.map(|(k, _)| k),
+                declared_rounds: tally.map(|(_, n)| n),
             },
             after_owner_read,
         ))

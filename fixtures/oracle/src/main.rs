@@ -300,7 +300,7 @@ fn main() {
 
     passed += pretraffic_cases(&harness.manifest, target.address()) as u64;
     assert_eq!(
-        passed, 34,
+        passed, 35,
         "the frozen case catalog must stay machine-counted"
     );
     println!(
@@ -440,8 +440,9 @@ fn state_change_cases(harness: &mut Harness) -> u64 {
     // The intermittent write is exercisable only under the controlled
     // profile. Seed 0 refuses order 0 and accepts order 1 (counted from the
     // fix call), so two declared rounds are one `false` and one `true`: the
-    // run is `true` and intermittent. Ten rounds belong to the intermittent
-    // profile (bn-esx7); one record's lineage holds at most 256 inputs.
+    // run is `true` and intermittent. Ten declared rounds run under the
+    // intermittent profile below (bn-esx7); one record's lineage holds at
+    // most 256 inputs.
     harness.fix(
         "intermittent_order_patch",
         json!({"mode": "vulnerable", "seed": 0, "successes": 2, "rounds": 10}),
@@ -466,6 +467,62 @@ fn state_change_cases(harness: &mut Harness) -> u64 {
         .map(|round| round.result)
         .collect::<Vec<_>>();
     assert_eq!(rounds, [OracleResult::False, OracleResult::True]);
+    assert_eq!(
+        intermittent.record.profile,
+        scourge_core::wire::Profile::RuntimeControlledV1
+    );
+
+    // bn-esx7: the same seeded flaw, restarted, under a declared intermittent
+    // run. Every declared round runs with no early stop and is retained; the
+    // seed accepts exactly two of the three (k of n = 2 of 3). Three is the
+    // most this oracle's record can hold: the pinned Investigation refuses a
+    // record with a fourth round's flows as inputs (InvalidInput), so a larger
+    // declaration needs the record split first (see the bone's hand-off).
+    harness.fix(
+        "intermittent_order_patch",
+        json!({"mode": "vulnerable", "seed": 0, "successes": 2, "rounds": 3}),
+    );
+    let declared = case(
+        harness,
+        "F-46-INTERMITTENT",
+        OracleResult::True,
+        Some(Exposure::CrossPrincipal),
+        &[],
+        &["detail", "note"],
+        json!({"rounds": 3, "profile": "runtime-intermittent.v1"}),
+    );
+    assert_eq!(
+        declared.record.profile,
+        scourge_core::wire::Profile::RuntimeIntermittentV1
+    );
+    assert_eq!(
+        declared.record.reproduction,
+        scourge_core::wire::Reproduction::Intermittent
+    );
+    let numbers = declared
+        .record
+        .rounds
+        .iter()
+        .map(|round| round.number)
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [1, 2, 3], "every declared round retained");
+    assert!(
+        declared
+            .record
+            .rounds
+            .iter()
+            .all(|round| !round.flows.is_empty()
+                && round.flows.iter().all(|flow| flow.original.is_some())),
+        "every round retains its flows' originals"
+    );
+    let true_rounds = declared
+        .record
+        .rounds
+        .iter()
+        .filter(|round| round.result == OracleResult::True)
+        .count();
+    assert_eq!(true_rounds, 2, "k of n is 2 of 3");
+    println!("case F-46-INTERMITTENT k={true_rounds} n=3");
     harness.fix("intermittent_order_patch", json!({"mode": "real"}));
     harness.fix("cross_user_order_patch", json!({"mode": "vulnerable"}));
     passed
@@ -1145,6 +1202,18 @@ impl Harness {
                 }
             }
         }
+        // The profile is declared in the request input before the run.
+        let profile = if case
+            .input
+            .arguments()
+            .get("profile")
+            .and_then(Value::as_str)
+            == Some("runtime-intermittent.v1")
+        {
+            scourge_core::wire::Profile::RuntimeIntermittentV1
+        } else {
+            scourge_core::wire::Profile::RuntimeControlledV1
+        };
         let context = VerificationContext::from_execution(
             &execution,
             VerificationRecordOptions {
@@ -1152,6 +1221,7 @@ impl Harness {
                 prev_record_digest: None,
                 policy_rule: None,
                 environment_kind: EnvironmentKind::Simulated,
+                profile,
             },
         )
         .expect("derive fixture context from execution");

@@ -22,7 +22,7 @@ use scourge_core::{
     template::{SlotName, SlotValue, Templates},
     verification::{VerificationContext, VerificationRecordOptions, evaluate_and_publish},
     wire::{
-        AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1, RunState,
+        AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, Profile, ResponseV1, RunState,
         RunSummary,
     },
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError},
@@ -41,6 +41,11 @@ pub struct VerifyArgs {
     /// Number of independently acquired true rounds.
     #[arg(long, default_value_t = DEFAULT_VERIFY_ROUNDS)]
     pub rounds: u64,
+    /// Round rule: `controlled` needs every round true; `intermittent` runs
+    /// exactly --rounds declared rounds, retains every one, and verifies at
+    /// two or more true rounds (plan §5.3).
+    #[arg(long, value_enum, default_value_t = ProfileArg::Controlled)]
+    pub profile: ProfileArg,
     /// Preview a lead-supplied slot as NAME=VALUE.
     #[arg(long = "slot", value_name = "NAME=VALUE", requires = "plan")]
     pub slots: Vec<String>,
@@ -51,6 +56,26 @@ pub struct VerifyArgs {
     pub request_key: Option<RequestKey>,
 }
 
+/// The `--profile` choices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum ProfileArg {
+    Controlled,
+    Intermittent,
+}
+
+impl ProfileArg {
+    const fn wire(self) -> Profile {
+        match self {
+            Self::Controlled => Profile::RuntimeControlledV1,
+            Self::Intermittent => Profile::RuntimeIntermittentV1,
+        }
+    }
+}
+
+/// An intermittent run declares at least two rounds: one true round can
+/// never meet its rule, so the run would be declared unable to verify.
+const MIN_INTERMITTENT_ROUNDS: u64 = 2;
+
 pub fn execute(
     mut context: Context,
     workspace: &BoundWorkspace,
@@ -59,6 +84,15 @@ pub fn execute(
     args: &VerifyArgs,
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
+    if args.profile == ProfileArg::Intermittent && args.rounds < MIN_INTERMITTENT_ROUNDS {
+        return fail(
+            &context,
+            ErrorCode::UsageError,
+            CommitStatus::NotCommitted,
+            Effect::None,
+            "An intermittent run declares at least two rounds with --rounds.",
+        );
+    }
     if args.plan {
         let slots = match preview_slots(&args.slots) {
             Ok(value) => value,
@@ -72,7 +106,7 @@ pub fn execute(
                 );
             }
         };
-        return lead::plan(
+        let mut response = lead::plan(
             context,
             workspace,
             engagement,
@@ -81,6 +115,26 @@ pub fn execute(
             args.rounds,
             &slots,
         );
+        if args.profile == ProfileArg::Intermittent {
+            if let Some(experiment) = response.extensions.get_mut("experiment") {
+                experiment["profile"] = json!(Profile::RuntimeIntermittentV1);
+                experiment["declared_rounds"] = json!(args.rounds);
+                experiment["early_stop"] = json!(false);
+            }
+            for action in &mut response.next {
+                if action
+                    .argv
+                    .get(1)
+                    .is_some_and(|word| word.as_str() == "verify")
+                {
+                    action.argv.extend(
+                        ["--profile", "intermittent"]
+                            .map(|word| word.parse().expect("profile argv")),
+                    );
+                }
+            }
+        }
+        return response;
     }
     if args.rounds == 0 {
         return fail(
@@ -198,17 +252,18 @@ pub fn execute(
             );
         }
     };
-    let input = match request::Invocation::new(
-        "verify",
-        json!({
-            "lead_id": args.lead,
-            "lead_revision": current.lead.revision,
-            "engagement_revision": manifest.revision(),
-            "rounds": args.rounds,
-        }),
-    )
-    .normalize()
-    {
+    let mut arguments = json!({
+        "lead_id": args.lead,
+        "lead_revision": current.lead.revision,
+        "engagement_revision": manifest.revision(),
+        "rounds": args.rounds,
+    });
+    // The declared profile is part of the request. The controlled default is
+    // left out so earlier request keys keep their bytes.
+    if args.profile == ProfileArg::Intermittent {
+        arguments["profile"] = json!(args.profile.wire());
+    }
+    let input = match request::Invocation::new("verify", arguments).normalize() {
         Ok(value) => value,
         Err(_) => {
             return fail(
@@ -542,6 +597,7 @@ pub fn execute(
             prev_record_digest: head.record_digest,
             policy_rule: None,
             environment_kind: runtime.environment_kind,
+            profile: args.profile.wire(),
         },
     ) {
         Ok(value) => value,

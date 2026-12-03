@@ -1800,6 +1800,7 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
             prev_record_digest: None,
             policy_rule: None,
             environment_kind: EnvironmentKind::Simulated,
+            profile: Profile::RuntimeControlledV1,
         },
     )
     .unwrap();
@@ -1820,6 +1821,7 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
                 prev_record_digest: None,
                 policy_rule: None,
                 environment_kind: EnvironmentKind::Original,
+                profile: Profile::RuntimeControlledV1,
             },
         ),
         Err(RecordError::ContextMismatch)
@@ -1836,6 +1838,7 @@ fn qualified_verifier_publishes_from_a_sealed_acquisition_and_exact_readback() {
                     revision: 1,
                 }),
                 environment_kind: EnvironmentKind::Simulated,
+                profile: Profile::RuntimeControlledV1,
             },
         ),
         Err(RecordError::ContextMismatch)
@@ -3717,10 +3720,18 @@ fn coherent_standing_projection_uses_status_profile_evidence_and_bindings() {
     );
 }
 
-#[test]
-fn coherent_standing_excludes_reevaluable_mixed_profiles() {
+/// Publish a record with rounds true, false and then `extra_true` more true
+/// rounds, under `profile`, and say whether the finding qualifies as standing.
+fn mixed_profile_is_standing(profile: Profile, extra_true: bool) -> bool {
+    mixed_profile_projection(profile, extra_true).0
+}
+
+fn mixed_profile_projection(
+    profile: Profile,
+    extra_true: bool,
+) -> (bool, Option<crate::wire::FindingSummary>) {
     use crate::verification::status::{RegistrySnapshot, standing_true_records};
-    for profile in [Profile::RuntimeControlledV1, Profile::RuntimeIntermittentV1] {
+    {
         let mut positive = fixture(F2Case::True);
         let negative = fixture(F2Case::False);
         let copies: HashMap<String, Artifact> = negative
@@ -3760,6 +3771,46 @@ fn coherent_standing_excludes_reevaluable_mixed_profiles() {
                 .map(|a| copies[a.artifact_id.as_str()].clone()),
         );
         positive.rounds.push(round);
+        if extra_true {
+            let third = fixture(F2Case::True);
+            let copies: HashMap<String, Artifact> = third
+                .evidence
+                .bytes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, bytes)| {
+                    (
+                        id.clone(),
+                        positive
+                            .evidence
+                            .insert(&format!("third_{id}"), bytes.clone()),
+                    )
+                })
+                .collect();
+            let mut round = third.rounds[0].clone();
+            round.number = 3;
+            for flow in &mut round.flows {
+                if let Some(original) = &mut flow.reference.original {
+                    *original = copies[original.artifact_id.as_str()].clone();
+                }
+            }
+            for cleanup in &mut round.cleanup {
+                cleanup.round = 3;
+                for flow in &mut cleanup.flows {
+                    if let Some(original) = &mut flow.original {
+                        *original = copies[original.artifact_id.as_str()].clone();
+                    }
+                }
+            }
+            positive.retained.extend(
+                third
+                    .retained
+                    .iter()
+                    .map(|a| copies[a.artifact_id.as_str()].clone()),
+            );
+            positive.rounds.push(round);
+        }
         let mut publication = publication_store(&positive, OracleResult::True);
         let mut ctx = context();
         ctx.profile = profile;
@@ -3785,11 +3836,48 @@ fn coherent_standing_excludes_reevaluable_mixed_profiles() {
             linked.reevaluate(&published.stored.artifact).is_ok(),
             "retained mixed evidence must re-evaluate"
         );
+        let standing = !standing_true_records(&linked, &RegistrySnapshot::compiled()).is_empty();
+        let projected = crate::verification::coherent_read::read_with(
+            &reader,
+            &positive.engagement,
+            lead,
+            crate::verification::status::Audience::Internal,
+            1,
+            |_| Ok(Some(serde_json::json!({"sequence": 1}))),
+            |_, _| Ok(linked.clone()),
+        )
+        .unwrap();
+        (standing, projected.finding)
+    }
+}
+
+#[test]
+fn coherent_standing_excludes_reevaluable_mixed_profiles() {
+    for profile in [Profile::RuntimeControlledV1, Profile::RuntimeIntermittentV1] {
         assert!(
-            standing_true_records(&linked, &RegistrySnapshot::compiled()).is_empty(),
-            "one true round must not qualify for {profile:?}"
+            !mixed_profile_is_standing(profile, false),
+            "one true round of two must not qualify for {profile:?}"
         );
     }
+}
+
+/// Mixed rounds are never verified under the controlled profile, and the
+/// intermittent profile verifies them only at two or more true rounds (§5.3).
+#[test]
+fn two_true_rounds_in_three_qualify_only_for_the_intermittent_profile() {
+    assert!(
+        !mixed_profile_is_standing(Profile::RuntimeControlledV1, true),
+        "controlled needs every round true"
+    );
+    let (standing, finding) = mixed_profile_projection(Profile::RuntimeIntermittentV1, true);
+    assert!(standing, "intermittent needs at least two true rounds");
+    // The finding carries k of n for the "Verified intermittent behavior"
+    // display; a controlled finding carries neither.
+    let finding = finding.expect("a verified intermittent finding");
+    assert_eq!(
+        (finding.true_rounds, finding.declared_rounds),
+        (Some(2), Some(3))
+    );
 }
 
 mod status_properties;

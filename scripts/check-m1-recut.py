@@ -366,7 +366,11 @@ def main() -> None:
     responses = section(plan, "### 8.4 Responses", "### 8.5")
     response_example = json.loads(responses.split("```json", 1)[1].split("```", 1)[0])
     assert set(response_example) == set(registry["shapes"]["scourge.response.v1"])
-    assert set(response_example["finding"]) == set(registry["shapes"]["finding"])
+    # Optional members (the intermittent k of n tally) are absent from the
+    # controlled example.
+    assert set(response_example["finding"]) == set(registry["shapes"]["finding"]) - set(
+        registry.get("optional_fields", {}).get("finding", [])
+    )
     assert set(response_example["run"]) == set(registry["shapes"]["run"])
     packages = section(plan, "### 12.2 Work packages", "### 12.3")
     assert all(marker in packages for marker in ("M0-ADD-01", "M0-ADD-02", "M0-ADD-03", "M0-ADD-04"))

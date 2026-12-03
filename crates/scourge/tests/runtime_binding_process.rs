@@ -293,3 +293,60 @@ fn a_state_change_lead_without_mutate_is_refused_before_any_traffic() {
     assert_eq!(refused["effects"], "none");
     assert!(refused["run_id"].is_null(), "{refused:#}");
 }
+
+// bn-esx7: `verify --profile intermittent --rounds N` declares N before the
+// run. The plan records the profile and the round count, and an intermittent
+// run of fewer than two rounds is refused as a usage error (nothing is sent;
+// no run exists). The controlled plan carries no profile declaration.
+#[test]
+fn an_intermittent_plan_records_its_declared_rounds_and_refuses_fewer_than_two() {
+    let world = World::new();
+    let (ok, added) = world.json(&[
+        "--engagement",
+        "demo",
+        "lead",
+        "add",
+        "Another account can edit my order note",
+        "--class",
+        "web-authz/state-change",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob",
+    ]);
+    assert!(ok, "{added:#}");
+    let id = added["lead"]["id"].as_str().unwrap().to_owned();
+
+    let (ok, planned) = world.json(&[
+        "--engagement",
+        "demo",
+        "verify",
+        &id,
+        "--plan",
+        "--profile",
+        "intermittent",
+        "--rounds",
+        "10",
+    ]);
+    assert!(ok, "{planned:#}");
+    assert_eq!(planned["experiment"]["profile"], "runtime-intermittent.v1");
+    assert_eq!(planned["experiment"]["declared_rounds"], 10);
+    assert_eq!(planned["experiment"]["early_stop"], false);
+
+    let (ok, controlled) = world.json(&["--engagement", "demo", "verify", &id, "--plan"]);
+    assert!(ok, "{controlled:#}");
+    assert!(
+        controlled["experiment"].get("profile").is_none(),
+        "{controlled:#}"
+    );
+
+    for extra in [&["--plan"][..], &[][..]] {
+        let mut words = vec!["--engagement", "demo", "verify", id.as_str()];
+        words.extend(extra);
+        words.extend(["--profile", "intermittent", "--rounds", "1"]);
+        let (ok, refused) = world.json(&words);
+        assert!(!ok, "{refused:#}");
+        assert_eq!(refused["error"]["code"], "USAGE_ERROR", "{refused:#}");
+        assert!(refused["run_id"].is_null(), "{refused:#}");
+    }
+}

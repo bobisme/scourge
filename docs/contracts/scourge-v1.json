@@ -96,7 +96,9 @@
       "enforcement": "enforcement",
       "policy_source": "policy_source?",
       "status_record": "string?",
-      "deciding_record": "string?"
+      "deciding_record": "string?",
+      "true_rounds": "uint?",
+      "declared_rounds": "uint?"
     },
     "finding_caveats": {
       "after_owner_read": "boolean"
@@ -125,7 +127,8 @@
       "schema": "=scourge.request-input.v1", "command": "string", "arguments": "object"
     },
     "verify_arguments": {
-      "lead_id": "string", "lead_revision": "uint?", "engagement_revision": "uint?", "rounds": "uint"
+      "lead_id": "string", "lead_revision": "uint?", "engagement_revision": "uint?", "rounds": "uint",
+      "profile": "profile?"
     },
     "retest_arguments": {
       "finding_id": "string", "engagement_revision": "uint?", "mode": "retest_mode", "rounds": "uint?"
@@ -251,6 +254,8 @@
   "extensible_shapes": ["scourge.response.v1"],
   "optional_fields": {
     "scourge.response.v1": ["finding_caveats"],
-    "scourge.verification.v1": ["operator_registry_digest"]
+    "scourge.verification.v1": ["operator_registry_digest"],
+    "verify_arguments": ["profile"],
+    "finding": ["true_rounds", "declared_rounds"]
   }
 }

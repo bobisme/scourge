@@ -90,6 +90,8 @@ pub struct VerificationRecordOptions {
     pub prev_record_digest: Option<Sha256Digest>,
     pub policy_rule: Option<PolicyRule>,
     pub environment_kind: EnvironmentKind,
+    /// The profile declared with the request, before any round ran.
+    pub profile: Profile,
 }
 
 impl VerificationContext {
@@ -122,7 +124,7 @@ impl VerificationContext {
                 .lead_revision
                 .ok_or(RecordError::ContextMismatch)?,
             policy_rule: options.policy_rule,
-            profile: Profile::RuntimeControlledV1,
+            profile: options.profile,
             target: observed.target.clone(),
             environment_kind: observed.environment_kind,
             custody: observed.custody,
@@ -151,6 +153,7 @@ impl VerificationContext {
                 prev_record_digest: self.prev_record_digest.clone(),
                 policy_rule: self.policy_rule.clone(),
                 environment_kind: self.environment_kind,
+                profile: self.profile,
             },
         )?;
         if *self != expected {
