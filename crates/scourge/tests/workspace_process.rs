@@ -377,6 +377,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // Next reads coordination metadata only. R-1 has no trusted
                 // evidence, so it suggests that run.
                 "next" | "next --engagement demo --format json" => "next",
+                "handoff" | "handoff --engagement demo --format json" => "handoff",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -408,7 +409,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 18);
+    assert_eq!(seen.len(), 20);
     assert_eq!(demo_examples.len(), 2);
 }
 #[test]

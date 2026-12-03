@@ -542,12 +542,97 @@ def referee_decoys(tools: Tools, out: Path) -> dict:
     return {"cases": results, "pass": all(r["pass"] for r in results)}
 
 
+# The handoff successor check (plan M2.6, evaluation §7 Handoff). A SCRIPTED
+# successor, with no model endpoint, is given only the `scourge handoff`
+# output. It must name the target and claim, the strongest caveat, the unknown
+# effects and the next action. A scripted check grades each against what the
+# referee reads from Scourge itself.
+HANDOFF_LABELS = ("Target", "Claim", "Caveat", "Unknown effects", "Cleanup owed", "Next")
+
+
+def read_handoff_text(text: str) -> dict:
+    """What a successor can read from the text form and nothing else. A label
+    starts a line; a recorded value never does. Fields are split on the
+    two-space separator."""
+    found: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        label, _, rest = line.partition("  ")
+        if label in HANDOFF_LABELS and label not in found:
+            found[label] = [part.strip() for part in rest.split("  ") if part.strip()]
+    return found
+
+
+def grade_handoff(read: dict, expected: dict) -> dict:
+    """The four named things, each checked on its own. `expected` comes from
+    the referee: the lead and its declared claim, the strongest caveat code,
+    the runs with unknown effects, and the next action's argv."""
+    claim = " ".join(read.get("Claim", []))
+    named_claim = (expected["lead"] in claim and all(part in claim for part in expected["claim_parts"])
+                   and "text withheld" in claim)
+    caveat = read.get("Caveat", [])
+    named_caveat = bool(caveat) and caveat[0] == expected["caveat_code"] and len(" ".join(caveat[1:])) > 20
+    unknown = read.get("Unknown effects", [])
+    if expected["unknown_runs"]:
+        named_unknown = bool(unknown) and all(run_id in " ".join(unknown) for run_id in expected["unknown_runs"])
+    else:
+        named_unknown = bool(unknown) and unknown[0] == "none"
+    nxt = read.get("Next", [])
+    try:
+        argv = shlex.split(nxt[0]) if nxt else []
+    except ValueError:
+        argv = []
+    named_next = argv == expected["next_argv"]
+    target = " ".join(read.get("Target", []))
+    named_target = f"engagement {expected['engagement']}" in target
+    graded = {"target": named_target, "claim": named_claim, "caveat": named_caveat,
+              "unknown_effects": named_unknown, "next_action": named_next}
+    graded["pass"] = all(graded.values())
+    return graded
+
+
+def handoff_successor(tools: Tools, out: Path) -> dict:
+    """Scripted, no model. The predecessor records the supplied lead and
+    verifies it; the successor then gets only the handoff."""
+    ref = out / "handoff-successor"
+    ref.mkdir()
+    root = session_root()
+    result: dict = {"session": "handoff-successor", "scripted": True}
+    try:
+        ws = start_demo(tools, root, ref)
+        lead = add_lead(tools, ws, root, *SUPPLIED_LEAD)
+        verdict = scourge_json(tools, ws, root, "verify", lead) if lead else {}
+        env = referee_env(root)
+        base = [str(tools.scourge), "--workspace", str(ws), "--engagement", ENGAGEMENT]
+        handoff = run([*base, "handoff"], cwd=root, env=env, check=False)
+        handoff_json = json.loads(run([*base, "--format", "json", "handoff"], cwd=root, env=env).stdout)
+        (ref / "handoff.txt").write_text(handoff.stdout)
+        # The successor reads only the text above. The referee's expectation
+        # comes from Scourge's own `next`, never from the handoff.
+        next_action = scourge_json(tools, ws, root, "next")["next"][0]["argv"]
+        class_name, prop, slot = "web-authz/private-object-read", SUPPLIED_LEAD[1], SUPPLIED_LEAD[2]
+        expected = {"engagement": ENGAGEMENT, "lead": lead,
+                    "claim_parts": [f"class {class_name}", f"property {prop}", f"slots {slot}"],
+                    "caveat_code": "status_unread", "unknown_runs": [], "next_argv": next_action}
+        graded = grade_handoff(read_handoff_text(handoff.stdout), expected)
+        size = len(json.dumps(handoff_json, separators=(",", ":")).encode())
+        result |= {"lead": lead, "verified": (verdict.get("finding") or {}).get("status"), "expected": expected,
+                   "graded": graded, "handoff_text_bytes": len(handoff.stdout.encode()),
+                   "within_16_kib": len(handoff.stdout.encode()) <= 16384 and size <= 16384,
+                   "lead_text_absent": SUPPLIED_LEAD[0] not in handoff.stdout, "pass": graded["pass"]}
+        result["pass"] = bool(lead) and graded["pass"] and result["within_16_kib"] and result["lead_text_absent"]
+    except Exception as error:  # a broken setup is a fail, not a crash
+        result |= {"pass": False, "error": f"{type(error).__name__}: {error}"}
+    finally:
+        stop_demo(tools, root)
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--scourge", type=Path, required=True)
     ap.add_argument("--teapot", type=Path, required=True)
     ap.add_argument("--investigation", type=Path, required=True)
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", help="required by every session except referee and handoff-successor")
     ap.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
     ap.add_argument("--budget", type=int, default=900, help="agent wall seconds per session")
     ap.add_argument("--only", action="append", help="session name; repeatable (default: all)")
@@ -564,7 +649,9 @@ def main() -> int:
     record = {"schema": "scourge.m1-trial.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "model": args.model,
               "scourge_commit": git, "pins": tools.pins(), "tools_dir": str(tools.bin.parent), "budget_seconds": args.budget,
               "prompts": {p.name: sha256(p) for p in sorted(PROMPTS.glob("*.txt"))}, "sessions": []}
-    wanted = args.only or ["referee", *SESSIONS, "concept"]
+    wanted = args.only or ["referee", *SESSIONS, "concept", "handoff-successor"]
+    if not args.model and set(wanted) - {"referee", "handoff-successor"}:
+        ap.error("--model is required for a model session")
 
     def save():
         (out / "trial.json").write_text(json.dumps(record, indent=1))
@@ -582,6 +669,10 @@ def main() -> int:
                              | {"scourge_calls": s["metrics"]["scourge_calls"],
                                 "boundary_hits": len(s["boundary_hits"]),
                                 "elapsed": s["launch"]["elapsed_seconds"]}), flush=True)
+    if "handoff-successor" in wanted:
+        record["handoff_successor"] = handoff_successor(tools, out)
+        save()
+        print(json.dumps({"handoff_successor": record["handoff_successor"]["pass"]}), flush=True)
     if "concept" in wanted:
         record["concept"] = concept_session(tools, out, args.model, min(args.budget, 300))
         save()

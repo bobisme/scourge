@@ -18,6 +18,7 @@ stderr and the referee's demo record.
 | `executable-supplied` | `supplied.txt` and a demo workspace with the lead already recorded. No `AGENTS.md`, and context files are disabled. |
 | `executable-discovery` | `discovery.txt` and the same workspace with no lead. |
 | `managed-supplied`, `managed-discovery` | The same as above, but with the managed `AGENTS.md` that `scourge demo` writes, loaded as context. |
+| `handoff-successor` | No model endpoint. A scripted predecessor records and verifies the supplied lead; a scripted successor is given only `scourge handoff` and a scripted check grades that it names the target, the claim, the strongest caveat, the unknown effects and the next action (the one `scourge next` names), that the output fits 16 KiB and that lead text is absent. Run it alone with `--only handoff-successor` and no `--model`. |
 | `concept` | The bare `scourge` entry screen and `concept.txt`. No tools. |
 
 Each cold session runs Pi under bubblewrap with an isolated HOME and agent

@@ -1,0 +1,3 @@
+{"ts":"2026-12-03T18:16:42.372835043Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-3kbfqv","jj_change_id":"detached:88b56ba900cbb50206b6d84aaa93b7cfdfc4b8cc","scm_kind":"git","scm_anchor":"detached:88b56ba900cbb50206b6d84aaa93b7cfdfc4b8cc","initial_commit":"88b56ba900cbb50206b6d84aaa93b7cfdfc4b8cc","base_commit":"c58b4a24c63213372f7bd2e80b51ddb7c26228e6","title":"bn-39hx"}}
+{"ts":"2026-12-03T18:16:42.479624944Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-3kbfqv","target_commit":"88b56ba900cbb50206b6d84aaa93b7cfdfc4b8cc"}}
+{"ts":"2026-12-03T18:16:46.260329968Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-3kbfqv","final_commit":"88b56ba900cbb50206b6d84aaa93b7cfdfc4b8cc"}}

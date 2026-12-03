@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use scourge_core::{
     ids::{EngagementId, LeadId, WireText},
     response::Context,
-    store::{StoreError, read::Scope},
+    store::{StoreError, entry::EntrySnapshot, read::Scope},
     verification::status::{LeadState, ObjectionState, lead_state, objections, refutation},
     wire::{
         Action, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, ResponseV1,
@@ -56,29 +56,29 @@ const LEAD_MISSING: &str =
 /// last answer was false. The full-depth read computes it. `retest --plan`
 /// refuses a finding with no current evidence read, so it is not suggested
 /// blind; `report` does not ship yet. This is the seam for both.
-const FINDING: &str = "Verification records are linked. The full read computes the status that decides retest FINDING --plan or a report.";
+pub(crate) const FINDING: &str = "Verification records are linked. The full read computes the status that decides retest FINDING --plan or a report.";
 /// An objection that is not withdrawn: the finding reads disputed until a
 /// run published after it decides the finding (§5.5).
-const DISPUTED: &str = "An objection is recorded and not withdrawn. The full read shows whether a later run decided it; otherwise a new run or a withdrawal resolves it.";
+pub(crate) const DISPUTED: &str = "An objection is recorded and not withdrawn. The full read shows whether a later run decided it; otherwise a new run or a withdrawal resolves it.";
 
-struct Suggestion {
-    category: Category,
-    subject: String,
-    reason: &'static str,
+pub(crate) struct Suggestion {
+    pub(crate) category: Category,
+    pub(crate) subject: String,
+    pub(crate) reason: &'static str,
     missing: Option<Vec<String>>,
     disputed: bool,
-    action: Action,
+    pub(crate) action: Action,
 }
 
 /// Every suggestion in category order. The caller keeps the first [`LIMIT`].
-fn suggestions(
+pub(crate) fn suggestions(
     context: &Context,
     scope: &Scope<'_>,
     operator: &std::collections::BTreeMap<
         scourge_core::template::SlotName,
         scourge_core::workspace::TrustedPrincipalSlot,
     >,
-) -> Result<Vec<Suggestion>, StoreError> {
+) -> Result<(EntrySnapshot, Vec<Suggestion>), StoreError> {
     // Runs and the chain come from the same projection as status, so status's
     // Next line is the first of these whenever one is present.
     let snapshot = scope.entry_status()?;
@@ -172,7 +172,7 @@ fn suggestions(
     findings.sort_by_key(|finding| !finding.disputed);
     found.extend(findings);
     debug_assert!(found.is_sorted_by_key(|suggestion| suggestion.category));
-    Ok(found)
+    Ok((snapshot, found))
 }
 
 fn finding_action(context: &Context, lead: &LeadId) -> Action {
@@ -206,7 +206,7 @@ pub(crate) fn dispatch(
     let operator = entry::operator_slots(Some(workspace), engagement.as_str());
     let found = store.snapshot(|snapshot| {
         let scope = snapshot.scope(engagement.clone())?;
-        suggestions(&context, &scope, &operator)
+        suggestions(&context, &scope, &operator).map(|(_, found)| found)
     });
     let found = match found {
         Ok(found) => found,

@@ -301,6 +301,7 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
             Some("SECS") => vec!["1".into()],
+            Some("BYTES") => vec!["4096".into()],
             Some("HOST:PORT") => vec!["10.0.0.1:80".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs a seed here"),
             None => vec![word.clone()],
@@ -406,6 +407,7 @@ fn envelopes_are_byte_identical_through_the_broker() {
     let mut minted = 0;
     let mut refused = 0;
     let mut read_only_next = 0;
+    let mut read_only_handoff = 0;
     for seed in scourge::cli_action_discovery_seeds() {
         for seed in expand(&seed, &live) {
             let scoped: Vec<String> = ["--engagement", ENGAGEMENT]
@@ -458,6 +460,7 @@ fn envelopes_are_byte_identical_through_the_broker() {
                 if expected.stdout == actual.stdout {
                     identical += 1;
                     read_only_next += usize::from(seed == ["next"]);
+                    read_only_handoff += usize::from(seed == ["handoff"]);
                     continue;
                 }
                 // Two executions of a command that mints a lead draw two
@@ -475,6 +478,8 @@ fn envelopes_are_byte_identical_through_the_broker() {
     assert!(refused > 20, "refused {refused}");
     // `next` is a read-only worker command: it passes through unchanged.
     assert_eq!(read_only_next, 4, "next in every transport case");
+    // So is `handoff`: a worker may read it, and it is byte-identical.
+    assert_eq!(read_only_handoff, 4, "handoff in every transport case");
     assert!(minted > 0 && minted < identical / 10, "minted {minted}");
 }
 

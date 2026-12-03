@@ -57,9 +57,9 @@ const START: &str =
 pub(crate) const CLOSING: &str =
     "A lead is free to record. Only scourge verify can make a finding verified.";
 const AUTHORITY_ADVICE: &str = "No operator-bound verifier runtime or transport. Lead add and verify --plan work; live verify needs the operator to bind one.";
-const LEAD_CAVEAT: &str =
+pub(crate) const LEAD_CAVEAT: &str =
     "A lead is an observation. Verification requires independent controls and retained evidence.";
-const STATE_CAVEAT: &str = "Pass validity and current findings require separate evidence. Shared custody allows the same account to alter its local state.";
+pub(crate) const STATE_CAVEAT: &str = "Pass validity and current findings require separate evidence. Shared custody allows the same account to alter its local state.";
 const TEAPOT_CAVEAT: &str =
     "A Teapot finding or Teapot lead is a discovery input. Verification requires Scourge evidence.";
 pub(crate) const UNKNOWN_EFFECTS: &str = "Effects are unknown. Review the run before continuing.";

@@ -167,16 +167,36 @@ fn launch(cwd: &Path, state: &Path, args: &[&str]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Drain both pipes while waiting: a response larger than the pipe buffer
+    // (one page when the host is short of pipe memory) would block the child.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let timeout = Instant::now() + Duration::from_secs(5);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= timeout {
             child.kill().unwrap();
             let _ = child.wait();
             panic!("scourge {args:?} did not exit");
         }
         thread::sleep(Duration::from_millis(5));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
     }
-    child.wait_with_output().unwrap()
 }
 
 fn machine(output: Output) -> ResponseV1 {
@@ -348,6 +368,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
             Some("SECS") => vec!["0".into()],
+            Some("BYTES") => vec!["4096".into(), "99".into()],
             // Not loopback: serve refuses the relay before binding anything.
             Some("HOST:PORT") => vec!["10.0.0.1:80".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs an explicit safe seed"),
@@ -1452,4 +1473,213 @@ fn next_names_a_disputed_finding_until_its_objection_is_withdrawn() {
     ]);
     assert!(withdrawn.status.success(), "{withdrawn:?}");
     assert!(suggestion(&fixture).get("disputed").is_none());
+}
+
+fn handoff_json(fixture: &TestWorkspace, extra: &[&str]) -> (Output, ResponseV1) {
+    let mut args = vec!["--json", "--engagement", "orders", "handoff"];
+    args.extend_from_slice(extra);
+    let output = fixture.call(&args);
+    let response = machine(Output {
+        status: output.status,
+        stdout: output.stdout.clone(),
+        stderr: output.stderr.clone(),
+    });
+    (output, response)
+}
+
+/// A successor given only the handoff can name the target, the claim, the
+/// strongest caveat, the unknown effects and the next action; the action is
+/// the one `next` and `status` name, and it runs as printed.
+#[test]
+fn handoff_names_target_claim_caveat_unknown_effects_and_next_action() {
+    let fixture = next_fixture("unknown_effects");
+    let before = (content(&fixture.root), content(&fixture.state));
+    let (_, response) = handoff_json(&fixture, &[]);
+    assert_eq!(response.command.as_ref().unwrap().as_str(), "handoff");
+    let handoff = &response.extensions["handoff"];
+    assert_eq!(handoff["target"]["engagement"], "orders");
+    assert_eq!(handoff["target"]["required_custody"], "shared");
+    assert_eq!(handoff["caveat"]["code"], "unknown_effects");
+    assert!(
+        handoff["caveat"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Effects are unknown.")
+    );
+    assert_eq!(handoff["unknown_effects"]["runs"][0], "R-effects");
+    assert!(
+        handoff["unknown_effects"]["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Do not repeat")
+    );
+    assert_eq!(handoff["owed_cleanup"]["runs"][0], "R-cleanup");
+    assert!(handoff["claim"]["id"].as_str().unwrap().starts_with("L-"));
+    // Lead text is withheld, as in every read; the claim is named by its
+    // declared class, property and principals.
+    assert_eq!(handoff["claim"]["text_withheld"], true);
+    assert!(!handoff.to_string().contains("hostile lead body"));
+
+    let next = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    let status = machine(fixture.call(&["--json", "--engagement", "orders", "status"]));
+    assert_eq!(response.next, [next.next[0].clone()]);
+    assert_eq!(response.next[0], status.next[0]);
+    assert!(words(&response.next[0]).ends_with(&["show", "R-effects"]));
+    assert_eq!(
+        handoff["next_action"]["argv"].as_array().unwrap().len(),
+        response.next[0].argv.len()
+    );
+    let mut harness = ActionHarness::default();
+    harness.collect(&response);
+    harness.launch_all(&fixture);
+
+    // Text carries the same fields, and a recorded value never starts a label line.
+    let text = text(fixture.call(&["--engagement", "orders", "handoff"]));
+    let labels: Vec<_> = text
+        .lines()
+        .map(|line| line.split("  ").next().unwrap())
+        .collect();
+    for label in [
+        "Target",
+        "Claim",
+        "Caveat",
+        "Unknown effects",
+        "Cleanup owed",
+        "Next",
+    ] {
+        assert_eq!(
+            labels.iter().filter(|l| **l == label).count(),
+            1,
+            "{label}: {text}"
+        );
+    }
+    assert!(
+        text.contains("Unknown effects  1 run(s)  R-effects"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert_eq!((content(&fixture.root), content(&fixture.state)), before);
+}
+
+#[test]
+fn handoff_with_nothing_recorded_says_so_and_points_at_lead_add() {
+    let fixture = TestWorkspace::new();
+    let (_, response) = handoff_json(&fixture, &[]);
+    let handoff = &response.extensions["handoff"];
+    assert!(handoff["claim"].is_null());
+    assert_eq!(handoff["unknown_effects"]["count"], 0);
+    assert_eq!(handoff["caveat"]["code"], "shared_state");
+    assert!(words(&response.next[0]).ends_with(&["lead", "add", "--help"]));
+    let text = text(fixture.call(&["handoff"]));
+    assert!(text.contains("Claim  none recorded"), "{text}");
+    assert!(text.contains("Unknown effects  none"), "{text}");
+}
+
+/// The bound is on the encoded response, exact: the full response fits at its
+/// own size and loses an entry one byte below it. With thousands of leads the
+/// default stays within 16 KiB and keeps every fixed field.
+#[test]
+fn handoff_is_bounded_exactly_and_by_default_to_16_kib() {
+    let fixture = TestWorkspace::new();
+    let mut store = fixture.store();
+    for id in 0..300 {
+        seed_next_lead(
+            &mut store,
+            &fixture.id,
+            &format!("L-{id:05}"),
+            Some("web-authz/private-object-read"),
+        );
+    }
+    drop(store);
+    let (full, response) = handoff_json(&fixture, &["--max-bytes", "65536"]);
+    let size = full.stdout.len();
+    assert!((10_000..65_536).contains(&size), "{size}");
+    assert_eq!(response.extensions["handoff"]["entries_omitted"], 0);
+    assert_eq!(
+        response.extensions["handoff"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        300
+    );
+
+    let exact = size.to_string();
+    let (at, response) = handoff_json(&fixture, &["--max-bytes", &exact]);
+    assert_eq!(at.stdout.len(), size);
+    assert_eq!(response.extensions["handoff"]["entries_omitted"], 0);
+
+    let below = (size - 1).to_string();
+    let (under, response) = handoff_json(&fixture, &["--max-bytes", &below]);
+    assert!(under.stdout.len() < size, "{} {size}", under.stdout.len());
+    let handoff = &response.extensions["handoff"];
+    assert_eq!(handoff["entries_omitted"], 1);
+    assert_eq!(handoff["entries"].as_array().unwrap().len(), 299);
+
+    // Default: 16 KiB, and a shorter bound fits in turn.
+    let (default, response) = handoff_json(&fixture, &[]);
+    assert!(
+        default.stdout.len() <= 16 * 1024,
+        "{}",
+        default.stdout.len()
+    );
+    assert_eq!(response.extensions["handoff"]["bound_bytes"], 16 * 1024);
+    for bound in [4096usize, 8192, 16 * 1024] {
+        let (output, response) = handoff_json(&fixture, &["--max-bytes", &bound.to_string()]);
+        assert!(
+            output.stdout.len() <= bound,
+            "{bound}: {}",
+            output.stdout.len()
+        );
+        let handoff = &response.extensions["handoff"];
+        assert_eq!(handoff["counts"]["leads"], 300);
+        assert!(handoff["entries_omitted"].as_u64().unwrap() > 0, "{bound}");
+        for field in [
+            "target",
+            "claim",
+            "caveat",
+            "unknown_effects",
+            "next_action",
+        ] {
+            assert!(!handoff[field].is_null(), "{bound}: {field}");
+        }
+        let text = fixture.call(&[
+            "--engagement",
+            "orders",
+            "handoff",
+            "--max-bytes",
+            &bound.to_string(),
+        ]);
+        assert!(
+            text.stdout.len() <= bound,
+            "{bound}: text {}",
+            text.stdout.len()
+        );
+        assert!(
+            String::from_utf8(text.stdout)
+                .unwrap()
+                .contains("Omitted  ")
+        );
+    }
+
+    // Outside the supported range is a usage error and nothing runs.
+    for bad in ["4095", "262145", "0", "many"] {
+        let output = fixture.call(&["--engagement", "orders", "handoff", "--max-bytes", bad]);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {output:?}");
+    }
+}
+
+#[test]
+fn handoff_stays_within_the_default_bound_with_two_thousand_leads_and_many_runs() {
+    let fixture = next_fixture("unknown_effects");
+    let mut store = fixture.store();
+    for id in 100..2100 {
+        seed_lead(&mut store, &fixture.id, id, LEAD_BODY);
+    }
+    drop(store);
+    let (output, response) = handoff_json(&fixture, &[]);
+    assert!(output.stdout.len() <= 16 * 1024, "{}", output.stdout.len());
+    let handoff = &response.extensions["handoff"];
+    assert!(handoff["entries_omitted"].as_u64().unwrap() > 1000);
+    assert_eq!(handoff["unknown_effects"]["runs"][0], "R-effects");
+    assert_eq!(handoff["caveat"]["code"], "unknown_effects");
 }

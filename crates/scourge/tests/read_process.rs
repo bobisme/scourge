@@ -1229,6 +1229,13 @@ fn no_native_reads(fixture: &Fixture) {
         ),
         // `next` reads runs, chain and leads only from coordination metadata.
         (&["next"][..], "/suggestions/0/category", "unknown_effects"),
+        // `handoff` is built from the same read: it names the unknown effects.
+        (&["handoff"][..], "/handoff/caveat/code", "unknown_effects"),
+        (
+            &["handoff"][..],
+            "/handoff/unknown_effects/runs/0",
+            "R-local",
+        ),
     ] {
         let output = guarded(binary)
             .args(["--workspace", root, "--engagement", SCOPE, "--json"])

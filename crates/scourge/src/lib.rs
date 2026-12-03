@@ -32,6 +32,7 @@ mod engagement_close;
 mod engagement_draft;
 mod engagement_stop;
 mod finding;
+mod handoff;
 mod lead;
 mod managed_guide;
 mod next;
@@ -83,6 +84,11 @@ pub enum Command {
         after_help = "Examples:\n  scourge next\n  scourge next --engagement demo --format json\n\nOrder: runs with unknown effects, runs with owed cleanup, integrity problems, leads ready to verify, leads missing slots, findings awaiting retest or report. Every suggestion is a read that sends nothing. Next reads only local coordination metadata: it opens no instrument, evidence or credential."
     )]
     Next,
+    /// Print bounded continuation context for a successor agent.
+    #[command(
+        after_help = "Examples:\n  scourge handoff\n  scourge handoff --engagement demo --format json\n\nNames the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing."
+    )]
+    Handoff(handoff::HandoffArgs),
     /// Read the latest recorded checks for an engagement.
     #[command(
         after_help = "Examples:\n  scourge doctor\n  scourge doctor --engagement demo --format json\n\nAgent workflow: inspect the age, missing checks and recorded failures. Doctor runs no checks."
@@ -219,6 +225,7 @@ impl Command {
             Self::List(_) => "list",
             Self::Doctor => "doctor",
             Self::Next => "next",
+            Self::Handoff(_) => "handoff",
             Self::Version => "version",
             Self::Init { .. } => "init",
             Self::Demo(_) => "demo",
@@ -1068,6 +1075,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(error) => workspace_failure(&context, error),
         };
     }
+    if let Command::Handoff(args) = &invocation.command {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(selected) => selected,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return handoff::dispatch(context, &selected, engagement, declaration, args);
+    }
     if let Command::Engagement {
         action: Some(EngagementCommand::Stop(args)),
     } = &invocation.command
@@ -1265,6 +1285,7 @@ fn write_human(
             && !run::write_human(response, format, stdout)?
             && !read::write_objects(response, format, stdout)?
             && !next::write_human(response, format, stdout)?
+            && !handoff::write_human(response, format, stdout)?
         {
             if format == Format::Pretty {
                 writeln!(stdout, "{}: {}", command.as_str(), result.as_str())?;
