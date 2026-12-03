@@ -47,6 +47,12 @@ line. It passes only when all nine rows pass. A row with no check yet reports
 `python3 -B scripts/crash-matrix.py --row ROW ...` reports `not-run`. Both fail
 the run. Scratch state stays under `/tmp` and is removed unless a row failed.
 
+The runner's `--hallpass` defaults to `~/.cache/scourge-pins/hallpass-ac84e8d44a53`.
+When that file is missing it prints the build command,
+`python3 -B scripts/build-hallpass-pin.py --repo /path/to/hallpass`, which builds
+the pinned Hallpass commit reproducibly (see `docs/two-projects-pass.md`). The
+`just crash-matrix` recipe still takes explicit paths.
+
 | Row | Bone |
 | --- | --- |
 | Before the run row; run declared, no step intent; budget draw; step intent persisted, response unavailable | bn-2kqf |

@@ -132,7 +132,7 @@ taken on:
 | Podman | `podman version 6.1.3` with `Host.Security.Rootless = true` |
 | Worker image | `docker.io/library/python:3.12-alpine`, image ID `28eb0cb65acb65b970e85c0dc57d10067868fae8dd00d072413df273132123ac` (cached; `--pull=never`) |
 | Teapot | `teapot 0.1.0`, SHA-256 `6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458` (source `6238d5a78a6514466d54ad16dd5737f43c1d4961`) |
-| Hallpass | `hallpass 0.2.0`, SHA-256 `be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d` |
+| Hallpass | `hallpass 0.2.0`, SHA-256 `be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d` (observed; an unreproducible build, superseded as the enforced pin by `ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b` from `scripts/build-hallpass-pin.py`, see [two-projects-pass.md](two-projects-pass.md)) |
 | Fixture | built offline from this commit; the packaged binary digest is in `pins.fixture_sha256` |
 | Rust | the `rustc --version` string is in `pins.rustc` |
 | Payloads | the SHA-256 of each file is in `pins.payload_sha256`; the harness digest is in `pins.harness_sha256` |

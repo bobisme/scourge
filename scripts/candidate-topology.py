@@ -17,7 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = '6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458'
-HALLPASS_PIN = 'be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d'
+HALLPASS_PIN = 'ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b'
 PODMAN = ['podman', '--remote=false']
 WORKER = r'''
 import http.client, json, os, socket, sys

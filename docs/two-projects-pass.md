@@ -60,6 +60,18 @@ Both used rustc 1.100.0 (0ef1bc386 2026-11-09). Build digests can depend on
 source path and toolchain; the harness enforces the existing Teapot digest and
 prints the Hallpass digest, so compare it with this observation.
 
+The `be289583…` digest is an unreproducible observation: it depended on the
+source path, and a rebuild of the same commit with the same rustc gives
+different bytes. The enforced Hallpass pin is now the reproducible build of
+`44f749ac158e8378705bab80d855ed0a1f634a54` from
+`python3 -B scripts/build-hallpass-pin.py --repo /path/to/hallpass`
+(`--remap-path-prefix` for the source and cargo home, incremental off, debug
+profile as before, rustc 1.100.0 (0ef1bc386 2026-11-09)), installed as
+`~/.cache/scourge-pins/hallpass-ac84e8d44a53`. SHA-256
+`ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b`.
+Two clean builds from different directories gave that same digest. The captured
+observation above keeps its original digest as history.
+
 Run `python3 scripts/two-projects-pass.py --teapot /absolute/path/to/teapot
 --hallpass /absolute/path/to/hallpass`. It creates its own temporary HOME,
 projects, pass, ledger and loopback HTTP listener, asserts the key observations,

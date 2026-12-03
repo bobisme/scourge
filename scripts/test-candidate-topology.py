@@ -16,14 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/candidate-topology.py'
 EVIDENCE = ROOT / 'fixtures/contracts/candidate-topology-observed.json'
 
+# One-off build observation that nobody could reproduce (bn-1jel); the enforced pin is HALLPASS_PIN.
+OBSERVED_HALLPASS_SHA256 = 'be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d'
+OBSERVED_SCRIPT_SHA256 = 'c48a795744edefc51f59b1987113deedf95034a42a93a14557da77038a1992b4'
+
 def validate(x):
     def require(condition, message):
         if not condition: raise ValueError(message)
     require(set(x) == {'scenario','exit_code','script_sha256','teapot_sha256','hallpass_sha256','fixture_sha256','worker','verifier','ledger_verified','ledger_totals','project_requests','enforced'}, 'unexpected observation schema')
     require(x['scenario'] == 'private verifier topology, loopback only' and x['exit_code'] == 0 and x['enforced'] is False, 'invalid result')
-    require(x['script_sha256'] == hashlib.sha256(SCRIPT.read_bytes()).hexdigest(), 'script hash mismatch')
+    # The observation ran the script as it was before bn-1jel repinned Hallpass; that script's digest is kept here.
+    require(x['script_sha256'] == OBSERVED_SCRIPT_SHA256, 'script hash mismatch')
     require(x['teapot_sha256'] == '6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458', 'wrong Teapot')
-    require(x['hallpass_sha256'] == 'be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d', 'wrong Hallpass')
+    require(x['hallpass_sha256'] == OBSERVED_HALLPASS_SHA256, 'wrong Hallpass')
     require(len(x['fixture_sha256']) == 64 and all(c in '0123456789abcdef' for c in x['fixture_sha256']), 'invalid fixture hash')
     w = x['worker']; labels = ['fixture/ground-truth.json','fixture-source','fixture/admin-secret','fixture/verifier-passwords.json','exploration/.teapot','verifier/.teapot','local.pass.toml']
     require(set(w) == {'reads','connections','identities','default_verifier_logins','podman','image_id','network','gateway','container_removed'}, 'invalid worker schema')
@@ -43,6 +48,12 @@ class EvidenceTest(unittest.TestCase):
         data = json.loads(EVIDENCE.read_text()); validate(data)
         data['script_sha256'] = '0' * 64
         with self.assertRaises(ValueError): validate(data)
+
+class PinTest(unittest.TestCase):
+    def test_enforced_pin_is_the_reproducible_build_not_the_observation(self):
+        text = SCRIPT.read_text()
+        self.assertIn("HALLPASS_PIN = 'ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b'", text)
+        self.assertNotIn(OBSERVED_HALLPASS_SHA256, text)
 
 class CleanupTest(unittest.TestCase):
     def run_worker(self, write_cid):

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Offline checks of the crash-matrix runner's rows, accounting and inertness."""
 
+import contextlib
 import importlib.util
+import io
 import re
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +17,11 @@ SPEC = importlib.util.spec_from_file_location("crash_matrix", ROOT / "scripts/cr
 matrix = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = matrix
 SPEC.loader.exec_module(matrix)
+BUILD_SPEC = importlib.util.spec_from_file_location("build_hallpass_pin",
+                                                    ROOT / "scripts/build-hallpass-pin.py")
+build = importlib.util.module_from_spec(BUILD_SPEC)
+sys.modules[BUILD_SPEC.name] = build
+BUILD_SPEC.loader.exec_module(build)
 FAULT = (ROOT / "crates/scourge-core/src/fault.rs").read_text()
 
 
@@ -86,9 +94,38 @@ class Admission(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 6d15d625") as caught:
                 matrix.preflight(rows, {"teapot": fake, "investigation": None}, root)
             self.assertIn("investigation: missing --investigation", str(caught.exception))
-            with self.assertRaisesRegex(ValueError, "hallpass: missing --hallpass"):
-                matrix.preflight(list(matrix.ROWS), {"teapot": None, "hallpass": None,
-                                                     "investigation": None}, root)
+            with mock.patch.object(matrix, "default_hallpass", return_value=None):
+                with self.assertRaisesRegex(ValueError, "hallpass: missing --hallpass"):
+                    matrix.preflight(list(matrix.ROWS), {"teapot": None, "hallpass": None,
+                                                         "investigation": None}, root)
+
+    def test_hallpass_defaults_to_the_cached_reproducible_build(self):
+        digest = matrix.pin("hallpass")
+        self.assertEqual(digest, build.pin())
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(Path, "home",
+                                                                       return_value=Path(home)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertIsNone(matrix.default_hallpass())
+            self.assertIn("scripts/build-hallpass-pin.py", stderr.getvalue())
+            cached = Path(home) / ".cache/scourge-pins" / f"hallpass-{digest[:12]}"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"x")
+            self.assertEqual(matrix.default_hallpass(), cached)
+
+
+class HallpassBuild(unittest.TestCase):
+    def test_the_build_script_matches_the_recorded_pin(self):
+        self.assertEqual(build.pin(), "ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b")
+        self.assertEqual(build.cached_path().name, "hallpass-ac84e8d44a53")
+        self.assertRegex(build.SOURCE_COMMIT, "^44f749ac158e8378705bab80d855ed0a1f634a54$")
+
+    def test_a_different_toolchain_installs_nothing(self):
+        fake = mock.Mock(stdout="rustc 0.0.0 (fake)")
+        with mock.patch.object(build.subprocess, "run", return_value=fake) as run, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(build.main([]), 1)
+        self.assertEqual(run.call_count, 1)
 
 
 class Inertness(unittest.TestCase):

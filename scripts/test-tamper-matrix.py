@@ -308,10 +308,13 @@ class RecordedObservation(unittest.TestCase):
     def test_pins_match_the_committed_files(self):
         pins = self.evidence["pins"]
         self.assertEqual(pins["teapot_sha256"], matrix.topology.PIN)
-        self.assertEqual(pins["hallpass_sha256"], matrix.topology.HALLPASS_PIN)
+        # The observation predates the reproducible pin (bn-1jel) and its script hash.
+        self.assertEqual(pins["hallpass_sha256"],
+                         "be289583707b9a6810d148dbddf4e3c0c09fddd74b78d4e00cab47f8c30e993d")
+        self.assertNotEqual(pins["hallpass_sha256"], matrix.topology.HALLPASS_PIN)
         self.assertEqual(pins["harness_sha256"], digest(ROOT / "scripts/tamper-matrix.py"))
         self.assertEqual(pins["candidate_topology_sha256"],
-                         digest(ROOT / "scripts/candidate-topology.py"))
+                         "c48a795744edefc51f59b1987113deedf95034a42a93a14557da77038a1992b4")
         expected_payloads = {
             path.name: digest(path)
             for path in sorted((ROOT / "scripts/tamper-attempts").glob("*.py"))

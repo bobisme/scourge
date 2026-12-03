@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -74,9 +75,20 @@ def pin(role: str) -> str:
         return conformance["investigation"]["binary_sha256"]
     if role == "hallpass":
         # The pin every Hallpass-using harness enforces (docs/tamper-matrix.md).
-        observed = json.loads((CONTRACTS / "candidate-topology-observed.json").read_text())
-        return observed["hallpass_sha256"]
+        # `scripts/build-hallpass-pin.py` builds it reproducibly into the cache.
+        return re.search(r"^HALLPASS_PIN = '([0-9a-f]{64})'$",
+                         (ROOT / "scripts/candidate-topology.py").read_text(), re.M)[1]
     raise ValueError(f"unknown instrument {role}")
+
+
+def default_hallpass() -> Path | None:
+    """The cached reproducible Hallpass, or None after printing how to build it."""
+    cached = Path.home() / ".cache/scourge-pins" / f"hallpass-{pin('hallpass')[:12]}"
+    if cached.is_file():
+        return cached
+    print(f"no cached Hallpass at {cached}; build it with:\n"
+          f"  python3 -B scripts/build-hallpass-pin.py --repo /path/to/hallpass", file=sys.stderr)
+    return None
 
 
 def admit(role: str, path: Path | None, snapshot: Path) -> Path:
@@ -115,6 +127,8 @@ def preflight(rows: list[Row], paths: dict[str, Path | None], root: Path) -> dic
     admitted = {}
     for role in needed:
         try:
+            if role == "hallpass" and paths[role] is None:
+                paths[role] = default_hallpass()
             admitted[role] = admit(role, paths[role], root / "pins" / role)
         except (KeyError, OSError, ValueError) as error:
             errors.append(str(error))
