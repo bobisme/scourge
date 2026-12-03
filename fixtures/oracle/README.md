@@ -31,3 +31,13 @@ POR-11 replay checks how the oracle classifies a recorded removal when the
 plant never established ownership. The core acquisition tests separately
 verify that a lost plant response sends no DELETE. Run the loopback fixture
 qualification above for live acquisition coverage.
+
+## State-change oracle mutation qualification
+
+`just state-change-mutation-check` removes one listed check (FSC-01 through
+FSC-11) of `web.forbidden-state-change.v1` at a time, replays the offline
+fixture rounds, and prints each mutant with the fixtures that kill it. A mutant
+no registered fixture kills fails the suite. The generated-round property
+tests (`crates/scourge-verify/tests/state_change_properties.rs`) check that a
+status never reaches the result and that every failure code, including
+`OWNER_VIEW_LOST`, gives `invalid`. Both run in the ordinary test suite.

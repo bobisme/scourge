@@ -148,6 +148,12 @@ _demo-orphan-check:
 oracle-mutation-check:
     cargo test --offline --locked -p scourge-core --lib frozen_por_mutation_suite -- --nocapture
 
+# Replay the FSC-01..FSC-11 mutants of web.forbidden-state-change.v1 offline and
+# print each mutant with the fixtures that kill it. Also part of the unit tests.
+state-change-mutation-check:
+    cargo test --offline --locked -p scourge-core --lib frozen_state_change_mutation_suite -- --nocapture
+    cargo test --offline --locked -p scourge-verify --test state_change_properties
+
 # Qualify the first oracle against the owned loopback fixture and exact native
 # dependencies. Missing or mismatched dependencies fail; no case is skipped.
 [positional-arguments]
