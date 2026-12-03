@@ -510,7 +510,7 @@ pub(crate) fn serve(context: Context, args: &ServeArgs, format: Format) -> Respo
     ready.transport = Some(Transport {
         kind: TransportKind::Broker,
         endpoint,
-        action: context.action(ActionEffect::None, [text("status")]),
+        action: Some(context.action(ActionEffect::None, [text("status")])),
     });
     {
         let mut stdout = io::stdout().lock();
@@ -827,7 +827,7 @@ fn unavailable(context: &Context, socket: &str, endpoint: WireText) -> ResponseV
     response.transport = Some(Transport {
         kind: TransportKind::Broker,
         endpoint,
-        action: repair.clone(),
+        action: Some(repair.clone()),
     });
     response.advice.push(Advice {
         level: AdviceLevel::Error,

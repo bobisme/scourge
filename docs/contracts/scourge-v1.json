@@ -120,7 +120,7 @@
       "schema": "=scourge.diagnostic.v1", "workspace": "absolute_path?", "engagement": "string?",
       "request_key": "request_key?", "run_id": "string?", "diagnostic": "diagnostic"
     },
-    "transport": {"kind": "transport_kind", "endpoint": "string", "action": "action"},
+    "transport": {"kind": "transport_kind", "endpoint": "string", "action": "action?"},
     "action": {"effects": "action_effect", "argv": "string[]"},
     "advice": {"level": "advice_level", "type": "kebab_case", "message": "string"},
     "scourge.request-input.v1": {

@@ -274,11 +274,12 @@ impl ActionHarness {
     fn collect(&mut self, response: &ResponseV1) {
         self.responses += 1;
         let response_scope = ActionScope::from_response(response);
-        for action in response
-            .next
-            .iter()
-            .chain(response.transport.iter().map(|transport| &transport.action))
-        {
+        for action in response.next.iter().chain(
+            response
+                .transport
+                .iter()
+                .filter_map(|transport| transport.action.as_ref()),
+        ) {
             assert_eq!(action.effects, scourge_core::wire::ActionEffect::None);
             let argv = action
                 .argv
@@ -636,7 +637,12 @@ fn compact_entry_measures_zero_ten_and_ten_thousand_leads_without_mutation() {
         }
         for args in [&["--json"][..], &["status", "--format", "json"]] {
             let output = fixture.call(args);
-            assert!(output.stdout.len() <= 2048, "{} bytes", output.stdout.len());
+            assert!(
+                output.stdout.len() <= 2048,
+                "{} bytes {}",
+                output.stdout.len(),
+                String::from_utf8_lossy(&output.stdout)
+            );
             let response = machine(output);
             assert_eq!(response.next.len(), 1);
             assert_eq!(response.extensions["counts"]["leads"], total);
@@ -798,7 +804,32 @@ fn linked_record_ids_are_inspectable_with_finding_claims_withheld() {
 
 #[test]
 fn bound_transport_observations_are_typed_and_status_touches_no_capability() {
-    let temporary = tempfile::tempdir().unwrap();
+    bound_transport_observations(tempfile::tempdir().unwrap());
+}
+
+/// INV-30 at the longest directory that still holds the teapot socket: a
+/// Unix socket address takes 107 bytes, so `<dir>/teapot-socket` fixes it.
+#[test]
+fn brief_entry_fits_with_the_longest_socket_bearing_workspace_path() {
+    const SOCKET_ADDRESS: usize = 107;
+    let base = std::env::temp_dir();
+    let name_len = (SOCKET_ADDRESS - "/teapot-socket".len())
+        .checked_sub(base.as_os_str().len() + 1)
+        .filter(|length| *length > 0)
+        .expect("TMPDIR is too long to hold a socket-bearing workspace");
+    let temporary = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(name_len)
+        .tempdir_in(&base)
+        .unwrap();
+    assert_eq!(
+        temporary.path().join("teapot-socket").as_os_str().len(),
+        SOCKET_ADDRESS
+    );
+    bound_transport_observations(temporary);
+}
+
+fn bound_transport_observations(temporary: TempDir) {
     let root = temporary.path();
     let marker = root.join("subprocess-marker");
     let executable = root.join("teapot");
@@ -858,7 +889,11 @@ fn bound_transport_observations_are_typed_and_status_touches_no_capability() {
     assert_eq!(transport.kind, TransportKind::TeapotProject);
     assert_eq!(transport.endpoint.as_str(), socket.to_str().unwrap());
     assert_eq!(
-        fixture.follow(&transport.action).command.unwrap().as_str(),
+        fixture
+            .follow(transport.action.as_ref().unwrap())
+            .command
+            .unwrap()
+            .as_str(),
         "doctor"
     );
 
@@ -915,7 +950,12 @@ fn bound_transport_observations_are_typed_and_status_touches_no_capability() {
             )
             .unwrap();
         let output = fixture.call(&["--json", "tldr"]);
-        assert!(output.stdout.len() <= 2048, "{} bytes", output.stdout.len());
+        assert!(
+            output.stdout.len() <= 2048,
+            "{} bytes {}",
+            output.stdout.len(),
+            String::from_utf8_lossy(&output.stdout)
+        );
         let typed: wire::DiagnosticV1 = wire::from_slice(&output.stderr).unwrap();
         let status = machine(output);
         assert!(status.blockers.contains(&ErrorCode::DependencyUnavailable));
@@ -925,7 +965,9 @@ fn bound_transport_observations_are_typed_and_status_touches_no_capability() {
         );
         assert_eq!(typed.diagnostic.code, code);
         assert_eq!(typed.diagnostic.wrapper_exit, Some(0));
-        let doctor = fixture.follow(&status.transport.unwrap().action);
+        // The brief entry may omit a transport action that repeats next[0].
+        let transport = status.transport.unwrap();
+        let doctor = fixture.follow(transport.action.as_ref().or(status.next.first()).unwrap());
         assert_eq!(doctor.diagnostics[0].code, code);
     }
     assert!(!marker.exists());

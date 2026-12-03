@@ -124,17 +124,17 @@ fn a_client_without_a_broker_gets_dependency_unavailable_with_the_repair() {
         let transport = response.transport.unwrap();
         assert_eq!(transport.kind, wire::TransportKind::Broker);
         assert_eq!(transport.endpoint.as_str(), path.to_str().unwrap());
-        assert_eq!(transport.action.effects, ActionEffect::None);
+        let transport_action = transport.action.unwrap();
+        assert_eq!(transport_action.effects, ActionEffect::None);
         assert_eq!(
-            transport
-                .action
+            transport_action
                 .argv
                 .iter()
                 .map(|w| w.as_str())
                 .collect::<Vec<_>>(),
             repair
         );
-        assert_eq!(response.next, [transport.action]);
+        assert_eq!(response.next, [transport_action]);
         assert_eq!(response.advice[0].r#type.as_str(), "broker-unavailable");
     }
 

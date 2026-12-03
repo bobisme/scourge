@@ -618,7 +618,7 @@ fn project(
             response.transport = Some(Transport {
                 kind: route.kind,
                 endpoint: route.endpoint.parse().expect("validated transport path"),
-                action: action(context, &["doctor"]),
+                action: Some(action(context, &["doctor"])),
             });
         }
     } else if !verifier_bound {
@@ -821,15 +821,26 @@ fn project(
 }
 
 /// INV-30: the brief entry, as JSON with its newline, fits in [`SIZE`].
-/// Setup names are its only open-ended part, so the last shown property,
-/// then principal, then class is counted as omitted until it fits.
+/// The workspace path is repeated in `workspace`, `next` and the transport
+/// endpoint, so a long path is the other open-ended part. Shed, in order: a
+/// transport action that repeats `next[0]`; setup names (the last shown
+/// property, then principal, then class is counted as omitted); the setup
+/// block, which `status --details setup` still serves.
 fn fit_brief(response: &mut ResponseV1) {
+    // The transport action repeats the workspace scope. When it is also the
+    // first next action, the caller loses nothing by reading it from `next`.
+    if brief_len(response) > SIZE
+        && let Some(transport) = &mut response.transport
+        && transport.action.as_ref() == response.next.first()
+    {
+        transport.action = None;
+    }
     for (names, omitted) in [
         ("properties", "properties_omitted"),
         ("principals", "principals_omitted"),
         ("classes", "classes_omitted"),
     ] {
-        while scourge_core::wire::to_vec(&*response).map_or(0, |bytes| bytes.len() + 1) > SIZE {
+        while brief_len(response) > SIZE {
             let Some(setup) = response.extensions.get_mut("setup") else {
                 return;
             };
@@ -839,6 +850,13 @@ fn fit_brief(response: &mut ResponseV1) {
             setup[omitted] = json!(setup[omitted].as_u64().unwrap_or(0) + 1);
         }
     }
+    if brief_len(response) > SIZE {
+        response.extensions.remove("setup");
+    }
+}
+
+fn brief_len(response: &ResponseV1) -> usize {
+    scourge_core::wire::to_vec(response).map_or(0, |bytes| bytes.len() + 1)
 }
 
 fn record_teapot(
