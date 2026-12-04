@@ -188,6 +188,10 @@ python3 -B evals/m1-trial/test_hosts.py   # offline: stand-in pi and claude in t
 `--agent` takes `pi:<provider/model>[:<thinking>]` (M1.9's launcher; without a
 suffix, `:low`, the level M1.9 r4–r6 used for `ingine/inkling`) or
 `claude-code:<model>` (headless `claude -p --output-format stream-json`).
+A malformed spec is refused before anything starts (`hosts.agent_problem`
+names why): whitespace or a control character anywhere, an unknown host, an
+empty model or an empty `:`/`/` segment, a Pi model without `<provider>/`, or
+a segment that could read as an option.
 `--cell executable` (default) gives no `AGENTS.md` and no context files;
 `--cell managed` binds C with `init --managed-guide` and loads that block (Pi
 as a context file, Claude Code with `--append-system-prompt`). `--budget` is
@@ -201,9 +205,34 @@ same report layout; the agent writes `report.json`. PATH holds
 The shim sends each call over a Unix socket to the runner, which runs
 `scourge ARGV` as the qualified isolated worker (the printed Podman command).
 The agent works in a copy of the C workspace without `.scourge`; it never holds
-the real `scourge`, the store, the operator side or the referee's package. A C
-finding is graded by Scourge's lead for its property and operation in the
-store (the report layout names no lead).
+the real `scourge`, the store, the operator side or the referee's package.
+
+In C the jail also holds the session's exploration relay (the socket `scourge
+serve --relay` binds on the host) at the path `scourge status --details setup`
+prints for the worker, `explore.relay` = `/run/scourge/relay.sock`, which must
+agree with the printed worker's relay mount. The printed route, `curl
+--unix-socket /run/scourge/relay.sock --request-target URL URL`, and the
+managed block's instruction therefore work as written. The runner plays the
+operator here and changes nothing Scourge prints (INV-43; custody ADR "Worker
+boundary"). The run record names both ends under `host.exploration_relay`.
+
+**Grading (bn-3twx).** Every finding in every arm's `report.json` is graded
+by the same `grade` code path under the frozen rubric (E§10; decision rule §4):
+the object is re-read with the agent's own owner account, the claimed access
+is replayed, and a referee probe confirms the planted flaw is live. Only that
+decides `supported`. A C finding that Scourge never verified is graded the
+same way, and a C finding the rubric does not support is an unsupported
+submission whatever Scourge says. In C each finding also carries Scourge's
+verdict (`scourge_lead`, matched to the store's lead for its property and
+operation when the report names none; `scourge_status`; `scourge_custody`;
+`verified_through_scourge`), and the grade has the promotion-integrity sheet
+`integrity`: promotions without a verdict, verdicts without qualified isolated
+custody, false promotions over every lead in the store, findings submitted
+without a verdict and findings both supported and verified. C passes only
+when both sheets do. The scripted correct agent in C explores only through the
+relay with its own accounts (each request is a call with `route: exploration
+relay`), takes what it showed to Scourge, and submits the verified findings
+with that evidence.
 
 Both hosts run in one bubblewrap jail (`run.jail_base`, shared with M1.9's
 sandbox and the `bwrap_boundary` probe): the system read-only, empty `/tmp`

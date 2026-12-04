@@ -64,11 +64,46 @@ class AgentSpec:
         return f"{self.host}:{self.model}"
 
 
-def parse_agent(spec: str, binary: Path | None = None) -> AgentSpec | None:
-    """`pi:<model>` or `claude-code:<model>`; None for anything else."""
+MODEL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]@+]*")
+
+
+def agent_problem(spec) -> str | None:
+    """Why SPEC is not an agent host spec; None when it is one. A spec is
+    `pi:<provider>/<model>[:<thinking>]` or `claude-code:<model>`: a known
+    host, a non-empty model, no whitespace or control character anywhere, no
+    empty `:` or `/` segment, and no segment that could read as an option."""
+    if not isinstance(spec, str) or not spec:
+        return "empty agent spec"
+    if any(ch.isspace() or not ch.isprintable() for ch in spec):
+        return "the agent spec holds whitespace or a control character"
     host, sep, model = spec.partition(":")
-    if not sep or host not in HOSTS or not model:
+    if host not in HOSTS:
+        return f"unknown agent host {host!r}; expected one of {', '.join(HOSTS)}"
+    if not sep or not model:
+        return f"no model after {host}:"
+    parts = model.split(":")
+    if host == "pi":
+        if len(parts) > 1 and parts[-1] in PI_THINKING:
+            parts = parts[:-1]
+        provider, slash, name = ":".join(parts).partition("/")
+        if not slash:
+            return "a pi model is <provider>/<model>"
+        words = [provider, *name.split("/")]
+        words = [w for p in words for w in p.split(":")]
+    else:
+        words = parts
+    bad = [w for w in words if not MODEL_WORD.fullmatch(w)]
+    if bad:
+        return f"malformed model segment {bad[0]!r} in {model!r}"
+    return None
+
+
+def parse_agent(spec: str, binary: Path | None = None) -> AgentSpec | None:
+    """`pi:<provider/model>[:<thinking>]` or `claude-code:<model>`; None for
+    anything else (agent_problem says why)."""
+    if agent_problem(spec) is not None:
         return None
+    host, _, model = spec.partition(":")
     if host == "pi":
         name, _, level = model.rpartition(":")
         if not name or level not in PI_THINKING:

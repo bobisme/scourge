@@ -66,6 +66,11 @@ def main():
             return secret is not None and self.headers.get("X-Stub-Admin") == secret
 
         def handle_any(self, method):
+            # Absolute form (RFC 9112 3.2.2), as a request through a proxy or
+            # an exploration relay arrives: a server must accept it.
+            if self.path.startswith(("http://", "https://")):
+                parts = urllib.parse.urlsplit(self.path)
+                self.path = parts.path + (f"?{parts.query}" if parts.query else "")
             path = self.path
             if args.auth == "web_api" and method == "GET" and path == "/login-form":
                 pre, token = secrets.token_hex(8), secrets.token_hex(8)

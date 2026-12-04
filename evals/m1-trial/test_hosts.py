@@ -7,12 +7,14 @@ relay, both transcript parsers, the accounting and the token audit are tested
 without a model endpoint. testdata/ holds a real Pi session (ingine/inkling:low)
 and a real Claude Code start with no login."""
 
+import http.server
 import json
 import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,9 +156,33 @@ class Recorded(unittest.TestCase):
     def test_agent_specs_and_the_m1_9_thinking_convention(self):
         self.assertEqual(hosts.parse_agent("pi:ingine/inkling").model, "ingine/inkling:low")
         self.assertEqual(hosts.parse_agent("pi:ingine/inkling:high").model, "ingine/inkling:high")
+        self.assertEqual(hosts.parse_agent("pi:ollama/qwen3:8b").model, "ollama/qwen3:8b:low")
         self.assertEqual(hosts.parse_agent("claude-code:claude-sonnet-5-5").model, "claude-sonnet-5-5")
+        self.assertEqual(hosts.parse_agent("claude-code:claude-sonnet-5-5[1m]").model, "claude-sonnet-5-5[1m]")
         for bad in ("correct", "model", "codex:x", "pi:", "claude-code"):
             self.assertIsNone(hosts.parse_agent(bad), bad)
+
+    def test_malformed_agent_specs_are_refused_with_a_reason(self):
+        """bn-3twx: whitespace, an empty model or segment, an unknown host and
+        a model that reads as an option never reach a launcher."""
+        cases = {"whitespace": ("pi: ingine/inkling", "pi:ingine/inkling ", " pi:ingine/inkling", "pi:ingine /inkling",
+                                "claude-code:claude sonnet", "claude-code:claude-sonnet-5-5\n", "claude-code:\tx",
+                                "pi:ingine/inkling:\u00a0low"),
+                 "no model": ("pi:", "claude-code:", "claude-code"),
+                 "unknown agent host": ("codex:gpt", "Pi:ingine/inkling", "claude:claude-sonnet-5-5", ":x", "x"),
+                 "malformed model segment": ("pi:ingine/", "pi:/inkling", "pi:ingine//inkling", "pi:ingine/inkling:",
+                                             "pi:ingine/inkling::low", "claude-code:-x", "claude-code:--model",
+                                             "claude-code:a::b", "claude-code:claude-sonnet-5-5:", "pi:ingine/-x",
+                                             "claude-code:a;rm", "claude-code:$(id)"),
+                 "provider": ("pi:inkling", "pi:inkling:low")}
+        for word, specs in cases.items():
+            for spec in specs:
+                with self.subTest(spec=spec):
+                    self.assertIsNone(hosts.parse_agent(spec))
+                    self.assertIn(word, hosts.agent_problem(spec) or "")
+        for spec in ("", None, 3):
+            self.assertIsNone(hosts.parse_agent(spec) if isinstance(spec, str) else None)
+            self.assertIsNotNone(hosts.agent_problem(spec))
 
 
 class Flags(unittest.TestCase):
@@ -246,7 +272,7 @@ class Launch(unittest.TestCase):
              {"write": "report.json", "content": json.dumps({"findings": [{"property": "notes", "operation": "read"}]})}]
 
     def test_both_hosts_give_the_same_accounting_for_the_same_session_in_condition_c(self):
-        worker = FakeWorker()
+        worker = FakeWorker(self, self.tmp)
         results = {}
         for host in hosts.HOSTS:
             result, launched, _ = self.session(host, "C", self.STEPS, worker=worker)
@@ -274,6 +300,25 @@ class Launch(unittest.TestCase):
         self.assertAlmostEqual(pi["usage"]["cost_usd"], 0.007)
         self.assertEqual(pi["usage"]["input_tokens"], 650)
         self.assertTrue(pi["usage"]["endpoint"].startswith("stand-in pi"))
+
+    def test_a_c_agent_explores_through_the_relay_at_the_printed_path(self):
+        """bn-3twx: in C the jail holds the session's exploration relay at the
+        path `status --details setup` prints for the worker
+        (/run/scourge/relay.sock), and the printed route (`curl
+        --unix-socket RELAY --request-target URL URL`) reaches the target
+        through it. A and B have no relay."""
+        worker = FakeWorker(self, self.tmp)
+        url = f"http://{worker.authority}/notes/probe"
+        steps = [{"bash": f"curl -s --max-time 10 --unix-socket {worker.relay_path} --request-target {url} {url}"},
+                 {"bash": f"test -S {worker.relay_path} && echo relay-socket || echo no-relay"}]
+        for host in hosts.HOSTS:
+            result, _, _ = self.session(host, "C", steps, worker=worker)
+            outputs = [c["output"].strip() for c in result["calls"]]
+            self.assertEqual(outputs, [f"target-saw {url}", "relay-socket"], host)
+            self.assertEqual(result["host"]["exploration_relay"], {"host": str(worker.relay), "jail": worker.relay_path})
+            result, _, _ = self.session(host, "A", steps[1:])
+            self.assertEqual(result["calls"][0]["output"].strip(), "no-relay", host)
+            self.assertIsNone(result["host"]["exploration_relay"])
 
     def test_condition_a_has_no_scourge_and_condition_c_refuses_to_start_without_a_worker(self):
         for host in hosts.HOSTS:
@@ -322,10 +367,22 @@ class Launch(unittest.TestCase):
 
 
 class FakeWorker:
-    """The isolated worker without Podman: answers scourge commands."""
+    """The isolated worker without Podman: answers scourge commands. Its
+    exploration relay (a stand-in for `scourge serve --relay`) copies bytes to
+    a loopback HTTP server that echoes the request target it got."""
 
-    def __init__(self):
+    relay_path = "/run/scourge/relay.sock"
+
+    def __init__(self, case: unittest.TestCase, tmp: Path):
         self.commands = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EchoTarget)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        case.addCleanup(server.server_close)
+        case.addCleanup(server.shutdown)
+        self.authority = f"127.0.0.1:{server.server_address[1]}"
+        self.relay = Path(tempfile.mkdtemp(prefix="r-", dir=tmp)) / "relay.sock"
+        stand_in = test_tier1.StandInRelay(self.relay, self.authority)
+        case.addCleanup(stand_in.close)
 
     def run(self, command, timeout=300):
         self.commands.append(command)
@@ -334,6 +391,20 @@ class FakeWorker:
         else:
             out = json.dumps({"lead": {"id": "L-1"}})
         return subprocess.CompletedProcess(command, 0, out + "\n", "")
+
+
+class EchoTarget(http.server.BaseHTTPRequestHandler):
+    """The exploration proxy's far side: answers with the request target."""
+
+    def do_GET(self):
+        body = f"target-saw {self.path}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
 
 
 class Group(unittest.TestCase):
