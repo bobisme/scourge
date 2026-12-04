@@ -243,6 +243,11 @@ pub struct AcquiredRound {
     /// The fresh values each state-change write sent (`W2` = V2, `W1` = V1,
     /// `W3` = V3); empty in a read round.
     pub writes: BTreeMap<RoundFlow, Vec<PlantedCanary>>,
+    /// The fresh nonce each plant put in where its create names `{nonce}`,
+    /// by plant flow (`P`, and `P2` for a read round's control); empty when
+    /// the create names none. Minted with the canaries, so no nonce is ever
+    /// a canary or another plant's nonce.
+    pub nonces: BTreeMap<RoundFlow, String>,
     pub flows: Vec<AcquiredFlow>,
     pub identities: Vec<AcquiredIdentity>,
     /// Exact per-object cleanup authority and outcome for this round.
@@ -2531,7 +2536,6 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
-        let collection = origin.join(&operations.collection)?;
         let identity = origin.join(&operations.identity_path)?;
         let primary = plant_canaries(&operations.fields, mint)?;
         let control = plant_canaries(&operations.fields, mint)?;
@@ -2540,6 +2544,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             primary: primary.clone(),
             control: control.clone(),
             writes: BTreeMap::new(),
+            nonces: BTreeMap::new(),
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
@@ -2596,19 +2601,17 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         // round keeps its twelve steps and sends nothing it has no object for.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
         let acquisition: Result<(), RoundError> = (|| {
+            let plant = PlantCreate::new(operations, origin, mint)?;
+            plant.record(&mut acquired, RoundFlow::P);
             let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
+                &plant.shape,
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                plant_action(
-                    &operations.shape,
-                    collection.clone(),
-                    operations.owner_session.clone(),
-                    &primary,
-                )?,
+                plant.action(operations.owner_session.clone(), &primary)?,
                 io,
                 state,
             )?;
@@ -2618,19 +2621,17 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             primary_id = id;
             acquired.flows.extend(flows);
 
+            let plant = PlantCreate::new(operations, origin, mint)?;
+            plant.record(&mut acquired, RoundFlow::P2);
             let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
+                &plant.shape,
                 round,
                 RoundFlow::P2,
                 CleanupObjectRole::Control,
-                plant_action(
-                    &operations.shape,
-                    collection.clone(),
-                    operations.owner_session.clone(),
-                    &control,
-                )?,
+                plant.action(operations.owner_session.clone(), &control)?,
                 io,
                 state,
             )?;
@@ -2786,7 +2787,6 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
-    let collection = origin.join(&operations.collection)?;
     let identity = origin.join(&operations.identity_path)?;
     let mut rounds = Vec::new();
     for round in 1..=round_count {
@@ -2800,6 +2800,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             primary: initial.clone(),
             control: Vec::new(),
             writes: writes.clone(),
+            nonces: BTreeMap::new(),
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
@@ -2833,19 +2834,17 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
 
         let mut object: Option<String> = None;
         let acquisition: Result<(), RoundError> = (|| {
+            let plant = PlantCreate::new(operations, origin, mint)?;
+            plant.record(&mut acquired, RoundFlow::P);
             let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
+                &plant.shape,
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                plant_action(
-                    &operations.shape,
-                    collection.clone(),
-                    operations.owner_session.clone(),
-                    &initial,
-                )?,
+                plant.action(operations.owner_session.clone(), &initial)?,
                 io,
                 state,
             )?;
@@ -2955,11 +2954,69 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
 /// and the status the target answered.
 type Planted = (Option<String>, Vec<AcquiredFlow>, Option<u16>);
 
+/// The create of one plant: the entry's shape with a fresh nonce put in
+/// where the create names `{nonce}`, and the collection URL it is sent to.
+pub(crate) struct PlantCreate {
+    pub(crate) shape: operator_registry::Shape,
+    pub(crate) url: WireText,
+    pub(crate) nonce: Option<String>,
+}
+
+impl PlantCreate {
+    /// A nonce is minted only for a create that names `{nonce}`, so every
+    /// other create's request bytes and canaries are unchanged. The mint never
+    /// repeats a value, so no two plants, in a round or across rounds, share
+    /// a nonce, and no nonce is a canary.
+    pub(crate) fn new<E: Entropy>(
+        operations: &RegisteredOperations,
+        origin: &TargetOrigin,
+        mint: &mut CanaryMint<E>,
+    ) -> Result<Self, RoundError> {
+        Self::of(&operations.shape, &operations.collection, origin, mint)
+    }
+
+    pub(crate) fn of<E: Entropy>(
+        shape: &operator_registry::Shape,
+        collection: &str,
+        origin: &TargetOrigin,
+        mint: &mut CanaryMint<E>,
+    ) -> Result<Self, RoundError> {
+        if !shape.uses_nonce() {
+            return Ok(Self {
+                shape: shape.clone(),
+                url: origin.join(collection)?,
+                nonce: None,
+            });
+        }
+        let nonce = String::from(mint.mint()?);
+        Ok(Self {
+            shape: shape.with_nonce(&nonce),
+            url: origin.join(&operator_registry::put_nonce(collection, &nonce))?,
+            nonce: Some(nonce),
+        })
+    }
+
+    fn record(&self, acquired: &mut AcquiredRound, contract: RoundFlow) {
+        if let Some(nonce) = &self.nonce {
+            acquired.nonces.insert(contract, nonce.clone());
+        }
+    }
+
+    pub(crate) fn action(
+        &self,
+        session: SessionName,
+        canaries: &[PlantedCanary],
+    ) -> Result<RequestAction, RoundError> {
+        plant_action(&self.shape, self.url.clone(), session, canaries)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plant_object<I: RoundIo>(
     store: &mut ExecutionStore<'_>,
     run: &RunId,
     operations: &RegisteredOperations,
+    shape: &operator_registry::Shape,
     round: u64,
     contract: RoundFlow,
     object: CleanupObjectRole,
@@ -3001,11 +3058,12 @@ fn plant_object<I: RoundIo>(
         }
     };
     let action = execution.actions.first().ok_or(RoundError::Wire)?;
+    // The plant's own shape: its key pointer may name the plant's nonce.
     match plant_ownership(
-        &operations.shape,
+        shape,
         action.effect,
         action.status,
-        object_id_for(&execution.flows, &operations.shape).ok(),
+        object_id_for(&execution.flows, shape).ok(),
     ) {
         (CleanupOwnership::Established, Some(id)) => {
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
@@ -4484,6 +4542,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             primary: Vec::new(),
             control: Vec::new(),
             writes: BTreeMap::new(),
+            nonces: BTreeMap::new(),
             flows: vec![AcquiredFlow {
                 contract: RoundFlow::F2,
                 sequence: 1,
@@ -4562,6 +4621,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             primary: Vec::new(),
             control: Vec::new(),
             writes: BTreeMap::new(),
+            nonces: BTreeMap::new(),
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
@@ -4603,10 +4663,33 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         deletes: usize,
         /// Teapot's CSRF tracking edits every send of this method (bn-22su).
         csrf_edit_on: Option<Method>,
+        /// A target that upserts by the client-chosen `name` in the create
+        /// body and answers `{"items": {NAME: {"item": {"id": ID}}}}`: the
+        /// object each name has (bn-ce96).
+        upserts: Option<BTreeMap<String, String>>,
     }
 
     impl FakeIo {
         fn response(&mut self, action: &RequestAction) -> Vec<u8> {
+            if action.method == Method::Post
+                && let Some(upserts) = self.upserts.as_mut()
+            {
+                self.next_object += 1;
+                let fields: BTreeMap<String, String> =
+                    serde_json::from_str(action.body.as_deref().unwrap()).unwrap();
+                let name = fields["name"].clone();
+                let id = upserts
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("object-{}", self.next_object))
+                    .clone();
+                // The same name lands on the same object: the later create
+                // overwrites the earlier one's values.
+                self.objects.insert(id.clone(), fields);
+                return serde_json::to_vec(
+                    &serde_json::json!({"items": {name: {"item": {"id": id}}}}),
+                )
+                .unwrap();
+            }
             if action.method == Method::Post {
                 self.next_object += 1;
                 if let Some(id) = self.plant_existing.take() {
@@ -5732,6 +5815,131 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             assert_eq!(cleanup[0].ownership, CleanupOwnership::Unknown);
             assert!(cleanup[0].object_id.is_none());
         }
+    }
+
+    // -- Per-plant nonce (bn-ce96) -------------------------------------------
+
+    /// A create that names the object by a client-chosen name, which the
+    /// response's key pointer contains.
+    const UPSERT: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/orders/{id}" }
+create = { method = "POST", path = "/app/api/upsert", key = "/items/n-{nonce}/item/id", extra = { name = "n-{nonce}" } }
+delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+"#;
+
+    fn upsert_rounds(entry: &str, rounds: u64) -> (Result<Vec<AcquiredRound>, RoundError>, FakeIo) {
+        let (manifest, experiment) = fixture();
+        let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        operations.shape = shape_of(entry);
+        operations.collection = operations.shape.collection.clone();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
+        let mut io = FakeIo {
+            upserts: Some(BTreeMap::new()),
+            ..FakeIo::default()
+        };
+        let mut state = AcquisitionState::default();
+        let result = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            rounds,
+            &mut mint,
+            &mut io,
+            &mut state,
+        );
+        (result, io)
+    }
+
+    #[test]
+    fn each_plant_puts_its_own_fresh_nonce_in_the_body_and_reads_its_key_under_it() {
+        let (result, io) = upsert_rounds(UPSERT, 2);
+        let rounds = result.unwrap();
+        let creates: Vec<&RequestAction> = io
+            .requests
+            .iter()
+            .filter(|action| action.method == Method::Post)
+            .collect();
+        assert_eq!(creates.len(), 4);
+        let mut nonces = Vec::new();
+        for round in &rounds {
+            assert_eq!(
+                round.nonces.keys().copied().collect::<Vec<_>>(),
+                [RoundFlow::P, RoundFlow::P2]
+            );
+            nonces.extend(round.nonces.values().cloned());
+            // No nonce is one of the round's canaries.
+            for planted in round.primary.iter().chain(&round.control) {
+                assert!(!round.nonces.values().any(|n| n == planted.canary.as_str()));
+            }
+            // Each plant established its own object, and both were removed.
+            let ids: BTreeSet<_> = round
+                .cleanup
+                .iter()
+                .map(|cleanup| cleanup.object_id.clone().unwrap())
+                .collect();
+            assert_eq!(ids.len(), 2, "{:?}", round.cleanup);
+        }
+        // Fresh for every plant, never reused across plants or rounds.
+        assert_eq!(nonces.iter().collect::<BTreeSet<_>>().len(), 4);
+        // The body sent the recorded nonce, the same value in the name.
+        for (create, nonce) in creates.iter().zip(&nonces) {
+            let body: serde_json::Value =
+                serde_json::from_str(create.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["name"], format!("n-{nonce}"));
+            assert!(!create.body.as_deref().unwrap().contains("{nonce}"));
+            assert!(create.url.ends_with("/app/api/upsert"));
+        }
+        assert_eq!(io.deletes, 4);
+    }
+
+    #[test]
+    fn without_a_nonce_both_plants_land_on_one_object() {
+        // The same entry with a constant name: the second plant overwrites
+        // the first, which is what the nonce prevents.
+        let fixed = UPSERT.replace("n-{nonce}", "n-fixed");
+        let (result, io) = upsert_rounds(&fixed, 1);
+        let rounds = result.unwrap();
+        assert!(rounds[0].nonces.is_empty());
+        let ids: BTreeSet<_> = rounds[0]
+            .cleanup
+            .iter()
+            .map(|cleanup| cleanup.object_id.clone().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(io.upserts.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_nonce_in_the_create_path_and_key_is_the_same_value_in_each() {
+        let entry = UPSERT
+            .replace(
+                "path = \"/app/api/upsert\"",
+                "path = \"/app/api/upsert/{nonce}\"",
+            )
+            .replace(", extra = { name = \"n-{nonce}\" }", "");
+        let shape = shape_of(&entry);
+        assert!(shape.uses_nonce());
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let mut mint = CanaryMint::new(CounterEntropy { next: 7 });
+        let first = PlantCreate::of(&shape, &shape.collection, &origin, &mut mint).unwrap();
+        let second = PlantCreate::of(&shape, &shape.collection, &origin, &mut mint).unwrap();
+        let nonce = first.nonce.clone().unwrap();
+        assert_ne!(Some(nonce.clone()), second.nonce);
+        assert_eq!(
+            first.url.as_str(),
+            format!("http://127.0.0.1:3000/app/api/upsert/{nonce}")
+        );
+        assert_eq!(first.shape.key, format!("/items/n-{nonce}/item/id"));
+        assert!(!first.shape.uses_nonce());
+        // A create that names no nonce mints nothing.
+        let plain = shape_of(&UPSERT.replace("n-{nonce}", "n-fixed"));
+        let before = mint.seen.len();
+        let create = PlantCreate::of(&plain, &plain.collection, &origin, &mut mint).unwrap();
+        assert_eq!((create.nonce, mint.seen.len()), (None, before));
     }
 
     #[test]

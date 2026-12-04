@@ -83,6 +83,18 @@ read is expected `true`. With --plant-fail (it implies --list-body) the same
 proxy answers every create 500: verify must not report IDENTITY_UNESTABLISHED;
 it names the plant failure (DEPENDENCY_UNAVAILABLE, "HTTP 500"), sends no delete, and the proxy records exactly the failed create.
 
+With --upsert-name (bn-ce96) the proxy serves /edge/v5 and upserts by a name the
+client chooses: POST /edge/v5/items takes {"name": ..., "memo": ..., "remarks": ...},
+creates the object the first time a name is seen and overwrites that same
+object's values every later time, and answers it under the name,
+{"items": {NAME: {"item": {"id": ID}}}}. The entry names the object
+`n-{nonce}` in create.extra and reads its key at /items/n-{nonce}/item/id, so
+each plant gets a fresh name and its own object: the two plants create two
+objects and the private object read is expected `true`. With --upsert-name
+--no-nonce the same entry names every plant `n-fixed`: the control plant
+overwrites the primary object, and verify must be `invalid` naming
+OBSERVER_INVALID, as it was before the nonce existed.
+
 With --isolated (bn-1xsu) the engagement requires isolated custody. The lane
 qualifies this host's printed worker boundary for this scourge build with
 `qualify_this_host` (`just qualify-isolated-custody`), writing the record into
@@ -725,6 +737,104 @@ def start_list_proxy(upstream_port, plant_status=None):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, seen
+
+
+UPSERT_REGISTRY = """\
+[identity]
+path = "/edge/v5/whoami"
+
+[resources.badges]
+fields = { note = "memo", detail = "remarks" }
+read = { method = "GET", path = "/edge/v5/items/{id}" }
+create = { method = "POST", path = "/edge/v5/items", body = "json", key = "/items/n-{nonce}/item/id", extra = { name = "n-{nonce}" } }
+delete = { method = "DELETE", path = "/edge/v5/items/{id}" }
+"""
+
+
+def start_upsert_proxy(upstream_port):
+    """The --upsert-name target: a create names its object by the client's
+    `name`; the same name is the same object, overwritten."""
+    seen, names = [], {}
+    creates = []  # (name, new object?)
+    item = re.compile(r"^/edge/v5/items/([A-Za-z0-9_-]+)$")
+
+    class Handler(EdgeHandler):
+        def handle_any(self):
+            path = self.path
+            seen.append((self.command, path, None))
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() in ("cookie", "content-type", "accept")}
+            if path == "/edge/v5/whoami" and self.command == "GET":
+                status, payload, kind = upstream(upstream_port, "GET", "/app/api/me", None, headers)
+                return self.send_reply(status, payload, kind)
+            if path == "/edge/v5/items" and self.command == "POST":
+                try:
+                    body = json.loads(self.request_body())
+                    name, memo, remarks = body["name"], body["memo"], body["remarks"]
+                except (ValueError, KeyError, TypeError):
+                    return self.send_reply(400, b'{"error":"name, memo and remarks are required"}')
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(name)):
+                    return self.send_reply(400, b'{"error":"a name is 1-64 letters, digits, _ or -"}')
+                values = json.dumps({"note": memo, "detail": remarks}).encode()
+                existing = names.get(name)
+                if existing is None:
+                    status, payload, _ = upstream(
+                        upstream_port, "POST", "/app/api/orders", values, headers)
+                    if status != 201:
+                        return self.send_reply(status, payload)
+                    names[name] = json.loads(payload)["id"]
+                else:
+                    status, payload, _ = upstream(
+                        upstream_port, "PATCH", f"/app/api/orders/{existing}", values, headers)
+                    if status >= 300:
+                        return self.send_reply(status, payload)
+                creates.append((name, existing is None))
+                reply = {"items": {name: {"item": {"id": names[name]}}}}
+                return self.send_reply(201 if existing is None else 200,
+                                       json.dumps(reply).encode())
+            match = item.match(path)
+            if match and self.command in ("GET", "DELETE"):
+                status, payload, kind = upstream(
+                    upstream_port, self.command, f"/app/api/orders/{match.group(1)}", None, headers)
+                if self.command == "DELETE" and status < 300:
+                    # A removed object frees its name for the next create.
+                    for name in [n for n, oid in names.items() if oid == match.group(1)]:
+                        del names[name]
+                return self.send_reply(status, payload, kind)
+            return self.send_reply(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen, creates
+
+
+def check_upsert(binary, workspace, verdict, code, creates, nonce):
+    """With {nonce} every plant names a new object; without it the control
+    plant overwrites the primary object and the observer is invalid."""
+    names = [name for name, _ in creates]
+    print(f"upsert creates (name, new object): {creates}")
+    if nonce:
+        if len(creates) < 2 or len(set(names)) != len(names) or not all(new for _, new in creates):
+            fail(f"each plant should create its own object under a fresh name: {creates}")
+        if not all(re.fullmatch(r"n-[0-9a-f]{32}", name) for name in names):
+            fail(f"a plant name is not n-<nonce>: {names}")
+        print(f"nonce: {len(creates)} plants, {len(set(names))} distinct names, "
+              f"{sum(new for _, new in creates)} new objects")
+        return
+    if names[:2] != ["n-fixed", "n-fixed"] or [new for _, new in creates[:2]] != [True, False]:
+        fail(f"without a nonce both plants should land on one object: {creates}")
+    run = verdict.get("run") or {}
+    if run.get("oracle_result") != "invalid" or not run.get("id"):
+        fail(f"without a nonce verify should be invalid (exit {code}): {json.dumps(verdict)[:800]}")
+    _, shown = scourge(binary, "--workspace", workspace, "show", run["id"])
+    reasons = shown.get("oracle_reasons")
+    # The control plant overwrote the primary object, so the observer's reads
+    # are invalid (and the round's evidence incomplete), as the corpus saw.
+    if not reasons or reasons[0] != "OBSERVER_INVALID":
+        fail(f"without a nonce the run should name OBSERVER_INVALID, not {reasons}: "
+             f"{json.dumps(shown)[:800]}")
+    print(f"no nonce: exit {code}, oracle {run['oracle_result']}, oracle_reasons {reasons}, "
+          f"error {(verdict.get('error') or {}).get('code')}")
 
 
 def check_plant_failure(binary, workspace, lead_id, verdict, code, seen):
@@ -1371,6 +1481,13 @@ def main():
                         help="the --list-body target answering every create 500: verify names "
                              "the plant failure and its status, not IDENTITY_UNESTABLISHED "
                              "(bn-pf8x)")
+    parser.add_argument("--upsert-name", action="store_true",
+                        help="a proxy that upserts by a client-chosen name from the body and "
+                             "answers the object under /items/<name>/item/id; the entry names it "
+                             "n-{nonce}, so two plants make two objects (bn-ce96)")
+    parser.add_argument("--no-nonce", action="store_true",
+                        help="with --upsert-name, the same entry naming every plant n-fixed: "
+                             "verify must be invalid with OBSERVER_INVALID (bn-ce96)")
     parser.add_argument("--csrf-cookie", action="store_true",
                         help="the --routed target, with every answer setting a `_csrf` cookie "
                              "and each session also sending an `X-Client-Id` header, so Teapot "
@@ -1388,7 +1505,9 @@ def main():
         args.routed = True
     if args.plant_fail:
         args.list_body = True
-    variant = ("list" if args.list_body else "round2" if args.round2 else "header" if args.header_api or args.record_cap
+    if args.no_nonce and not args.upsert_name:
+        fail("--no-nonce needs --upsert-name")
+    variant = ("upsert" if args.upsert_name else "list" if args.list_body else "round2" if args.round2 else "header" if args.header_api or args.record_cap
                else "put" if args.put_routes
                else "routed" if args.routed else "classic")
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
@@ -1496,6 +1615,22 @@ def main():
             pinned_resources = ["ledgers"]
             registry_file = operator / "registry.toml"
             registry_file.write_text(LIST_REGISTRY)
+        elif variant == "upsert":
+            proxy, seen, upsert_creates = start_upsert_proxy(fixture_port)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: name-upserting creates under /edge/v5 at {origin}"
+                  + (" (the entry names every plant n-fixed)" if args.no_nonce else ""))
+            engagement = operator / "engagement.toml"
+            engagement.write_text(engagement_for([("badges", None)]))
+            leads = [("bob reads alice's badge", "web-authz/private-object-read", "badges",
+                      ["other=bob"])]
+            pinned_resources = ["badges"]
+            registry_file = operator / "registry.toml"
+            entries = UPSERT_REGISTRY
+            if args.no_nonce:
+                entries = entries.replace("n-{nonce}", "n-fixed")
+            registry_file.write_text(entries)
         elif variant == "round2":
             proxy, seen, violations, round2_tokens, round2_kinds = start_round2_proxy(fixture_port)
             port = proxy.server_address[1]
@@ -1687,6 +1822,15 @@ def main():
                 print("operator-runtime-check: OK (plant-fail): a 500 plant names the status "
                       "and is not IDENTITY_UNESTABLISHED")
                 return
+            if variant == "upsert":
+                check_upsert(scourge_bin, workspace, verdict, code, upsert_creates,
+                             not args.no_nonce)
+                if args.no_nonce:
+                    scan_for_secrets(secrets, [workspace, base / "state"])
+                    print("operator-runtime-check: OK (upsert-name --no-nonce): two plants under "
+                          "one name land on one object and verify is invalid with "
+                          "OBSERVER_INVALID")
+                    return
             finding = verdict.get("finding") or {}
             if code != 0 or verdict.get("result") not in ("verified", "true", "false", "invalid") \
                     or (verdict.get("run") or {}).get("oracle_result") not in ("true", "false"):
@@ -1749,6 +1893,31 @@ def main():
                       ("GET", "/edge/v4/orders/{id}"), ("DELETE", "/edge/v4/orders/{id}")}
             if not needed <= routes:
                 fail(f"the verifier did not use the operator routes: missing {needed - routes}")
+        elif variant == "upsert":
+            routes = {(method, re.sub(r"/items/[^/]+$", "/items/{id}", path))
+                      for method, path, _ in seen}
+            print("proxy served (method, route):", sorted(routes))
+            needed = {("POST", "/edge/v5/items"), ("GET", "/edge/v5/whoami"),
+                      ("GET", "/edge/v5/items/{id}"), ("DELETE", "/edge/v5/items/{id}")}
+            if not needed <= routes:
+                fail(f"the verifier did not use the operator routes: missing {needed - routes}")
+            # The engagement check plants once more, under a nonce of its own.
+            # It checks every property of the example engagement, and the
+            # proxy serves only badges, so only that stanza must be usable.
+            before = len(upsert_creates)
+            _, checked = scourge(scourge_bin, "--workspace", workspace, "engagement", "check",
+                                 expect_ok=False)
+            check = checked.get("check") or {}
+            fresh = upsert_creates[before:]
+            unusable = json.dumps(check.get("unusable"))
+            if not check or "property.badges" in unusable or len(fresh) != 1 \
+                    or not fresh[0][1] \
+                    or fresh[0][0] in {name for name, _ in upsert_creates[:before]} \
+                    or not re.fullmatch(r"n-[0-9a-f]{32}", fresh[0][0]):
+                fail(f"engagement check did not plant badges under a fresh nonce: {fresh} "
+                     f"{json.dumps(checked)[:600]}")
+            print(f"engagement check: property.badges usable, planted {fresh[0][0]} "
+                  f"(a new object)")
         elif variant == "round2":
             def normal(path):
                 path = re.sub(r"spaces%2F[A-Za-z0-9_-]+", "spaces%2F{uid}", path)

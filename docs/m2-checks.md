@@ -118,6 +118,16 @@ object whose returned key the rule cannot use and fails unless `run show` and
 `status` list the object as owed cleanup and no removal was sent. The script
 scans for every credential value in Scourge's output and stored files.
 
+`--upsert-name` (bn-ce96) binds a proxy that upserts by a name the client puts in
+the create body (the same name is the same object, overwritten) and answers the
+object at `/items/<name>/item/id`. The entry names each plant `n-{nonce}` in
+`create.extra` and `create.key`: the lane fails unless every plant sent a fresh
+`n-<32 hex>` name, each made a new object, and verify returns `verified`. With
+`--upsert-name --no-nonce` the same entry names every plant `n-fixed`; the lane
+fails unless the control plant overwrote the primary object and the run is
+`invalid` with `OBSERVER_INVALID` as its first oracle reason. The fast forms are
+the nonce tests in `operator_registry.rs` and `rounds.rs`.
+
 `just record-cap-check TEAPOT INVESTIGATION HALLPASS` (bn-4khu, bn-2a1o) uses
 the header-API target and both of its leads. One record cites at most 3
 rounds of either shipped oracle; a longer run is published as linked records

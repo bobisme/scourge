@@ -205,7 +205,8 @@ pub(crate) fn init(
         .map(|(name, resource)| OperatorMacro {
             name: scourge_core::operator_registry::operator_macro(name),
             method: resource.create.method.clone(),
-            collection: resource.create.path.clone(),
+            // The dry-run macro is never sent: a `{nonce}` stands as text.
+            collection: scourge_core::operator_registry::put_nonce(&resource.create.path, "nonce"),
         })
         .collect();
     let session_values: Vec<String> = runtime

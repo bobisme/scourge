@@ -33,6 +33,11 @@ pub const KEY: &str = "{id}";
 pub const KEY_ENCODED: &str = "{id%}";
 /// The slot of a key pattern where the captured key goes.
 pub const PATTERN_SLOT: &str = "{key}";
+/// The per-plant nonce of a create: a fresh value the verifier mints for each
+/// plant and puts in wherever the create path, a `create.extra` value or the
+/// `create.key` pointer names it, so a target that upserts by a client-chosen
+/// name gets a distinct object for every plant.
+pub const NONCE: &str = "{nonce}";
 const MAX_TEMPLATE: usize = 256;
 const MAX_EXTRA: usize = 8;
 const MAX_ALT_READS: usize = 4;
@@ -488,7 +493,13 @@ impl OperatorRegistry {
                 "must be DELETE",
             ));
         }
-        template(&resource.create.path, 0, 0, &at("create.path"))?;
+        check_placeholders(&resource.create.path, &at("create.path"))?;
+        template(
+            &resource.create.path.replace(NONCE, NONCE_STAND_IN),
+            0,
+            0,
+            &at("create.path"),
+        )?;
         template(&resource.read.path, 1, 1, &at("read.path"))?;
         template(&resource.delete.path, 1, 1, &at("delete.path"))?;
         if resource.fields.is_empty() || resource.fields.len() > MAX_FIELDS {
@@ -529,6 +540,9 @@ impl OperatorRegistry {
             &ext.extra,
             &at("create.extra"),
         )?;
+        for (name, value) in &ext.extra {
+            check_placeholders(value, &at(&format!("create.extra.{}", shown_field(name))))?;
+        }
         if let Some(prefix) = &ext.canary_prefix
             && !valid_prefix(prefix)
         {
@@ -538,15 +552,26 @@ impl OperatorRegistry {
                 "must be at most 64 letters, digits, '_', '.', '-', '/' or ':'",
             ));
         }
-        if let Some(key) = &ext.key
-            && key != KEY_LOCATION
-            && !valid_pointer(key, true)
-        {
-            return Err(refuse(
-                ErrorCode::SchemaInvalid,
-                at("create.key"),
-                "must be a JSON pointer such as /data/slug (empty for a bare JSON string) or location",
-            ));
+        if let Some(key) = &ext.key {
+            check_placeholders(key, &at("create.key"))?;
+            if key != KEY_LOCATION && !valid_pointer(&key.replace(NONCE, NONCE_STAND_IN), true) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("create.key"),
+                    "must be a JSON pointer such as /data/slug (empty for a bare JSON string) or location",
+                ));
+            }
+            // The key can name the plant's own nonce only if the plant sent it.
+            if key.contains(NONCE)
+                && !resource.create.path.contains(NONCE)
+                && !ext.extra.values().any(|value| value.contains(NONCE))
+            {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("create.key"),
+                    "names {nonce}, but neither create.path nor a create.extra value sends it",
+                ));
+            }
         }
         if let Some(pattern) = &ext.key_pattern
             && !valid_key_pattern(pattern)
@@ -767,7 +792,54 @@ fn check_write(
         &constants,
         &write.extra,
         &field("extra"),
-    )
+    )?;
+    for (name, value) in &write.extra {
+        if placeholder_names(value).next().is_some() {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field(&format!("extra.{}", shown_field(name))),
+                "names a placeholder; a write sends its constants as written, and {nonce} is put in only by a create",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What `{nonce}` stands as while a template or pointer is checked: plain
+/// text of the same grammar as the 32 hexadecimal digits put in at a plant.
+const NONCE_STAND_IN: &str = "nonce";
+
+/// The placeholders `text` names: each `{name}` of lowercase letters, `_` or
+/// `%`. Braces around anything else are not a placeholder.
+fn placeholder_names(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices('{').filter_map(move |(start, _)| {
+        let rest = &text[start + 1..];
+        let end = rest.find('}')?;
+        let name = &rest[..end];
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'%')))
+        .then_some(&text[start..start + end + 2])
+    })
+}
+
+/// A create's path, `extra` value or key pointer may name `{nonce}` and no
+/// other placeholder.
+fn check_placeholders(text: &str, field: &str) -> Result<(), EntryRefusal> {
+    if placeholder_names(text).any(|name| name != NONCE) {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            field,
+            "names an unknown placeholder; a create puts in only {nonce}",
+        ));
+    }
+    Ok(())
+}
+
+/// `text` with every `{nonce}` replaced by `nonce`.
+pub fn put_nonce(text: &str, nonce: &str) -> String {
+    text.replace(NONCE, nonce)
 }
 
 /// A key pattern: literal text, `{key}` once.
@@ -1395,6 +1467,28 @@ impl Shape {
         }
     }
 
+    /// Whether the create names a per-plant nonce: in its path, an `extra`
+    /// value or its key pointer.
+    pub fn uses_nonce(&self) -> bool {
+        self.collection.contains(NONCE)
+            || self.key.contains(NONCE)
+            || self.extra.iter().any(|(_, value)| value.contains(NONCE))
+    }
+
+    /// The create of one plant: this shape with `nonce` put in wherever the
+    /// create path, an `extra` value or the key pointer names `{nonce}`, the
+    /// same value in each. The nonce is plain key text (hexadecimal digits),
+    /// so it changes no path's or pointer's shape.
+    pub fn with_nonce(&self, nonce: &str) -> Self {
+        let mut shape = self.clone();
+        shape.collection = put_nonce(&shape.collection, nonce);
+        shape.key = put_nonce(&shape.key, nonce);
+        for (_, value) in &mut shape.extra {
+            *value = put_nonce(value, nonce);
+        }
+        shape
+    }
+
     /// Whether the replay of a retained request needs nothing the compiled
     /// grammar does not already say.
     pub fn is_classic(&self) -> bool {
@@ -1531,6 +1625,7 @@ fn split_decl(
         || !alt_writes.is_empty()
         || decl.create.key_pattern.is_some()
         || decl.create.key_slashes.is_some()
+        || decl.create.path.contains(NONCE)
         || decl.fields.values().any(|field| field.starts_with('/'));
     let ext = Extended {
         body,
@@ -2176,6 +2271,142 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
             let refusal = with(bad).unwrap_err();
             assert_eq!(refusal.field, "resources.notes.canary_prefix", "{bad:?}");
         }
+    }
+
+    // -- Per-plant nonce (bn-ce96) -------------------------------------------
+
+    const UPSERT: &str = r#"
+fields = { note = "/memo" }
+read = { method = "GET", path = "/api/items/{id}" }
+create = { method = "POST", path = "/api/items", key = "/items/n-{nonce}/item/id", extra = { name = "n-{nonce}", kind = "{nonce}-{nonce}" } }
+delete = { method = "DELETE", path = "/api/items/{id}" }
+"#;
+
+    #[test]
+    fn a_create_nonce_is_put_in_the_body_path_and_key_as_one_value() {
+        let registry = extended(UPSERT).unwrap();
+        assert!(registry.intact());
+        let shape = registry.shape("notes").unwrap();
+        assert!(shape.uses_nonce());
+        let planted = shape.with_nonce("0123abcd");
+        assert!(!planted.uses_nonce());
+        assert_eq!(planted.key, "/items/n-0123abcd/item/id");
+        assert_eq!(
+            planted.extra,
+            [
+                ("kind".to_owned(), "0123abcd-0123abcd".to_owned()),
+                ("name".to_owned(), "n-0123abcd".to_owned())
+            ]
+        );
+        // The key is read under the plant's own nonce, and not another's.
+        let reply = doc(r#"{"items":{"n-0123abcd":{"item":{"id":"o-1"}}}}"#);
+        assert_eq!(
+            extract_key_of(&planted, Some(&reply), None),
+            Some("o-1".to_owned())
+        );
+        assert_eq!(
+            extract_key_of(&shape.with_nonce("ffff"), Some(&reply), None),
+            None
+        );
+        // In the create path: the entry is extended for the path alone, and
+        // the key may name the nonce the path sends.
+        let pathed = extended(
+            &UPSERT
+                .replace("path = \"/api/items\"", "path = \"/api/items/{nonce}\"")
+                .replace(
+                    ", extra = { name = \"n-{nonce}\", kind = \"{nonce}-{nonce}\" }",
+                    "",
+                ),
+        )
+        .unwrap();
+        let shape = pathed.shape("notes").unwrap();
+        assert!(pathed.extended.contains_key("notes"));
+        assert_eq!(shape.with_nonce("ab12").collection, "/api/items/ab12");
+        assert_eq!(shape.with_nonce("ab12").key, "/items/n-ab12/item/id");
+        // The nonce is part of the pinned entry.
+        assert_ne!(
+            registry.digest,
+            extended(&UPSERT.replace("name = \"n-{nonce}\"", "name = \"n-fixed\""))
+                .unwrap()
+                .digest
+        );
+        // An entry that names no nonce uses none.
+        assert!(
+            !extended(NOTES)
+                .unwrap()
+                .shape("notes")
+                .unwrap()
+                .uses_nonce()
+        );
+    }
+
+    #[test]
+    fn a_misused_or_unknown_placeholder_is_refused_at_load_naming_its_field() {
+        let cases: [(&str, String, &str, &str); 7] = [
+            (
+                "key nonce the plant never sends",
+                UPSERT.replace(
+                    "extra = { name = \"n-{nonce}\", kind = \"{nonce}-{nonce}\" }",
+                    "extra = { name = \"n-fixed\" }",
+                ),
+                "resources.notes.create.key",
+                "neither create.path nor a create.extra value sends it",
+            ),
+            (
+                "unknown placeholder in a body value",
+                UPSERT.replace("name = \"n-{nonce}\"", "name = \"n-{uuid}\""),
+                "resources.notes.create.extra.name",
+                "unknown placeholder",
+            ),
+            (
+                "unknown placeholder in the create path",
+                UPSERT.replace("path = \"/api/items\"", "path = \"/api/items/{name}\""),
+                "resources.notes.create.path",
+                "unknown placeholder",
+            ),
+            (
+                "the key placeholder in the create path",
+                UPSERT.replace("path = \"/api/items\"", "path = \"/api/items/{id}\""),
+                "resources.notes.create.path",
+                "unknown placeholder",
+            ),
+            (
+                "unknown placeholder in the key",
+                UPSERT.replace("/items/n-{nonce}/item/id", "/items/{name}/item/id"),
+                "resources.notes.create.key",
+                "unknown placeholder",
+            ),
+            (
+                "a nonce that breaks the pointer grammar",
+                UPSERT.replace("/items/n-{nonce}/item/id", "items/n-{nonce}"),
+                "resources.notes.create.key",
+                "must be a JSON pointer",
+            ),
+            (
+                "a nonce in a write, which is never put in",
+                UPSERT.replace(
+                    "delete = {",
+                    "write = { method = \"PATCH\", path = \"/api/items/{id}\", fields = { note = \"/memo\" }, extra = { name = \"n-{nonce}\" } }\ndelete = {",
+                ),
+                "resources.notes.write.extra.name",
+                "only by a create",
+            ),
+        ];
+        for (name, text, field, problem) in cases {
+            let refusal = extended(&text).unwrap_err();
+            assert_eq!(
+                (refusal.code, refusal.field.as_str()),
+                (ErrorCode::SchemaInvalid, field),
+                "{name}"
+            );
+            assert!(
+                refusal.problem.contains(problem),
+                "{name}: {}",
+                refusal.problem
+            );
+        }
+        // Braces that do not name a placeholder stay a constant.
+        assert!(extended(&UPSERT.replace("kind = \"{nonce}-{nonce}\"", "kind = \"{}\"")).is_ok());
     }
 
     // -- Round 2 (bn-1oe2) ---------------------------------------------------

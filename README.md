@@ -404,6 +404,28 @@ path   = "/api/projects/{id}/notes.json?format=full"
   or `"location"` (the `Location` header, matched against the `read` template).
   Absent means `/id`. The key may be a slug or any server-assigned value of
   letters, digits, `-` and `_`. An operator create may answer `200` or `201` when the key rule extracts a key, and `204` only with `key = "location"`; the compiled fixture still answers `201`.
+- `{nonce}` is a per-plant value for a target that names (or upserts) an
+  object by a name the client chooses. For each plant the verifier mints a
+  fresh 32-character hexadecimal nonce and puts the same value in wherever the
+  create path, a `create.extra` value or the `create.key` pointer names
+  `{nonce}`:
+
+  ```toml
+  create = { method = "POST", path = "/api/items", key = "/items/n-{nonce}/item/id", extra = { name = "n-{nonce}" } }
+  ```
+
+  Each plant then gets its own object, and its key is read under its own
+  name. Without it, both plants of a round send the same name, the second
+  overwrites the first, and the run is `invalid` with `OBSERVER_INVALID`. A
+  nonce is minted only for a create that names one, never repeats in a run
+  (not across plants, rounds, or the canaries), and is kept with the round's
+  plant (`P`, and `P2` for the control) and in the plant request the run step
+  binds. Registry load refuses, with `SCHEMA_INVALID` naming the field: a
+  `{nonce}` in `create.key` when neither `create.path` nor a `create.extra`
+  value sends it; any other `{name}` placeholder in the create path, a
+  `create.extra` value or `create.key` ("unknown placeholder"); and a
+  placeholder in a `write` or `alt_writes` constant, which is sent as written.
+  A `{nonce}` in the create path alone moves the entry to this grammar.
 - A `fields` target is a body field name, or a JSON pointer such as
   `/data/attributes/memo` that nests the canary in the request. No two
   targets or constants may share or nest in a field.

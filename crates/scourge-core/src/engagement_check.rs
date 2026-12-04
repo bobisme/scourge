@@ -27,8 +27,8 @@ use crate::{
     operations::{self, CheckResource, FieldSpec, IDENTITY_OPERATION, PropertyGap, Registry},
     request::Invocation,
     rounds::{
-        CanaryMint, OsEntropy, RequestAction, RoundError, TargetOrigin, combine_effect,
-        identity_subject_at, item_url, plant_action, plant_canaries, plant_key, plant_ownership,
+        CanaryMint, OsEntropy, PlantCreate, RequestAction, RoundError, TargetOrigin,
+        combine_effect, identity_subject_at, item_url, plant_canaries, plant_key, plant_ownership,
         plant_response_id, removal_outcome, teapot_dispatch, teapot_read,
     },
     store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
@@ -721,13 +721,18 @@ where
     let mut mint = CanaryMint::new(OsEntropy);
     let mut properties = Vec::new();
     for property in &plan.properties {
-        let action = origin
-            .join(&property.collection)
-            .and_then(|url| {
+        // A create that names `{nonce}` is sent, and its key read, with a
+        // fresh nonce put in, as a verify's plant is.
+        let plant = PlantCreate::of(&property.shape, &property.collection, origin, &mut mint);
+        let action = plant
+            .as_ref()
+            .map_err(|_| RoundError::Wire)
+            .and_then(|plant| {
                 let canaries = plant_canaries(&property.fields, &mut mint)?;
-                plant_action(&property.shape, url, property.session.clone(), &canaries)
+                plant.action(property.session.clone(), &canaries)
             })
             .ok();
+        let shape = plant.as_ref().map_or(&property.shape, |plant| &plant.shape);
         // INV-19: the plant's obligation is durable before the plant can
         // create anything, so a check killed during the send still lists it.
         let mut obligation = CheckCleanup::intent(property.property.clone());
@@ -744,11 +749,11 @@ where
         };
         effects = merge(effects, reply.effect);
         let (ownership, id) = plant_ownership(
-            &property.shape,
+            shape,
             reply.effect,
             reply.status,
-            if property.shape.lenient {
-                plant_key(&property.shape, reply.body.as_deref(), io.head())
+            if shape.lenient {
+                plant_key(shape, reply.body.as_deref(), io.head())
             } else {
                 reply.body.as_deref().and_then(plant_response_id)
             },

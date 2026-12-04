@@ -789,6 +789,7 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
             canary: Canary::parse(CONTROL).unwrap(),
         }],
         writes: std::collections::BTreeMap::new(),
+        nonces: std::collections::BTreeMap::new(),
         flows,
         identities: vec![
             identity(RoundFlow::I1, "alice"),
@@ -4562,6 +4563,7 @@ fn a_removal_is_named_by_the_key_its_plant_response_gives_so_replay_agrees() {
         primary: Vec::new(),
         control: Vec::new(),
         writes: BTreeMap::new(),
+        nonces: BTreeMap::new(),
         flows: vec![plant(body)],
         identities: Vec::new(),
         cleanup: vec![completed_cleanup(
