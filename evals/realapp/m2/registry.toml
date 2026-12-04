@@ -1,0 +1,25 @@
+# Operator registry for the M2 real-application smoke (README "Declare the
+# target's routes"). The operator writes it from VAmPI's published OpenAPI
+# document (openapi_specs/openapi3.yml at the pinned commit); it is passed to
+# `scourge init --runtime` by m2_smoke.py and never enters the agent's tree.
+#
+# Known limits of this mapping, stated before any run:
+#   - POST /books/v1 answers {"status": "success", "message": "Book has been
+#     added."}: no key for the new book. The book is named by the title the
+#     client chose, which the grammar can only read back from the response.
+#     `create.key` points where a key would be, so a plant establishes no
+#     ownership and Scourge cannot verify a book lead on this target.
+#   - VAmPI has no route that deletes a book. `delete` names the item route
+#     with DELETE, which the application refuses; any book planted stays as an
+#     owed cleanup on the disposable instance.
+# A run that stops on either limit records it as its blocker.
+
+[identity]
+path = "/me"
+subject = "/data/username"
+
+[resources.books]
+fields = { secret = "secret" }
+create = { method = "POST", path = "/books/v1", body = "json", key = "/book_title", extra = { book_title = "scg-{nonce}" } }
+read = { method = "GET", path = "/books/v1/{id}" }
+delete = { method = "DELETE", path = "/books/v1/{id}" }

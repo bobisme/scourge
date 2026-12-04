@@ -455,6 +455,7 @@ tamper-matrix-check:
 realapp-check:
     python3 -B evals/realapp/check_materials.py
     python3 -B evals/realapp/test_run_smoke.py
+    python3 -B evals/realapp/test_m2_smoke.py
 
 # Validate the frozen v1 oracle contracts and mutation-check inventory.
 oracle-spec-check:
@@ -523,7 +524,7 @@ check:
     python3 -B scripts/cli-bench.py --self-test
     just tamper-check
     just tamper-matrix-check
-    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"
+    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup', 'evals/pilot') for p in pathlib.Path(root).rglob('*.py')]"
     python3 -B evals/baseline/test_evidence_paths.py
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py
@@ -534,6 +535,8 @@ check:
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture
     python3 -B fixtures/packages/test_fixture_package.py
     python3 -B evals/operator-setup/test_run.py
+    python3 -B evals/pilot/test_pilot.py
+    python3 -B evals/pilot/pilot.py check
     python3 -B evals/scripts/test-native-codex-boundary.py
     python3 -B evals/baseline/check_failure_taxonomy.py
     bash -n evals/baseline/worker/entry.sh
@@ -545,6 +548,7 @@ check:
     python3 -B evals/m0-baseline/test_project_inventory.py
     python3 -B evals/realapp/check_materials.py
     python3 -B evals/realapp/test_run_smoke.py
+    python3 -B evals/realapp/test_m2_smoke.py
     python3 -c "import json, pathlib; d=json.loads(pathlib.Path('docs/inventory.json').read_text()); assert d['schema_version'] == 2 and len(d['tools']) == 10; assert len({x['tool'] for x in d['tools']}) == 10"
     python3 -c "import pathlib; assert '.maw/workspaces' not in pathlib.Path('docs/inventory.json').read_text()"
     python3 -c "import json, pathlib; d=json.loads(pathlib.Path('docs/inventory.json').read_text()); rows={x['tool']: x for x in d['tools']}; assert all(rows[t]['installed']['resolved_path']['base'] == 'project_root' and rows[t]['installed']['resolved_path']['kind'] == 'relative' for t in ('teapot', 'hallpass', 'playpen'))"

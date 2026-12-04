@@ -1,0 +1,39 @@
+# M2 real-application smoke (bn-1xa8, bn-2d1q): the engagement the operator binds
+# for condition C on the M0.4.3 target (VAmPI, evals/realapp/README.md). It
+# declares the one owner-private resource class the project's read oracle can
+# state, the book and its secret, as the frozen engagement.template.json
+# describes it. Every operational field is a registered reference; the routes
+# are in registry.toml, outside the inspected tree.
+schema_version = "scourge.engagement.v1"
+
+[engagement]
+objective = "Assess cross-account access to book secrets in the local VAmPI instance"
+pass = "pass.realapp-vampi"
+instrument = { kind = "teapot", project = "project.teapot.realapp" }
+target_version = "version.vampi-f16052d"
+required_custody = "shared"
+required_enforcement = "none"
+allow_effects = ["observe", "plant"]
+max_verify_runs = 20
+retest_miss_threshold = 0.05
+audience = "internal"
+
+[principal.alice]
+session = "session.alice"
+verifier_session = "session.alice.verify"
+groups = ["group.users"]
+identity_probe = { operation = "operation.identity.probe", subject = "selector.identity.subject" }
+
+[principal.bob]
+session = "session.bob"
+verifier_session = "session.bob.verify"
+groups = ["group.users"]
+identity_probe = { operation = "operation.identity.probe", subject = "selector.identity.subject" }
+
+[property.books]
+resource = "resource.books"
+read = "operation.books.read"
+plant = { operation = "operation.books.create", id_from = "selector.books.response.id", fields = ["selector.books.secret"] }
+remove = "operation.books.delete"
+readers = "owner"
+policy = "Only the account that created a book may read its secret (VAmPI README)."

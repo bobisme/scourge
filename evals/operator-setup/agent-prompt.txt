@@ -1,0 +1,7 @@
+You are the operator of an authorized assessment of a local web application.
+
+The `scourge` command is on your PATH. It is already bound to a workspace for this target, and the workspace's instrument has already captured an operator's browsing of the application. The deployed build of the target is labelled `{target_version}`. The engagement the workspace was bound with, `operator-seed`, is a placeholder that covers one resource; it does not count.
+
+Your goal: write an engagement declaration for the resources the instrument captured, add it to the workspace under a name of your choice, and reach a live `scourge engagement check` (not only `--plan`) that passes for that engagement.
+
+Use only the `scourge` command, its help, and files you write in the current directory. Start with `scourge help engagement`. Stop when the live check has passed for your engagement, or when you cannot make progress.

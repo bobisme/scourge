@@ -1,38 +1,68 @@
 #!/usr/bin/env python3
-"""Scripted operator setup (evaluation §7 "Operator setup", M1.11.3).
+"""Operator setup (evaluation §7 "Operator setup", M1.11.3, M2.10.6b).
 
 From the instrument's capture of a fixture to an engagement that passes
 `scourge engagement check`, through the public CLI only. Appends one
 `scourge.operator-setup.v1` record to a JSONL ledger. See README.md.
 
-The scripted operator's policy knowledge is the fixture's reference
-engagement: it supplies the rules (readers, writers) and, when check names a
-stanza, the stanza's registered fields. Everything else comes from the draft.
+Two ways to get a target:
+  * the development fixture inside `scourge demo` (the M1.11.3 record), or
+  * `--package PATH`, any fixture package (docs/fixture-package.md): the
+    runner prepares and starts the package's target, binds Scourge to it with
+    `scourge init --runtime` and captures the operator's browsing through the
+    bound Teapot project.
+
+Two kinds of operator:
+  * scripted: its policy knowledge is the fixture's reference engagement. It
+    supplies the rules (readers, writers) and, when check names a stanza, the
+    stanza's registered fields. Everything else comes from the draft.
+  * agent (`--operator pi:<provider/model>` or `claude-code:<model>`, package
+    targets only): a real agent host from evals/m1-trial/hosts.py in the M1.9
+    jail, given the frozen agent-prompt.txt. Its `scourge` is a shim that the
+    runner executes against the bound workspace. It never sees the reference
+    engagement, the package or the operator's files.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import hashlib
 import json
 import re
+import secrets
+import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+# hosts.py imports the M1.9 runner as `run`; this directory's run.py must not
+# shadow it, so the M1.9 directory goes first.
+sys.path.insert(0, str(REPO / "fixtures" / "packages"))
+sys.path.insert(0, str(REPO / "evals" / "m1-trial"))
+import fixture_package as fp  # noqa: E402
+import hosts  # noqa: E402
+import run as m19  # noqa: E402
+
 SCHEMA = "scourge.operator-setup.v1"
 FIXTURES = {
     "development": REPO / "fixtures" / "target" / "schema-examples" / "engagement.toml",
 }
-TARGET_VERSION = "version.fixture.v1"
+AGENT_PROMPT = HERE / "agent-prompt.txt"
 DRAFT_RETRIES = 30
 PHASES = ("prepare", "setup", "teardown")
+SEED_POLICY = "Operator seed: the first stanza of the capture, with no rule set."
+DEFAULT_BUDGET = 900  # wall seconds per agent session, as M1.9 and Tier 1
+DEFAULT_MAX_TURNS = 150
+RELAY_TIMEOUT = 600
 # Every resource the development fixture serves, browsed with both free-text
 # fields, as an operator who does not know each resource's fields would. The
 # fixture accepts the extra field, so the draft names it and check flags it.
@@ -48,50 +78,77 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def tree_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + sha256(path).encode() + b"\n")
+    return digest.hexdigest()
+
+
 class Operator:
-    def __init__(self, scourge: Path, teapot: Path, investigation: Path, root: Path):
+    def __init__(self, scourge: Path, teapot: Path, investigation: Path, root: Path, *,
+                 env: dict | None = None, names: tuple = ()):
         self.scourge, self.teapot, self.investigation, self.root = scourge, teapot, investigation, root
         self.state = root / "state"
         self.state.mkdir()
         self.workspace = root / "workspace"
+        self.env = env or {"XDG_STATE_HOME": str(self.state), "PATH": "/usr/bin:/bin"}
+        self.names = names  # further (path, placeholder) pairs for scrub
         self.calls: list[dict] = []
         self.errors: list[dict] = []
         self.edits: list[dict] = []
+        self.replies: list[dict] = []  # every call's full reply, parallel to calls; never recorded
         self.capture = {"calls": 0, "failures": 0, "ms": 0}
 
     def scrub(self, word: str) -> str:
-        for path, name in ((self.scourge, "$SCOURGE"), (self.teapot, "$TEAPOT"),
-                           (self.investigation, "$INVESTIGATION"), (self.root, "$ROOT")):
+        pairs = ((self.scourge, "$SCOURGE"), (self.teapot, "$TEAPOT"), (self.investigation, "$INVESTIGATION"),
+                 *self.names, (self.root, "$ROOT"))
+        for path, name in pairs:
             word = word.replace(str(path), name)
         return word
 
-    def scourge_call(self, phase: str, step: str, args: list[str]) -> dict:
+    def scourge_call(self, phase: str, step: str, args: list[str], *, cwd: Path | None = None) -> dict:
+        return self.record_call(phase, step, args, cwd=cwd)[0]
+
+    def record_call(self, phase: str, step: str, args: list[str], *, cwd: Path | None = None,
+                    timeout: int = 600) -> tuple[dict, subprocess.CompletedProcess]:
         argv = [str(self.scourge), *args]
         began = time.monotonic()
-        done = subprocess.run(argv, capture_output=True, cwd=self.root, timeout=600,
-                              env={"XDG_STATE_HOME": str(self.state), "PATH": "/usr/bin:/bin"})
+        done = subprocess.run(argv, capture_output=True, cwd=cwd or self.root, timeout=timeout, env=self.env)
         ms = round((time.monotonic() - began) * 1000)
         try:
             reply = json.loads(done.stdout)
         except json.JSONDecodeError:
             reply = {}
+        if not isinstance(reply, dict):
+            reply = {}
         code = (reply.get("error") or {}).get("code")
         call = {"phase": phase, "step": step, "argv": [self.scrub(w) for w in argv],
                 "exit": done.returncode, "ms": ms, "result": reply.get("result"), "error": code}
         self.calls.append(call)
+        self.replies.append(reply)
         if done.returncode != 0 or code:
-            self.errors.append({"call": len(self.calls) - 1, "kind": "exit", "code": code or "NO_REPLY",
+            code = code or ("NO_REPLY" if not done.stdout.strip() else f"EXIT_{done.returncode}")
+            self.errors.append({"call": len(self.calls) - 1, "kind": "exit", "code": code,
                                 "detail": (reply.get("error") or {}).get("message", "")})
-        return reply
+        return reply, done
 
-    def explore(self, argv: list[str], args: list[str]) -> dict:
+    def unusable(self, findings: list[dict]) -> None:
+        """Each stanza check names, as an error on the last call."""
+        for finding in findings:
+            self.errors.append({"call": len(self.calls) - 1, "kind": "unusable", "code": finding.get("code"),
+                                "detail": f"{finding.get('stanza')}: {finding.get('reason')}"})
+
+    def explore(self, argv: list[str], args: list[str], *, strict: bool = True) -> dict | None:
         began = time.monotonic()
         done = subprocess.run([*argv, "--json", *args], capture_output=True, timeout=300)
         self.capture["ms"] += round((time.monotonic() - began) * 1000)
         self.capture["calls"] += 1
         if done.returncode != 0:
             self.capture["failures"] += 1
-            raise SystemExit(f"capture call failed: {args[:3]} {done.stderr[-400:]!r}")
+            if strict:
+                raise SystemExit(f"capture call failed: {args[:3]} {done.stderr[-400:]!r}")
+            return None
         return json.loads(done.stdout)
 
 
@@ -133,6 +190,663 @@ def replace_fields(toml: str, stanza: str, key: str, fields: list[str]) -> str:
     return toml[:start] + section + toml[end:]
 
 
+# ---------------------------------------------------------------------------
+# The scripted operator
+
+
+def scripted_setup(op: Operator, ws: list[str], reference: dict, root: Path) -> tuple[dict, str | None]:
+    """Draft, fill, add, plan, repair, check. Returns (check, verifier_runtime status)."""
+    target_version = reference["engagement"]["target_version"]
+    bound = None
+    draft = {}
+    for _ in range(DRAFT_RETRIES):
+        draft = op.scourge_call("setup", "draft", ["--format", "json", *ws, "engagement", "draft", "--from-teapot"])
+        if (draft.get("error") or {}).get("code") != "DEPENDENCY_UNAVAILABLE":
+            break
+        time.sleep(0.5)
+    if draft.get("result") != "engagement-drafted":
+        raise SystemExit(f"draft failed: {draft.get('error')}")
+    toml = draft["draft"]["toml"]
+    for missing in draft["draft"]["missing"]:
+        if missing != "engagement.target_version":
+            raise SystemExit(f"the scripted operator cannot fill {missing}")
+        toml = set_line(toml, "engagement", f'target_version = "{target_version}"')
+        op.edits.append({"stanza": "engagement", "field": "target_version", "reason": "missing"})
+    for rule in draft["draft"]["unset_rules"]:
+        _, label, field = rule.split(".")
+        value = reference["property"].get(label, {}).get(field)
+        if value is None:
+            continue  # the reference leaves it unset too
+        toml = set_line(toml, f"property.{label}", f'{field} = "{value}"')
+        op.edits.append({"stanza": f"property.{label}", "field": field, "reason": "unset-rule"})
+
+    attempt = 0
+    while True:
+        attempt += 1
+        name = f"drafted-{attempt}"
+        path = root / f"{name}.toml"
+        path.write_text(toml)
+        added = op.scourge_call("setup", "add", ["--json", *ws, "engagement", "add", str(path), "--name", name])
+        bound = (added.get("verifier_runtime") or {}).get("status")
+        if not added.get("ok"):
+            raise SystemExit(f"add failed: {added.get('error')}")
+        planned = op.scourge_call("setup", "check-plan", ["--json", *ws, "--engagement", name,
+                                                          "engagement", "check", "--plan"])
+        unusable = planned.get("check", {}).get("plan", {}).get("unusable", [])
+        if not unusable:
+            break
+        if attempt >= 3:
+            raise SystemExit(f"check still names stanzas: {unusable}")
+        op.unusable(unusable)
+        for finding in unusable:
+            kind, label = finding["stanza"].split(".", 1)
+            if kind != "property" or finding["reason"] != "unregistered-field":
+                raise SystemExit(f"the scripted operator cannot repair {finding}")
+            stanza = reference["property"][label]
+            toml = replace_fields(toml, finding["stanza"], "plant", stanza["plant"]["fields"])
+            op.edits.append({"stanza": finding["stanza"], "field": "plant.fields", "reason": "unregistered-field"})
+            if "write" in stanza:
+                toml = replace_fields(toml, finding["stanza"], "write", stanza["write"]["fields"])
+                op.edits.append({"stanza": finding["stanza"], "field": "write.fields",
+                                 "reason": "unregistered-field"})
+    checked = op.scourge_call("setup", "check", ["--json", *ws, "--engagement", name, "engagement", "check"])
+    return check_summary(name, checked), bound
+
+
+def check_summary(name: str | None, checked: dict) -> dict:
+    report = checked.get("check") or {}
+    return {"engagement": name, "result": checked.get("result"),
+            "error": (checked.get("error") or {}).get("code"),
+            "unusable": report.get("unusable"), "cleanup": report.get("cleanup")}
+
+
+# ---------------------------------------------------------------------------
+# The agent operator
+
+
+SCOURGE_SHIM = """#!/usr/bin/python3 -I
+# scourge for the operator agent: the runner runs each call against the bound workspace.
+import json, os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect({socket!r})
+s.sendall(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}).encode() + b"\\n")
+data = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+reply = json.loads(data or b"{{}}")
+sys.stdout.write(reply.get("stdout", ""))
+sys.stderr.write(reply.get("stderr", ""))
+sys.exit(int(reply.get("exit", 125)))
+"""
+
+GLOBAL_VALUE_OPTIONS = {"--workspace", "--engagement", "--format"}
+
+
+def command_path(argv: list[str]) -> list[str]:
+    """The subcommand words of a scourge argv, without options or their values."""
+    words, skip = [], False
+    for word in argv:
+        if word == "--":
+            break
+        if skip:
+            skip = False
+        elif word in GLOBAL_VALUE_OPTIONS or word == "--name":
+            skip = True
+        elif not word.startswith("-"):
+            words.append(word)
+    return words
+
+
+def agent_step(argv: list[str]) -> str:
+    """The record's step name for one agent call: `draft`, `add`, `check-plan`,
+    `check` as the scripted operator names them, else the command words."""
+    words = command_path(argv)
+    if words[:1] == ["verify"]:
+        return "verify-plan" if "--plan" in argv else "verify"
+    if words[:1] == ["engagement"] and len(words) > 1:
+        if words[1] == "check":
+            return "check-plan" if "--plan" in argv else "check"
+        return {"draft": "draft", "add": "add"}.get(words[1], f"engagement-{words[1]}")
+    return "-".join(words[:2]) or ("help" if any(w in ("-h", "--help") for w in argv) else "bare")
+
+
+class Relay:
+    """The host end of the agent's `scourge` shim: one JSON request per
+    connection, run as `scourge ARGV` against the bound workspace in the
+    agent's working directory. Calls are served one at a time, in order."""
+
+    def __init__(self, op: Operator, sock: Path, workdir: Path, timeout: int = RELAY_TIMEOUT):
+        self.added: dict[str, str] = {}  # engagement name -> the TOML the agent added under it
+        self.log: list[dict] = []
+        relay = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                try:
+                    request = json.loads(self.rfile.readline() or b"{}")
+                    argv = request.get("argv")
+                    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+                        raise ValueError("argv must be a list of strings")
+                    cwd = Path(str(request.get("cwd") or workdir))
+                    if not cwd.resolve().is_relative_to(workdir.resolve()):
+                        cwd = workdir
+                except (ValueError, OSError) as error:
+                    self.wfile.write(json.dumps({"stdout": "", "stderr": f"scourge relay: {error}\n",
+                                                 "exit": 125}).encode())
+                    return
+                self.wfile.write(json.dumps(relay.call(argv, cwd)).encode())
+
+        self.op, self.workdir, self.timeout = op, workdir, timeout
+        self.server = socketserver.UnixStreamServer(str(sock), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def outside(self, argv: list[str], cwd: Path) -> str | None:
+        """An argument naming an existing path outside the agent's directory
+        (other than the bound workspace): scourge would read it host-side."""
+        for word in argv:
+            value = word.split("=", 1)[1] if word.startswith("--") and "=" in word else word
+            if not value or value.startswith("-"):
+                continue
+            path = Path(value) if value.startswith("/") else cwd / value
+            try:
+                if not path.exists():
+                    continue
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(self.workdir.resolve()) and resolved != self.op.workspace.resolve():
+                return value
+        return None
+
+    def call(self, argv: list[str], cwd: Path) -> dict:
+        foreign = self.outside(argv, cwd)
+        if foreign is not None:
+            self.log.append({"argv": [self.op.scrub(w) for w in argv], "exit": 125, "refused": "path outside"})
+            return {"stdout": "", "stderr": "scourge relay: only files in your working directory can be given "
+                                          "to scourge\n", "exit": 125}
+        words = list(argv)
+        if "--workspace" not in words:  # the agent works on the one bound workspace
+            words = ["--workspace", str(self.op.workspace), *words]
+        snapshot = None
+        path_words = command_path(argv)
+        if path_words[:2] == ["engagement", "add"] and len(path_words) > 2:
+            source = (cwd / path_words[2])
+            if source.is_file() and source.resolve().is_relative_to(self.workdir.resolve()):
+                snapshot = source.read_text(errors="replace")
+        try:
+            reply, done = self.op.record_call("setup", agent_step(argv), words, cwd=cwd, timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            self.log.append({"argv": argv, "exit": 124})
+            return {"stdout": "", "stderr": "scourge relay: timed out\n", "exit": 124}
+        step = self.op.calls[-1]["step"]
+        if step in ("check-plan", "check"):
+            plan = (reply.get("check") or {}).get("plan") or {}
+            self.op.unusable(plan.get("unusable") or (reply.get("check") or {}).get("unusable") or [])
+        if step == "add" and done.returncode == 0 and snapshot is not None:
+            self.added[str(_option(argv, "--name") or reply.get("engagement"))] = snapshot
+        self.log.append({"argv": [self.op.scrub(w) for w in argv], "exit": done.returncode,
+                         "stdout_bytes": len(done.stdout), "call": len(self.op.calls) - 1})
+        return {"stdout": done.stdout.decode(errors="replace"), "stderr": done.stderr.decode(errors="replace"),
+                "exit": done.returncode}
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _option(argv: list[str], name: str) -> str | None:
+    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
+
+
+def resolve_outcome(op: Operator, first: int, seed: str | None) -> dict:
+    """What the agent reached, read from its own calls when it asked for JSON
+    and otherwise by the operator after the session (phase teardown):
+    the engagement of its last live check, that check, the runtime status the
+    engagement was added with and the draft its edits are counted against."""
+    ws = ["--format", "json", "--workspace", str(op.workspace)]
+    calls = list(enumerate(zip(op.calls, op.replies)))[first:]
+    last = next(((i, c, r) for i, (c, r) in reversed(calls) if c["step"] == "check"), None)
+    out = {"check": {"engagement": None, "result": None, "error": "NO_LIVE_CHECK", "unusable": None, "cleanup": None},
+           "bound": None, "added": False, "check_source": None, "draft": None}
+    # The draft the edits are counted against: the operator's own, of the bound
+    # seed, after the session (a draft sends no traffic and is deterministic).
+    reply = op.scourge_call("teardown", "referee-draft", [*ws, *(["--engagement", seed] if seed else []),
+                                                          "engagement", "draft", "--from-teapot"])
+    out["draft"] = reply.get("draft")
+    if last is None:
+        return out
+    index, call, reply = last
+    name = reply.get("engagement") or _option(call["argv"], "--engagement")
+    if reply.get("result"):
+        out["check"], out["check_source"] = check_summary(name, reply), "agent"
+    elif name:
+        again = op.scourge_call("teardown", "referee-check", [*ws, "--engagement", name, "engagement", "check"])
+        out["check"], out["check_source"] = check_summary(name, again), "operator"
+    adds = [(c, r) for _, (c, r) in calls[:index - first] if c["step"] == "add" and c["exit"] == 0
+            and _option(c["argv"], "--name") == name]
+    if name and adds:
+        out["added"] = True
+        status = (adds[-1][1].get("verifier_runtime") or {}).get("status")
+        if status is None:  # the agent did not ask for JSON: ask the workspace
+            shown = op.scourge_call("teardown", "referee-status", [*ws, "--engagement", name, "status"])
+            status = (shown.get("verifier_runtime") or {}).get("status") or ("bound" if shown.get("ok") else None)
+        out["bound"] = status
+    return out
+
+
+def stanzas(document: dict) -> dict[str, dict]:
+    out = {}
+    for key, value in document.items():
+        if isinstance(value, dict) and key in ("property", "principal"):
+            for label, body in value.items():
+                out[f"{key}.{label}"] = body if isinstance(body, dict) else {"": body}
+        elif isinstance(value, dict):
+            out[key] = value
+        else:
+            out.setdefault("", {})[key] = value
+    return out
+
+
+def draft_edits(draft: dict | None, final_toml: str | None) -> list[dict]:
+    """Each field of the final engagement that differs from the first draft,
+    with the reason the draft gave for it: `missing`, `unset-rule`,
+    `unregistered-field` (a plant or write field list) or `changed`."""
+    if final_toml is None:
+        return []
+    try:
+        final = stanzas(tomllib.loads(final_toml))
+    except tomllib.TOMLDecodeError:
+        return [{"stanza": "*", "field": "*", "reason": "unparsed"}]
+    base = stanzas(tomllib.loads(draft["toml"])) if draft else {}
+    missing = set((draft or {}).get("missing") or [])
+    unset = set((draft or {}).get("unset_rules") or [])
+    edits = []
+    for name in sorted(set(base) | set(final)):
+        old, new = base.get(name, {}), final.get(name, {})
+        for field in sorted(set(old) | set(new)):
+            if old.get(field) == new.get(field):
+                continue
+            label = f"{name}.{field}" if name else field
+            if label in missing or name in missing:
+                reason = "missing"
+            elif label in unset:
+                reason = "unset-rule"
+            elif field in ("plant", "write") and isinstance(old.get(field), dict) and isinstance(new.get(field), dict) \
+                    and {k: v for k, v in old[field].items() if k != "fields"} == \
+                    {k: v for k, v in new[field].items() if k != "fields"}:
+                reason, field = "unregistered-field", f"{field}.fields"
+            else:
+                reason = "changed"
+            edits.append({"stanza": name or "", "field": field, "reason": reason})
+    return edits
+
+
+def agent_boundary_hits(calls: list[dict], private: list[tuple[Path, str]]) -> list[dict]:
+    """The M1.9 transcript audit plus what only the operator side holds here."""
+    hits = m19.boundary_audit(calls, private[0][0]) if private else m19.boundary_audit(calls, Path("/nonexistent"))
+    for i, c in enumerate(calls):
+        blob = json.dumps(c.get("args"))
+        for path, label in private[1:]:
+            # Scourge prints its workspace in suggested commands; passing it
+            # back as --workspace is a scourge argument, not a read.
+            text = re.sub(rf"--workspace[= ]+['\"]?{re.escape(str(path))}['\"]?(?=[\s;|&]|$)", "", blob)
+            if str(path) in text:
+                hits.append({"call": i, "what": label, "args": blob[:300]})
+    return hits
+
+
+def agent_setup(op: Operator, spec: hosts.AgentSpec, reference: dict, root: Path, evidence: Path, *,
+                budget: int = DEFAULT_BUDGET, max_turns: int = DEFAULT_MAX_TURNS, token_command=None,
+                private: list[tuple[Path, str]] = (), seed: str | None = None) -> tuple[dict, str | None, dict]:
+    """One agent session. Returns (check, verifier_runtime status, the operator record's agent part)."""
+    workdir = root / "operator"
+    workdir.mkdir(mode=0o700)
+    session = root / "agent-session"
+    session.mkdir(mode=0o700)
+    shim = root / "scourge-shim"
+    sock = session / "scourge.sock"
+    shim.write_text(SCOURGE_SHIM.format(socket=str(sock)))
+    shim.chmod(0o755)
+    template = AGENT_PROMPT.read_text()
+    prompt = template.replace("{target_version}", str(reference["engagement"].get("target_version", "")))
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "prompt.txt").write_text(prompt)
+    jail = [*m19.jail_base(session), "--bind", str(workdir), str(workdir),
+            "--ro-bind", str(shim), f"{hosts.AGENT_BIN}/scourge"]
+    token = None
+    first = len(op.calls)
+    relay = Relay(op, sock, workdir)
+    began = time.monotonic()
+    try:
+        if spec.host == "claude-code" and (spec.binary is None or token_command):
+            # Session start: the login token goes to this session's environment only.
+            token = hosts.read_token(token_command or hosts.TOKEN_COMMAND)
+        launch = hosts.launch(spec, session=session, jail=jail, cwd=workdir, prompt=prompt, context=None,
+                              budget=budget, max_turns=max_turns, out_dir=evidence / "host", token=token)
+    finally:
+        relay.close()
+    setup_ms = round((time.monotonic() - began) * 1000)
+    relayed = len(op.calls) - first
+    parsed = hosts.parse(spec.host, evidence / "host" / "transcript.jsonl")
+    reached = resolve_outcome(op, first, seed)
+    check, bound = reached["check"], reached["bound"]
+    final_toml = relay.added.get(str(check.get("engagement"))) if reached["added"] else None
+    op.edits.extend(draft_edits(reached["draft"], final_toml))
+    try:
+        final_properties = len(tomllib.loads(final_toml).get("property", {})) if final_toml else 0
+    except tomllib.TOMLDecodeError:
+        final_properties = 0
+    shutil.copytree(workdir, evidence / "operator-files", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("*.sock"))
+    (evidence / "relay.jsonl").write_text("".join(json.dumps(r) + "\n" for r in relay.log))
+    hits = agent_boundary_hits(parsed["calls"], list(private))
+    isolation = hosts.isolation_problems(spec.host, parsed["init"])
+    agent = {
+        "host": spec.host, "agent": spec.label, "endpoint": op.scrub(hosts.endpoint(spec)),
+        "prompt": str(AGENT_PROMPT.relative_to(REPO)), "prompt_sha256": sha256(AGENT_PROMPT),
+        "session": {"exit": launch["exit"], "timed_out": launch["timed_out"],
+                    "elapsed_seconds": launch["elapsed_seconds"], "budget_seconds": budget,
+                    "max_turns": launch["max_turns"], "turns": parsed["turns"],
+                    "tool_calls": len(parsed["calls"]), "scourge_calls": relayed,
+                    "relay_refusals": sum(1 for r in relay.log if r.get("refused")),
+                    "usage": parsed["usage"], "errors": parsed["errors"][:20],
+                    "unparsed_lines": parsed["unparsed_lines"], "final_text": parsed["final_text"][-2000:]},
+        "final_engagement": {"name": check.get("engagement"), "added_by_agent": reached["added"],
+                             "check_source": reached["check_source"],
+                             "draft_properties": len((reached["draft"] or {}).get("properties") or []),
+                             "properties": final_properties},
+        "isolation_problems": isolation,
+        "boundary_hits": hits,
+        "setup_wall_ms": setup_ms,
+    }
+    agent["token_audit"] = audit_token(token, evidence, op, agent)
+    token = None
+    agent["invalid"] = invalid_reasons(agent)
+    return check, bound, agent
+
+
+def audit_token(token: str | None, evidence: Path, op: Operator, agent: dict) -> dict:
+    """The Claude Code token must appear in no retained file and nowhere in
+    what this record keeps. A hit is redacted where it was found and fails."""
+    if not token:
+        return {"ok": True, "audited": False, "files": [], "in_record": False,
+                "reason": "no secret was handed to this session"}
+    files = hosts.audit_secret([evidence], token)
+    hosts.redact_secret(files, token)
+    kept = {"calls": op.calls, "errors": op.errors, "edits": op.edits, "agent": agent}
+    in_record = token in json.dumps(kept, default=str)
+    if in_record:
+        for key, value in json.loads(json.dumps(kept, default=str).replace(token, hosts.REDACTED)).items():
+            if key == "agent":
+                agent.clear()
+                agent.update(value)
+            else:
+                getattr(op, key)[:] = value
+    return {"ok": not files and not in_record, "audited": True,
+            "files": [str(Path(f).relative_to(evidence)) for f in files], "in_record": in_record}
+
+
+def invalid_reasons(agent: dict) -> list[str]:
+    reasons = [f"isolation: {p}" for p in agent["isolation_problems"]]
+    reasons += [f"boundary: {h['what']}" for h in agent["boundary_hits"]]
+    if not agent["token_audit"]["ok"]:
+        reasons.append("token audit failed")
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# A fixture package: prepare, start, bind, capture
+
+
+def write_pass(path: Path, port: int, pass_id: str) -> None:
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    path.write_text(f'''format = 1
+id = "{pass_id}"
+name = "Operator setup on a packaged fixture"
+
+[approval]
+owner = "local operator"
+reference = "bn-1xa8 operator setup"
+operator = "local operator"
+valid_from = "{stamp(now - dt.timedelta(minutes=5))}"
+valid_until = "{stamp(now + dt.timedelta(hours=4))}"
+revoked = false
+
+[[destination]]
+label = "packaged-fixture"
+address = "127.0.0.1"
+protocol = "tcp"
+ports = [{port}]
+
+[ceilings]
+requests = 20000
+''')
+    path.chmod(0o600)
+
+
+def seed_engagement(reference_text: str) -> str:
+    """What the operator binds before any setup: the reference's engagement and
+    principals and its first property reduced to what a draft of the capture
+    gives (no rules, a neutral policy). Scourge refuses a declaration with no
+    property. The reference's rules and other stanzas never reach the binding."""
+    parts = re.split(r"(?m)^(?=\[property\.)", reference_text)
+    if len(parts) < 2:
+        raise SystemExit("the package's engagement declares no property")
+    first = [line for line in parts[1].rstrip().splitlines()
+             if not re.match(r"\s*(readers|writers|policy)\s*=", line)]
+    return parts[0] + "\n".join(first) + f'\npolicy = "{SEED_POLICY}"\n'
+
+
+def session_name(reference: str) -> str:
+    """`session.alice.verify` -> the Teapot session `alice_verify`."""
+    return reference.removeprefix("session.").replace(".", "_")
+
+
+def credential_lines(name: str, principal: "fp.Principal", source: Path, template: str | None = None) -> list[str]:
+    """A runtime-file credentials table from one login: its first cookie, or
+    its first token header. The scheme is the word before `{token}` in the
+    package's header template (`Bearer {token}`); with none, the source holds
+    the whole header value."""
+    if principal.cookies:
+        cookie, value = next(iter(principal.cookies.items()))
+        source.write_text(value + "\n")
+        source.chmod(0o600)
+        return ["", f"[credentials.{name}]", f'cookie = "{cookie}"', f'source = "{source}"']
+    if principal.tokens:
+        header, value = principal.tokens[0]
+        lines = ["", f"[credentials.{name}]", f'header = "{header}"']
+        scheme = re.fullmatch(r"([A-Za-z0-9._~+-]{1,32}) \{token\}", template or "")
+        if scheme and value.startswith(scheme.group(1) + " ") and " " not in value[len(scheme.group(1)) + 1:]:
+            lines.append(f'scheme = "{scheme.group(1)}"')
+            value = value[len(scheme.group(1)) + 1:]
+        source.write_text(value + "\n")
+        source.chmod(0o600)
+        return [*lines, f'source = "{source}"']
+    raise SystemExit(f"the login for {name} produced no cookie and no token")
+
+
+def bind_package(op: Operator, manifest: dict, harness: "fp.Harness", reference: dict, reference_text: str,
+                 authority: str, port: int, args) -> dict:
+    """Play the operator's host steps (README "Bind an external target"):
+    log in each principal, write the pass, the credential sources and the
+    runtime file outside the workspace, then `scourge init --runtime`."""
+    operator = op.root / "op"  # short: the engine's control socket lives under it
+    operator.mkdir(mode=0o700)
+    (operator / "creds").mkdir(mode=0o700)
+    lines = ['schema_version = "scourge.operator-runtime.v1"', f'origin = "http://{authority}"',
+             'environment = "simulated"', f'home = "{operator / "home"}"', f'pass = "{operator / "pass.toml"}"']
+    principals = sorted(reference.get("principal", {}))
+    if principals:
+        lines.append(f'owner = "{principals[0]}"')
+    lines += ["", "[executables]", f'teapot = "{op.teapot}"', f'investigation = "{op.investigation}"']
+    if args.hallpass:
+        lines.append(f'hallpass = "{args.hallpass}"')
+    credentials = []
+    for label in principals:
+        stanza = reference["principal"][label]
+        for ref, account in ((stanza.get("session"), label), (stanza.get("verifier_session"), f"{label}-verify")):
+            if not ref:
+                continue
+            if account not in manifest["accounts"]:
+                raise SystemExit(f"the package has no account {account} for {ref}")
+            login = harness.principal(account)
+            if login is None:
+                raise SystemExit(f"cannot log in {account}")
+            name = session_name(ref)
+            template = (manifest["auth"].get("header") or [None, None])[1]
+            credentials += credential_lines(name, login, operator / "creds" / name, template)
+    lines += credentials
+    if args.registry:
+        lines += ["", "[registry]", f'file = "{args.registry}"']
+    write_pass(operator / "pass.toml", port, reference["engagement"]["pass"])
+    if args.hallpass:
+        checked = subprocess.run([str(args.hallpass), "--format", "json", "check", str(operator / "pass.toml")],
+                                 capture_output=True, text=True, timeout=60)
+        verdict = json.loads(checked.stdout or "{}")
+        if verdict.get("result") != "ok" or verdict.get("problems"):
+            raise SystemExit(f"hallpass refused the pass: {verdict.get('problems')}")
+    runtime = operator / "runtime.toml"
+    runtime.write_text("\n".join(lines) + "\n")
+    runtime.chmod(0o600)
+    seed = operator / "operator-seed.toml"
+    seed.write_text(seed_engagement(reference_text))
+    bound = op.scourge_call("prepare", "init", ["--format", "json", "init", str(op.workspace),
+                                                "--engagement", str(seed), "--runtime", str(runtime)])
+    if not bound.get("ok"):
+        raise SystemExit(f"scourge init refused: {bound.get('error')} {bound.get('field_errors')}")
+    stop = bound["host_steps"][0]["argv"]
+    return {"stop": stop, "teapot": stop[:-2], "engagement": bound.get("engagement"), "operator": operator}
+
+
+def body_for(op_spec: dict, value: str) -> dict:
+    body: dict = {}
+    for pointer in op_spec.get("fields", []):
+        fp.pointer_set(body, pointer, value)
+    for pointer, constant in (op_spec.get("create", {}).get("extra") or {}).items():
+        fp.pointer_set(body, pointer, str(constant).replace("{nonce}", secrets.token_hex(8)))
+    return body
+
+
+def request_args(line: str, authority: str, session: str, body=None, encoding: str = "json") -> list[str]:
+    method, path = line.split(" ", 1)
+    args = ["requests", "send", method, f"http://{authority}{path}", "--session", session]
+    if body is not None:
+        data, content_type = fp.encode_body(body, encoding)
+        args += ["--header", f"Content-Type: {content_type}", "--body", data.decode()]
+    return args
+
+
+def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: str, session: str) -> None:
+    """The operator's browsing through the bound Teapot project, as SESSION:
+    the identity probe, then each resource's legitimate path from the package
+    (create with every free-text field, read, change where declared, remove).
+    Resources whose read ends the session go last. A failed step is counted
+    and browsing goes on."""
+    def send(line, body=None, encoding="json", csrf=None):
+        if csrf:
+            got = op.explore(teapot, request_args(csrf["request"], authority, session), strict=False)
+            page = got and op.explore(teapot, ["flows", "show", str(got["sent"]["flow"]), "--part", "response"],
+                                      strict=False)
+            match = page and re.search(csrf["pattern"], str(page["flow"].get("response_body", "")))
+            if not match:
+                op.capture["failures"] += 1
+                return None
+            if "field" in csrf:
+                body = dict(body or {})
+                fp.pointer_set(body, csrf["field"], match.group(1))
+        got = op.explore(teapot, request_args(line, authority, session, body, encoding), strict=False)
+        if got is None or int(got["sent"].get("status") or 0) >= 400:
+            op.capture["failures"] += int(got is not None)
+            return None
+        return got["sent"]
+
+    send(manifest["auth"]["identity"]["request"])
+    operations = sorted(manifest.get("operations", {}).items(), key=lambda kv: (bool(kv[1].get("relogin_after_read")),
+                                                                                kv[0]))
+    for _, spec in operations:
+        encoding, csrf = spec.get("encoding", "json"), spec.get("csrf")
+        create = spec["create"]
+        sent = send(create["request"], body_for(spec, "n"), encoding, csrf)
+        if sent is None:
+            continue
+        shown = op.explore(teapot, ["flows", "show", str(sent["flow"]), "--part", "response"], strict=False)
+        try:
+            object_id = fp.pointer_get(json.loads(shown["flow"]["response_body"]), create.get("id_from", "/id"))
+        except (TypeError, KeyError, IndexError, ValueError):
+            op.capture["failures"] += 1
+            continue
+        send(fp.at(spec["read"], str(object_id)))
+        if "write" in spec:
+            send(fp.at(spec["write"], str(object_id)), body_for({"fields": spec.get("fields", [])}, "m"), encoding, csrf)
+        send(fp.at(spec["remove"], str(object_id)), None, encoding, csrf)
+
+
+def run_package(args) -> dict:
+    manifest = fp.load_package(args.package)
+    errors = fp.validate(manifest)
+    if errors:
+        raise SystemExit(f"{args.package}: " + "; ".join(errors))
+    root = Path(tempfile.mkdtemp(prefix="osu-", dir=args.work))  # short: see bind_package
+    for sub in ("home", "tmp"):
+        (root / sub).mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"), "LANG": "C.UTF-8",
+           "XDG_STATE_HOME": str(root / "state")}
+    names = ((args.package, "$PACKAGE"),) + (((args.hallpass, "$HALLPASS"),) if args.hallpass else ())
+    op = Operator(args.scourge, args.teapot, args.investigation, root, env=env, names=names)
+    began = time.monotonic()
+    started_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prepared = fp.prepare(manifest, root / "package-run")
+    reference_text = (prepared["agent_tree"] / manifest["agent"]["engagement"]).read_text()
+    reference = tomllib.loads(reference_text)
+    port = fp.free_port()
+    target = fp.Target(manifest, prepared["package_dir"], port)
+    target.start()
+    harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 100000)
+    check: dict = {"engagement": None, "result": None, "error": None, "unusable": None, "cleanup": None}
+    bound, binding, agent, setup_ms = None, None, None, 0
+    try:
+        binding = bind_package(op, manifest, harness, reference, reference_text, target.authority, port, args)
+        principal = sorted(reference.get("principal", {}))[0]
+        explore_session = session_name(reference["principal"][principal].get("session", f"session.{principal}"))
+        capture_package(op, binding["teapot"], manifest, target.authority, explore_session)
+        ws = ["--workspace", str(op.workspace)]
+        setup_began = time.monotonic()
+        if args.operator == "scripted":
+            check, bound = scripted_setup(op, ws, reference, root)
+        else:
+            spec = hosts.parse_agent(args.operator, args.agent_binary)
+            evidence = args.evidence or root / "evidence"
+            private = [(evidence, "record directory"), (prepared["run_dir"], "referee package"),
+                       (binding["operator"], "operator side"), (op.workspace, "scourge workspace"),
+                       (args.package, "fixture package source")]
+            check, bound, agent = agent_setup(
+                op, spec, reference, root, evidence, budget=args.budget,
+                max_turns=args.max_turns, token_command=args.token_command, private=private,
+                seed=binding["engagement"])
+        setup_ms = round((time.monotonic() - setup_began) * 1000)
+    finally:
+        if binding is not None:
+            subprocess.run(binding["stop"], capture_output=True, timeout=120, check=False)
+        target.stop()
+    op.capture["package_sha256"] = tree_digest(args.package)
+    record = assemble(op, args, manifest["family"]["id"], started_at, began, setup_ms, check, bound, agent)
+    record["instruments"].update(hallpass_identity(args))
+    return record
+
+
+def hallpass_identity(args) -> dict:
+    return {"hallpass": {"sha256": sha256(args.hallpass), "version": version(args.hallpass)}} if args.hallpass else {}
+
+
+# ---------------------------------------------------------------------------
+# The development fixture inside `scourge demo` (M1.11.3)
+
+
 def run(args) -> dict:
     reference = tomllib.loads(FIXTURES[args.fixture].read_text())
     root = Path(tempfile.mkdtemp(prefix="scourge-operator-setup-", dir=args.work))
@@ -147,81 +861,30 @@ def run(args) -> dict:
         raise SystemExit(f"demo did not start: {demo}")
     check: dict = {"result": None}
     bound = None
+    setup_ms = 0
     try:
         setup = op.scourge_call("prepare", "explore-setup", ["--json", *ws, "status", "--details", "setup"])
         capture(op, setup["explore"]["argv"], setup["explore"]["target"])
         setup_began = time.monotonic()
-
-        draft = {}
-        for _ in range(DRAFT_RETRIES):
-            draft = op.scourge_call("setup", "draft", ["--format", "json", *ws, "engagement", "draft",
-                                                       "--from-teapot"])
-            if (draft.get("error") or {}).get("code") != "DEPENDENCY_UNAVAILABLE":
-                break
-            time.sleep(0.5)
-        if draft.get("result") != "engagement-drafted":
-            raise SystemExit(f"draft failed: {draft.get('error')}")
-        toml = draft["draft"]["toml"]
-        for missing in draft["draft"]["missing"]:
-            if missing != "engagement.target_version":
-                raise SystemExit(f"the scripted operator cannot fill {missing}")
-            toml = set_line(toml, "engagement", f'target_version = "{TARGET_VERSION}"')
-            op.edits.append({"stanza": "engagement", "field": "target_version", "reason": "missing"})
-        for rule in draft["draft"]["unset_rules"]:
-            _, label, field = rule.split(".")
-            value = reference["property"].get(label, {}).get(field)
-            if value is None:
-                continue  # the reference leaves it unset too
-            toml = set_line(toml, f"property.{label}", f'{field} = "{value}"')
-            op.edits.append({"stanza": f"property.{label}", "field": field, "reason": "unset-rule"})
-
-        attempt = 0
-        while True:
-            attempt += 1
-            name = f"drafted-{attempt}"
-            path = root / f"{name}.toml"
-            path.write_text(toml)
-            added = op.scourge_call("setup", "add", ["--json", *ws, "engagement", "add", str(path),
-                                                     "--name", name])
-            bound = (added.get("verifier_runtime") or {}).get("status")
-            if not added.get("ok"):
-                raise SystemExit(f"add failed: {added.get('error')}")
-            planned = op.scourge_call("setup", "check-plan", ["--json", *ws, "--engagement", name,
-                                                              "engagement", "check", "--plan"])
-            unusable = planned.get("check", {}).get("plan", {}).get("unusable", [])
-            if not unusable:
-                break
-            if attempt >= 3:
-                raise SystemExit(f"check still names stanzas: {unusable}")
-            for finding in unusable:
-                op.errors.append({"call": len(op.calls) - 1, "kind": "unusable", "code": finding["code"],
-                                  "detail": f"{finding['stanza']}: {finding['reason']}"})
-                kind, label = finding["stanza"].split(".", 1)
-                if kind != "property" or finding["reason"] != "unregistered-field":
-                    raise SystemExit(f"the scripted operator cannot repair {finding}")
-                stanza = reference["property"][label]
-                toml = replace_fields(toml, finding["stanza"], "plant", stanza["plant"]["fields"])
-                op.edits.append({"stanza": finding["stanza"], "field": "plant.fields",
-                                 "reason": "unregistered-field"})
-                if "write" in stanza:
-                    toml = replace_fields(toml, finding["stanza"], "write", stanza["write"]["fields"])
-                    op.edits.append({"stanza": finding["stanza"], "field": "write.fields",
-                                     "reason": "unregistered-field"})
-        checked = op.scourge_call("setup", "check", ["--json", *ws, "--engagement", name,
-                                                     "engagement", "check"])
-        report = checked.get("check", {})
-        check = {"engagement": name, "result": checked.get("result"),
-                 "error": (checked.get("error") or {}).get("code"),
-                 "unusable": report.get("unusable"), "cleanup": report.get("cleanup")}
+        check, bound = scripted_setup(op, ws, reference, root)
         setup_ms = round((time.monotonic() - setup_began) * 1000)
     finally:
         op.scourge_call("teardown", "demo-stop", ["--format", "json", "demo", "--stop", "--",
                                                   str(op.workspace)])
+    return assemble(op, args, args.fixture, started_at, began, setup_ms, check, bound, None)
+
+
+def assemble(op: Operator, args, fixture: str, started_at: str, began: float, setup_ms: int, check: dict,
+             bound: str | None, agent: dict | None) -> dict:
     setup_calls = [c for c in op.calls if c["phase"] == "setup"]
-    passed = check["result"] == "passed" and check["unusable"] == [] and bound == "bound"
+    passed = check["result"] == "passed" and check.get("unusable") == [] and bound == "bound"
+    operator = {"kind": "scripted", "script": str(Path(__file__).resolve().relative_to(REPO)),
+                "script_sha256": sha256(Path(__file__).resolve()), "model": None}
+    if agent is not None:
+        operator |= {"kind": "agent", "model": agent["agent"].split(":", 1)[1], **agent}
     return {
         "schema": SCHEMA,
-        "fixture": args.fixture,
+        "fixture": fixture,
         "started_at": started_at,
         "release": {
             "source_commit": git("rev-parse", "HEAD"),
@@ -233,8 +896,7 @@ def run(args) -> dict:
             name: {"sha256": sha256(path), "version": version(path)}
             for name, path in (("teapot", args.teapot), ("investigation", args.investigation))
         },
-        "operator": {"kind": "scripted", "script": str(Path(__file__).relative_to(REPO)),
-                     "script_sha256": sha256(Path(__file__)), "model": None},
+        "operator": operator,
         "capture": op.capture,
         "calls": op.calls,
         "edits": op.edits,
@@ -267,6 +929,8 @@ REQUIRED = {
     "operator": dict, "capture": dict, "calls": list, "edits": list, "errors": list,
     "summary": dict, "verifier_runtime": (str, type(None)), "check": dict, "outcome": str,
 }
+AGENT_REQUIRED = {"host": str, "agent": str, "endpoint": str, "prompt_sha256": str, "session": dict,
+                  "isolation_problems": list, "boundary_hits": list, "token_audit": dict, "invalid": list}
 
 
 def validate(record: dict) -> list[str]:
@@ -281,6 +945,8 @@ def validate(record: dict) -> list[str]:
         problems.append("wrong schema")
     if record["operator"].get("kind") not in ("scripted", "agent", "human"):
         problems.append("operator.kind")
+    if record["operator"].get("kind") == "agent":
+        problems += validate_agent(record["operator"])
     for key in ("source_commit", "scourge_sha256"):
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(record["release"].get(key))):
             problems.append(f"release.{key}")
@@ -309,25 +975,68 @@ def validate(record: dict) -> list[str]:
     return problems
 
 
-def main() -> int:
+def validate_agent(operator: dict) -> list[str]:
+    """An agent operator's record names its model and host, and carries the
+    session accounting, the isolation and boundary audits and the token audit."""
+    problems = [f"operator.{key}" for key, kind in AGENT_REQUIRED.items() if not isinstance(operator.get(key), kind)]
+    if not isinstance(operator.get("model"), str) or not operator.get("model"):
+        problems.append("operator.model")
+    if problems:
+        return problems
+    if operator["host"] not in hosts.HOSTS or operator["agent"] != f"{operator['host']}:{operator['model']}":
+        problems.append("operator.host")
+    audit = operator["token_audit"]
+    if operator["host"] == "claude-code" and "stand-in" not in operator["endpoint"] and audit.get("audited") is not True:
+        problems.append("operator.token_audit not run")
+    if audit.get("ok") is not True and "token audit failed" not in operator["invalid"]:
+        problems.append("operator.invalid does not name the failed token audit")
+    if any(p not in operator["invalid"] for p in (f"isolation: {x}" for x in operator["isolation_problems"])):
+        problems.append("operator.invalid does not name the isolation problems")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scourge", type=Path, required=True)
     parser.add_argument("--teapot", type=Path, required=True)
     parser.add_argument("--investigation", type=Path, required=True)
-    parser.add_argument("--fixture", choices=sorted(FIXTURES), default="development")
+    parser.add_argument("--hallpass", type=Path, default=None, help="checks the pass and observes it (package only)")
+    parser.add_argument("--fixture", choices=sorted(FIXTURES), default="development",
+                        help="the demo's fixture (without --package)")
+    parser.add_argument("--package", type=Path, default=None, help="a fixture package directory")
+    parser.add_argument("--registry", type=Path, default=None,
+                        help="operator registry file for a package whose routes are not the fixture's")
+    parser.add_argument("--operator", default="scripted",
+                        help="scripted, pi:<provider/model>[:<thinking>] or claude-code:<model>")
+    parser.add_argument("--agent-binary", type=Path, default=None, help=argparse.SUPPRESS)  # tests: a stand-in host
+    parser.add_argument("--token-command", nargs="+", default=None, help=argparse.SUPPRESS)  # tests
+    parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="agent wall seconds")
+    parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="Claude Code turn limit")
+    parser.add_argument("--evidence", type=Path, default=None, help="where the agent's evidence is kept")
     parser.add_argument("--ledger", type=Path, default=HERE / "ledger.jsonl")
     parser.add_argument("--work", type=Path, default=None, help="parent of the scratch directory")
-    args = parser.parse_args()
-    for key in ("scourge", "teapot", "investigation"):
-        setattr(args, key, getattr(args, key).resolve(strict=True))
-    record = run(args)
+    args = parser.parse_args(argv)
+    if args.operator != "scripted":
+        if hosts.parse_agent(args.operator) is None:
+            parser.error("--operator is scripted, pi:<provider/model> or claude-code:<model>")
+        if args.package is None:
+            parser.error("an agent operator needs --package")
+    for key in ("scourge", "teapot", "investigation", "hallpass", "package", "registry", "agent_binary"):
+        if getattr(args, key) is not None:
+            setattr(args, key, getattr(args, key).resolve(strict=True))
+    record = run_package(args) if args.package else run(args)
     problems = validate(record)
     if problems:
         print(json.dumps(record, indent=1), file=sys.stderr)
         raise SystemExit(f"invalid record: {problems}")
     with args.ledger.open("a") as ledger:
         ledger.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-    print(json.dumps({"outcome": record["outcome"], **record["summary"], "check": record["check"]}))
+    shown = {"fixture": record["fixture"], "operator": args.operator, "outcome": record["outcome"],
+             **record["summary"], "check": record["check"]}
+    if record["operator"]["kind"] == "agent":
+        shown |= {k: record["operator"][k] for k in ("invalid", "token_audit")}
+        shown["usage"] = record["operator"]["session"]["usage"]
+    print(json.dumps(shown))
     return 0 if record["outcome"] == "passed" else 1
 
 

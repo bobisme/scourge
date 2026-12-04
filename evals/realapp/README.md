@@ -163,3 +163,36 @@ real-application smoke runs. M2 changes what the plan changes (arms A and C, the
 wants to exercise, and its own frozen assignment), not the target or the setup. Rebuild with
 the same `build` command; the source manifest, base digest and Containerfile hash are the
 identity, and a rebuild that changes any of them must be recorded as a new target.
+
+## M2 condition-C smoke (bn-1xa8)
+
+[`m2_smoke.py`](m2_smoke.py) runs one condition-C session on this target, end to end. It reuses the pin,
+the image check, the seeding, the reset and the container handling above, binds Scourge to the running
+container with `scourge init --runtime` ([`m2/engagement.toml`](m2/engagement.toml), the operator registry
+[`m2/registry.toml`](m2/registry.toml) written from VAmPI's OpenAPI document, bearer credentials for
+`alice`/`bob` as exploration sessions and `name1`/`name2` as verifier sessions), and runs one real agent
+through `evals/m1-trial/hosts.py` in the M1.9 jail with the frozen [`m2/agent-prompt.txt`](m2/agent-prompt.txt),
+the frozen task, report template and rendered `engagement.json`. `scourge` on the agent's PATH is a shim that
+the runner executes against the bound workspace (shared custody; the agent never holds the workspace or the
+operator side).
+
+```sh
+python3 -B evals/realapp/m2_smoke.py --scourge target/debug/scourge --teapot T --investigation I \
+  [--hallpass H] --agent pi:<provider/model> | claude-code:<model> --out NEW_DIR [--ledger LEDGER] [--work DIR]
+python3 -B evals/realapp/test_m2_smoke.py   # offline: stand-in target, scourge and agent hosts in the real jail
+```
+
+The session's stages are `image`, `seed`, `start`, `bind`, `agent` and `referee`. The first that fails is the
+record's `blocker` (stage and detail) and the session is `blocked`; otherwise it is `completed`. The engine
+and the container are stopped either way. The referee reads every lead from Scourge's store and its status
+from `scourge show`, and replays each verified lead it has a replay for (a book read: a fresh book by
+`carol`, read by `admin`, accounts no session of the agent or the verifier uses). A verified lead that the
+replay does not confirm, or that no replay covers, is listed in `referee.rejected_verified`.
+`referee.verify_errors` lists the error code of each verify the agent ran that did not answer. The record
+is appended to `m2-smoke.jsonl`, and the evidence (transcript, prompt, relay log, the agent's files,
+`record.json`) stays in `--out`. The token audit is the operator-setup runner's.
+
+Known limit, stated in `m2/registry.toml`: VAmPI's book create answers no key and VAmPI has no book delete,
+so a plant establishes no object and `verify` ends with `IDENTITY_UNESTABLISHED`
+(`ObjectNotEstablished`). A development run with a stand-in agent reached exactly that. The local image
+must carry the input labels (`run_smoke.py build`); an unlabelled image is the `image` blocker.

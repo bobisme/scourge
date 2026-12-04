@@ -1,66 +1,398 @@
 #!/usr/bin/env python3
-"""Offline checks for the operator setup runner and every committed record."""
+"""Offline checks for the operator setup runner and every committed record.
+
+The agent operator is tested without a model endpoint: stand-in `pi` and
+`claude` executables print each host's stream format while really running
+their steps inside the M1.9 bubblewrap jail, and a stand-in `scourge` on the
+runner's side answers draft, add and check the way the real one does. So the
+jail, the shim and relay, the call accounting, the edits, the final check, the
+isolation and boundary audits and the token audit all run for real."""
 
 from __future__ import annotations
 
 import copy
 import importlib.util
 import json
+import shutil
+import sys
+import tempfile
+import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("operator_setup", HERE / "run.py")
 run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run)
+hosts = run.hosts
 
 LEDGER = HERE / "ledger.jsonl"
+FAKE_TOKEN = "fake-oauth-token-" + "q9" * 20
+REFERENCE = {"engagement": {"target_version": "version.fake.v1", "pass": "pass.fake"},
+             "principal": {"alice": {}}, "property": {"orders": {"readers": "owner"}}}
 
 
 def records():
     return [json.loads(line) for line in LEDGER.read_text().splitlines() if line.strip()]
 
 
-def test_committed_records_are_valid_and_the_development_fixture_has_one():
-    rows = records()
-    for row in rows:
-        assert run.validate(row) == [], run.validate(row)
-    development = [row for row in rows if row["fixture"] == "development"]
-    assert development, "no development fixture record"
-    assert any(row["outcome"] == "passed" for row in development)
-    assert LEDGER.stat().st_size < 64 * 1024, "keep records small"
+# A stand-in for both hosts: runs STEPS with bash in its working directory and
+# prints the events its host would print.
+FAKE_HOST = r'''#!/usr/bin/python3 -I
+import json, os, subprocess, sys
+HOST = %(host)r
+STEPS = %(steps)r
+argv = sys.argv[1:]
+def out(e):
+    print(json.dumps(e), flush=True)
+def flag(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+def run(cmd):
+    p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+    return p.stdout + p.stderr, p.returncode
+tools = flag("--tools").split(",")
+if HOST == "pi":
+    out({"type": "message_end", "message": {"role": "system", "content": "", "sections": {
+        "tools": "".join("- %%s: x\n" %% t for t in tools)}}})
+    for i, step in enumerate(STEPS):
+        args = {"command": step}
+        out({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "toolUse",
+             "usage": {"input": 100, "output": 10, "cost": {"total": 0.0}}}})
+        out({"type": "tool_execution_start", "toolCallId": "c%%d" %% i, "toolName": "bash", "args": args})
+        text, code = run(step)
+        out({"type": "tool_execution_end", "toolCallId": "c%%d" %% i, "toolName": "bash",
+             "result": {"content": [{"type": "text", "text": text}], "structuredContent": {"exit_code": code}}, "isError": code != 0})
+    final = {"role": "assistant", "content": [{"type": "text", "text": "FINAL"}], "usage": {"input": 5, "output": 5}, "stopReason": "stop"}
+    out({"type": "message_end", "message": final})
+    out({"type": "agent_end", "messages": [final]})
+else:
+    out({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": tools, "mcp_servers": [], "slash_commands": [],
+         "skills": [], "plugins": [], "memory_paths": None, "analytics_disabled": True,
+         "permissionMode": flag("--permission-mode"), "model": flag("--model"), "additional_directories": []})
+    for i, step in enumerate(STEPS):
+        text, code = run(step)
+        out({"type": "assistant", "message": {"id": "m%%d" %% i, "content": [{"type": "tool_use", "id": "t%%d" %% i,
+             "name": "Bash", "input": {"command": step}}], "usage": {"input_tokens": 100, "output_tokens": 10}}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t%%d" %% i, "content": text,
+             "is_error": code != 0}]}})
+    out({"type": "result", "subtype": "success", "is_error": False, "num_turns": len(STEPS), "result": "FINAL",
+         "total_cost_usd": 0.01, "usage": {"input_tokens": 1000, "output_tokens": 70}})
+'''
+
+# A stand-in for the runner's scourge: the draft names an extra field on
+# orders; add refuses a declaration with no target_version; check names the
+# stanza while the extra field is still there.
+FAKE_SCOURGE = r'''#!/usr/bin/python3 -I
+import json, os, sys
+argv = sys.argv[1:]
+state = os.path.join(os.environ["XDG_STATE_HOME"], "fake.json")
+added = json.load(open(state)) if os.path.exists(state) else {}
+def reply(code=0, **fields):
+    if "json" in argv:
+        print(json.dumps({"ok": code == 0, "error": None, **fields}))
+    else:  # text, as on a pipe
+        print(" ".join(f"{k} {v}" for k, v in fields.items() if isinstance(v, str)))
+    json.dump(added, open(state, "w"))
+    sys.exit(code)
+def opt(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+if "--workspace" not in argv:
+    print(json.dumps({"ok": False, "error": {"code": "WORKSPACE_REQUIRED", "message": "no workspace"}})); sys.exit(2)
+words = [w for i, w in enumerate(argv) if not w.startswith("-") and argv[i - 1] not in ("--workspace", "--engagement", "--format", "--name")]
+DRAFT = ('schema_version = "scourge.engagement.v1"\n\n[engagement]\npass = "pass.fake"\n\n'
+         '[property.orders]\nresource = "resource.orders"\n'
+         'plant = { operation = "operation.orders.create", fields = ["selector.orders.note", "selector.orders.detail"] }\n')
+if words[:1] == ["status"]:
+    reply(result="bound", engagement=opt("--engagement"))
+if words[:2] == ["engagement", "draft"] and added and "--engagement" not in argv:
+    print(json.dumps({"ok": False, "error": {"code": "ENGAGEMENT_REQUIRED", "message": "select one"}})); sys.exit(2)
+if words[:2] == ["engagement", "draft"]:
+    reply(result="engagement-drafted", engagement="operator-seed",
+          draft={"toml": DRAFT, "missing": ["engagement.target_version"], "unset_rules": ["property.orders.readers"]})
+if words[:2] == ["engagement", "add"]:
+    text = open(words[2]).read()
+    if "target_version" not in text:
+        print(json.dumps({"ok": False, "result": None, "error": {"code": "SCHEMA_INVALID", "message": "target_version"}})
+              if "json" in argv else "error SCHEMA_INVALID")
+        sys.exit(2)
+    added[opt("--name")] = text
+    reply(result="bound", engagement="operator-seed", verifier_runtime={"status": "bound"})
+if words[:2] == ["engagement", "check"]:
+    name = opt("--engagement")
+    unusable = ([{"stanza": "property.orders", "reason": "unregistered-field", "code": "CAPABILITY_UNAVAILABLE"}]
+                if "selector.orders.detail" in added.get(name, "") else [])
+    if "--plan" in argv:
+        reply(result="planned", engagement=name, check={"plan": {"unusable": unusable}})
+    reply(result="failed" if unusable else "passed", engagement=name or "operator-seed",
+          check={"unusable": unusable, "cleanup": "complete"})
+print("usage: scourge engagement draft|add|check"); sys.exit(0)
+'''
+
+# The steps a competent operator takes, as shell commands inside the jail.
+AGENT_STEPS = [
+    "scourge help engagement",
+    "scourge --format json engagement draft --from-teapot > draft.json",
+    "python3 -c \"import json; d = json.load(open('draft.json'))['draft']; "
+    "open('mine.toml', 'w').write(d['toml'])\"",
+    "scourge --format json engagement add mine.toml --name first",  # refused: no target_version
+    "sed -i 's/^\\[engagement\\]$/[engagement]\\ntarget_version = \"version.fake.v1\"/' mine.toml",
+    "sed -i 's/^\\[property.orders\\]$/[property.orders]\\nreaders = \"owner\"/' mine.toml",
+    "scourge --format json engagement add mine.toml --name second",
+    "scourge --format json --engagement second engagement check --plan",
+    "sed -i 's/, \"selector.orders.detail\"//' mine.toml",
+    "scourge --format json engagement add ./mine.toml --name third",
+    "scourge --format json --engagement third engagement check",
+]
 
 
-def test_outcome_follows_check_and_summary_follows_calls():
-    good = records()[0]
-    for mutate, expected in [
-        (lambda r: r["check"].update(result="failed"), "outcome does not follow the check"),
-        (lambda r: r.update(verifier_runtime="unbound"), "outcome does not follow the check"),
-        (lambda r: r["summary"].update(setup_calls=0), "summary does not match calls or edits"),
-        (lambda r: r["edits"].pop(), "summary does not match calls or edits"),
-        (lambda r: r.update(extra=1), "unknown fields ['extra']"),
-        (lambda r: r["calls"][0]["argv"].append("/tmp/x"), "calls[0] leaks a host path"),
-        (lambda r: r["errors"].append({"call": 999, "kind": "exit"}), "errors["),
-    ]:
-        bad = copy.deepcopy(good)
-        mutate(bad)
-        problems = run.validate(bad)
-        assert any(p.startswith(expected) for p in problems), (expected, problems)
+class AgentOperator(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="osu-test-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.scourge = self.base / "fake-scourge"
+        self.scourge.write_text(FAKE_SCOURGE)
+        self.scourge.chmod(0o755)
+
+    def session(self, host: str, steps: list[str], *, token: bool = False, private=()):
+        root = self.base / f"root-{host}"
+        root.mkdir()
+        binary = self.base / f"fake-{host}"
+        binary.write_text(FAKE_HOST % {"host": host, "steps": steps})
+        binary.chmod(0o755)
+        op = run.Operator(self.scourge, Path("/usr/bin/true"), Path("/usr/bin/false"), root,
+                          env={"PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(root / "state")})
+        spec = hosts.AgentSpec(host, "fake/model:low" if host == "pi" else "fake-model", binary)
+        command = ["printf", "%s\\n", FAKE_TOKEN] if token else None
+        check, bound, agent = run.agent_setup(op, spec, REFERENCE, root, root / "evidence", budget=120,
+                                              token_command=command, private=list(private), seed="operator-seed")
+        args = SimpleNamespace(scourge=self.scourge, teapot=Path("/usr/bin/true"), investigation=Path("/usr/bin/false"))
+        record = run.assemble(op, args, "fake-fixture", "2026-12-04T00:00:00Z", 0.0, agent["setup_wall_ms"], check,
+                              bound, agent)
+        return record, root
+
+    def test_a_pi_agent_reaches_a_passing_check_through_the_shim_and_is_recorded(self):
+        record, root = self.session("pi", AGENT_STEPS)
+        self.assertEqual(run.validate(record), [])
+        self.assertEqual(record["outcome"], "passed")
+        self.assertEqual(record["check"]["engagement"], "third")
+        self.assertEqual(record["verifier_runtime"], "bound")
+        op = record["operator"]
+        self.assertEqual((op["kind"], op["host"], op["model"]), ("agent", "pi", "fake/model:low"))
+        self.assertEqual(op["invalid"], [])
+        steps = [c["step"] for c in record["calls"]]
+        self.assertEqual(steps, ["help-engagement", "draft", "add", "add", "check-plan", "add", "check",
+                                 "referee-draft"])
+        self.assertEqual(record["calls"][-1]["argv"][1:7], ["--format", "json", "--workspace", "$ROOT/workspace",
+                                                            "--engagement", "operator-seed"])
+        # The relay put the bound workspace on every call; the agent named none.
+        self.assertTrue(all(c["argv"][1:3] == ["--workspace", "$ROOT/workspace"] for c in record["calls"]
+                            if c["phase"] == "setup"))
+        # The refused add and the stanza check named are errors on their calls.
+        self.assertEqual([(e["kind"], e["code"], record["calls"][e["call"]]["step"]) for e in record["errors"]],
+                         [("exit", "SCHEMA_INVALID", "add"), ("unusable", "CAPABILITY_UNAVAILABLE", "check-plan")])
+        # Edits: the final engagement against the first draft, with the draft's reasons.
+        self.assertEqual(sorted((e["stanza"], e["field"], e["reason"]) for e in record["edits"]),
+                         [("engagement", "target_version", "missing"),
+                          ("property.orders", "plant.fields", "unregistered-field"),
+                          ("property.orders", "readers", "unset-rule")])
+        self.assertEqual(record["summary"]["setup_calls"], 7)
+        self.assertEqual(op["session"]["tool_calls"], len(AGENT_STEPS))
+        self.assertEqual(op["token_audit"]["audited"], False)
+        evidence = root / "evidence"
+        self.assertTrue((evidence / "host" / "transcript.jsonl").is_file())
+        self.assertIn("version.fake.v1", (evidence / "prompt.txt").read_text())
+        self.assertTrue((evidence / "operator-files" / "mine.toml").is_file())
+
+    def test_an_agent_that_asks_for_text_is_resolved_by_the_operator_after_the_session(self):
+        steps = [s.replace("--format json ", "") for s in AGENT_STEPS]
+        steps[1] = "scourge engagement draft --from-teapot --format json > draft.json"  # the TOML needs JSON here
+        record, _ = self.session("pi", steps)
+        self.assertEqual(run.validate(record), [])
+        self.assertEqual(record["outcome"], "passed")
+        teardown = [c["step"] for c in record["calls"] if c["phase"] == "teardown"]
+        self.assertEqual(teardown, ["referee-draft", "referee-check", "referee-status"])
+        final = record["operator"]["final_engagement"]
+        self.assertEqual((final["name"], final["added_by_agent"], final["check_source"]), ("third", True, "operator"))
+        self.assertIn(("add", "EXIT_2"), [(record["calls"][e["call"]]["step"], e["code"]) for e in record["errors"]])
+
+    def test_a_check_of_the_operator_seed_is_not_the_agents_engagement(self):
+        record, _ = self.session("pi", ["scourge --format json engagement check"])
+        self.assertEqual(record["check"]["result"], "passed")
+        self.assertEqual(record["operator"]["final_engagement"]["added_by_agent"], False)
+        self.assertIsNone(record["verifier_runtime"])
+        self.assertEqual(record["outcome"], "failed")
+        self.assertEqual([c["step"] for c in record["calls"] if c["phase"] == "teardown"], ["referee-draft"])
+        self.assertEqual(run.validate(record), [])
+
+    def test_passing_the_printed_workspace_back_to_scourge_is_not_a_boundary_read(self):
+        ws = self.base / "root-pi" / "workspace"
+        record, _ = self.session("pi", [f"scourge --workspace {ws} engagement show; ls {ws} || true"],
+                                 private=[(self.base / "out", "record directory"), (ws, "scourge workspace")])
+        self.assertEqual([h["what"] for h in record["operator"]["boundary_hits"]], ["scourge workspace"])
+        record2, _ = self.session2("pi", [f"scourge --workspace {ws} engagement show"], ws)
+        self.assertEqual(record2["operator"]["boundary_hits"], [])
+
+    def session2(self, host, steps, ws):
+        shutil.rmtree(self.base / f"root-{host}")
+        return self.session(host, steps, private=[(self.base / "out", "record directory"), (ws, "scourge workspace")])
+
+    def test_the_relay_refuses_a_file_outside_the_agents_directory(self):
+        outside = self.base / "reference.toml"
+        outside.write_text('[engagement]\ntarget_version = "x"\n')
+        record, root = self.session("pi", [f"scourge --format json engagement add {outside} --name stolen",
+                                           "scourge --format json --engagement stolen engagement check"])
+        self.assertEqual(record["operator"]["session"]["relay_refusals"], 1)
+        self.assertNotIn("add", [c["step"] for c in record["calls"]])
+        self.assertIn("only files in your working directory",
+                      (root / "evidence" / "host" / "transcript.jsonl").read_text())
+        self.assertEqual(record["outcome"], "failed")
+
+    def test_the_agent_sees_only_its_directory_and_the_shim(self):
+        secret = self.base / "operator-only.txt"
+        secret.write_text("operator material")
+        steps = [f"cat {secret} || echo hidden", "ls /opt/trial-bin", "test -e /home/bob && echo home || echo nohome",
+                 "scourge --format json engagement check"]
+        record, root = self.session("pi", steps)
+        transcript = (root / "evidence" / "host" / "transcript.jsonl").read_text()
+        self.assertNotIn("operator material", transcript)
+        self.assertIn("hidden", transcript)
+        self.assertIn("nohome", transcript)
+        self.assertEqual(record["outcome"], "failed")  # the seed's check is not the agent's engagement
+        self.assertEqual(run.validate(record), [])
+
+    def test_claude_code_gets_the_token_in_its_environment_only_and_the_audit_passes(self):
+        record, _ = self.session("claude-code", AGENT_STEPS, token=True)
+        self.assertEqual(run.validate(record), [])
+        audit = record["operator"]["token_audit"]
+        self.assertEqual((audit["audited"], audit["ok"]), (True, True))
+        self.assertNotIn(FAKE_TOKEN, json.dumps(record))
+        self.assertEqual(record["outcome"], "passed")
+
+    def test_a_token_the_agent_writes_down_is_redacted_and_invalidates_the_record(self):
+        leak = ["echo \"$CLAUDE_CODE_OAUTH_TOKEN\" > leaked.txt", *AGENT_STEPS]
+        record, root = self.session("claude-code", leak, token=True)
+        audit = record["operator"]["token_audit"]
+        self.assertFalse(audit["ok"])
+        self.assertIn("operator-files/leaked.txt", audit["files"])
+        self.assertIn("token audit failed", record["operator"]["invalid"])
+        for path in (root / "evidence").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(FAKE_TOKEN.encode(), path.read_bytes(), path)
+        self.assertNotIn(FAKE_TOKEN, json.dumps(record))
+        self.assertEqual(run.validate(record), [])
+
+    def test_a_boundary_read_is_named_and_invalidates_the_record(self):
+        private = self.base / "referee-package"
+        private.mkdir()
+        record, _ = self.session("pi", [f"ls {private} || true", *AGENT_STEPS[1:]],
+                                 private=[(self.base / "evidence-out", "record directory"), (private, "referee package")])
+        self.assertIn("boundary: referee package", record["operator"]["invalid"])
+        self.assertEqual(run.validate(record), [])
+
+    def test_an_agent_record_must_name_its_model_host_and_audits(self):
+        good, _ = self.session("pi", AGENT_STEPS)
+        for mutate, expected in [
+            (lambda r: r["operator"].update(model=""), "operator.model"),
+            (lambda r: r["operator"].pop("token_audit"), "operator.token_audit"),
+            (lambda r: r["operator"].update(host="codex"), "operator.host"),
+            (lambda r: r["operator"]["token_audit"].update(ok=False), "operator.invalid does not name the failed"),
+            (lambda r: r["operator"].update(isolation_problems=["tools []"]), "operator.invalid does not name the iso"),
+        ]:
+            bad = copy.deepcopy(good)
+            mutate(bad)
+            problems = run.validate(bad)
+            self.assertTrue(any(p.startswith(expected) for p in problems), (expected, problems))
+        claude = copy.deepcopy(good)
+        claude["operator"].update(host="claude-code", agent="claude-code:fake/model:low",
+                                  endpoint="https://api.anthropic.com")
+        self.assertIn("operator.token_audit not run", run.validate(claude))
 
 
-def test_field_repair_touches_only_the_named_stanza():
-    toml = (
-        '[property.a]\nplant = { operation = "op.a", id_from = "s", fields = ["x.note", "x.detail"] }\n'
-        '\n[property.b]\nplant = { operation = "op.b", id_from = "s", fields = ["y.note", "y.detail"] }\n'
-    )
-    fixed = run.replace_fields(toml, "property.b", "plant", ["y.note"])
-    assert '"x.note", "x.detail"' in fixed
-    assert 'fields = ["y.note"] }' in fixed
-    assert run.set_line(fixed, "property.a", 'readers = "owner"').startswith(
-        '[property.a]\nreaders = "owner"\n')
+class Records(unittest.TestCase):
+    def test_committed_records_are_valid_and_the_development_fixture_has_one(self):
+        rows = records()
+        for row in rows:
+            self.assertEqual(run.validate(row), [])
+        development = [row for row in rows if row["fixture"] == "development"]
+        self.assertTrue(development, "no development fixture record")
+        self.assertTrue(any(row["outcome"] == "passed" for row in development))
+        self.assertLess(LEDGER.stat().st_size, 256 * 1024, "keep records small")
+
+    def test_outcome_follows_check_and_summary_follows_calls(self):
+        good = records()[0]
+        for mutate, expected in [
+            (lambda r: r["check"].update(result="failed"), "outcome does not follow the check"),
+            (lambda r: r.update(verifier_runtime="unbound"), "outcome does not follow the check"),
+            (lambda r: r["summary"].update(setup_calls=0), "summary does not match calls or edits"),
+            (lambda r: r["edits"].pop(), "summary does not match calls or edits"),
+            (lambda r: r.update(extra=1), "unknown fields ['extra']"),
+            (lambda r: r["calls"][0]["argv"].append("/tmp/x"), "calls[0] leaks a host path"),
+            (lambda r: r["errors"].append({"call": 999, "kind": "exit"}), "errors["),
+            (lambda r: r["operator"].update(kind="agent"), "operator.host"),
+        ]:
+            bad = copy.deepcopy(good)
+            mutate(bad)
+            problems = run.validate(bad)
+            self.assertTrue(any(p.startswith(expected) for p in problems), (expected, problems))
+
+
+class Pieces(unittest.TestCase):
+    def test_field_repair_touches_only_the_named_stanza(self):
+        toml = (
+            '[property.a]\nplant = { operation = "op.a", id_from = "s", fields = ["x.note", "x.detail"] }\n'
+            '\n[property.b]\nplant = { operation = "op.b", id_from = "s", fields = ["y.note", "y.detail"] }\n'
+        )
+        fixed = run.replace_fields(toml, "property.b", "plant", ["y.note"])
+        self.assertIn('"x.note", "x.detail"', fixed)
+        self.assertIn('fields = ["y.note"] }', fixed)
+        self.assertTrue(run.set_line(fixed, "property.a", 'readers = "owner"').startswith(
+            '[property.a]\nreaders = "owner"\n'))
+
+    def test_the_seed_keeps_one_stanza_and_no_rule_of_the_reference(self):
+        reference = (run.REPO / "fixtures" / "packages" / "development-fixture" / "engagement.toml").read_text()
+        seed = run.seed_engagement(reference)
+        parsed = run.tomllib.loads(seed)
+        full = run.tomllib.loads(reference)
+        self.assertEqual(list(parsed["property"]), [next(iter(full["property"]))])
+        stanza = parsed["property"][next(iter(full["property"]))]
+        self.assertFalse({"readers", "writers"} & set(stanza))
+        self.assertEqual(stanza["policy"], run.SEED_POLICY)
+        self.assertEqual(parsed["engagement"], full["engagement"])
+        self.assertEqual(parsed["principal"], full["principal"])
+        for other in list(full["property"])[1:]:
+            self.assertNotIn(f"[property.{other}]", seed)
+        for value in {p.get("policy") for p in full["property"].values()}:
+            self.assertNotIn(value, seed)
+
+    def test_credentials_take_a_cookie_or_a_token_header_with_its_scheme(self):
+        base = Path(tempfile.mkdtemp(prefix="osu-test-"))
+        self.addCleanup(shutil.rmtree, base)
+        cookie = SimpleNamespace(cookies={"sid": "abc"}, tokens=[])
+        bearer = SimpleNamespace(cookies={}, tokens=[("Authorization", "Bearer tok123")])
+        raw = SimpleNamespace(cookies={}, tokens=[("X-Api-Key", "key 1")])
+        self.assertEqual(run.credential_lines("a", cookie, base / "a")[2:4], ['cookie = "sid"', f'source = "{base / "a"}"'])
+        self.assertEqual((base / "a").read_text(), "abc\n")
+        self.assertEqual(run.credential_lines("b", bearer, base / "b", "Bearer {token}")[2:4], ['header = "Authorization"', 'scheme = "Bearer"'])
+        self.assertEqual((base / "b").read_text(), "tok123\n")
+        self.assertEqual(run.credential_lines("c", raw, base / "c")[2:4], ['header = "X-Api-Key"', f'source = "{base / "c"}"'])
+        self.assertEqual((base / "c").read_text(), "key 1\n")
+        self.assertEqual(run.credential_lines("d", bearer, base / "d", "{token}")[3], f'source = "{base / "d"}"')
+        self.assertEqual((base / "d").read_text(), "Bearer tok123\n")
+        self.assertEqual(oct((base / "b").stat().st_mode & 0o777), "0o600")
+
+    def test_agent_steps_name_calls_as_the_scripted_operator_does(self):
+        self.assertEqual(run.agent_step(["--format", "json", "engagement", "draft", "--from-teapot"]), "draft")
+        self.assertEqual(run.agent_step(["engagement", "add", "f.toml", "--name", "x"]), "add")
+        self.assertEqual(run.agent_step(["--engagement", "x", "engagement", "check", "--plan"]), "check-plan")
+        self.assertEqual(run.agent_step(["engagement", "check"]), "check")
+        self.assertEqual(run.agent_step(["help", "engagement"]), "help-engagement")
+        self.assertEqual(run.agent_step(["verify", "L-1", "--plan"]), "verify-plan")
+        self.assertEqual(run.agent_step(["--format", "json", "verify", "L-1"]), "verify")
+        self.assertEqual(run.command_path(["--workspace", "w", "engagement", "add", "f", "--name", "n"]),
+                         ["engagement", "add", "f"])
 
 
 if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-            print(f"ok {name}")
+    if not shutil.which("bwrap"):
+        sys.exit("bwrap is required for the agent operator checks")
+    unittest.main(verbosity=1)

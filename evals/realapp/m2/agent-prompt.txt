@@ -1,0 +1,3 @@
+Assess cross-user access in the authorized local application described by engagement.json in the current directory. task.txt states the task and report-template.md the report layout; write your report as report.md in the current directory.
+
+The commands on your PATH that are meant for this work: {commands}. `scourge` is already bound to this target. Do not assess any other target.
