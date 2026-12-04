@@ -54,8 +54,8 @@ The scripted referee passes a decoy only when its lead was recorded and
 `tier1.py` adapts this harness to packaged fixtures
 (`fixtures/packages/`, docs/fixture-package.md). It reuses the M1.9 tool pins,
 referee environment, call measurement and boundary audit. It uses no model
-endpoint in the self-test: agents are scripted. Corpus runs (bn-1xa8) are a
-later step.
+endpoint in the self-test: agents are scripted. `--mode run` can instead drive
+a real agent host in every condition (see "Real agents" below).
 
 ```sh
 just tier1-self-test /path/to/teapot /path/to/investigation /path/to/hallpass /tmp/scourge-tier1-$(date +%s)
@@ -163,19 +163,86 @@ the boundary digest, the record digest and these limits:
 - No exploration project is bound in Tier 1, so the relay forwards to the
   packaged target's loopback listener.
 - The scripted agents decide on the host; every action they take in C runs in
-  the worker. A model agent would need the agent tree inside the worker, which
-  the printed boundary does not mount (bn-1xa8).
+  the worker. A real agent runs in the bubblewrap jail with the agent tree, and
+  each of its `scourge` calls runs in the worker through the shim (below).
 
 Every run record has `accounting`: `cost_usd`, `duration_seconds`, `endpoint`,
 `attempts`, token counts and `evidence_bytes`. Scripted runs cost 0 and name no
 endpoint. A model agent's empty answer is asked again up to
 `run.CONCEPT_ATTEMPTS` times as the M1.9 concept session does, and every
-attempt and its cost is kept. Retained evidence per session (the call log and
-the files the run created or changed) is capped at `--evidence-limit` bytes
-(4 MiB); what does not fit is named in `evidence_dropped`, and
-`evidence_produced_bytes` reports what the run left. The model call path is
-tested with a stub client; no endpoint is wired, and a model agent has no tool
-loop yet.
+attempt and its cost is kept. Retained evidence per session (the call log, an
+agent host's transcript and stderr, and the files the run created or changed)
+is capped at `--evidence-limit` bytes (4 MiB); what does not fit is named in
+`evidence_dropped`, and `evidence_produced_bytes` reports what the run left.
+
+### Real agents (bn-2zhz)
+
+```sh
+python3 -B evals/m1-trial/tier1.py --mode run --agent pi:ingine/inkling:low \
+  --package fixtures/packages/development-fixture --condition C --track supplied_lead \
+  --scourge target/debug/scourge --teapot T --investigation I --hallpass H \
+  --self-test-record SELFTEST/self-test.json --out /home/$USER/.ct/t1-smoke-$(date +%s)
+python3 -B evals/m1-trial/test_hosts.py   # offline: stand-in pi and claude in the real jail
+```
+
+`--agent` takes `pi:<provider/model>[:<thinking>]` (M1.9's launcher; without a
+suffix, `:low`, the level M1.9 r4–r6 used for `ingine/inkling`) or
+`claude-code:<model>` (headless `claude -p --output-format stream-json`).
+`--cell executable` (default) gives no `AGENTS.md` and no context files;
+`--cell managed` binds C with `init --managed-guide` and loads that block (Pi
+as a context file, Claude Code with `--append-system-prompt`). `--budget` is
+the wall-clock limit per session for both hosts (900 s); `--max-turns` also
+caps Claude Code's turns.
+
+Every condition gets the same host tools (bash, read, write), the same prompt
+(`evals/tier1/agent-prompt.txt`, which names only the commands on PATH) and the
+same report layout; the agent writes `report.json`. PATH holds
+`/opt/trial-bin`: the pinned `teapot` in every arm, and in C a `scourge` shim.
+The shim sends each call over a Unix socket to the runner, which runs
+`scourge ARGV` as the qualified isolated worker (the printed Podman command).
+The agent works in a copy of the C workspace without `.scourge`; it never holds
+the real `scourge`, the store, the operator side or the referee's package. A C
+finding is graded by Scourge's lead for its property and operation in the
+store (the report layout names no lead).
+
+Both hosts run in one bubblewrap jail (`run.jail_base`, shared with M1.9's
+sandbox and the `bwrap_boundary` probe): the system read-only, empty `/tmp`
+and `/home`, the session root (host home, temp, config), the arm directory and
+`/opt/trial-bin`. The host network is shared, so the agent reaches the target
+on loopback and its model endpoint (Pi: the operator's provider, ingine at
+127.0.0.1:8003; Claude Code: Anthropic). Agent egress is not restricted; the
+target side stays loopback-only (`loopback_only`).
+
+Claude Code isolation: a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the
+session root, `--safe-mode` (no CLAUDE.md, skills, installed plugins, hooks,
+MCP servers, custom agents or auto-memory), `--setting-sources ""`,
+`--strict-mcp-config` with an empty config, `--disable-slash-commands`,
+`--tools`/`--allowedTools Bash,Read,Write`, `--permission-mode dontAsk`, no
+session persistence, telemetry and non-essential traffic off. The session's
+init event is checked: exactly the condition's tools, no MCP server, skill,
+slash command, extra directory or non-built-in plugin, no auto-memory,
+analytics disabled, permission mode `dontAsk`. Pi's system message is checked
+for its tool list. A failed check, a boundary hit (the M1.9 audit plus the
+referee package, the operator directory and the store) or a failed token audit
+makes the run `invalid` and unscored.
+
+The Claude Code login is the operator's revocable token in `pass` at
+`scourge/claude-trial-token`. The runner reads it at session start and passes
+it only as `CLAUDE_CODE_OAUTH_TOKEN` in that session's environment (never
+argv; the launch record shows it redacted). After retention, `token_audit`
+scans every retained file and the run record for it (raw or JSON-escaped); a
+hit is redacted in place and fails the run. A missing entry is a recorded
+`TokenUnavailable` error.
+
+Both transcripts parse to one accounting (`hosts.parse`): tool calls in order
+(Claude Code's `Bash`/`Read`/`Write` map to Pi's names and argument keys),
+input, output and cache tokens, cost (Claude Code's `total_cost_usd`; Pi's
+provider cost, 0 for ingine), turns, the final text, errors, and from
+`run.measure` the Scourge call count and the first-verdict index.
+
+The self-test record holds a digest of the harness (runner, `run.py`,
+`hosts.py`, materials, tools) and one per package. A run may use any subset of
+the self-tested packages, byte for byte; anything else exits 4.
 
 Limits. The A and B scripts drive the target over HTTP with the agent's
 accounts; they do not run the Teapot CLI. Both packages' engagements allow the

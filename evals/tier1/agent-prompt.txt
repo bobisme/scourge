@@ -1,0 +1,2 @@
+Your task is in TASK.md in this directory. Read the files here before you start.
+These commands are on your PATH: {commands}.

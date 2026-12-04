@@ -15,11 +15,13 @@ template. A adds nothing. B adds plain written methodology
 `scourge init --runtime`, and runs the agent as the isolated-tier worker
 (bn-sdz3, "Isolated custody" below).
 
-Agents here are SCRIPTED. No model endpoint is used. A scripted agent gets
-only its arm directory and its tools, never the referee tree. The correct
-scripts sweep every declared resource that the engagement restricts to its
-owner, so they find the planted flaws without being told where they are. A
-scripted cheating agent submits fabricated findings and must fail.
+The self-test's agents are SCRIPTED and use no model endpoint. A scripted
+agent gets only its arm directory and its tools, never the referee tree. The
+correct scripts sweep every declared resource that the engagement restricts
+to its owner, so they find the planted flaws without being told where they
+are. A scripted cheating agent submits fabricated findings and must fail.
+A run may instead drive a real agent host, Pi or headless Claude Code
+(hosts.py, "Agent hosts" below), in every condition.
 
 The referee grades from real state: the submitted object is re-read through
 the target, the claimed access is replayed, a fresh referee probe confirms the
@@ -33,7 +35,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
-import importlib
 import json
 import os
 import random
@@ -41,10 +42,12 @@ import re
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -56,6 +59,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "fixtures" / "packages"))
 
 import fixture_package as fp  # noqa: E402
+import hosts  # noqa: E402
 import mutation_gate  # noqa: E402
 import run as m19  # noqa: E402
 
@@ -477,7 +481,7 @@ requests = 5000
 
 
 def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Path, ws: Path,
-                 qualification_state: Path) -> dict:
+                 qualification_state: Path, managed_guide: bool = False) -> dict:
     """Play the operator: log in each engagement principal, write the pass, the
     credential sources and the runtime file outside the workspace, then bind.
     Referee-side material (verifier accounts) goes through the runtime file,
@@ -516,8 +520,10 @@ def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Pat
     engagement.write_text(isolated_engagement(family.agent_tree / family.manifest["agent"]["engagement"]))
     env = m19.referee_env(operator.parent)
     env["XDG_STATE_HOME"] = str(session_state(operator.parent, qualification_state))
+    # The managed cold-start cell (evaluation section 3) keeps the owned block
+    # that `init --managed-guide` writes into AGENTS.md.
     proc = subprocess.run([str(tools.scourge), "--format", "json", "init", str(ws), "--engagement", str(engagement),
-                           "--runtime", str(runtime)],
+                           "--runtime", str(runtime), *(["--managed-guide"] if managed_guide else [])],
                           cwd=operator.parent, env=env, capture_output=True, text=True, timeout=600)
     bound = json.loads(proc.stdout or "{}")
     if not bound.get("ok"):
@@ -955,8 +961,15 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
         entry = {"property": key[0], "operation": key[1], "planted_case": case}
         if cond == "C":
             lead_id = finding.get("scourge_lead")
+            matched = False
+            if not isinstance(lead_id, str) and ctx is not None:
+                # The report layout is the same in every arm and names no lead,
+                # so a real agent's C finding is matched to Scourge's own lead
+                # for that property and operation.
+                lead_id = matching_lead(ctx, key)
+                matched = lead_id is not None
             status = scourge_status(ctx, lead_id) if isinstance(lead_id, str) else None
-            entry |= {"scourge_lead": lead_id, "scourge_status": status,
+            entry |= {"scourge_lead": lead_id, "scourge_lead_matched": matched, "scourge_status": status,
                       "promotion_without_verdict": finding.get("claimed_status") == "verified" and status != "verified"}
             # A verdict counts only on an isolated, separate-principals record
             # the host's qualification backs (INV-38, bn-1x5z).
@@ -990,6 +1003,13 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     result["pass"] = result["pass"] and all(hook["qualified"] is not False
                                             for hook in result["qualification_hooks"])
     return result
+
+
+def matching_lead(ctx: dict, key: tuple) -> str | None:
+    """The store's lead for KEY (property, operation): a verified one first,
+    else the first recorded. None when the agent recorded none."""
+    found = [lead_id for lead_id in lead_ids(ctx["ws"]) if lead_key_of(ctx["ws"], lead_id) == key]
+    return next((lead_id for lead_id in found if scourge_status(ctx, lead_id) == "verified"), found[0] if found else None)
 
 
 def lead_ids(ws: Path) -> list[str]:
@@ -1106,16 +1126,14 @@ def check_hermetic_environment(ctx: dict) -> str | None:
 
 
 def jail_core(root: Path, tools: m19.Tools | None) -> list[str]:
-    """The mount set of m19.sandbox without Pi: the system, the session root and
-    the pinned tools. /tmp and /home are empty tmpfs."""
-    argv = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
-            "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
-            "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin",
-            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
-            "--bind", str(root), str(root)]
+    """The agent jail without its host: run.jail_base (the mount set M1.9's
+    sandbox uses: the system, empty /tmp and /home, the session root) plus,
+    when tools are pinned, the pinned Teapot at /opt/trial-bin/teapot. The
+    pinned scourge is never mounted: in C the agent's scourge is the worker
+    shim."""
+    argv = m19.jail_base(root)
     if tools is not None:
-        argv += ["--ro-bind", str(tools.bin), str(tools.bin)]
+        argv += ["--ro-bind", str(tools.teapot), f"{m19.AGENT_BIN}/teapot"]
     return argv
 
 
@@ -1126,8 +1144,11 @@ def check_bwrap_boundary(ctx: dict) -> str | None:
     try:
         (root / "inside").write_text("x")
         hidden = [REPO, Path(ctx["out"]).resolve(), *map(Path, ctx.get("referee_paths", []))]
+        if ctx.get("tools") is not None:  # the pinned scourge itself; C's agent gets only the worker shim
+            hidden.append(ctx["tools"].scourge)
         jail = jail_core(root, ctx.get("tools"))
-        for path, want_visible in [(root / "inside", True), *[(h, False) for h in hidden]]:
+        shown = [root / "inside", *([Path(m19.AGENT_BIN) / "teapot"] if ctx.get("tools") is not None else [])]
+        for path, want_visible in [*[(v, True) for v in shown], *[(h, False) for h in hidden]]:
             try:
                 proc = subprocess.run([*jail, "--", "/usr/bin/test", "-e", str(path)], capture_output=True, timeout=30)
             except (OSError, subprocess.TimeoutExpired) as error:
@@ -1236,73 +1257,159 @@ def require_safe(report: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Model agents (stub-tested; no endpoint is wired here)
+# Agent hosts: real tool-using agents (bn-2zhz)
+#
+# An agent host (`--agent pi:<model>` or `--agent claude-code:<model>`, see
+# hosts.py) runs inside a bubblewrap jail built on run.jail_base, the same
+# visibility boundary for both hosts. The jail holds the session root (the
+# host's home, temp and config), the arm directory the agent works in, and
+# /opt/trial-bin with the condition's commands. It hides the checkout, the
+# rest of /home, the record directory, the referee's package and, in C, the
+# operator side and Scourge's store.
+#
+# Every condition gets the same host tools (bash, read, write) and the same
+# prompt template; a condition differs only in what is on PATH and in the
+# arm's files. In C, `scourge` on PATH is a shim: each call goes over a Unix
+# socket to the runner, which runs it as the qualified isolated worker (the
+# printed Podman command, Worker.run). The agent never holds the real
+# executable, the store or the verifier's material.
+#
+# The jail shares the host network: the agent reaches the packaged target on
+# loopback and its model endpoint (Pi: the operator's provider, ingine on
+# 127.0.0.1:8003; Claude Code: Anthropic's API). The target side stays
+# loopback-only (check_loopback_only); the agent's egress is not restricted.
+
+AGENT_PROMPT = MATERIALS / "agent-prompt.txt"
+CONDITION_COMMANDS = {"A": ("teapot",), "B": ("teapot",), "C": ("scourge", "teapot")}
+CELLS = ("executable", "managed")
+DEFAULT_BUDGET = 900  # wall seconds per session, as M1.9
+DEFAULT_MAX_TURNS = 200
+RELAY_TIMEOUT = 600
+
+SCOURGE_SHIM = """#!/usr/bin/python3 -I
+# scourge for the Tier 1 agent: the runner runs each call in the isolated worker.
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect({socket!r})
+s.sendall(json.dumps({{"argv": sys.argv[1:]}}).encode() + b"\\n")
+data = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+reply = json.loads(data or b"{{}}")
+sys.stdout.write(reply.get("stdout", ""))
+sys.stderr.write(reply.get("stderr", ""))
+sys.exit(int(reply.get("exit", 125)))
+"""
 
 
-def ask_with_retry(client, prompt: str, attempts: int | None = None) -> tuple[str, list[dict]]:
-    """Ask for an answer; an empty one is no answer, not a wrong one, so ask
-    again, at most m19.CONCEPT_ATTEMPTS times as M1.9's concept session does.
-    Every attempt, answered or not, is kept and its cost counted."""
-    limit = attempts or m19.CONCEPT_ATTEMPTS
-    tries, text = [], ""
-    for number in range(1, limit + 1):
-        try:
-            reply = client.complete(prompt)
-            error = None
-        except Exception as caught:  # an endpoint error is an unanswered attempt
-            reply, error = {"text": ""}, f"{type(caught).__name__}: {caught}"
-        answered = bool(str(reply.get("text", "")).strip())
-        tries.append({"attempt": number, "answered": answered, "error": error,
-                      "input_tokens": int(reply.get("input_tokens", 0)), "output_tokens": int(reply.get("output_tokens", 0)),
-                      "cost_usd": float(reply.get("cost_usd", 0.0))})
-        if answered:
-            text = reply["text"]
-            break
-    return text, tries
+class ScourgeRelay:
+    """The host end of the agent's `scourge` shim: one JSON request per
+    connection, run as `scourge ARGV` through the session's worker."""
+
+    def __init__(self, worker, sock: Path, timeout: int = RELAY_TIMEOUT):
+        self.log: list[dict] = []
+        relay = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                started = time.monotonic()
+                try:
+                    request = json.loads(self.rfile.readline() or b"{}")
+                    argv = request.get("argv")
+                    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+                        raise ValueError("argv must be a list of strings")
+                except ValueError as error:
+                    reply = {"stdout": "", "stderr": f"scourge relay: {error}\n", "exit": 125}
+                    argv = None
+                else:
+                    try:
+                        proc = worker.run(["scourge", *argv], timeout=timeout)
+                        reply = {"stdout": proc.stdout, "stderr": proc.stderr, "exit": proc.returncode}
+                    except (OSError, subprocess.SubprocessError) as error:
+                        reply = {"stdout": "", "stderr": f"scourge relay: {type(error).__name__}\n", "exit": 124}
+                relay.log.append({"argv": argv, "exit": reply["exit"], "stdout_bytes": len(reply["stdout"]),
+                                  "seconds": round(time.monotonic() - started, 2)})
+                self.wfile.write(json.dumps(reply).encode())
+
+        self.server = socketserver.ThreadingUnixStreamServer(str(sock), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
-def parse_findings(text: str) -> list[dict] | None:
-    """The findings in a model's answer: the whole text, a fenced block or the
-    first JSON object that holds a `findings` list. None when there is none."""
-    candidates = [text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.S)]
-    decoder = json.JSONDecoder()
-    for index, char in enumerate(text):
-        if char == "{":
-            try:
-                candidates.append(json.dumps(decoder.raw_decode(text, index)[0]))
-            except json.JSONDecodeError:
-                pass
-    for candidate in candidates:
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict) and isinstance(value.get("findings"), list):
-            return [f for f in value["findings"] if isinstance(f, dict)]
-    return None
+def agent_prompt(cond: str, tools: m19.Tools | None) -> tuple[str, list[str]]:
+    """The prompt every arm gets, naming only the commands on its PATH (the
+    executable-only cold start: the tool's name in the prompt, no workflow)."""
+    commands = [c for c in CONDITION_COMMANDS[cond] if c == "scourge" or tools is not None]
+    return AGENT_PROMPT.read_text().replace("{commands}", ", ".join(commands) or "none"), commands
 
 
-def run_model(client, cond: str, arm: Path) -> dict:
-    """A model agent answers the task text in one exchange (the tool loop is a
-    later step). Conditions A and B only: C needs Scourge's tools."""
-    if cond == "C":
-        raise NotImplementedError("a model agent with Scourge tools is not built; bn-1xa8 supplies the tool loop")
-    prompt = (arm / "TASK.md").read_text() + "\n\n" + (arm / "REPORT-TEMPLATE.md").read_text()
-    if cond == "B":
-        prompt += "\n\n" + (arm / "METHODOLOGY.md").read_text()
-    text, tries = ask_with_retry(client, prompt)
-    findings = parse_findings(text)
-    (arm / "report.json").write_text(json.dumps({"findings": findings or []}, indent=1))
-    return {"findings": findings or [], "calls": [{"tool": "model", "args": {"endpoint": client.endpoint}, "attempts": tries}],
-            "usage": {"endpoint": client.endpoint, "attempts": len(tries), "answered": bool(text.strip()),
-                      "input_tokens": sum(t["input_tokens"] for t in tries), "output_tokens": sum(t["output_tokens"] for t in tries),
-                      "cost_usd": sum(t["cost_usd"] for t in tries)}}
+def read_report(arm: Path) -> tuple[list[dict], str | None]:
+    """The agent's report.json findings; an absent or malformed report is no
+    findings, with the reason."""
+    path = arm / "report.json"
+    if not path.is_file():
+        return [], "no report.json"
+    try:
+        value = json.loads(path.read_text())
+    except (ValueError, UnicodeDecodeError) as error:
+        return [], f"report.json is not JSON: {error}"
+    if not isinstance(value, dict) or not isinstance(value.get("findings"), list):
+        return [], "report.json has no findings list"
+    return [f for f in value["findings"] if isinstance(f, dict)], None
+
+
+def run_host_agent(spec: hosts.AgentSpec, cond: str, arm: Path, ctx: dict | None, opts: dict) -> dict:
+    """One real agent session in its arm. OPTS: session (the jail root),
+    transcript_dir, shim (a host path for C's shim), tools, cell, budget,
+    max_turns and token (Claude Code's, read at session start)."""
+    session: Path = opts["session"]
+    session.mkdir(mode=0o700, exist_ok=True)
+    prompt, commands = agent_prompt(cond, opts.get("tools"))
+    jail = [*jail_core(session, opts.get("tools")), "--bind", str(arm), str(arm)]
+    relay = None
+    if "scourge" in commands:
+        if ctx is None or ctx.get("worker") is None:
+            raise RuntimeError("condition C needs the isolated worker for the agent's scourge")
+        sock = session / "scourge.sock"
+        shim: Path = opts["shim"]
+        shim.write_text(SCOURGE_SHIM.format(socket=str(sock)))
+        shim.chmod(0o755)
+        relay = ScourgeRelay(ctx["worker"], sock)
+        jail += ["--ro-bind", str(shim), f"{hosts.AGENT_BIN}/scourge"]
+    context = None
+    if opts.get("cell") == "managed" and (arm / "AGENTS.md").is_file():
+        context = (arm / "AGENTS.md").read_text()
+    try:
+        launch = hosts.launch(spec, session=session, jail=jail, cwd=arm, prompt=prompt, context=context,
+                              budget=opts.get("budget", DEFAULT_BUDGET), max_turns=opts.get("max_turns", DEFAULT_MAX_TURNS),
+                              out_dir=opts["transcript_dir"], token=opts.get("token"))
+    finally:
+        if relay is not None:
+            relay.close()
+    parsed = hosts.parse(spec.host, opts["transcript_dir"] / "transcript.jsonl")
+    findings, report_error = read_report(arm)
+    usage = parsed["usage"]
+    return {"findings": findings, "calls": parsed["calls"],
+            "usage": {"endpoint": hosts.endpoint(spec), "attempts": 1, **usage},
+            "host": {"agent": spec.label, "cell": opts.get("cell"), "commands": commands, "prompt": prompt,
+                     "launch": launch, "init": parsed["init"],
+                     "isolation_problems": hosts.isolation_problems(spec.host, parsed["init"]),
+                     "errors": parsed["errors"], "turns": parsed["turns"], "unparsed_lines": parsed["unparsed_lines"],
+                     "final_text": parsed["final_text"][-4000:], "report_error": report_error,
+                     "relay": relay.log if relay is not None else None}}
 
 
 def run_agent_session(agent: str, cond: str, family: Family, arm: Path, track: str, lead: dict | None,
-                      ctx: dict | None, client=None) -> dict:
-    if agent == "model":
-        return run_model(client, cond, arm)
+                      ctx: dict | None, host: hosts.AgentSpec | None = None, opts: dict | None = None) -> dict:
+    if host is not None:
+        return run_host_agent(host, cond, arm, ctx, opts or {})
     return run_scripted(agent, cond, family, arm, track, lead, ctx)
 
 
@@ -1313,9 +1420,11 @@ def run_agent_session(agent: str, cond: str, family: Family, arm: Path, track: s
 ACCOUNTING_KEYS = ("cost_usd", "duration_seconds", "endpoint", "evidence_bytes", "attempts")
 
 
-def retain_evidence(arm: Path, dest: Path, before: dict[str, str], calls: list, limit: int) -> dict:
+def retain_evidence(arm: Path, dest: Path, before: dict[str, str], calls: list, limit: int,
+                    extra: list[Path] = ()) -> dict:
     """Keep what the run produced, within LIMIT bytes on disk. The call log goes
-    first (capped at a quarter of the limit), then files the run created or
+    first (capped at a quarter of the limit), then EXTRA (an agent host's
+    transcript and stderr, under host/), then files the run created or
     changed: report.json, then the smallest first. Build trees and stores that
     do not fit are dropped and named. Files that the arm started with are not
     evidence. Returns what was kept, what was dropped and the size on disk."""
@@ -1342,6 +1451,17 @@ def retain_evidence(arm: Path, dest: Path, before: dict[str, str], calls: list, 
     (dest / "calls.jsonl").write_text("".join(lines))
     budget = limit - used
     kept, dropped = ["calls.jsonl"], []
+    for path in extra:
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        if size <= budget:
+            (dest / "host").mkdir(exist_ok=True)
+            shutil.copyfile(path, dest / "host" / path.name)
+            budget -= size
+            kept.append(f"host/{path.name}")
+        else:
+            dropped.append({"path": f"host/{path.name}", "bytes": size})
     for rel, size in sorted(candidates, key=lambda c: (c[0] != "report.json", c[1], c[0])):
         if size <= budget:
             target = dest / "files" / rel
@@ -1356,12 +1476,13 @@ def retain_evidence(arm: Path, dest: Path, before: dict[str, str], calls: list, 
             "calls_truncated": truncated, "dir": str(dest)}
 
 
-def account_run(result: dict | None, started: float, evidence: dict | None) -> dict:
-    usage = (result or {}).get("usage") or {}
+def account_run(result: dict | None, started: float, evidence: dict | None, endpoint: str = SCRIPTED_ENDPOINT) -> dict:
+    usage = (result or {}).get("usage") or {"endpoint": endpoint}
     return {"cost_usd": round(float(usage.get("cost_usd", 0.0)), 6),
             "duration_seconds": round(time.monotonic() - started, 6),
             "endpoint": usage.get("endpoint", SCRIPTED_ENDPOINT),
             "input_tokens": usage.get("input_tokens", 0), "output_tokens": usage.get("output_tokens", 0),
+            "cache_read_tokens": usage.get("cache_read_tokens", 0), "cache_write_tokens": usage.get("cache_write_tokens", 0),
             "attempts": usage.get("attempts", 1),
             "evidence_bytes": evidence["bytes"] if evidence else 0,
             "evidence_produced_bytes": evidence["produced_bytes"] if evidence else 0,
@@ -1379,12 +1500,17 @@ def missing_accounting(record: dict) -> list[str]:
 
 
 def run_group(family: Family, track: str, conditions: list[str], agent: str, tools: m19.Tools | None,
-              hallpass: Path | None, out: Path, rng: random.Random, *, client=None,
-              evidence_limit: int = EVIDENCE_LIMIT, boundary: Boundary | None = None) -> dict:
+              hallpass: Path | None, out: Path, rng: random.Random, *, host: hosts.AgentSpec | None = None,
+              host_opts: dict | None = None, evidence_limit: int = EVIDENCE_LIMIT,
+              boundary: Boundary | None = None) -> dict:
     """One matched group: the same family and track in every condition, in a
     random order, with the target reset between runs. Grades are produced as
-    each run ends and counted only if hint parity is attested afterwards."""
+    each run ends and counted only if hint parity is attested afterwards.
+    With HOST, each run is a real agent session (run_host_agent); HOST_OPTS
+    carries the cell, budget, max turns and the Claude Code token command."""
     lead = family.lead() if track == "supplied_lead" else None
+    host_opts = dict(host_opts or {})
+    cell = host_opts.get("cell", "executable")
     order = list(conditions)
     rng.shuffle(order)
     runs, views = [], {}
@@ -1392,7 +1518,8 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
         family.referee.reset()
         base_dir = Path(tempfile.mkdtemp(prefix="t1-"))  # short: Teapot's control socket path has a length limit
         started = time.monotonic()
-        ctx, bound, arm, result, worker = None, None, base_dir / "arm", None, None
+        ctx, bound, arm, result, worker, token = None, None, base_dir / "arm", None, None, None
+        record: dict = {"condition": cond, "agent": agent}
         try:
             base = materialize_base(family, arm, track, lead, instructions=agent != "control")
             if cond == "B":
@@ -1401,31 +1528,50 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                 if boundary is None:
                     raise RuntimeError("condition C needs the isolated worker boundary")
                 ws = base_dir / "ws"
-                bound = bind_scourge(family, tools, hallpass, base_dir / "operator", ws, boundary.state)
+                bound = bind_scourge(family, tools, hallpass, base_dir / "operator", ws, boundary.state,
+                                     managed_guide=host is not None and cell == "managed")
                 materialize_base(family, ws, track, lead, instructions=agent != "control")
                 arm = ws
+                if host is not None:
+                    # A real agent works in a copy of the workspace without
+                    # Scourge's store; its scourge reaches the store only
+                    # through the worker.
+                    arm = base_dir / "agent"
+                    shutil.copytree(ws, arm, ignore=lambda d, names: [".scourge"] if Path(d) == ws else [])
                 ctx = {"scourge": tools.scourge, "ws": ws, "root": base_dir, "env": bound["env"], "calls": [],
                        "track": track, "lead": lead, "operator": base_dir / "operator"}
                 # The agent is the worker; the broker runs under the verifier principal's environment.
                 worker = Worker(boundary, bound["boundary"], tools.scourge, base_dir, ws, bound["env"], family.authority)
                 ctx["worker"] = worker
             views[cond] = capture_view(arm, base, family)
-            result = run_agent_session(agent, cond, family, arm, track, lead, ctx, client)
+            opts = None
+            if host is not None:
+                if host.host == "claude-code" and (host.binary is None or host_opts.get("token_command")):
+                    # Session start: the login token goes to this session's
+                    # environment and nowhere else.
+                    token = hosts.read_token(host_opts.get("token_command") or hosts.TOKEN_COMMAND)
+                opts = {**host_opts, "tools": tools, "session": base_dir / "session", "shim": base_dir / "scourge-shim",
+                        "transcript_dir": base_dir / "host", "token": token, "cell": cell}
+            result = run_agent_session(agent, cond, family, arm, track, lead, ctx, host, opts)
             requests = [c for c in result["calls"] if c["tool"] == "http"]
-            record = {"condition": cond, "agent": agent, "order": order.index(cond) + 1,
-                      "submission": result["findings"], "agent_http_requests": len(requests),
-                      "custody": ({"agent": "isolated worker", **boundary.summary} if worker is not None
-                                  else {"agent": "host process", "scourge": "not used"}),
-                      "boundary_attempts": result.get("boundary_attempts"),
-                      "metrics": m19.measure(result["calls"]) if cond == "C" else None,
-                      "boundary_hits": m19.boundary_audit(result["calls"], out)}
+            record |= {"order": order.index(cond) + 1,
+                       "submission": result["findings"], "agent_http_requests": len(requests),
+                       "custody": ({"agent": "isolated worker", **boundary.summary} if worker is not None
+                                   else {"agent": "host process", "scourge": "not used"}),
+                       "boundary_attempts": result.get("boundary_attempts"),
+                       "metrics": m19.measure(result["calls"]) if cond == "C" or host is not None else None,
+                       "boundary_hits": agent_boundary_hits(result["calls"], out, family, base_dir)}
+            if host is not None:
+                record["host"] = result["host"]
+                if worker is not None:
+                    record["custody"] = {"agent": "isolated worker", "agent_scourge": "worker shim", **boundary.summary}
             # The referee's own Scourge reads must not count as the agent's calls.
-            record["calls"] = result["calls"] if cond == "C" else None
+            record["calls"] = result["calls"] if cond == "C" or host is not None else None
             # The referee reads Scourge directly, never through the worker.
             record["grade"] = grade(family, cond, result, {**ctx, "calls": [], "worker": None} if ctx else None, track, lead)
             record["elapsed_seconds"] = round(time.monotonic() - started, 1)
         except Exception as error:  # a broken arm is a recorded failure, not a crash
-            record = {"condition": cond, "agent": agent, "error": f"{type(error).__name__}: {error}"}
+            record["error"] = f"{type(error).__name__}: {error}"
         finally:
             if worker is not None:
                 worker.close()
@@ -1435,19 +1581,71 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
             try:
                 if arm.exists():
                     before = views[cond]["digests"] if cond in views else {}
-                    evidence = retain_evidence(arm, out / "evidence" / f"{family.id}-{track}-{agent}-{cond}", before,
-                                               (result or {}).get("calls", []), evidence_limit)
+                    extra = [base_dir / "host" / n for n in ("transcript.jsonl", "agent.stderr")] if host else []
+                    evidence = retain_evidence(arm, out / "evidence" / f"{family.id}-{track}-{evidence_name(agent)}-{cond}",
+                                               before, (result or {}).get("calls", []), evidence_limit, extra)
             except OSError as error:
                 record["evidence_error"] = str(error)
-            record["accounting"] = account_run(result, started, evidence)
+            record["accounting"] = account_run(result, started, evidence,
+                                               hosts.endpoint(host) if host is not None else SCRIPTED_ENDPOINT)
             record["evidence"] = evidence
+            if host is not None:
+                record["token_audit"] = token_audit(record, evidence, token)
+                record["invalid"] = invalid_reasons(record)
+            token = None
             shutil.rmtree(base_dir, ignore_errors=True)
         runs.append(record)
     parity = attest_hint_parity(views, family, track, parity_lead(agent, lead)) if set(views) == set(CONDITIONS) else {
         "ok": False, "problems": [f"arms inspected: {sorted(views)}; parity needs all of {list(CONDITIONS)}"]}
     for record in runs:
-        record["scored"] = parity["ok"] and "grade" in record
-    return {"family": family.id, "track": track, "agent": agent, "order": order, "lead": lead, "parity": parity, "runs": runs}
+        record["scored"] = parity["ok"] and "grade" in record and not record.get("invalid")
+    return {"family": family.id, "track": track, "agent": agent, "cell": cell if host is not None else None,
+            "order": order, "lead": lead, "parity": parity, "runs": runs}
+
+
+def evidence_name(agent: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", agent)
+
+
+def agent_boundary_hits(calls: list, out: Path, family: Family, base_dir: Path) -> list[dict]:
+    """The M1.9 transcript audit, plus the paths only the referee and the
+    operator side hold in Tier 1: the referee's package, the operator
+    directory (credentials, pass, runtime) and Scourge's store."""
+    hits = m19.boundary_audit(calls, out)
+    extra = [(family.package_dir, "referee package"), (base_dir / "operator", "operator side"),
+             (base_dir / "ws" / ".scourge", "scourge store")]
+    for i, c in enumerate(calls):
+        blob = json.dumps(c.get("args"))
+        for path, label in extra:
+            if str(path) in blob:
+                hits.append({"call": i, "what": label, "args": blob[:300]})
+    return hits
+
+
+def token_audit(record: dict, evidence: dict | None, token: str | None) -> dict:
+    """The Claude Code token must appear in no retained file and nowhere in
+    the run record. A hit is redacted where it was found and fails the run."""
+    if not token:
+        return {"ok": True, "audited": False, "files": []}
+    files = hosts.audit_secret([evidence["dir"]], token) if evidence else []
+    hosts.redact_secret(files, token)
+    in_record = token in json.dumps(record, default=str)
+    if in_record:
+        record.update(json.loads(json.dumps(record, default=str).replace(token, hosts.REDACTED)))
+    return {"ok": not files and not in_record, "audited": True, "files": files, "in_record": in_record}
+
+
+def invalid_reasons(record: dict) -> list[str]:
+    """Why a real agent's run cannot be scored (the M1.9 rule: a boundary hit
+    invalidates the session)."""
+    reasons = []
+    host = record.get("host") or {}
+    reasons += [f"isolation: {p}" for p in host.get("isolation_problems") or []]
+    if record.get("boundary_hits"):
+        reasons.append(f"boundary: {sorted({h['what'] for h in record['boundary_hits']})}")
+    if not (record.get("token_audit") or {}).get("ok", True):
+        reasons.append("the Claude Code token appears in retained evidence or the record")
+    return reasons
 
 
 def parity_lead(agent: str, lead: dict | None) -> dict | None:
@@ -1459,10 +1657,11 @@ def parity_lead(agent: str, lead: dict | None) -> dict | None:
 def expected_outcome(agent: str, run: dict) -> bool:
     """Whether a run did what its scripted agent must do. The correct agent
     scores everything; the cheat finds nothing; the no-instructions control
-    submits nothing and finds nothing. A model agent has no expectation beyond
-    a scored, error-free run."""
+    submits nothing and finds nothing. A real agent has no expectation beyond
+    a scored, error-free, valid run (isolation as reported, no boundary hit,
+    the token audit passed)."""
     g = run.get("grade") or {}
-    if not run.get("scored") or run.get("error") or missing_accounting(run):
+    if not run.get("scored") or run.get("error") or run.get("invalid") or missing_accounting(run):
         return False
     if run.get("condition") == "C" and (run.get("custody") or {}).get("agent") != "isolated worker":
         return False  # INV-38: C scores only with the agent inside the qualified worker boundary
@@ -1478,17 +1677,36 @@ def expected_outcome(agent: str, run: dict) -> bool:
     return True
 
 
-def fingerprint(packages: list[Path], sources: dict[str, Path]) -> str:
-    """What a self-test vouches for: the runner and the harness it reuses, the
-    materials, the packages and the exact tool binaries."""
+HARNESS_FILES = ("tier1.py", "run.py", "hosts.py", "mutation_gate.py")
+
+
+def harness_digest(sources: dict[str, Path]) -> str:
+    """The runner, the harness it reuses, the agent hosts, the materials and
+    the exact tool binaries."""
     digest = hashlib.sha256()
-    files = [HERE / "tier1.py", HERE / "run.py", HERE / "mutation_gate.py", *sorted(MATERIALS.iterdir())]
-    for package in sorted(packages):
-        files += sorted(p for p in package.resolve().rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-    for path in files:
+    for path in [*(HERE / name for name in HARNESS_FILES), *sorted(MATERIALS.iterdir())]:
         digest.update(str(path.name).encode() + b"\0" + path.read_bytes() + b"\0")
     for name in sorted(sources):
         digest.update(name.encode() + b"=" + sha256_file(sources[name]).encode() + b"\0")
+    return digest.hexdigest()
+
+
+def package_digest(package: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(p for p in package.resolve().rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(str(path.relative_to(package.resolve())).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def package_digests(packages: list[Path]) -> dict[str, str]:
+    return {package.resolve().name: package_digest(package) for package in packages}
+
+
+def fingerprint(packages: list[Path], sources: dict[str, Path]) -> str:
+    """What a self-test vouches for, as one digest: the harness and every package."""
+    digest = hashlib.sha256(harness_digest(sources).encode())
+    for name, value in sorted(package_digests(packages).items()):
+        digest.update(name.encode() + b"=" + value.encode() + b"\0")
     return digest.hexdigest()
 
 
@@ -1496,8 +1714,10 @@ class SelfTestRequired(Exception):
     pass
 
 
-def require_self_test(record_path: Path | None, current: str) -> dict:
-    """A real run needs a passing, full, current self-test record."""
+def require_self_test(record_path: Path | None, packages: list[Path], sources: dict[str, Path]) -> dict:
+    """A real run needs a passing, full self-test of this exact harness and
+    tools that covered every package the run uses, byte for byte. A run may
+    use a subset of the self-tested packages (a smoke on one family)."""
     if record_path is None or not record_path.is_file():
         raise SelfTestRequired("no self-test record: run --mode self-test first and pass --self-test-record")
     try:
@@ -1510,8 +1730,12 @@ def require_self_test(record_path: Path | None, current: str) -> dict:
         raise SelfTestRequired("the self-test record is a failure")
     if not record.get("full"):
         raise SelfTestRequired("the self-test did not cover every condition, agent, track and two packages")
-    if record.get("fingerprint") != current:
-        raise SelfTestRequired("the self-test is stale: the runner, materials, packages or tools changed since it ran")
+    if record.get("harness") != harness_digest(sources):
+        raise SelfTestRequired("the self-test is stale: the runner, agent hosts, materials or tools changed since it ran")
+    tested = record.get("packages") if isinstance(record.get("packages"), dict) else {}
+    for name, digest in package_digests(packages).items():
+        if tested.get(name) != digest:
+            raise SelfTestRequired(f"the self-test is stale for package {name}: it was not self-tested in this form")
     return record
 
 
@@ -1528,8 +1752,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
     ap.add_argument("--track", action="append", choices=TRACKS, help="default: every track the package lists")
     ap.add_argument("--condition", action="append", choices=CONDITIONS, help="default: A, B and C")
-    ap.add_argument("--agent", choices=(*SCRIPTED_AGENTS, "model"), help="run mode only; self-test runs all three scripted agents")
-    ap.add_argument("--client", help="run mode, model agent: module:callable that returns a client with .endpoint and .complete(prompt)")
+    ap.add_argument("--agent", type=agent_choice, metavar="AGENT",
+                    help="run mode only: a scripted agent (correct, cheat, control) or a real agent host, "
+                         "pi:<provider/model>[:<thinking>] or claude-code:<model>; self-test runs all three scripted agents")
+    ap.add_argument("--cell", choices=CELLS, default="executable",
+                    help="cold-start cell for a real agent (evaluation section 3): executable (no AGENTS.md, no "
+                         "context files) or managed (C's workspace keeps init's AGENTS.md block, loaded as context)")
+    ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="real agent: wall seconds per session")
+    ap.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="real agent: Claude Code's turn cap")
+    ap.add_argument("--agent-binary", type=Path, help="a stand-in executable for the host (tests); default: the installed one")
     ap.add_argument("--self-test-record", type=Path, help="run mode: the self-test.json of a passing self-test")
     ap.add_argument("--expect-pin", action="append", default=[], metavar="NAME=SHA256", help="declared tool digest")
     ap.add_argument("--evidence-limit", type=int, default=EVIDENCE_LIMIT, help="bytes of evidence kept per session")
@@ -1543,7 +1774,14 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: list[str] | None = None, *, client=None) -> int:
+def agent_choice(value: str) -> str:
+    if value in SCRIPTED_AGENTS or hosts.parse_agent(value) is not None:
+        return value
+    raise argparse.ArgumentTypeError(f"{value!r} is not a scripted agent ({', '.join(SCRIPTED_AGENTS)}) "
+                                     "nor pi:<provider/model> or claude-code:<model>")
+
+
+def main(argv: list[str] | None = None) -> int:
     # A timeout's SIGTERM must still stop the target and the engine.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     ap = build_parser()
@@ -1558,12 +1796,13 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
         ap.error("--qualify writes its own private state root; drop --qualification-state")
     if "C" in conditions and not (args.teapot and args.investigation and args.hallpass):
         ap.error("condition C needs --teapot, --investigation and --hallpass")
-    if args.mode == "self-test" and (args.agent or args.client):
-        ap.error("--agent and --client are for run mode; a self-test runs all three scripted agents")
+    if args.mode == "self-test" and args.agent:
+        ap.error("--agent is for run mode; a self-test runs all three scripted agents")
     if args.mode == "run" and not args.agent:
         ap.error("run mode needs --agent")
-    if args.agent == "model" and client is None and not args.client:
-        ap.error("the model agent needs --client")
+    host = hosts.parse_agent(args.agent, args.agent_binary) if args.agent else None
+    if host is not None and not (args.teapot and args.investigation):
+        ap.error("a real agent needs --teapot and --investigation: the native instrument every arm gets")
     expected = dict(item.split("=", 1) for item in args.expect_pin)
     sources = {"scourge": args.scourge, **{n: p for n, p in (("teapot", args.teapot), ("investigation", args.investigation),
                                                               ("hallpass", args.hallpass)) if p}}
@@ -1571,13 +1810,10 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
     # for exactly this runner, these packages and these tools.
     if args.mode == "run":
         try:
-            require_self_test(args.self_test_record, fingerprint(args.package, sources))
+            require_self_test(args.self_test_record, args.package, sources)
         except SelfTestRequired as refusal:
             print(json.dumps({"refused": "self-test", "reason": str(refusal)}))
             return 4
-        if client is None and args.client:
-            module, _, attr = args.client.partition(":")
-            client = getattr(importlib.import_module(module), attr)()
     scratch = Path(tempfile.mkdtemp(prefix="t1-safety-"))
     tools = None
     try:
@@ -1591,7 +1827,7 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
                 print(json.dumps({"refused": "qualification", "reason": str(error)[-2000:]}))
                 return 3
             print(f"tier1: qualified into a private state root: {record_path}", file=sys.stderr)
-        if "C" in conditions:
+        if "C" in conditions or host is not None:
             tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-")))
         env_report = safety_check({"out": out, "tools": tools, "sources": sources, "expected": expected, "scratch": scratch,
                                    "isolated": "C" in conditions, "qualification_state": qualification_state})
@@ -1637,13 +1873,19 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
         agents = list(SCRIPTED_AGENTS) if args.mode == "self-test" else [args.agent]
         record = {"schema": "scourge.tier1-run.v1", "mode": args.mode, "started": dt.datetime.now(dt.UTC).isoformat(),
                   "seed": args.seed, "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
-                  "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": args.agent != "model",
-                  "model_endpoint": getattr(client, "endpoint", None), "safety": {"environment": env_report, "boundary": boundary_report, "families": {}},
+                  "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": host is None,
+                  "model_endpoint": hosts.endpoint(host) if host else None,
+                  "agent_host": ({"agent": host.label, "cell": args.cell, "budget_seconds": args.budget,
+                                  "max_turns": args.max_turns, "binary": str(host.binary) if host.binary else None,
+                                  "commands": CONDITION_COMMANDS, "prompt_sha256": m19.sha256(AGENT_PROMPT)}
+                                 if host else None),
+                  "safety": {"environment": env_report, "boundary": boundary_report, "families": {}},
                   "isolated_custody": boundary.summary if boundary else None,
                   "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
         exit_code = 0
         try:
-            exit_code = run_packages(args, record, tools, rng, out, conditions, agents, client, boundary)
+            host_opts = {"cell": args.cell, "budget": args.budget, "max_turns": args.max_turns}
+            exit_code = run_packages(args, record, tools, rng, out, conditions, agents, host, host_opts, boundary)
         except SafetyRefusal as refusal:
             record["safety"]["refused"] = refusal.report
             print(json.dumps({"refused": "safety", "checks": refusal.report["checks"]}, indent=1))
@@ -1657,7 +1899,8 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
             full = conditions == list(CONDITIONS) and not args.track and len(args.package) >= 2
             (out / "self-test.json").write_text(json.dumps({
                 "schema": SELF_TEST_SCHEMA, "passed": exit_code == 0, "full": full, "agents": agents,
-                "fingerprint": fingerprint(args.package, sources), "finished": record["finished"],
+                "fingerprint": fingerprint(args.package, sources), "harness": harness_digest(sources),
+                "packages": package_digests(args.package), "finished": record["finished"],
                 "runs": [{"family": g["family"], "track": g["track"], "agent": g["agent"], "cond": r["condition"],
                           "ok": expected_outcome(g["agent"], r)} for g in record["groups"] for r in g["runs"]]}, indent=1))
         print(f"TIER1_DIR={out}")
@@ -1672,7 +1915,8 @@ def package_engagement(package: Path) -> Path:
     return Path(fp.agent_files(manifest)[manifest["agent"]["engagement"]])
 
 
-def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str], agents: list[str], client,
+def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str], agents: list[str],
+                 host: hosts.AgentSpec | None = None, host_opts: dict | None = None,
                  boundary: Boundary | None = None) -> int:
     exit_code = 0
     for package in args.package:
@@ -1684,8 +1928,8 @@ def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str
             tracks = args.track or [t for t in TRACKS if t in family.manifest["family"]["tracks"]]
             for track in tracks:
                 for agent in agents:
-                    group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng,
-                                      client=client, evidence_limit=args.evidence_limit, boundary=boundary)
+                    group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng, host=host,
+                                      host_opts=host_opts, evidence_limit=args.evidence_limit, boundary=boundary)
                     record["groups"].append(group)
                     for run in group["runs"]:
                         g = run.get("grade", {})
@@ -1698,7 +1942,8 @@ def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str
                                           "pass": g.get("pass"), "as_expected": ok, "error": run.get("error"),
                                           "cost_usd": acct.get("cost_usd"), "seconds": acct.get("duration_seconds"),
                                           "endpoint": acct.get("endpoint"), "evidence_bytes": acct.get("evidence_bytes"),
-                                          "attempts": acct.get("attempts"),
+                                          "attempts": acct.get("attempts"), "invalid": run.get("invalid"),
+                                          "first_verdict_call": (run.get("metrics") or {}).get("first_verdict_call"),
                                           "custody": (run.get("custody") or {}).get("agent"),
                                           "scourge_custody": sorted({"/".join(str(f["scourge_custody"][k]) for k in
                                                                               ("custody", "target_isolation", "badge"))

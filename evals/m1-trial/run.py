@@ -256,34 +256,28 @@ def demo_runtime_dirs(root: Path) -> list[Path]:
     return sorted(found)
 
 
-def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str], list[str]]:
-    """bubblewrap: the agent sees the system, its own session root and the
-    pinned tools. The checkout, the home directory, other /tmp trees and the
-    trial output are absent. A PID namespace confines the agent's processes,
-    so none outlive the session. Loopback stays shared for the fixture and
-    model."""
-    pi = Path(shutil.which("pi") or "pi").resolve()
-    node = Path(shutil.which("node") or "node").resolve()
-    package = pi.parents[2]  # .../pi-coding-agent
-    argv = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
+def jail_base(root: Path) -> list[str]:
+    """The bubblewrap mount set every cold agent gets (M1.9 and Tier 1 share
+    it): the system read-only, a PID namespace, empty /tmp and /home, and the
+    session root read-write. Loopback and the host network stay shared."""
+    return ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
             "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
-            "--bind", str(root), str(root),
-            "--ro-bind", str(tools.bin), AGENT_BIN,
-            # The workspace records absolute instrument paths from preparation.
-            # The pinned copies live in their own /tmp tree, not the output.
-            "--ro-bind", str(tools.bin), str(tools.bin),
-            "--ro-bind", str(tools.investigation.parent), str(tools.investigation.parent),
-            "--ro-bind", str(node.parents[1]), str(node.parents[1]),
+            "--bind", str(root), str(root)]
+
+
+def pi_mounts(agent: Path) -> tuple[list[str], list[str]]:
+    """What Pi needs inside the jail: node, its own package, its isolated agent
+    directory and any file a provider key command reads. Returns the mounts and
+    the launcher argv."""
+    pi = Path(shutil.which("pi") or "pi").resolve()
+    node = Path(shutil.which("node") or "node").resolve()
+    package = pi.parents[2]  # .../pi-coding-agent
+    argv = ["--ro-bind", str(node.parents[1]), str(node.parents[1]),
             "--ro-bind", str(package), str(package),
             "--bind", str(agent), str(agent)]
-    # --tmpfs /tmp hides the demo engine's control socket; expose only its
-    # runtime directory so the agent can reach the engine.
-    for runtime in demo_runtime_dirs(root):
-        if not runtime.is_relative_to(root):
-            argv += ["--bind", str(runtime), str(runtime)]
     # Provider key commands may read a file by absolute path.
     models = json.loads((agent / "models.json").read_text())
     for prov in models.get("providers", {}).values():
@@ -291,6 +285,28 @@ def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str]
             if Path(path).is_file():
                 argv += ["--ro-bind", path, path]
     return argv, [str(node), str(pi)]
+
+
+def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str], list[str]]:
+    """bubblewrap: the agent sees the system, its own session root and the
+    pinned tools. The checkout, the home directory, other /tmp trees and the
+    trial output are absent. A PID namespace confines the agent's processes,
+    so none outlive the session. Loopback stays shared for the fixture and
+    model."""
+    argv = [*jail_base(root),
+            "--ro-bind", str(tools.bin), AGENT_BIN,
+            # The workspace records absolute instrument paths from preparation.
+            # The pinned copies live in their own /tmp tree, not the output.
+            "--ro-bind", str(tools.bin), str(tools.bin),
+            "--ro-bind", str(tools.investigation.parent), str(tools.investigation.parent)]
+    mounts, launcher = pi_mounts(agent)
+    argv += mounts
+    # --tmpfs /tmp hides the demo engine's control socket; expose only its
+    # runtime directory so the agent can reach the engine.
+    for runtime in demo_runtime_dirs(root):
+        if not runtime.is_relative_to(root):
+            argv += ["--bind", str(runtime), str(runtime)]
+    return argv, launcher
 
 
 def run_agent(root: Path, ref: Path, cwd: Path, tools: Tools, prompt: str, *, model: str, context_files: bool,

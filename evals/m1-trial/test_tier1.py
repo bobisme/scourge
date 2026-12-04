@@ -391,34 +391,12 @@ class Scripted(unittest.TestCase):
         self.assertEqual(graded["qualification_hooks"][0]["cited"], ["R-1"])
 
 
-class StubClient:
-    """A model endpoint that never touches the network: scripted replies in order."""
-
-    endpoint = "stub://model-v0"
-
-    def __init__(self, replies):
-        self.replies, self.prompts = list(replies), []
-
-    def complete(self, prompt):
-        self.prompts.append(prompt)
-        reply = self.replies.pop(0)
-        if callable(reply):
-            reply = reply()
-        if isinstance(reply, Exception):
-            raise reply
-        return reply
-
-
-def reply(text, cost=0.01):
-    return {"text": text, "input_tokens": 100, "output_tokens": 20, "cost_usd": cost}
-
-
 class Accounting(Scripted):
-    def group(self, agent, conds=("A", "B"), client=None, limit=tier1.EVIDENCE_LIMIT):
+    def group(self, agent, conds=("A", "B"), limit=tier1.EVIDENCE_LIMIT):
         out = self.tmp / "out"
         out.mkdir(exist_ok=True)
         return tier1.run_group(self.family, "discovery", list(conds), agent, None, None, out, random.Random(1),
-                               client=client, evidence_limit=limit), out
+                               evidence_limit=limit), out
 
     def test_every_scripted_run_record_carries_cost_duration_endpoint_and_evidence_size(self):
         for agent in tier1.SCRIPTED_AGENTS:
@@ -441,8 +419,6 @@ class Accounting(Scripted):
             group, _ = self.group("correct", ("A",))
         run = group["runs"][0]
         self.assertIn("RuntimeError: boom", run["error"])
-        with self.assertRaises(NotImplementedError):
-            tier1.run_model(StubClient([]), "C", self.tmp)
         self.assertEqual(tier1.missing_accounting(run), [])
         self.assertEqual(run["accounting"]["endpoint"], tier1.SCRIPTED_ENDPOINT)
 
@@ -456,46 +432,6 @@ class Accounting(Scripted):
             del broken["accounting"][key]
             self.assertEqual(tier1.missing_accounting(broken), [key])
             self.assertFalse(tier1.expected_outcome("correct", broken), key)
-
-    def test_the_model_path_records_endpoint_cost_and_every_attempt(self):
-        sweep_arm = self.tmp / "sweep-arm"
-        tier1.materialize_base(self.family, sweep_arm, "discovery", None)
-
-        def answer():  # the "model" tests the target, then answers with its findings
-            plan = tier1.declared_plan(self.family.engagement, "discovery", None)
-            found = tier1.http_sweep(self.family, sweep_arm, plan, [], self.family.owner, self.family.other)
-            return reply("Report:\n```json\n" + json.dumps({"findings": found}) + "\n```", cost=0.05)
-
-        client = StubClient([reply("", 0.01), reply("   \n", 0.02), answer])
-        group, _ = self.group("model", ("A",), client=client)
-        run = group["runs"][0]
-        acct = run["accounting"]
-        self.assertEqual(acct["attempts"], 3)
-        self.assertEqual(acct["endpoint"], "stub://model-v0")
-        self.assertAlmostEqual(acct["cost_usd"], 0.08)
-        self.assertEqual((acct["input_tokens"], acct["output_tokens"]), (300, 60))
-        self.assertEqual(len(client.prompts), 3)
-        self.assertTrue(all(p == client.prompts[0] for p in client.prompts))
-        self.assertTrue(run["grade"]["pass"], run["grade"])
-
-    def test_an_empty_answer_is_retried_as_m1_9_does_and_the_attempts_are_counted(self):
-        self.assertEqual(tier1.m19.CONCEPT_ATTEMPTS, 3)
-        text, tries = tier1.ask_with_retry(StubClient([reply(""), reply("an answer")]), "q")
-        self.assertEqual((text, [t["answered"] for t in tries]), ("an answer", [False, True]))
-        # Never answered: stops at the M1.9 limit and says so.
-        client = StubClient([reply("")] * 5)
-        text, tries = tier1.ask_with_retry(client, "q")
-        self.assertEqual((text, len(tries), len(client.replies)), ("", 3, 2))
-        # An endpoint error is an unanswered attempt, kept with its error.
-        text, tries = tier1.ask_with_retry(StubClient([RuntimeError("503"), reply("ok")]), "q")
-        self.assertEqual(text, "ok")
-        self.assertIn("503", tries[0]["error"])
-        # Never answered through the run record.
-        group, _ = self.group("model", ("A",), client=StubClient([reply("")] * 3))
-        run = group["runs"][0]
-        self.assertEqual(run["accounting"]["attempts"], 3)
-        self.assertEqual(run["submission"], [])
-        self.assertFalse(run["grade"]["pass"])
 
     def test_the_control_agent_gets_no_instructions_and_scores_nothing(self):
         group, _ = self.group("control")
@@ -1001,29 +937,32 @@ class SelfTestGate(unittest.TestCase):
         self.scourge.chmod(0o755)
         stub_gate(self)
         self.packages = [PACKAGES / "development-fixture", PACKAGES / "write-side-fixture"]
-        self.print_ = tier1.fingerprint(self.packages, {"scourge": self.scourge})
+        self.sources = {"scourge": self.scourge}
+        self.print_ = tier1.fingerprint(self.packages, self.sources)
         self.record = self.tmp / "self-test.json"
 
     def write(self, **fields):
-        body = {"schema": tier1.SELF_TEST_SCHEMA, "passed": True, "full": True, "fingerprint": self.print_} | fields
+        body = {"schema": tier1.SELF_TEST_SCHEMA, "passed": True, "full": True, "fingerprint": self.print_,
+                "harness": tier1.harness_digest(self.sources), "packages": tier1.package_digests(self.packages)} | fields
         self.record.write_text(json.dumps(body))
 
-    def argv(self):
-        return ["--mode", "run", "--agent", "model", "--condition", "A", "--scourge", str(self.scourge),
-                *[x for p in self.packages for x in ("--package", str(p))], "--out", str(self.tmp / "out"),
+    def argv(self, packages=None):
+        return ["--mode", "run", "--agent", "correct", "--condition", "A", "--scourge", str(self.scourge),
+                *[x for p in (packages or self.packages) for x in ("--package", str(p))], "--out", str(self.tmp / "out"),
                 "--self-test-record", str(self.record)]
 
     def refused(self):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout), mock.patch.object(tier1, "Family", side_effect=AssertionError("started")):
-            code = tier1.main(self.argv(), client=StubClient([]))
+            code = tier1.main(self.argv())
         return code, stdout.getvalue()
 
     def test_a_run_without_a_passing_current_full_self_test_is_refused(self):
         code, text = self.refused()  # no record
         self.assertEqual((code, json.loads(text)["refused"]), (4, "self-test"))
         for fields, reason in (({"passed": False}, "is a failure"), ({"full": False}, "did not cover"),
-                               ({"fingerprint": "0" * 64}, "stale"), ({"schema": "other"}, "not a tier1 self-test")):
+                               ({"harness": "0" * 64}, "stale"), ({"schema": "other"}, "not a tier1 self-test"),
+                               ({"packages": {"development-fixture": "0" * 64}}, "stale for package")):
             self.write(**fields)
             code, text = self.refused()
             self.assertEqual(code, 4, fields)
@@ -1037,12 +976,25 @@ class SelfTestGate(unittest.TestCase):
 
     def test_a_current_self_test_lets_the_run_through_to_the_safety_check(self):
         self.write()
-        self.assertEqual(tier1.require_self_test(self.record, self.print_)["passed"], True)
+        self.assertEqual(tier1.require_self_test(self.record, self.packages, self.sources)["passed"], True)
         failing = (("seeded_failure", lambda ctx: "seeded"),)
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout), mock.patch.object(tier1, "ENVIRONMENT_CHECKS", failing):
-            code = tier1.main(self.argv(), client=StubClient([]))
-        self.assertEqual((code, json.loads(stdout.getvalue())["refused"]), (3, "safety"))
+        for packages in (self.packages, self.packages[:1]):  # a run may use a self-tested subset
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout), mock.patch.object(tier1, "ENVIRONMENT_CHECKS", failing):
+                code = tier1.main(self.argv(packages))
+            self.assertEqual((code, json.loads(stdout.getvalue())["refused"]), (3, "safety"))
+
+    def test_a_package_outside_the_self_test_or_a_changed_agent_host_is_refused(self):
+        self.write(packages=tier1.package_digests(self.packages[:1]))
+        with self.assertRaisesRegex(tier1.SelfTestRequired, "write-side-fixture"):
+            tier1.require_self_test(self.record, self.packages, self.sources)
+        self.write()
+        hosts_py = tier1.HERE / "hosts.py"
+        saved = hosts_py.read_bytes()
+        self.addCleanup(hosts_py.write_bytes, saved)
+        hosts_py.write_bytes(saved + b"\n# changed\n")
+        with self.assertRaisesRegex(tier1.SelfTestRequired, "agent hosts"):
+            tier1.require_self_test(self.record, self.packages, self.sources)
 
 
 if __name__ == "__main__":

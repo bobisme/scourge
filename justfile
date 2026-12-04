@@ -528,6 +528,7 @@ check:
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py
     python3 -B evals/m1-trial/test_tier1.py
+    python3 -B evals/m1-trial/test_hosts.py
     python3 -B evals/m1-trial/test_mutation_gate.py
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture
