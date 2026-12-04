@@ -1671,6 +1671,36 @@ fn concurrent_identical_acceptance_is_one_original_receipt() {
 }
 
 #[test]
+fn acceptance_waits_out_a_writer_lock_held_past_the_sqlite_busy_timeout() {
+    // A loaded machine can keep another writer's lock past one SQLite busy
+    // timeout. An acceptance that does not conflict with that writer waits it
+    // out, rather than reporting a refusal for a request that is valid.
+    let (dir, mut store) = open();
+    let path = dir.path().join("state.sqlite3");
+    let owner = scope("local", "workspace:local");
+    let lead = seed(&mut store, &owner.engagement);
+    let input = verify_input(lead.as_str());
+    let run = when(&owner.engagement);
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        locked_tx.send(()).unwrap();
+        thread::sleep(BUSY_TIMEOUT + Duration::from_millis(300));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    locked_rx.recv().unwrap();
+    let acceptance = store
+        .declare_metadata_fixture(&owner, &input, &run)
+        .expect("a writer lock that is released is waited out");
+    holder.join().unwrap();
+    assert_eq!(acceptance.run.id, run.id);
+    assert_eq!(row_counts(&store), (1, 1));
+    assert_eq!(accept_events(&store), 1);
+}
+
+#[test]
 fn concurrent_mismatched_acceptance_is_reuse_not_absence() {
     for _ in 0..20 {
         let (dir, mut store) = open();
@@ -1752,7 +1782,7 @@ fn a_held_write_lock_is_a_typed_conflict_and_replays_stay_readable() {
         Some(acceptance.clone())
     );
 
-    // A mint waits only for the short busy timeout, then reports a retryable
+    // A mint waits only for the bounded acceptance wait, then reports a retryable
     // local conflict, not an integrity failure.
     let started = Instant::now();
     let error = store
@@ -1762,7 +1792,7 @@ fn a_held_write_lock_is_a_typed_conflict_and_replays_stay_readable() {
     assert!(matches!(error, StoreError::Busy), "{error:?}");
     assert_eq!(error.error_code(), ErrorCode::ConflictingRun);
     assert_eq!(error.error_code().exit_code(), 4);
-    assert!(waited >= Duration::from_millis(250), "{waited:?}");
+    assert!(waited >= BUSY_TIMEOUT, "{waited:?}");
     assert!(waited < Duration::from_secs(5), "{waited:?}");
 
     holder.execute_batch("COMMIT;").unwrap();

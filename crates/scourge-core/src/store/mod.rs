@@ -75,6 +75,9 @@ const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 /// Wait this long for another writer, then report a typed conflict. Local
 /// contention is retryable; it is not evidence that the store is corrupt.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a request acceptance waits for the writer lock in total, in
+/// successive [`BUSY_TIMEOUT`] attempts, before it reports a typed conflict.
+const ACCEPT_WAIT: Duration = Duration::from_secs(3);
 const MAX_PUBLICATION_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PUBLICATION_INPUT_BYTES: usize = 512 * 1024;
 const MAX_PUBLICATION_INPUTS: usize = 256;
@@ -1329,9 +1332,27 @@ impl Store {
             return Ok(acceptance);
         }
 
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // One SQLite busy timeout is short next to a loaded machine's commit
+        // stalls. Keep waiting for the writer lock up to `ACCEPT_WAIT`; each
+        // time the lock is still taken, look again for the acceptance an
+        // identical racer committed, which needs no lock in WAL mode.
+        let deadline = Instant::now() + ACCEPT_WAIT;
+        let tx = loop {
+            let begun = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate);
+            match begun {
+                Ok(tx) => break tx,
+                Err(error) => match StoreError::from(error) {
+                    StoreError::Busy if Instant::now() < deadline => {
+                        if let Some(acceptance) =
+                            self.replay_existing_request(scope, &run.request_key, input)?
+                        {
+                            return Ok(acceptance);
+                        }
+                    }
+                    error => return Err(error),
+                },
+            }
+        };
         // Accept-or-reopen: the loser of an identical race sees the acceptance
         // the winner committed and returns it unchanged.
         if let Some(stored) = stored_request(&tx, &run.request_key)? {
