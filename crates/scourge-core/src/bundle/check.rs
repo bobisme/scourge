@@ -26,7 +26,19 @@
 //!   recorded ID, version and digest. A declared omission or an unavailable
 //!   oracle leaves the obligation `uncheckable` without being an integrity
 //!   failure (F-45). A redacted derivative, a stored verdict or code shipped in
-//!   the bundle never satisfies an obligation.
+//!   the bundle never satisfies an obligation, with one declared exception: a
+//!   v2 flow or identity-probe file `redacted_in_place` (below).
+//!
+//! **Across a redaction step** (v2) the record cites the original O by ID and
+//! digest D_o; the manifest promises the derivative R with digest D_r and
+//! states `derived_from: O` and how often each tagged placeholder occurs in R.
+//! The check vouches that R hashes to D_r, that R holds exactly the declared
+//! placeholders, that the record cites exactly O, that O is neither also
+//! shipped nor declared omitted, and that the recorded oracle re-evaluated
+//! over R, read where the record reads O, agrees with the record. It cannot
+//! vouch that R came from bytes hashing to D_o: that needs the secret. That
+//! link is the producer's statement, as unauthenticated as every other
+//! statement of an unsigned bundle (provenance).
 //!
 //! The status of each finding is reported as the bundle states it at its named
 //! snapshot. It is history: the check does not recompute it from live state.
@@ -46,13 +58,14 @@ use rustix::{
 use serde::Serialize;
 
 use super::{
-    FILES_DIR, MANIFEST_PATH, custody_section, experiment_section, oracle_section,
-    record_citations, record_effects, record_policy, target_section, versions_section,
+    FILES_DIR, IN_PLACE_CHANNELS, MANIFEST_PATH, PLACEHOLDER_PREFIX, VIEWS_DIR, custody_section,
+    experiment_section, occurrences, oracle_section, placeholder, record_citations, record_effects,
+    record_policy, target_section, versions_section,
 };
 use crate::{
     bundle::manifest::{
-        Audience, BundleManifestV1, Channel, FindingSections, Form, Obligation, OmissionReason,
-        Snapshot, StatusAtSnapshot,
+        Audience, BundleManifest, Channel, FindingSections, Form, Obligation, OmissionReason,
+        Schema, Snapshot, StatusAtSnapshot,
     },
     canonical::{self, JsonError, Sha256Digest},
     ids::{ArtifactId, LeadId, VerificationId},
@@ -106,6 +119,10 @@ pub enum ManifestError {
     UnsafePath,
     #[error("a file's form and its derivation disagree")]
     Derivation,
+    #[error("the manifest's fields do not match its schema version")]
+    Version,
+    #[error("a manifest view path is not report/<safe file name>, or is listed twice")]
+    UnsafeView,
 }
 
 /// The bundle could not be read at all.
@@ -127,19 +144,86 @@ impl CheckError {
 
 /// Parse and validate manifest bytes without touching the filesystem. This is
 /// the fuzzed reader: any input is a manifest or a typed [`ManifestError`].
-pub fn read_manifest(bytes: &[u8]) -> Result<BundleManifestV1, ManifestError> {
+pub fn read_manifest(bytes: &[u8]) -> Result<BundleManifest, ManifestError> {
     if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_MANIFEST_BYTES) {
         return Err(ManifestError::TooLarge);
     }
-    let manifest: BundleManifestV1 =
+    let manifest: BundleManifest =
         canonical::from_canonical_slice(bytes).map_err(ManifestError::Malformed)?;
+    let v2 = manifest.schema == Schema::BundleManifestV2;
     for file in &manifest.files {
         path_digest(&file.path).ok_or(ManifestError::UnsafePath)?;
-        if (file.form == Form::Redacted) != file.derived_from.is_some() {
+        if (file.form == Form::Original) != file.derived_from.is_none() {
             return Err(ManifestError::Derivation);
+        }
+        let counted = file
+            .derived_from
+            .as_ref()
+            .is_some_and(|derivation| derivation.substitutions.is_some());
+        if (file.form == Form::RedactedInPlace) != counted {
+            return Err(ManifestError::Derivation);
+        }
+        if file.form == Form::RedactedInPlace && !v2 {
+            return Err(ManifestError::Version);
+        }
+    }
+    // v2 adds the substitution set, the views and each finding's caveat; a v1
+    // manifest carries none of them.
+    let added = [
+        manifest.redaction.substitutions.is_some(),
+        manifest.views.is_some(),
+    ]
+    .into_iter()
+    .chain(
+        manifest
+            .findings
+            .iter()
+            .map(|finding| finding.status.caveat.is_some()),
+    );
+    if !added.into_iter().all(|present| present == v2) {
+        return Err(ManifestError::Version);
+    }
+    if let Some(substitutions) = &manifest.redaction.substitutions {
+        let mut tags = BTreeSet::new();
+        for substitution in substitutions {
+            if !tag_is_valid(&substitution.tag)
+                || substitution.placeholder != placeholder(&substitution.tag)
+                || !tags.insert(substitution.tag.as_str())
+            {
+                return Err(ManifestError::Version);
+            }
+        }
+    }
+    let mut views = BTreeSet::new();
+    for view in manifest.views.iter().flatten() {
+        let safe = view
+            .path
+            .strip_prefix(VIEWS_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(view_name_is_safe);
+        if !safe || !views.insert(view.path.as_str()) {
+            return Err(ManifestError::UnsafeView);
         }
     }
     Ok(manifest)
+}
+
+/// A substitution tag: `c` and a decimal number, as the exporter assigns.
+fn tag_is_valid(tag: &str) -> bool {
+    tag.strip_prefix('c').is_some_and(|number| {
+        !number.is_empty() && number.len() <= 6 && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// A report view's file name: one plain component of at most 128 bytes from
+/// `[A-Za-z0-9._-]` that does not start with a dot.
+pub fn view_name_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// The digest a promised path names, when the path is exactly
@@ -201,6 +285,10 @@ pub struct CheckReport {
     pub integrity: Integrity,
     pub provenance: Provenance,
     pub findings: Vec<FindingCheck>,
+    /// The report views under `report/` the manifest lists and whose bytes
+    /// match. A file there that is not listed is not vouched for; a v1 bundle
+    /// lists none.
+    pub views: Vec<String>,
 }
 
 impl CheckReport {
@@ -268,6 +356,13 @@ pub enum FailureKind {
     UndeclaredOmission,
     /// A finding lists a record that is neither promised nor declared omitted.
     RecordMissing,
+    /// A file redacted in place does not hold exactly the placeholders its
+    /// derivation counts, names an undeclared tag, or stands for an original
+    /// that is also shipped or declared omitted.
+    RedactionMismatch,
+    /// A file redacted in place is cited by a channel other than `flow` or
+    /// `identity_probe`.
+    RedactionOutOfChannel,
     /// Re-evaluating the retained originals disagrees with the record.
     ReevaluationDisagrees,
     /// Re-evaluation refused the originals (malformed or inconsistent).
@@ -320,6 +415,10 @@ pub struct RecordCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_registry_digest: Option<Sha256Digest>,
     pub reevaluation: Reevaluation,
+    /// The re-evaluation read at least one file redacted in place where the
+    /// record reads its original.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub over_redacted_originals: bool,
     /// The custody tier as acquired, as the bundle states it. Export never
     /// changes it.
     pub custody: Option<CustodyLabel>,
@@ -358,6 +457,9 @@ pub struct EvidenceLink {
 pub enum Availability {
     /// Shipped as the original; the file is `files/sha256/<digest>`.
     Shipped,
+    /// v2: shipped redacted in place; the file named by the derivative's
+    /// digest stands for this original and was re-evaluated over.
+    RedactedInPlace,
     /// Declared omitted by the producer.
     Omitted { cause: OmissionReason },
     /// Shipped but damaged, or cited without being declared.
@@ -514,11 +616,17 @@ pub fn check(root: &Path, oracles: &LocalOracles) -> Result<CheckReport, CheckEr
 }
 
 struct Checker<'a> {
-    manifest: &'a BundleManifestV1,
+    manifest: &'a BundleManifest,
     oracles: &'a LocalOracles,
     failures: BTreeSet<(FailureKind, String)>,
     /// Originals whose bytes matched their entry, by artifact ID.
     originals: BTreeMap<ArtifactId, (Artifact, Vec<u8>)>,
+    /// Files redacted in place that matched their entry and their declared
+    /// placeholders, by the original's ID: the original, the derivative's
+    /// digest and its bytes.
+    redacted: BTreeMap<ArtifactId, (Artifact, Sha256Digest, Vec<u8>)>,
+    /// Report views whose bytes matched.
+    views: Vec<String>,
     /// Artifacts promised as files that failed integrity, by ID.
     damaged: BTreeSet<ArtifactId>,
     /// Channels of promised files that failed integrity.
@@ -528,12 +636,14 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(manifest: &'a BundleManifestV1, oracles: &'a LocalOracles) -> Self {
+    fn new(manifest: &'a BundleManifest, oracles: &'a LocalOracles) -> Self {
         Self {
             manifest,
             oracles,
             failures: BTreeSet::new(),
             originals: BTreeMap::new(),
+            redacted: BTreeMap::new(),
+            views: Vec::new(),
             damaged: BTreeSet::new(),
             damaged_channels: BTreeSet::new(),
             omitted: BTreeMap::new(),
@@ -546,6 +656,7 @@ impl<'a> Checker<'a> {
 
     fn run(mut self, root: &BundleRoot, manifest_digest: Sha256Digest) -> CheckReport {
         self.check_files(root);
+        self.check_views(root);
         self.check_omissions();
         let records = self.records();
         let findings = self
@@ -579,7 +690,90 @@ impl<'a> Checker<'a> {
                 reason: ProvenanceReason::Unsigned,
             },
             findings,
+            views: self.views,
         }
+    }
+
+    /// Hash every listed report view.
+    fn check_views(&mut self, root: &BundleRoot) {
+        let manifest = self.manifest;
+        for view in manifest.views.iter().flatten() {
+            let name = &view.path[VIEWS_DIR.len() + 1..];
+            let kind = match root.read(&[VIEWS_DIR, name], view.size_bytes.min(MAX_FILE_BYTES)) {
+                Ok(bytes) if bytes.len() as u64 != view.size_bytes => {
+                    Some(FailureKind::SizeMismatch)
+                }
+                Ok(bytes) if Sha256Digest::of(&bytes) != view.digest => {
+                    Some(FailureKind::DigestMismatch)
+                }
+                Ok(_) => None,
+                Err(ReadFailure::Missing) => Some(FailureKind::MissingFile),
+                Err(ReadFailure::Unsafe) => Some(FailureKind::UnsafeFile),
+                Err(ReadFailure::TooLarge) if view.size_bytes > MAX_FILE_BYTES => {
+                    Some(FailureKind::FileTooLarge)
+                }
+                Err(ReadFailure::TooLarge) => Some(FailureKind::SizeMismatch),
+                Err(ReadFailure::Unreadable) => Some(FailureKind::UnreadableFile),
+            };
+            match kind {
+                Some(kind) => self.fail(kind, view.path.clone()),
+                None => self.views.push(view.path.clone()),
+            }
+        }
+    }
+
+    /// A file redacted in place: cited only where the oracle reads a
+    /// retained response, and holding exactly the declared placeholders.
+    fn check_in_place(&mut self, entry: &super::manifest::FileEntry, bytes: &[u8]) -> bool {
+        let Some(derivation) = &entry.derived_from else {
+            return false;
+        };
+        if entry.channels.is_empty()
+            || !entry
+                .channels
+                .iter()
+                .all(|channel| IN_PLACE_CHANNELS.contains(channel))
+        {
+            self.fail(FailureKind::RedactionOutOfChannel, entry.path.clone());
+            return false;
+        }
+        let declared: BTreeSet<&str> = self
+            .manifest
+            .redaction
+            .substitutions
+            .iter()
+            .flatten()
+            .map(|substitution| substitution.tag.as_str())
+            .collect();
+        let counted = derivation.substitutions.as_deref().unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let counts_agree = !counted.is_empty()
+            && counted.iter().all(|replaced| {
+                declared.contains(replaced.tag.as_str())
+                    && seen.insert(replaced.tag.as_str())
+                    && replaced.count > 0
+                    && occurrences(bytes, placeholder(&replaced.tag).as_bytes()) as u64
+                        == replaced.count
+            })
+            // Every placeholder-shaped byte string is one of those counted.
+            && occurrences(bytes, PLACEHOLDER_PREFIX.as_bytes()) as u64
+                == counted.iter().map(|replaced| replaced.count).sum::<u64>();
+        let original = &derivation.original;
+        let stands_alone = !self.redacted.contains_key(&original.artifact_id)
+            && !self.manifest.files.iter().any(|file| {
+                file.form == Form::Original && file.artifact.artifact_id == original.artifact_id
+            })
+            && !self.manifest.omissions.iter().any(|omission| {
+                omission
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.artifact_id == original.artifact_id)
+            });
+        if !counts_agree || !stands_alone {
+            self.fail(FailureKind::RedactionMismatch, entry.path.clone());
+            return false;
+        }
+        true
     }
 
     /// Hash every promised file. Read once per distinct path.
@@ -622,6 +816,28 @@ impl<'a> Checker<'a> {
                 Err(kind) => {
                     self.fail(kind, entry.path.clone());
                     self.mark_damaged(&entry.artifact, &entry.channels);
+                    if let (Form::RedactedInPlace, Some(derivation)) =
+                        (entry.form, &entry.derived_from)
+                    {
+                        self.damaged.insert(derivation.original.artifact_id.clone());
+                    }
+                }
+                Ok(bytes) if entry.form == Form::RedactedInPlace => {
+                    let original = entry
+                        .derived_from
+                        .as_ref()
+                        .map(|derivation| derivation.original.clone());
+                    if let Some(original) = original {
+                        if self.check_in_place(entry, &bytes) {
+                            self.redacted.insert(
+                                original.artifact_id.clone(),
+                                (original, entry.digest.clone(), bytes),
+                            );
+                        } else {
+                            self.mark_damaged(&entry.artifact, &entry.channels);
+                            self.damaged.insert(original.artifact_id);
+                        }
+                    }
                 }
                 Ok(bytes) => {
                     if entry.form == Form::Original {
@@ -670,7 +886,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        for file in &manifest.files {
+        for file in manifest
+            .files
+            .iter()
+            .filter(|file| file.form == Form::Redacted)
+        {
             if let Some(derivation) = &file.derived_from {
                 let declared = self
                     .omitted
@@ -822,6 +1042,7 @@ impl<'a> Checker<'a> {
             oracle: None,
             operator_registry_digest: None,
             reevaluation: Reevaluation::NotRun,
+            over_redacted_originals: false,
             custody: None,
             effects: None,
             evidence: Vec::new(),
@@ -861,11 +1082,13 @@ impl<'a> Checker<'a> {
         let mut evidence = Vec::new();
         for (cited, channel) in &citations {
             let reason = self.availability(cited, *channel);
+            let in_place = reason.is_none() && self.redacted.contains_key(&cited.artifact_id);
             evidence.push(EvidenceLink {
                 channel: *channel,
                 artifact_id: cited.artifact_id.as_str().to_owned(),
                 digest: cited.digest.clone(),
                 availability: match reason {
+                    None if in_place => Availability::RedactedInPlace,
                     None => Availability::Shipped,
                     Some(Uncheckable::Omitted { cause, .. }) => Availability::Omitted { cause },
                     Some(_) => Availability::IntegrityFailure,
@@ -916,6 +1139,10 @@ impl<'a> Checker<'a> {
             record_id: record.record_id.clone(),
             oracle: Some(record.oracle.clone()),
             operator_registry_digest: record.operator_registry_digest.clone(),
+            over_redacted_originals: reevaluation == Reevaluation::Agreed
+                && evidence
+                    .iter()
+                    .any(|link| link.availability == Availability::RedactedInPlace),
             reevaluation,
             custody: None,
             effects: None,
@@ -968,6 +1195,15 @@ impl<'a> Checker<'a> {
             self.fail(FailureKind::UndeclaredOmission, cited.artifact_id.as_str());
             return Some(Uncheckable::IntegrityFailure { channel });
         }
+        if let Some((original, _, _)) = self.redacted.get(&cited.artifact_id) {
+            // The derivation must name exactly the original the record cites,
+            // digest included, and only where a record reads a response.
+            if original == cited && IN_PLACE_CHANNELS.contains(&channel) {
+                return None;
+            }
+            self.fail(FailureKind::RedactionMismatch, cited.artifact_id.as_str());
+            return Some(Uncheckable::IntegrityFailure { channel });
+        }
         if self.damaged.contains(&cited.artifact_id) {
             return Some(Uncheckable::IntegrityFailure { channel });
         }
@@ -1014,16 +1250,23 @@ impl<'a> Checker<'a> {
         };
         let mut artifacts = Vec::with_capacity(inputs.len() + 1);
         for input in &inputs {
-            let Some((known, bytes)) = self.originals.get(&input.artifact_id) else {
-                return Outcome::InputsUnavailable;
+            let (known, bytes, redacted) = match (
+                self.originals.get(&input.artifact_id),
+                self.redacted.get(&input.artifact_id),
+            ) {
+                (Some((known, bytes)), _) => (known, bytes, None),
+                // Read where the record reads the original it stands for.
+                (None, Some((known, digest, bytes))) => (known, bytes, Some(digest.clone())),
+                (None, None) => return Outcome::InputsUnavailable,
             };
             artifacts.push(OfflineArtifact {
                 artifact: known.clone(),
                 bytes: bytes.clone(),
                 inputs: Vec::new(),
                 record_lineage: false,
-                // A v1 bundle declares no withdrawal (see `OfflineArtifact`).
+                // A bundle declares no withdrawal (see `OfflineArtifact`).
                 retracted: None,
+                redacted,
             });
         }
         let Some((_, bytes)) = self.originals.get(&artifact.artifact_id) else {
@@ -1035,6 +1278,7 @@ impl<'a> Checker<'a> {
             inputs,
             record_lineage: true,
             retracted: None,
+            redacted: None,
         });
         match reevaluate_offline(artifacts, artifact) {
             Ok(_) => Outcome::Agreed,

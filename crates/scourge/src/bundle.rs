@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::Format;
 
-pub(crate) const AFTER_HELP: &str = "Reads PATH/manifest.json and the files it promises, and reports three separate results: integrity (are the files what the manifest says, and does a local re-evaluation agree with each record), provenance (unestablished for every v1 bundle: none is signed, and nothing in a bundle can vouch for its producer), and, per record and obligation, whether this recipient can re-check it. A declared omission or an oracle version this build cannot evaluate makes an obligation uncheckable; it is not an integrity failure. Each status is shown as the bundle states it at its named snapshot.\n\nRuns nothing from the bundle, follows no symlink and reads nothing outside PATH. Needs no workspace. --without-oracle checks as a recipient with no oracle of the recorded version, to show what that recipient could not re-check. Exits 0 when integrity passes, 6 (INTEGRITY_FAILURE) when it fails, and 2 when PATH is not a readable bundle.";
+pub(crate) const AFTER_HELP: &str = "Reads PATH/manifest.json and the files it promises, and reports three separate results: integrity (are the files what the manifest says, and does a local re-evaluation agree with each record), provenance (unestablished for every v1 and v2 bundle: none is signed, and nothing in a bundle can vouch for its producer), and, per record and obligation, whether this recipient can re-check it. A declared omission or an oracle version this build cannot evaluate makes an obligation uncheckable; it is not an integrity failure. A v2 flow or identity probe redacted in place is re-evaluated over where the record reads its original; the original's own digest stays the producer's statement. A v2 bundle lists its report views, which are then vouched for. Each status is shown as the bundle states it at its named snapshot.\n\nRuns nothing from the bundle, follows no symlink and reads nothing outside PATH. Needs no workspace. --without-oracle checks as a recipient with no oracle of the recorded version, to show what that recipient could not re-check. Exits 0 when integrity passes, 6 (INTEGRITY_FAILURE) when it fails, and 2 when PATH is not a readable bundle.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum BundleCommand {
@@ -36,7 +36,7 @@ pub enum BundleCommand {
     Export(BundleExportArgs),
 }
 
-pub(crate) const EXPORT_AFTER_HELP: &str = "Examples:\n  scourge bundle export --audience third_party\n  scourge bundle export --omit flow --secret-file ~/creds/alice\n\nReads every lead of the engagement at one named snapshot, as report does, and writes a reproduction bundle (scourge.bundle-manifest.v1) to .scourge/generated/bundles/<snapshot id>/ (or --output PATH), where the snapshot id is the one the report for the same audience names. Every cited artifact is read again by ID from the evidence store and shipped byte for byte, or declared omitted. The Markdown and JSON report of the same snapshot are written to report/ inside the bundle. Sends no traffic. A recipient runs `scourge bundle check` on the directory with no workspace.\n\nEvery credential the operator bound with init --runtime is redacted, read back from its recorded source file; --secret-file PATH adds a value (at least 8 bytes) to redact. A flow or identity probe that holds a bound credential is replaced by a redacted copy and declared omitted (cause redacted), so the recipient cannot re-evaluate what depends on it. --omit CHANNEL leaves a whole channel out and declares it with the obligations it affects (verification_record, experiment, flow, identity_probe, target_identity, edit_surface, accounting). Refused when a bound credential source cannot be read, when the snapshot fails integrity, or when a secret remains (exit 6, nothing written). The broker refuses it from a worker.";
+pub(crate) const EXPORT_AFTER_HELP: &str = "Examples:\n  scourge bundle export --audience third_party\n  scourge bundle export --omit flow --secret-file ~/creds/alice\n\nReads every lead of the engagement at one named snapshot, as report does, and writes a reproduction bundle (scourge.bundle-manifest.v1) to .scourge/generated/bundles/<snapshot id>/ (or --output PATH), where the snapshot id is the one the report for the same audience names. Every cited artifact is read again by ID from the evidence store and shipped byte for byte, or declared omitted. The Markdown and JSON report of the same snapshot are written to report/ inside the bundle. Sends no traffic. A recipient runs `scourge bundle check` on the directory with no workspace.\n\nEvery credential the operator bound with init --runtime is redacted, read back from its recorded source file; --secret-file PATH adds a value (at least 8 bytes) to redact. Each credential's every spelling becomes its tagged placeholder [REDACTED:c1], [REDACTED:c2], ... (scourge.bundle-manifest.v2). A flow or identity probe that holds one ships redacted in place, so the recipient re-evaluates the record over it, when the producer's own re-evaluation over those exact bytes agrees; otherwise, and for any other channel, the original is declared omitted (cause redacted). --omit CHANNEL leaves a whole channel out and declares it with the obligations it affects (verification_record, experiment, flow, identity_probe, target_identity, edit_surface, accounting). Refused when a bound credential source cannot be read, when the snapshot fails integrity, or when a secret remains (exit 6, nothing written). The broker refuses it from a worker.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct BundleExportArgs {
@@ -171,7 +171,7 @@ pub(crate) fn execute_export(
     let snapshot_id = review.snapshot.id.as_str().to_owned();
     let mut chosen = Selection::new(audience);
     for read in selection.leads {
-        if let Err(error) = chosen.push(read.lead, read.read) {
+        if let Err(error) = chosen.push(read.lead, read.origin, read.read) {
             return export_failure(&context, &error);
         }
     }
@@ -359,7 +359,13 @@ pub(crate) fn check(context: Context, args: &BundleCheckArgs) -> ResponseV1 {
                     "The bundle manifest is larger than the 8 MiB a recipient reads."
                 }
                 CheckError::Manifest(ManifestError::Malformed(_)) => {
-                    "The bundle manifest is not canonical scourge.bundle-manifest.v1 JSON."
+                    "The bundle manifest is not canonical scourge.bundle-manifest.v1 or v2 JSON."
+                }
+                CheckError::Manifest(ManifestError::Version) => {
+                    "The bundle manifest's fields do not match its schema version."
+                }
+                CheckError::Manifest(ManifestError::UnsafeView) => {
+                    "A manifest view path is not report/<file name>; nothing was read."
                 }
                 CheckError::Manifest(ManifestError::UnsafePath) => {
                     "A manifest file path is not files/sha256/<digest>; nothing was read."
@@ -463,6 +469,9 @@ pub(crate) fn write_human(
             "{indent}applicability  {}",
             finding.stated_at_snapshot.applicability
         )?;
+        if let Some(caveat) = &finding.stated_at_snapshot.caveat {
+            writeln!(stdout, "{indent}caveat  {}  {}", caveat.code, caveat.text)?;
+        }
         if let (Some(property), Some(template)) = (&finding.claim.property, &finding.claim.template)
         {
             writeln!(
@@ -477,9 +486,14 @@ pub(crate) fn write_human(
         for record in &finding.records {
             writeln!(
                 stdout,
-                "{indent}record  {}  reevaluation {}",
+                "{indent}record  {}  reevaluation {}{}",
                 record.record_id,
-                record.reevaluation.replace('_', " ")
+                record.reevaluation.replace('_', " "),
+                if record.over_redacted_originals {
+                    "  over redacted originals"
+                } else {
+                    ""
+                }
             )?;
             if let Some(digest) = &record.operator_registry_digest {
                 writeln!(stdout, "{indent}{indent}operator registry  {digest}")?;
@@ -539,6 +553,9 @@ pub(crate) fn write_human(
             }
         }
     }
+    for view in &report.views {
+        writeln!(stdout, "view  {view}  vouched")?;
+    }
     if let Some(error) = &response.error {
         writeln!(
             stderr,
@@ -568,6 +585,8 @@ struct Report {
     provenance: Provenance,
     snapshot: Snapshot,
     findings: Vec<Finding>,
+    #[serde(default)]
+    views: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -617,6 +636,14 @@ struct Finding {
 struct Stated {
     status: String,
     applicability: String,
+    #[serde(default)]
+    caveat: Option<Caveat>,
+}
+
+#[derive(serde::Deserialize)]
+struct Caveat {
+    code: String,
+    text: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -666,6 +693,8 @@ struct Availability {
 struct Record {
     record_id: String,
     reevaluation: String,
+    #[serde(default)]
+    over_redacted_originals: bool,
     #[serde(default)]
     operator_registry_digest: Option<String>,
     custody: Option<CustodyLabel>,

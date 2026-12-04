@@ -267,7 +267,7 @@ pub(super) fn observations_from_record(
             continue;
         };
         let read = evidence.read(reference)?;
-        if Sha256Digest::of(&read.bytes) != reference.digest {
+        if !read.holds(reference) {
             return Err(RecordError::DigestMismatch);
         }
         let id = flow.flow_id.ok_or(RecordError::MissingOriginal)?;

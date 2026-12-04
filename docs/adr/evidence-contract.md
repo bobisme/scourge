@@ -204,6 +204,6 @@ reference, and records each redacted derivative as a `Redaction` artifact whose
 single lineage input is the original. It calls no Investigation export
 operation (W11). The manifest records the Investigation version, source commit
 and executable digest that served the reads. The format is
-[`scourge.bundle-manifest.v1`](../bundle-manifest.md). The native witness,
+[`scourge.bundle-manifest.v2`](../bundle-manifest.md) (v1 bundles still check). The native witness,
 `bundle_export_reads_by_id_and_records_redaction_lineage`, runs in
 `just evidence-bridge-check`.

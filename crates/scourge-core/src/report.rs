@@ -610,7 +610,7 @@ fn originals(record: &wire::VerificationV1) -> Vec<Artifact> {
 
 /// The one caveat that most limits what a reader may conclude from a
 /// finding, strongest first.
-fn caveat(
+pub(crate) fn caveat(
     computed: &status::Computed,
     origin: LeadOrigin,
     status_custody: Option<Custody>,

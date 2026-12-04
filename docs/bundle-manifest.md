@@ -1,6 +1,8 @@
-# Reproduction bundle: `scourge.bundle-manifest.v1`
+# Reproduction bundle: `scourge.bundle-manifest.v2`
 
-**Status** · M2.5.2 (bn-bv9) and M2.5.3 (bn-2ey). The export side is
+**Status** · M2.5.2 (bn-bv9) and M2.5.3 (bn-2ey); v2 (bn-3d3o) adds
+redaction in place, the finding's caveat and vouched report views. `bundle
+check` reads v1 and v2; an export writes v2. The export side is
 `scourge_core::bundle`; the recipient check is `scourge bundle check PATH`
 (`scourge_core::bundle::check`), described in
 [Checking a bundle](#checking-a-bundle-scourge-bundle-check) below.
@@ -15,8 +17,9 @@ or a rule below is a new schema version, not an edit.
 
 ~~~text
 <bundle>/
-  manifest.json            scourge.bundle-manifest.v1, canonical JSON
+  manifest.json            scourge.bundle-manifest.v2, canonical JSON
   files/sha256/<digest>    the exact bytes whose SHA-256 is <digest>
+  report/<name>            the report views of the same snapshot (v2: listed under views)
 ~~~
 
 - `manifest.json` is canonical JSON: object keys sorted at every depth,
@@ -38,16 +41,17 @@ failure. `scourge bundle check` does this and more; see below.
 
 | Field | Meaning |
 | --- | --- |
-| `schema` | Always `scourge.bundle-manifest.v1`. |
+| `schema` | `scourge.bundle-manifest.v2` (an export writes it) or `scourge.bundle-manifest.v1` (still checked). The fields marked v2 are required in v2 and refused in v1. |
 | `producer` | `name` and `version` of the Scourge build that wrote the bundle. |
 | `investigation` | `version`, `source_commit` and `binary_sha256` of the qualified Investigation build that served every read, and `read_interface`, the shipped interface used (`inv.selector.v1` evidence read by artifact ID). |
 | `snapshot` | The named snapshot: `coordination_revision`, the chain checkpoint `chain`, Investigation's own checkpoint `evidence` as it reported it, the oracle `registry_version`, and `freshness` (`current` or `historical`, plan §10.3). |
 | `audience` | `internal` or `third_party` (plan §5.1). |
-| `redaction` | The redaction policy: transformation `version`, the fixed `placeholder` and the secret spellings (`forms`) that were replaced. |
+| `redaction` | The redaction policy: transformation `version`, the `placeholder` (v1: `[REDACTED]`; v2: the pattern `[REDACTED:<tag>]`), the secret spellings (`forms`) that were replaced and, v2, `substitutions`: one `{tag, placeholder}` per declared secret (`c1`, `c2`, ... in declaration order; never a value or a length). |
 | `files` | One entry per exported artifact (below). |
 | `omissions` | One entry per omitted channel and reason (below). |
 | `findings` | Sections 1 to 8 of plan §10.1 for each selected lead. |
 | `checking` | Section 9 of plan §10.1. |
+| `views` | v2: each report file under `report/` with its `path`, `digest` and `size_bytes`. `bundle check` vouches for the bytes of each one listed; a file there that is not listed is not vouched for. |
 
 ### `files[]`
 
@@ -56,14 +60,51 @@ failure. `scourge bundle check` does this and more; see below.
 | `path` | `files/sha256/<digest>`. |
 | `digest`, `size_bytes` | SHA-256 and length of the file bytes. |
 | `artifact` | The Investigation artifact (`artifact_id`, `digest`) whose exact bytes the file holds. `artifact.digest` equals `digest`. |
-| `form` | `original`: the artifact a record cites, byte for byte. `redacted`: a derivative that Investigation recorded for this export. |
+| `form` | `original`: the artifact a record cites, byte for byte. `redacted`: a derivative that Investigation recorded for this export, whose original is declared omitted. `redacted_in_place` (v2): a derivative that stands for its original (below). |
 | `channels` | The evidence channels that cite the artifact (below). |
-| `derived_from` | Present exactly when `form` is `redacted`: the `original` artifact, and the lineage `transformation` and `version` Investigation recorded (`scourge bundle redaction`, `scourge.bundle-redaction.v1`). |
+| `derived_from` | Present exactly when `form` is not `original`: the `original` artifact, the lineage `transformation` and `version` Investigation recorded (`scourge bundle redaction`, `scourge.bundle-redaction.v2`; v1 bundles name `.v1`), and, exactly for `redacted_in_place`, `substitutions`: each tag whose placeholder occurs in the file with its `count`. |
 
 A redacted derivative is an ordinary Investigation artifact with its own ID,
 digest and lineage. Its original stays in Investigation unchanged and still
-resolves to its original digest (INV-27). A redacted file never satisfies an
+resolves to its original digest (INV-27). A `redacted` file never satisfies an
 obligation (plan §10.2).
+
+### Redaction in place (v2)
+
+A target whose every request carries the bound session cookie would
+otherwise ship every flow omitted. A `redacted_in_place` file is the original
+with each spelling of each declared secret replaced by that secret's tagged
+placeholder, and no other byte changed. The record keeps citing the original
+O (ID and digest D_o); the file is the derivative R with its own digest D_r.
+The manifest chains them: the entry's `artifact` is R, `derived_from.original`
+is O, `derived_from.substitutions` counts the placeholders in R.
+
+The exporter ships an original in place only when every channel citing it is
+`flow` or `identity_probe` (the oracle reads a retained response from them,
+never a credential), the original holds no `[REDACTED:` text of its own, and
+the compiled oracle, re-evaluating each record that cites it over exactly the
+bytes that ship, agrees with the record. Otherwise the original is declared
+omitted with cause `redacted`, as in v1.
+
+`bundle check` vouches, across the redaction step, that:
+
+1. R's bytes hash to D_r and have `size_bytes` (else `digest_mismatch` or
+   `size_mismatch`);
+2. R holds exactly the counted placeholders of declared tags and no other
+   `[REDACTED:` text (else `redaction_mismatch`);
+3. `derived_from.original` is exactly the artifact the record cites, ID and
+   digest, it is cited only as `flow` or `identity_probe`, and it is neither
+   also shipped nor declared omitted (else `redaction_mismatch` or
+   `redaction_out_of_channel`);
+4. the recorded oracle, reading R where the record reads O, agrees with the
+   record (else `reevaluation_disagrees` or `reevaluation_failed`).
+
+It does not vouch that R was derived from bytes hashing to D_o: recomputing
+D_o needs the secret, which never ships (INV-23). That link is the producer's
+statement and Investigation's lineage record, exactly as unauthenticated as
+the rest of an unsigned bundle (see Provenance). Before v2 those originals
+were omitted and nothing about them could be checked, so the recipient learns
+strictly more, and every tamper it could detect before it still detects.
 
 ### Channels and `omissions[]`
 
@@ -89,15 +130,17 @@ declared secret and only its derivative ships. An omission names what is
 missing and what it affects. It never includes the omitted content.
 
 Every artifact a selected record cites, plus each record and its experiment,
-appears either as a `files` entry with `form: original` or in `omissions`,
-never both. An artifact cited by two channels is listed under each. Artifacts
+appears exactly once: as a `files` entry with `form: original`, as the
+`derived_from.original` of a `redacted_in_place` entry, or in `omissions`. An artifact cited by two channels is listed under each. Artifacts
 named only as a lead event's evidence are references and are not exported.
 
 ### `findings[]`
 
 Each finding names `lead_id`, its `status` at the snapshot for the audience
 (`status`, `lead_state` and `last_outcome` for a lead, `applicability`,
-`status_record`, `deciding_record`, `qualified`, `policy_source`) and
+`status_record`, `deciding_record`, `qualified`, `policy_source` and, v2,
+`caveat`: the `code` and `text` of the strongest caveat, the one the report of
+the same snapshot shows for the finding) and
 `records`, the lead's record IDs in chain order. The eight sections follow.
 Per-record sections carry `record_id`.
 
@@ -119,7 +162,7 @@ third party keeps `custody: shared` and has `qualifies_for_audience: false`
 ### `checking`
 
 Section 9: the chain `checkpoint`, the `schemas` the bundle uses
-(`scourge.bundle-manifest.v1`, `scourge.verification.v1`,
+(`scourge.bundle-manifest.v2`, `scourge.verification.v1`,
 `scourge.accounting.v1`), the file `layout` and offline checking
 `instructions`.
 
@@ -128,8 +171,10 @@ Section 9: the chain `checkpoint`, the `schemas` the bundle uses
 The exporter takes a set of declared secrets. Each must be at least 8 bytes
 and must not occur in the placeholder. For each secret it replaces the exact
 bytes, the percent-encoded spelling (upper and lower case hex) and the
-JSON-escaped spelling with `[REDACTED]`, in every exported artifact and in every
-string in the manifest. Anything still found after redaction refuses the
+JSON-escaped spelling with its tagged placeholder `[REDACTED:<tag>]` (v1:
+`[REDACTED]` for all), in every exported artifact and in every string in the
+manifest. A placeholder names which declared secret it replaced, never its
+length. Anything still found after redaction refuses the
 export and no bundle is written. Spellings other than these, such as base64, are
 not detected, so declare them as secrets of their own.
 
@@ -140,9 +185,10 @@ channel.
 
 `scourge_core::bundle::export(evidence, selection, options, destination)`:
 
-- `Selection::new(audience)` and `Selection::push(lead, coherent_read)` collect
+- `Selection::new(audience)` and `Selection::push(lead, origin, coherent_read)` collect
   leads read for that audience. Reads from different snapshots are refused.
-- `ExportOptions` holds the declared `secrets` and the channels to `omit`.
+- `ExportOptions` holds the declared `secrets`, the channels to `omit` and the
+  report `views` to write and list.
 - Every record is read again by ID, its digest checked against the snapshot
   reference, and its citations read by ID with digests checked. A mismatch
   is `INTEGRITY_FAILURE` and no bundle is written.
@@ -153,8 +199,8 @@ snapshot, as `report` reads them, and writes
 `.scourge/generated/bundles/<snapshot id>/` unless `--output` names the
 destination. The snapshot id is the one `report` names for the same audience.
 The export is refused with exit 6, and writes nothing, when the snapshot fails
-integrity or a declared secret remains. With no `--secret-file` nothing is
-redacted.
+integrity or a declared secret remains. Every credential bound with
+`init --runtime` is redacted; `--secret-file` adds more.
 
 The native witness is
 `bundle_export_reads_by_id_and_records_redaction_lineage` in
@@ -177,15 +223,16 @@ nothing outside `PATH` (plan §10.2, INV-15). It returns three separate results
 | Result | Field | Values |
 | --- | --- | --- |
 | Integrity | `integrity.status`, `integrity.failures[]` | `passed` or `failed`; each failure has a `kind` and a `subject` (a promised path, artifact ID or record ID, never file content) |
-| Provenance | `provenance.status`, `provenance.reason` | always `unestablished`, `unsigned` in v1 (below) |
+| Provenance | `provenance.status`, `provenance.reason` | always `unestablished`, `unsigned` in v1 and v2 (below) |
 | Inspectability | `findings[].records[].obligations[]` | per record and obligation (plan §5.4): `checkable`, or `uncheckable` with `reasons` |
 
 Per finding the report also carries `claim` (the property and template, what
 each record observed, and what was not tested), and per record `custody` (tier,
 whether it qualifies for the audience, target isolation), `effects` (effects
 and cleanup) and `evidence`: each cited artifact with its channel and
-`availability`, which is `shipped`, `omitted` with its `cause`, or
-`integrity_failure`. All of these are as the bundle states them; the manifest
+`availability`, which is `shipped`, `redacted_in_place`, `omitted` with its
+`cause`, or `integrity_failure`. `views` lists the report files whose bytes
+were vouched for. All of these are as the bundle states them; the manifest
 sections they come from are compared with the shipped records (integrity).
 `--without-oracle` checks as a recipient with no oracle of the recorded
 version.
@@ -196,7 +243,8 @@ per finding, `stated_at_snapshot`: the status the bundle states at that named
 snapshot. That status is history. The check does not recompute it from live
 state, and a historical receipt authorizes nothing (plan §10.2). Beside it,
 each record shows what this recipient could check: `reevaluation` (`agreed`,
-`disagreed` or `not_run`) and the obligations.
+`disagreed` or `not_run`), `over_redacted_originals: true` when it read a
+file redacted in place, and the obligations.
 
 Exit codes follow the registry: 0 when integrity passes (whatever provenance
 and inspectability say), 6 `INTEGRITY_FAILURE` when it fails (the full report
@@ -214,12 +262,14 @@ Integrity fails (INV-04) when:
 | `unsafe_file` | A promised path, or a directory on it, is a symlink, FIFO, device or directory. It is not opened. |
 | `file_too_large` | A promised file is over 64 MiB, the most a recipient hashes. |
 | `unreadable_file` | A promised file exists and cannot be read. |
-| `size_mismatch`, `digest_mismatch` | The bytes differ from `size_bytes` or `digest`. |
+| `size_mismatch`, `digest_mismatch` | The bytes differ from `size_bytes` or `digest` (a promised file or a listed view). |
 | `entry_mismatch` | `path`, `digest` and `artifact.digest` do not name the same bytes. |
 | `duplicate_artifact` | One artifact ID is promised with two digests. |
 | `omitted_and_shipped` | An artifact is both an original file and a declared omission. |
 | `omission_obligations` | An omission lists obligations other than its channel affects (table above). |
-| `undeclared_redaction` | A redacted file's original is not declared omitted with reason `redacted`. |
+| `undeclared_redaction` | A `redacted` file's original is not declared omitted with reason `redacted`. |
+| `redaction_mismatch` | A `redacted_in_place` file does not hold exactly its counted placeholders of declared tags, or its original is not exactly the record's citation, or is also shipped or declared omitted. |
+| `redaction_out_of_channel` | A `redacted_in_place` file is cited by a channel other than `flow` or `identity_probe`. |
 | `record_invalid`, `duplicate_record` | A record file is not one canonical `scourge.verification.v1` record per record ID. |
 | `record_mismatch` | A record names another lead or engagement than its finding and snapshot. |
 | `section_mismatch` | A per-record section (versions, target, experiment, custody, oracle, effects, policy rule) differs from the one derived again from the shipped record. |
@@ -234,7 +284,7 @@ A declared omission and an unavailable oracle are never integrity failures
 ### Inspectability
 
 An obligation is `checkable` when every original it depends on is shipped
-intact and, for the five obligations the oracle decides (capability,
+intact (or, v2, redacted in place and vouched for as above) and, for the five obligations the oracle decides (capability,
 observation, causality, oracle, reproduction), the record was re-evaluated by
 a locally installed oracle of the recorded ID, version and digest and agreed.
 The other six depend only on the channels that cite them (the table under
@@ -250,13 +300,13 @@ more reasons:
 
 Re-evaluation needs every lineage input of the record, so an omitted channel
 leaves all five oracle obligations uncheckable as well as the channel's own.
-A redacted derivative, a stored result and anything executable in the bundle
-never satisfy an obligation. The local oracles are the ones compiled into this
+A `redacted` derivative, a stored result and anything executable in the
+bundle never satisfy an obligation. The local oracles are the ones compiled into this
 build (`LocalOracles::installed`); the bundle cannot add one.
 
 ### Withdrawn evidence
 
-`scourge.bundle-manifest.v1` has no withdrawal field. The exporter reads every
+The manifest has no withdrawal field. The exporter reads every
 artifact through Investigation's refusing `read`, so an export whose selected
 records cite withdrawn (retracted) evidence fails with `INTEGRITY_FAILURE` and
 writes nothing; it never ships withdrawn bytes as an original. `bundle check`
@@ -270,8 +320,8 @@ declared rather than refused, needs a new manifest version.
 
 A manifest names its producer, but nothing in an unsigned bundle can
 authenticate that claim, and a key or manifest supplied by the bundle itself
-never can (plan §10.2). `scourge.bundle-manifest.v1` carries no signature, so
-every v1 bundle is `unestablished` with reason `unsigned`, and can still be
+never can (plan §10.2). Neither manifest version carries a signature, so
+every bundle is `unestablished` with reason `unsigned`, and can still be
 useful. A copy whose file was replaced and whose manifest entry was edited to
 the new digest passes integrity; only provenance could tell it from the
 original, and for an unsigned bundle it cannot.
@@ -288,6 +338,8 @@ certificate or a trust statement shipped inside the bundle is ignored.
 
 A bundle comes from someone else. The check fails closed:
 
+- Every listed view must be `report/` and one file name of at most 128 bytes
+  from `[A-Za-z0-9._-]` not starting with a dot, listed once.
 - Every promised `path` must be exactly `files/sha256/<64 lowercase hex>`. An
   absolute path, `..`, `.`, an empty or extra component or any other spelling
   refuses the whole manifest with `USAGE_ERROR` before any file is read.
@@ -303,7 +355,14 @@ A bundle comes from someone else. The check fails closed:
   ([fuzz/README.md](../fuzz/README.md)); its corpus replays in `just check`.
 
 The checked-in [`fixtures/contracts/bundle/complete`](../fixtures/contracts/bundle/complete)
-is a complete bundle exported from a genuine record; the unit tests in
-`crates/scourge-core/src/bundle/check_tests.rs` keep it current, and
-`crates/scourge/tests/bundle_process.rs` checks it with the stock binary under
-the Linux network, process and watched-path guard.
+is a complete v1 bundle exported from a genuine record, frozen as the v1
+exporter wrote it. [`fixtures/contracts/bundle/redacted-v2`](../fixtures/contracts/bundle/redacted-v2)
+is the same record exported as v2 with two values its flow heads carry
+declared as secrets, so every flow ships redacted in place, plus one listed
+view. The unit tests in `crates/scourge-core/src/bundle/check_tests.rs` keep
+the v2 one current and check both, and `crates/scourge/tests/bundle_process.rs`
+checks them with the stock binary under the Linux network, process and
+watched-path guard. `just recipient-check` exports a real fixture target whose
+every flow carries the bound session cookie and checks, in a network-less
+jail, that the five oracle obligations are re-evaluated and agree with no
+bound credential byte in any exported file.

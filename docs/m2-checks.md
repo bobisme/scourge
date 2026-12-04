@@ -436,6 +436,23 @@ checked-in `fixtures/contracts/bundle/complete` under the Linux network,
 process and watched-path guard; the `bundle_manifest` fuzz corpus replays in
 `fuzz/tests/corpus_replay.rs`. The clean-machine recipient run is bn-1td.
 
+Redaction in place (bn-3d3o, `scourge.bundle-manifest.v2`):
+`credentials_redacted_in_place_leave_every_flow_obligation_rechecked`,
+`a_tampered_redacted_original_fails_integrity_with_a_named_reason`,
+`a_derivation_must_name_exactly_the_original_the_record_cites`,
+`a_redaction_the_producer_cannot_reevaluate_over_is_declared_omitted`,
+`report_views_are_listed_and_vouched_for`,
+`the_manifest_carries_the_caveat_the_report_shows`,
+`each_schema_version_reads_only_its_own_fields`,
+`the_checked_in_v1_bundle_still_checks` and `the_checked_in_v2_bundle_is_current`
+in `check_tests.rs`; `a_recipient_rechecks_flows_redacted_in_place_and_sees_tampering`
+runs the stock binary on `fixtures/contracts/bundle/redacted-v2`. The native
+witness is `just recipient-check TEAPOT INVESTIGATION HALLPASS`: on the
+development fixture, whose every flow carries a bound session cookie, the
+redacted export must re-evaluate capability, causality, observation, oracle
+and reproduction as agreed in the network-less jail, with no bound credential
+byte (exact, percent-encoded or JSON-escaped) in any exported file.
+
 ## Pass lifecycle and engagement stop
 
 A changed, expired or revoked pass stops new runs (bn-t48j, plan §7.1,

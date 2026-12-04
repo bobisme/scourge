@@ -7,15 +7,25 @@
 //! Layout, from the bundle root:
 //!
 //! ```text
-//! manifest.json            scourge.bundle-manifest.v1, canonical JSON
+//! manifest.json            scourge.bundle-manifest.v2, canonical JSON
 //! files/sha256/<digest>    one file per distinct exported byte string
+//! report/<name>            the report views of the same snapshot, listed
+//!                          in the manifest with their digests
 //! ```
 //!
 //! Every exported path is derived from a digest, so no path carries record
 //! content. An original that holds a declared secret is never exported: the
 //! evidence store records a redacted derivative with its own digest and
-//! lineage, that derivative ships, and the manifest declares the original's
-//! channel omitted with the obligations it affects (INV-23, INV-27).
+//! lineage (INV-23, INV-27), and that derivative ships. Each secret's every
+//! spelling is replaced by its tagged placeholder `[REDACTED:<tag>]`.
+//!
+//! A flow or identity-probe original redacted this way ships `redacted in
+//! place`: the record keeps citing the original, the manifest chains the
+//! original's digest to the derivative's by the declared substitution set,
+//! and a recipient re-evaluates the record over the derivative. The exporter
+//! first re-evaluates every such record itself over exactly the bytes it
+//! ships; when that does not agree, or a derivative is cited by any other
+//! channel, the original is declared omitted (cause `redacted`) instead.
 
 pub mod check;
 pub mod manifest;
@@ -31,12 +41,14 @@ use std::{
 
 use serde_json::Value;
 
-pub use manifest::{BundleManifestV1, Channel, Obligation, OmissionReason};
-pub use redact::{MIN_SECRET_BYTES, PLACEHOLDER, Redactor, Secret};
+pub use manifest::{BundleManifest, Channel, Obligation, OmissionReason};
+pub use redact::{
+    MIN_SECRET_BYTES, PLACEHOLDER, PLACEHOLDER_PREFIX, Redactor, Secret, occurrences, placeholder,
+};
 
 use crate::{
     canonical::{self, JsonError, Sha256Digest},
-    domain::LeadEvent,
+    domain::{LeadEvent, LeadOrigin},
     evidence::{self, Evidence, EvidenceError, InvestigationIdentity, RecordKind, RecordRequest},
     ids::{ArtifactId, LeadId},
     template::FrozenExperiment,
@@ -53,10 +65,12 @@ use manifest::{
     ChallengesSection, Checking, ClaimSection, CustodySection, Derivation, ExperimentSection,
     FileEntry, FindingSections, Form, InvestigationVersion, ObservedConsequence, Omission,
     OracleSection, PrincipalRole, PrincipalsSection, Producer, RecordEffects, RecordPolicy,
-    RedactionPolicy, RoundFlows, RoundResult, Snapshot, StatusAtSnapshot, TargetSection,
-    VersionsSection,
+    RedactionPolicy, Replaced, RoundFlows, RoundResult, Snapshot, StatusAtSnapshot, Substitution,
+    TargetSection, VersionsSection, ViewEntry,
 };
 
+/// Directory of the report views, relative to the bundle root.
+pub const VIEWS_DIR: &str = "report";
 /// File name of the manifest at the bundle root.
 pub const MANIFEST_PATH: &str = "manifest.json";
 /// Directory of content-addressed files, relative to the bundle root.
@@ -64,7 +78,7 @@ pub const FILES_DIR: &str = "files/sha256";
 /// Lineage transformation recorded on each redacted derivative.
 pub const REDACTION_TRANSFORMATION: &str = "scourge bundle redaction";
 /// Lineage version recorded on each redacted derivative.
-pub const REDACTION_VERSION: &str = "scourge.bundle-redaction.v1";
+pub const REDACTION_VERSION: &str = "scourge.bundle-redaction.v2";
 /// How each export reads evidence: by full artifact ID through `inv.selector.v1`.
 pub const READ_INTERFACE: &str = "inv.selector.v1 evidence read by artifact ID";
 
@@ -88,13 +102,19 @@ const INVALIDATED_BY: [&str; 4] = [
     "a promised original that is missing or does not match its digest",
     "a record that is not on the engagement's chain at the named checkpoint",
 ];
-const INSTRUCTIONS: [&str; 5] = [
+const INSTRUCTIONS: [&str; 7] = [
     "Run nothing from this bundle and contact nothing while checking it.",
     "For each entry in files, hash the bytes at path with SHA-256; the result must equal digest and the last path component.",
     "A file with form original is the exact evidence-store artifact it names; a redacted file is a derivative that never satisfies an obligation.",
+    "A file with form redacted_in_place stands for derived_from.original: it holds exactly the placeholders derived_from.substitutions counts, and a record is re-evaluated over it. Its original's digest is the producer's statement; no recipient can recompute it without the secret.",
     "An obligation listed under omissions cannot be re-checked from this bundle; that is not an integrity failure.",
     "Re-evaluate a record only with a locally installed oracle of the recorded id, version and digest.",
+    "Each entry in views is a report file under report/ with its digest; a file there that views does not list is not vouched for.",
 ];
+
+/// Channels whose originals may ship redacted in place: the oracle reads
+/// their retained response, never a credential.
+const IN_PLACE_CHANNELS: [Channel; 2] = [Channel::Flow, Channel::IdentityProbe];
 
 /// The stated limit of a record's target isolation (plan §3.4).
 fn isolation_limit(isolation: TargetIsolation) -> &'static str {
@@ -164,8 +184,8 @@ pub struct ExportOptions {
     /// Channels left out entirely; each is declared with its obligations.
     pub omit: BTreeSet<Channel>,
     /// Report views of the same snapshot, written beside the manifest under
-    /// `report/` by file name. The manifest does not list or authenticate
-    /// them. They are checked for declared secrets like every other byte.
+    /// `report/` by file name and listed in the manifest with their digests.
+    /// They are checked for declared secrets like every other byte.
     pub views: BTreeMap<String, Vec<u8>>,
 }
 
@@ -173,6 +193,8 @@ pub struct ExportOptions {
 #[derive(Debug)]
 struct SelectedFinding {
     lead: LeadId,
+    origin: LeadOrigin,
+    after_owner_read: Option<bool>,
     computed: Computed,
     policy_source: Option<PolicySource>,
     records: Vec<Artifact>,
@@ -200,7 +222,12 @@ impl Selection {
 
     /// Add a lead from a coherent read made for this selection's audience.
     /// Every read must name the same snapshot; a mixed set is refused.
-    pub fn push(&mut self, lead: LeadId, read: CoherentRead) -> Result<(), ExportError> {
+    pub fn push(
+        &mut self,
+        lead: LeadId,
+        origin: LeadOrigin,
+        read: CoherentRead,
+    ) -> Result<(), ExportError> {
         if self.findings.iter().any(|finding| finding.lead == lead) {
             return Err(ExportError::DuplicateLead);
         }
@@ -214,6 +241,8 @@ impl Selection {
         }
         self.findings.push(SelectedFinding {
             lead,
+            origin,
+            after_owner_read: read.after_owner_read,
             computed: read.computed,
             policy_source: read.finding.and_then(|finding| finding.policy_source),
             records: read.records,
@@ -227,7 +256,7 @@ impl Selection {
 #[derive(Debug)]
 pub struct Exported {
     pub path: PathBuf,
-    pub manifest: BundleManifestV1,
+    pub manifest: BundleManifest,
     pub manifest_digest: Sha256Digest,
 }
 
@@ -309,13 +338,14 @@ pub(crate) fn export_with(
 }
 
 struct Assembled {
-    manifest: BundleManifestV1,
+    manifest: BundleManifest,
     manifest_bytes: Vec<u8>,
     files: BTreeMap<String, Vec<u8>>,
 }
 
 /// A record read again by ID, with the artifacts it cites.
 struct ExportedRecord {
+    reference: Artifact,
     record: VerificationV1,
     experiment: Artifact,
     principals: Vec<PrincipalRole>,
@@ -343,6 +373,7 @@ fn assemble(
     };
 
     let mut findings = Vec::with_capacity(selection.findings.len());
+    let mut exported_records = Vec::new();
     for finding in &selection.findings {
         let mut records = Vec::with_capacity(finding.records.len());
         for reference in &finding.records {
@@ -388,17 +419,24 @@ fn assemble(
             retained.insert(reference.artifact_id.clone(), read.bytes);
             retained.insert(experiment.artifact_id.clone(), experiment_read.bytes);
             records.push(ExportedRecord {
+                reference: reference.clone(),
                 record,
                 experiment,
                 principals,
             });
         }
-        findings.push(finding_sections(finding, records, selection.audience));
+        findings.push(finding_sections(
+            finding,
+            &records,
+            selection.audience,
+            selection.freshness,
+        ));
+        exported_records.extend(records);
     }
 
-    let mut files = BTreeMap::new();
-    let mut entries = Vec::new();
+    // Read and redact every cited artifact that is not excluded.
     let mut omitted: BTreeMap<(Channel, OmissionReason), Vec<Artifact>> = BTreeMap::new();
+    let mut prepared: BTreeMap<ArtifactId, Prepared> = BTreeMap::new();
     for (id, (artifact, channels)) in &cited {
         if channels
             .iter()
@@ -417,8 +455,8 @@ fn assemble(
             None => read_exact(source, artifact)?.bytes,
         };
         let channels: Vec<Channel> = channels.iter().copied().collect();
-        let entry = match redactor.redact(&bytes)? {
-            None => file_entry(artifact.clone(), Form::Original, &channels, None, bytes),
+        let (bytes, redacted) = match redactor.redact(&bytes)? {
+            None => (bytes, None),
             Some(redacted) => {
                 let derivative = source.record_redaction(artifact, &redacted)?;
                 if derivative.reference.digest != Sha256Digest::of(&redacted)
@@ -427,34 +465,123 @@ fn assemble(
                 {
                     return Err(EvidenceError::Integrity.into());
                 }
-                for channel in &channels {
-                    omitted
-                        .entry((*channel, OmissionReason::Redacted))
-                        .or_default()
-                        .push(artifact.clone());
-                }
-                let derivation = Derivation {
-                    original: artifact.clone(),
-                    transformation: derivative.lineage[0].transformation.clone(),
-                    version: derivative.lineage[0].version.clone(),
-                };
-                file_entry(
-                    derivative.reference,
-                    Form::Redacted,
-                    &channels,
-                    Some(derivation),
+                // In place only where the oracle reads a retained response,
+                // and never when the original already spells a placeholder:
+                // the recipient could not tell it from a substitution.
+                let in_place = (channels
+                    .iter()
+                    .all(|channel| IN_PLACE_CHANNELS.contains(channel))
+                    && occurrences(&bytes, PLACEHOLDER_PREFIX.as_bytes()) == 0)
+                    .then(|| replaced(&redactor, &redacted));
+                (
                     redacted,
+                    Some(Redaction {
+                        derivative,
+                        in_place,
+                    }),
                 )
             }
         };
-        let (entry, bytes) = entry;
+        prepared.insert(
+            id.clone(),
+            Prepared {
+                artifact: artifact.clone(),
+                channels,
+                bytes,
+                redacted,
+            },
+        );
+    }
+
+    // The producer re-evaluates every record that would be read over a file
+    // redacted in place, over exactly the bytes it ships. Unless that agrees,
+    // those originals are declared omitted instead (cause redacted).
+    for exported in &exported_records {
+        let Ok(inputs) = exported.record.lineage_inputs(&exported.experiment) else {
+            continue;
+        };
+        let in_place: Vec<ArtifactId> = inputs
+            .iter()
+            .filter(|input| {
+                prepared
+                    .get(&input.artifact_id)
+                    .is_some_and(|item| item.in_place())
+            })
+            .map(|input| input.artifact_id.clone())
+            .collect();
+        if in_place.is_empty() || reevaluates(&prepared, exported, &inputs) {
+            continue;
+        }
+        for id in in_place {
+            if let Some(Redaction { in_place, .. }) = prepared
+                .get_mut(&id)
+                .and_then(|item| item.redacted.as_mut())
+            {
+                *in_place = None;
+            }
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    let mut entries = Vec::new();
+    for item in prepared.into_values() {
+        let Prepared {
+            artifact,
+            channels,
+            bytes,
+            redacted,
+        } = item;
+        let (entry, bytes) = match redacted {
+            None => file_entry(artifact, Form::Original, &channels, None, bytes),
+            Some(Redaction {
+                derivative,
+                in_place,
+            }) => {
+                if in_place.is_none() {
+                    for channel in &channels {
+                        omitted
+                            .entry((*channel, OmissionReason::Redacted))
+                            .or_default()
+                            .push(artifact.clone());
+                    }
+                }
+                let derivation = Derivation {
+                    original: artifact,
+                    transformation: derivative.lineage[0].transformation.clone(),
+                    version: derivative.lineage[0].version.clone(),
+                    substitutions: in_place.clone(),
+                };
+                file_entry(
+                    derivative.reference,
+                    if in_place.is_some() {
+                        Form::RedactedInPlace
+                    } else {
+                        Form::Redacted
+                    },
+                    &channels,
+                    Some(derivation),
+                    bytes,
+                )
+            }
+        };
         files.insert(entry.path.clone(), bytes);
         entries.push(entry);
     }
+    let mut views = Vec::with_capacity(options.views.len());
+    for (name, bytes) in &options.views {
+        if !check::view_name_is_safe(name) {
+            return Err(ExportError::Destination);
+        }
+        views.push(ViewEntry {
+            path: format!("{VIEWS_DIR}/{name}"),
+            digest: Sha256Digest::of(bytes),
+            size_bytes: bytes.len() as u64,
+        });
+    }
 
     let identity = source.identity();
-    let manifest = BundleManifestV1 {
-        schema: manifest::Schema::BundleManifestV1,
+    let manifest = BundleManifest {
+        schema: manifest::Schema::BundleManifestV2,
         producer: Producer {
             name: "scourge".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -481,8 +608,18 @@ fn assemble(
         },
         redaction: RedactionPolicy {
             version: REDACTION_VERSION.into(),
-            placeholder: PLACEHOLDER.into(),
+            placeholder: format!("{PLACEHOLDER_PREFIX}<tag>]"),
             forms: redact::FORMS.iter().map(|form| (*form).into()).collect(),
+            substitutions: Some(
+                redactor
+                    .tags()
+                    .into_iter()
+                    .map(|tag| Substitution {
+                        placeholder: placeholder(&tag),
+                        tag,
+                    })
+                    .collect(),
+            ),
         },
         files: entries,
         omissions: omitted
@@ -505,13 +642,14 @@ fn assemble(
             layout: format!("{FILES_DIR}/<sha256 of the file's bytes>"),
             instructions: INSTRUCTIONS.iter().map(|line| (*line).into()).collect(),
         },
+        views: Some(views),
     };
 
     // Free text in the manifest (event reasons, target strings, record text)
     // goes through the same redactor as the files.
     let mut value = serde_json::to_value(&manifest).map_err(|_| JsonError::Serialize)?;
     redact_strings(&mut value, &redactor)?;
-    let manifest: BundleManifestV1 = canonical::decode(value.clone())?;
+    let manifest: BundleManifest = canonical::decode(value.clone())?;
     let manifest_bytes = canonical::encode(&value, None)?;
 
     // Fail closed: nothing that carries a declared secret leaves this function.
@@ -531,6 +669,83 @@ fn assemble(
         manifest_bytes,
         files,
     })
+}
+
+/// One cited artifact ready to ship.
+struct Prepared {
+    artifact: Artifact,
+    channels: Vec<Channel>,
+    /// The bytes that ship: the original's, or the redacted derivative's.
+    bytes: Vec<u8>,
+    redacted: Option<Redaction>,
+}
+
+impl Prepared {
+    fn in_place(&self) -> bool {
+        self.redacted
+            .as_ref()
+            .is_some_and(|redaction| redaction.in_place.is_some())
+    }
+}
+
+struct Redaction {
+    derivative: evidence::Artifact,
+    /// The placeholders the derivative holds, while it ships in place.
+    in_place: Option<Vec<Replaced>>,
+}
+
+/// Each tag whose placeholder occurs in `bytes`, and how often.
+fn replaced(redactor: &Redactor, bytes: &[u8]) -> Vec<Replaced> {
+    redactor
+        .tags()
+        .into_iter()
+        .filter_map(|tag| {
+            let count = occurrences(bytes, placeholder(&tag).as_bytes()) as u64;
+            (count > 0).then_some(Replaced { tag, count })
+        })
+        .collect()
+}
+
+/// Whether the compiled oracle re-evaluates `exported` over the bytes that
+/// ship, reading each in-place file for the original it stands for, and
+/// agrees. Anything else (an input left out, a record that is itself
+/// redacted, no compiled oracle, a disagreement) is `false`.
+fn reevaluates(
+    prepared: &BTreeMap<ArtifactId, Prepared>,
+    exported: &ExportedRecord,
+    inputs: &[Artifact],
+) -> bool {
+    use crate::verification::record::{OfflineArtifact, reevaluate_offline};
+    let offline = |artifact: &Artifact, inputs: Vec<Artifact>, record: bool| {
+        let item = prepared.get(&artifact.artifact_id)?;
+        let redacted = match &item.redacted {
+            None => None,
+            Some(redaction) if redaction.in_place.is_some() && !record => {
+                Some(redaction.derivative.reference.digest.clone())
+            }
+            Some(_) => return None,
+        };
+        Some(OfflineArtifact {
+            artifact: artifact.clone(),
+            bytes: item.bytes.clone(),
+            inputs,
+            record_lineage: record,
+            retracted: None,
+            redacted,
+        })
+    };
+    let mut artifacts = Vec::with_capacity(inputs.len() + 1);
+    for input in inputs {
+        let Some(artifact) = offline(input, Vec::new(), false) else {
+            return false;
+        };
+        artifacts.push(artifact);
+    }
+    let Some(record) = offline(&exported.reference, inputs.to_vec(), true) else {
+        return false;
+    };
+    artifacts.push(record);
+    reevaluate_offline(artifacts, &exported.reference).is_ok()
 }
 
 fn read_exact(source: &impl Source, reference: &Artifact) -> Result<evidence::Read, ExportError> {
@@ -638,13 +853,28 @@ fn redact_strings(value: &mut Value, redactor: &Redactor) -> Result<(), ExportEr
 
 fn finding_sections(
     finding: &SelectedFinding,
-    records: Vec<ExportedRecord>,
+    records: &[ExportedRecord],
     audience: Audience,
+    freshness: Freshness,
 ) -> FindingSections {
+    // The caveat the report of this snapshot shows for the finding.
+    let status_custody = finding.computed.status_record.as_ref().and_then(|id| {
+        records
+            .iter()
+            .find(|exported| &exported.record.record_id == id)
+            .map(|exported| exported.record.custody)
+    });
+    let caveat = crate::report::caveat(
+        &finding.computed,
+        finding.origin,
+        status_custody,
+        finding.after_owner_read,
+        freshness,
+    );
     let (status, lead_state, last_outcome) = status_labels(finding.computed.status);
     let last = records.last().map(|exported| &exported.record);
     let mut not_tested = Vec::new();
-    for exported in &records {
+    for exported in records {
         for miss in &exported.record.limitations {
             if !not_tested.contains(miss) {
                 not_tested.push(miss.clone());
@@ -662,6 +892,10 @@ fn finding_sections(
             deciding_record: finding.computed.deciding_record.clone(),
             qualified: finding.computed.qualified,
             policy_source: finding.policy_source,
+            caveat: Some(manifest::Caveat {
+                code: caveat.code,
+                text: caveat.text,
+            }),
         },
         records: records
             .iter()
@@ -923,11 +1157,11 @@ fn write_bundle(
         }
         write_new(&staging.join(MANIFEST_PATH), manifest)?;
         if !views.is_empty() {
-            let report_dir = staging.join("report");
+            let report_dir = staging.join(VIEWS_DIR);
             fs::DirBuilder::new().mode(0o700).create(&report_dir)?;
             for (name, bytes) in views {
                 // A bare file name: never a path.
-                if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                if !check::view_name_is_safe(name) {
                     return Err(ExportError::Destination);
                 }
                 write_new(&report_dir.join(name), bytes)?;

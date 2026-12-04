@@ -742,7 +742,7 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
     use scourge_core::{
         bundle::{
             self, Channel, ExportOptions, OmissionReason, Redactor, Secret, Selection,
-            manifest::{BundleManifestV1, Form},
+            manifest::{BundleManifest, Form},
         },
         domain::{LeadEvent, LeadEventKind},
         verification::{
@@ -863,7 +863,13 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
         after_owner_read: None,
     };
     let mut selection = Selection::new(Audience::ThirdParty);
-    selection.push("L-1".parse().unwrap(), read).unwrap();
+    selection
+        .push(
+            "L-1".parse().unwrap(),
+            scourge_core::domain::LeadOrigin::Local,
+            read,
+        )
+        .unwrap();
     let options = ExportOptions {
         secrets: vec![Secret::new(BUNDLE_SECRET).unwrap()],
         omit: Default::default(),
@@ -874,7 +880,7 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
     let manifest = &exported.manifest;
     let on_disk = fs::read(destination.join(bundle::MANIFEST_PATH)).unwrap();
     assert_eq!(
-        &scourge_core::wire::from_slice::<BundleManifestV1>(&on_disk).unwrap(),
+        &scourge_core::wire::from_slice::<BundleManifest>(&on_disk).unwrap(),
         manifest
     );
 

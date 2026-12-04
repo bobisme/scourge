@@ -913,12 +913,13 @@ pub fn body_decoder(input: &[u8]) -> Outcome {
 
 // -- bundle_manifest --------------------------------------------------------
 
-/// `scourge.bundle-manifest.v1` as `bundle check` reads it from a bundle someone
-/// else produced (plan §10.2). Never panics; every refusal is a typed
-/// `ManifestError`; an accepted manifest names only `files/sha256/<digest>`
-/// paths, so no promised path can be absolute, contain `..` or name anything
-/// but a content-addressed file; and it re-encodes to a manifest that reads
-/// back identically.
+/// `scourge.bundle-manifest.v1` and `v2` as `bundle check` reads them from a
+/// bundle someone else produced (plan §10.2). Never panics; every refusal is a
+/// typed `ManifestError`; an accepted manifest names only
+/// `files/sha256/<digest>` paths and `report/<plain file name>` views, so no
+/// promised path can be absolute, contain `..` or name anything but a
+/// content-addressed file or a report view; and it re-encodes to a manifest
+/// that reads back identically.
 pub fn bundle_manifest(input: &[u8]) -> Outcome {
     if input.len() > MAX_INPUT_BYTES {
         return Outcome::over_limit();
@@ -943,6 +944,16 @@ pub fn bundle_manifest(input: &[u8]) -> Outcome {
             hex.bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
             "an accepted path is lowercase hex only"
+        );
+    }
+    for view in manifest.views.iter().flatten() {
+        let name = view
+            .path
+            .strip_prefix("report/")
+            .expect("an accepted view is under report/");
+        assert!(
+            !name.is_empty() && !name.starts_with('.') && !name.contains('/'),
+            "an accepted view is one plain file name"
         );
     }
     let value = serde_json::to_value(&manifest).expect("an accepted manifest serializes");

@@ -4,8 +4,34 @@ use std::fmt;
 
 use super::ExportError;
 
-/// Replacement for every redacted occurrence. Fixed, so it reveals no length.
+/// The `scourge.bundle-redaction.v1` replacement for every occurrence of any
+/// secret. Read in v1 bundles; no longer written.
 pub const PLACEHOLDER: &str = "[REDACTED]";
+/// Start of every `scourge.bundle-redaction.v2` placeholder,
+/// `[REDACTED:<tag>]`. The tag names which declared credential was replaced,
+/// never its length or bytes, so the placeholder is length-independent.
+pub const PLACEHOLDER_PREFIX: &str = "[REDACTED:";
+
+/// The tag of the `index`th declared secret: `c1`, `c2`, ...
+pub fn tag(index: usize) -> String {
+    format!("c{}", index + 1)
+}
+
+/// The placeholder that replaces every spelling of the secret tagged `tag`.
+pub fn placeholder(tag: &str) -> String {
+    format!("{PLACEHOLDER_PREFIX}{tag}]")
+}
+
+/// How often `needle` occurs in `haystack`, without overlap.
+pub fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut count = 0;
+    let mut rest = haystack;
+    while let Some(index) = find(rest, needle) {
+        count += 1;
+        rest = &rest[index + needle.len()..];
+    }
+    count
+}
 /// Spellings replaced for each secret, in the manifest's redaction policy.
 pub const FORMS: [&str; 3] = ["exact", "percent_encoded", "json_escaped"];
 /// A shorter value would redact ordinary text and prove nothing.
@@ -43,8 +69,10 @@ impl Secret {
         // Replace the longest spelling first so a shorter one cannot split it.
         forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
         let secret = Self { forms };
-        // The placeholder must never spell the secret it replaces.
-        if secret.found_in(PLACEHOLDER.as_bytes()) {
+        // No placeholder may spell the secret it replaces. One that would
+        // only for a longer tag still refuses later, as `SecretRemains`.
+        if secret.found_in(PLACEHOLDER.as_bytes()) || secret.found_in(PLACEHOLDER_PREFIX.as_bytes())
+        {
             return Err(ExportError::InvalidSecret);
         }
         Ok(secret)
@@ -70,20 +98,35 @@ fn percent_encoded(value: &[u8], upper: bool) -> Vec<u8> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
 }
 
-/// The declared secrets for one export.
+/// The declared secrets for one export, each with its tagged placeholder.
 #[derive(Clone, Debug, Default)]
 pub struct Redactor {
-    secrets: Vec<Secret>,
+    secrets: Vec<(Secret, String)>,
 }
 
 impl Redactor {
+    /// Tag the secrets `c1`, `c2`, ... in the order given.
     pub fn new(secrets: Vec<Secret>) -> Self {
-        Self { secrets }
+        Self {
+            secrets: secrets
+                .into_iter()
+                .enumerate()
+                .map(|(index, secret)| (secret, tag(index)))
+                .collect(),
+        }
+    }
+
+    /// Every declared tag, in order.
+    pub fn tags(&self) -> Vec<String> {
+        self.secrets.iter().map(|(_, tag)| tag.clone()).collect()
     }
 
     /// Return a redacted copy, or `None` when no declared secret occurs.
@@ -96,9 +139,10 @@ impl Redactor {
         }
         let mut output = bytes.to_vec();
         for _ in 0..MAX_PASSES {
-            for secret in &self.secrets {
+            for (secret, tag) in &self.secrets {
+                let placeholder = placeholder(tag);
                 for form in &secret.forms {
-                    output = replace_all(&output, form);
+                    output = replace_all(&output, form, placeholder.as_bytes());
                 }
             }
             if !self.found_in(&output) {
@@ -115,16 +159,18 @@ impl Redactor {
     }
 
     pub fn found_in(&self, bytes: &[u8]) -> bool {
-        self.secrets.iter().any(|secret| secret.found_in(bytes))
+        self.secrets
+            .iter()
+            .any(|(secret, _)| secret.found_in(bytes))
     }
 }
 
-fn replace_all(bytes: &[u8], needle: &[u8]) -> Vec<u8> {
+fn replace_all(bytes: &[u8], needle: &[u8], placeholder: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some(index) = find(rest, needle) {
         output.extend_from_slice(&rest[..index]);
-        output.extend_from_slice(PLACEHOLDER.as_bytes());
+        output.extend_from_slice(placeholder);
         rest = &rest[index + needle.len()..];
     }
     output.extend_from_slice(rest);

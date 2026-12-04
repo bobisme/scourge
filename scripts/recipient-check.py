@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check an exported report and bundle on a clean recipient machine (bn-1td).
+"""Check an exported report and bundle on a clean recipient machine (bn-1td,
+bn-3d3o).
 
 The producer half plays the operator, as `retest-fixture-check.py` does: it
 runs the development fixture as an ordinary process, takes one lead to a
@@ -10,6 +11,11 @@ network, an empty home and no source tree, holding only the export directory:
 the report views, the bundle, the checker binary and
 `docs/recipient-instructions.md`. It runs only the commands that file shows,
 in order, and reconciles what they print with the producer's report.
+
+The bound session cookies ride on every flow of the development fixture. The
+redacted export ships those flows redacted in place, so the recipient must
+re-evaluate capability, causality, observation, oracle and reproduction and
+agree, while no bound credential byte appears in any exported file.
 
 Records the producer's and the recipient's `scourge --version` and the SHA-256
 of the checker binary in `recipient-check.json` under --output.
@@ -217,6 +223,12 @@ def reconcile(recipient, report_view, report_md, lead_id, scenario):
          and stated["qualified"] == shown["qualified_for_audience"]
          and stated["status_record"] == shown["status_record"]
          and stated["deciding_record"] == shown["deciding_record"], f"{scenario}: stated status {stated} vs {shown['status']}")
+    need(stated.get("caveat") == shown["caveat"], f"{scenario}: manifest caveat {stated.get('caveat')} vs report {shown['caveat']}")
+    shipped_views = sorted(f"report/{v.name}" for v in (recipient.directory / "bundle/report").iterdir())
+    need(sorted(checked["views"]) == shipped_views,
+         f"{scenario}: vouched views {checked['views']} vs {shipped_views}")
+    for listed in shipped_views:
+        need(f"view  {listed}  vouched" in text, f"{scenario}: the checker's text does not vouch for {listed}")
     need([r["record_id"] for r in finding["records"]] == [r["record_id"] for r in shown["records"]],
          f"{scenario}: record IDs")
     need(finding["claim"]["property"]["id"] == shown["claim"]["property"]["id"]
@@ -296,16 +308,26 @@ def main():
         need(not refused.get("ok"), "an export replaced an existing bundle")
 
         token_values = [p.read_text().strip() for p in state["credentials"].values()]
+        need(token_values and all(len(t) >= 8 for t in token_values), "no bound credential to look for")
+        # Every spelling the exporter redacts, so a miss in any is caught.
+        spellings = set()
+        for token in token_values:
+            spellings |= {token, json.dumps(token)[1:-1],
+                          "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02X}" for c in token),
+                          "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02x}" for c in token)}
         results = {"scenarios": {}}
         interfaces = check_jail(packages["redacted"])
         checker_sha = sha256(scourge_bin)
         producer_version = subprocess.run([str(scourge_bin), "--version"], capture_output=True, text=True).stdout.strip()
+        scanned = {}
         for name, directory in packages.items():
             # INV-23: no bound credential anywhere in what is sent.
+            scanned[name] = 0
             for path in directory.rglob("*"):
                 if path.is_file() and path.name != "scourge":
                     data = path.read_bytes()
-                    for token in token_values:
+                    scanned[name] += 1
+                    for token in spellings:
                         need(token.encode() not in data, f"{name}: a bound credential appears in {path}")
             recipient = Recipient(directory, name)
             recipient.run_instructions()
@@ -323,25 +345,43 @@ def main():
             without = [r for c, r in recipient.results.items() if "--without-oracle" in c][0]
             need(without[0] == 0, f"{name}: without the oracle: exit {without[0]}")
             if name == "redacted":
+                # bn-3d3o: the flows carrying the bound cookies ship redacted
+                # in place; the recipient re-evaluates over them and agrees.
+                manifest = json.loads((directory / "bundle/manifest.json").read_text())
+                need(manifest["schema"] == "scourge.bundle-manifest.v2", f"redacted: schema {manifest['schema']}")
+                need(manifest["omissions"] == [], f"redacted: omissions {manifest['omissions']}")
+                in_place = [f for f in manifest["files"] if f["form"] == "redacted_in_place"]
+                need(in_place, "redacted: no file redacted in place, so the lane does not exercise it")
+                for f in in_place:
+                    shipped = (directory / "bundle" / f["path"]).read_bytes()
+                    for sub in f["derived_from"]["substitutions"]:
+                        need(shipped.count(f"[REDACTED:{sub['tag']}]".encode()) == sub["count"],
+                             f"redacted: {f['path']} placeholder count")
                 for r in finding["records"]:
                     states = {l["channel"]: l["availability"] for l in r["evidence"]
                               if l["channel"] in ("flow", "identity_probe")}
-                    need(states and all(a == {"state": "omitted", "cause": "redacted"} for a in states.values()),
+                    need(states and all(a == {"state": "redacted_in_place"} for a in states.values()),
                          f"redacted: {states}")
-                    state_of = {o["obligation"]: o for o in r["obligations"]}
-                    for o in ("claim", "target", "policy", "setup", "freshness", "disclosure"):
-                        need(state_of[o]["inspectability"] == "checkable", f"redacted: {o} lost")
-                need("evidence  flow  omitted (redacted)" in text, "redacted: the text does not show it")
+                    need(r["reevaluation"] == "agreed" and r.get("over_redacted_originals") is True,
+                         f"redacted: {r['record_id']} reevaluation {r['reevaluation']}")
+                    need(all(o["inspectability"] == "checkable" for o in r["obligations"]),
+                         f"redacted: uncheckable {[o for o in r['obligations'] if o['inspectability'] != 'checkable']}")
+                    need(f"record  {r['record_id']}  reevaluation agreed  over redacted originals" in text,
+                         f"redacted: the text does not show {r['record_id']} re-evaluated over redacted originals")
+                need("evidence  flow  redacted in place" in text, "redacted: the text does not show it")
+                print(f"recipient redacted: {len(in_place)} flow and identity-probe originals redacted in place; "
+                      "capability, causality, observation, oracle, reproduction re-evaluated and agreed for "
+                      f"{len(finding['records'])} records; no bound credential byte in {scanned[name]} exported files")
             else:
                 for r in finding["records"]:
                     flows = [l for l in r["evidence"] if l["channel"] == "flow"]
                     need(flows and all(l["availability"] == {"state": "omitted", "cause": "excluded"} for l in flows),
                          "omitted: flows not declared omitted")
                 need("evidence  flow  omitted (excluded)" in text, "omitted: the text does not show the omission")
-            for r in finding["records"]:
-                state_of = {o["obligation"]: o for o in r["obligations"]}
-                for o in ("capability", "observation", "causality", "oracle", "reproduction"):
-                    need(state_of[o]["inspectability"] == "uncheckable", f"{name}: {o} checkable")
+                for r in finding["records"]:
+                    state_of = {o["obligation"]: o for o in r["obligations"]}
+                    for o in ("capability", "observation", "causality", "oracle", "reproduction"):
+                        need(state_of[o]["inspectability"] == "uncheckable", f"{name}: {o} checkable")
             results["scenarios"][name] = {
                 "integrity": checked["integrity"]["status"], "provenance": checked["provenance"],
                 "manifest_digest": checked["manifest_digest"],
@@ -352,9 +392,8 @@ def main():
             print(f"recipient {name}: integrity passed, reconciled with the bundle's report; "
                   f"uncheckable {results['scenarios'][name]['uncheckable']}")
 
-        # A bundle whose flows carry no secret re-checks fully. The fixture
-        # target always sends a session cookie, so this is the checked-in
-        # bundle exported from a genuine record, run by the same instructions.
+        # The checked-in v1 bundle, exported from a genuine record before
+        # bn-3d3o, still re-checks fully by the same instructions.
         directory = package(root, "fixture", scourge_bin)
         shutil.copytree(ROOT / "fixtures/contracts/bundle/complete", directory / "bundle")
         recipient = Recipient(directory, "fixture")

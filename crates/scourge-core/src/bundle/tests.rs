@@ -318,6 +318,7 @@ fn every_promised_file_resolves_and_tiers_survive_for_a_third_party() {
     selection
         .push(
             "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
             read(vec![shared.clone(), isolated.clone()], Status::Verified),
         )
         .unwrap();
@@ -330,7 +331,7 @@ fn every_promised_file_resolves_and_tiers_survive_for_a_third_party() {
     let on_disk = fs::read(destination.join(MANIFEST_PATH)).unwrap();
     assert_eq!(Sha256Digest::of(&on_disk), exported.manifest_digest);
     assert_eq!(
-        &wire::from_slice::<BundleManifestV1>(&on_disk).unwrap(),
+        &wire::from_slice::<BundleManifest>(&on_disk).unwrap(),
         manifest
     );
     assert_eq!(
@@ -424,7 +425,11 @@ fn report_views_ship_beside_the_manifest_and_are_scanned_for_secrets() {
     let record = fixture.record("V-isolated", "isolated");
     let mut selection = Selection::new(Audience::Internal);
     selection
-        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .push(
+            "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            read(vec![record], Status::Verified),
+        )
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let mut with_views = options(&[]);
@@ -468,7 +473,11 @@ fn seeded_secret_appears_nowhere_and_the_original_keeps_its_digest() {
     let record = fixture.record("V-isolated", "isolated");
     let mut selection = Selection::new(Audience::Internal);
     selection
-        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .push(
+            "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            read(vec![record], Status::Verified),
+        )
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("bundle");
@@ -491,6 +500,9 @@ fn seeded_secret_appears_nowhere_and_the_original_keeps_its_digest() {
             original: original.clone(),
             transformation: REDACTION_TRANSFORMATION.into(),
             version: REDACTION_VERSION.into(),
+            // The double's flow is no Teapot flow, so the producer's own
+            // re-evaluation refuses it and the original is declared omitted.
+            substitutions: None,
         })
     );
     assert_eq!(derived.channels, vec![Channel::Flow]);
@@ -508,14 +520,14 @@ fn seeded_secret_appears_nowhere_and_the_original_keeps_its_digest() {
     assert!(
         String::from_utf8(fs::read(destination.join(&derived.path)).unwrap())
             .unwrap()
-            .contains(PLACEHOLDER)
+            .contains(&placeholder("c1"))
     );
 
     // The objection's free text is redacted in the manifest, not dropped.
     let event = &exported.manifest.findings[0].challenges.lead_events[0];
     assert_eq!(
         event.reason.as_str(),
-        format!("session {PLACEHOLDER} was reused")
+        format!("session {} was reused", placeholder("c1"))
     );
 
     // The original is untouched and still resolves to its original digest.
@@ -550,6 +562,7 @@ fn an_omitted_channel_is_declared_with_its_obligations_and_not_read() {
     selection
         .push(
             "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
             read(
                 vec![record],
                 Status::Lead {
@@ -614,17 +627,26 @@ fn a_changed_original_mixed_snapshot_or_existing_destination_writes_nothing() {
     selection
         .push(
             "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
             read(vec![record.clone()], Status::Verified),
         )
         .unwrap();
     let mut other = read(Vec::new(), Status::Verified);
     other.name.coordination_revision += 1;
     assert!(matches!(
-        selection.push("L-2".parse().unwrap(), other),
+        selection.push(
+            "L-2".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            other
+        ),
         Err(ExportError::MixedSnapshot)
     ));
     assert!(matches!(
-        selection.push("L-1".parse().unwrap(), read(Vec::new(), Status::Verified)),
+        selection.push(
+            "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            read(Vec::new(), Status::Verified)
+        ),
         Err(ExportError::DuplicateLead)
     ));
 
@@ -674,8 +696,8 @@ fn redaction_covers_encoded_spellings_and_refuses_weak_secrets() {
         assert!(!redactor.found_in(&redacted));
         assert!(
             redacted
-                .windows(PLACEHOLDER.len())
-                .any(|window| window == PLACEHOLDER.as_bytes())
+                .windows(placeholder("c1").len())
+                .any(|window| window == placeholder("c1").as_bytes())
         );
     }
     assert!(redactor.redact(b"nothing here").unwrap().is_none());
@@ -708,6 +730,7 @@ fn forged_response_and_reason_text_ship_only_as_inert_data() {
     selection
         .push(
             "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
             read_with_reason(vec![record], Status::Verified, FORGED.to_owned()),
         )
         .unwrap();
@@ -773,7 +796,11 @@ fn a_header_credential_in_a_retained_request_head_appears_nowhere() {
     let record = fixture.record("V-header", "isolated");
     let mut selection = Selection::new(Audience::Internal);
     selection
-        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .push(
+            "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            read(vec![record], Status::Verified),
+        )
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("bundle");
@@ -786,8 +813,8 @@ fn a_header_credential_in_a_retained_request_head_appears_nowhere() {
         .find(|file| file.form == Form::Redacted)
         .unwrap();
     let shipped = String::from_utf8(fs::read(destination.join(&derived.path)).unwrap()).unwrap();
-    assert!(shipped.contains(&format!("Authorization: Bearer {PLACEHOLDER}")));
-    assert!(shipped.contains(&format!("X-Api-Key: {PLACEHOLDER}")));
+    assert!(shipped.contains(&format!("Authorization: Bearer {}", placeholder("c1"))));
+    assert!(shipped.contains(&format!("X-Api-Key: {}", placeholder("c1"))));
 
     // Without the declaration the same export ships the secret.
     let unredacted = directory.path().join("unredacted");

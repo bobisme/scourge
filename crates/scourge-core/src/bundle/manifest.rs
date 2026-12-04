@@ -1,8 +1,11 @@
-//! `scourge.bundle-manifest.v1`: the manifest a reproduction bundle carries.
+//! `scourge.bundle-manifest.v2` (and the v1 it extends): the manifest a
+//! reproduction bundle carries.
 //!
 //! [`docs/bundle-manifest.md`](../../../../docs/bundle-manifest.md) is the
 //! normative description. Every struct rejects unknown fields so a recipient
-//! reads the same shape the producer wrote.
+//! reads the same shape the producer wrote. The fields v2 adds are absent
+//! from a v1 manifest and required in a v2 one; `check::read_manifest`
+//! enforces which.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,18 +23,22 @@ use crate::{
     },
 };
 
-/// The manifest's schema name. A change to any field below is a new version.
-pub const SCHEMA: &str = "scourge.bundle-manifest.v1";
+/// The schema an export writes. A change to any field below is a new version.
+pub const SCHEMA: &str = "scourge.bundle-manifest.v2";
+/// The first schema, still read by `bundle check`.
+pub const SCHEMA_V1: &str = "scourge.bundle-manifest.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Schema {
     #[serde(rename = "scourge.bundle-manifest.v1")]
     BundleManifestV1,
+    #[serde(rename = "scourge.bundle-manifest.v2")]
+    BundleManifestV2,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BundleManifestV1 {
+pub struct BundleManifest {
     pub schema: Schema,
     pub producer: Producer,
     pub investigation: InvestigationVersion,
@@ -46,6 +53,19 @@ pub struct BundleManifestV1 {
     pub findings: Vec<FindingSections>,
     /// Section 9 of plan §10.1.
     pub checking: Checking,
+    /// v2: the report views under `report/`, so `bundle check` vouches for
+    /// their bytes. Absent in v1, where nothing under `report/` is vouched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<ViewEntry>>,
+}
+
+/// v2: one report view beside the manifest, `report/<file name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewEntry {
+    pub path: String,
+    pub digest: Sha256Digest,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,9 +116,32 @@ pub enum Audience {
 pub struct RedactionPolicy {
     /// Transformation version recorded on every redacted derivative.
     pub version: String,
+    /// v1: the one placeholder. v2: the placeholder pattern,
+    /// `[REDACTED:<tag>]`.
     pub placeholder: String,
     /// Spellings of each declared secret that are replaced.
     pub forms: Vec<String>,
+    /// v2: the substitution set. One tag per declared secret, never its
+    /// value or length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substitutions: Option<Vec<Substitution>>,
+}
+
+/// v2: one declared secret's tag and the placeholder that replaced each of
+/// its spellings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Substitution {
+    pub tag: String,
+    pub placeholder: String,
+}
+
+/// v2: how often one tag's placeholder occurs in a file redacted in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replaced {
+    pub tag: String,
+    pub count: u64,
 }
 
 /// One promised file. `path` is `files/sha256/<digest>`, so the path, the
@@ -113,7 +156,7 @@ pub struct FileEntry {
     pub artifact: Artifact,
     pub form: Form,
     pub channels: Vec<Channel>,
-    /// Present exactly when `form` is `redacted`.
+    /// Present exactly when `form` is `redacted` or `redacted_in_place`.
     pub derived_from: Option<Derivation>,
 }
 
@@ -121,7 +164,14 @@ pub struct FileEntry {
 #[serde(rename_all = "snake_case")]
 pub enum Form {
     Original,
+    /// A derivative that stands in for nothing: its original is declared
+    /// omitted with reason `redacted`.
     Redacted,
+    /// v2: the original with each declared secret replaced by its tagged
+    /// placeholder and no other byte changed, cited in the original's place
+    /// by `flow` and `identity_probe` only. The producer re-evaluated the
+    /// record over it before export and it agreed.
+    RedactedInPlace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +180,10 @@ pub struct Derivation {
     pub original: Artifact,
     pub transformation: String,
     pub version: String,
+    /// v2, present exactly for `redacted_in_place`: each tag whose
+    /// placeholder occurs in the file and how often.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substitutions: Option<Vec<Replaced>>,
 }
 
 /// A class of evidence a record cites, named by where the record cites it.
@@ -256,6 +310,18 @@ pub struct StatusAtSnapshot {
     pub deciding_record: Option<VerificationId>,
     pub qualified: bool,
     pub policy_source: Option<PolicySource>,
+    /// v2: the strongest caveat on the finding, as the report of the same
+    /// snapshot states it (applicability included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<Caveat>,
+}
+
+/// v2: the one limit that most restricts what a reader may conclude.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Caveat {
+    pub code: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

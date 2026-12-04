@@ -469,6 +469,18 @@ struct EvidenceRead {
     record_lineage: bool,
     /// Set only by `read_labeled`; `read` refuses withdrawn evidence instead.
     retracted: Option<Withdrawal>,
+    /// Set only for a bundle file redacted in place (`OfflineArtifact`): the
+    /// bytes are the declared derivative with this digest, read in place of
+    /// the original the record cites.
+    redacted: Option<Sha256Digest>,
+}
+
+impl EvidenceRead {
+    /// Whether the bytes are the ones `reference` names: its own digest, or
+    /// for a declared in-place redaction the derivative's digest.
+    fn holds(&self, reference: &Artifact) -> bool {
+        Sha256Digest::of(&self.bytes) == *self.redacted.as_ref().unwrap_or(&reference.digest)
+    }
 }
 
 /// One item loaded from Investigation at a single evidence snapshot. The
@@ -489,6 +501,9 @@ struct SnapshotArtifact {
 #[derive(Clone, Debug, Default)]
 pub struct EvidenceSnapshot {
     artifacts: Vec<SnapshotArtifact>,
+    /// Offline only: artifacts whose bytes are a declared in-place redaction,
+    /// with the derivative's digest.
+    redacted: BTreeMap<crate::ids::ArtifactId, Sha256Digest>,
 }
 
 impl EvidenceSnapshot {
@@ -751,9 +766,10 @@ impl RecordEvidence for EvidenceSnapshot {
             .iter()
             .filter(|item| item.artifact.artifact_id == artifact.artifact_id);
         let item = matches.next().ok_or(RecordError::MissingOriginal)?;
+        let redacted = self.redacted.get(&artifact.artifact_id).cloned();
         if matches.next().is_some()
             || item.artifact != *artifact
-            || Sha256Digest::of(&item.bytes) != artifact.digest
+            || Sha256Digest::of(&item.bytes) != *redacted.as_ref().unwrap_or(&artifact.digest)
         {
             return Err(RecordError::DigestMismatch);
         }
@@ -771,6 +787,7 @@ impl RecordEvidence for EvidenceSnapshot {
             inputs: item.inputs.clone(),
             record_lineage: item.record_lineage,
             retracted: None,
+            redacted,
         })
     }
 
@@ -795,6 +812,10 @@ pub(crate) struct OfflineArtifact {
     /// original was not withdrawn at export; the bundle check passes `None`.
     /// A withdrawn artifact is never read as input here either.
     pub retracted: Option<Withdrawal>,
+    /// A bundle file redacted in place: `bytes` are the declared derivative
+    /// with this digest, standing for `artifact`. Only a flow or identity
+    /// probe original; a record read this way is refused.
+    pub redacted: Option<Sha256Digest>,
 }
 
 /// Re-evaluate one record from offline originals with the compiled oracle.
@@ -805,7 +826,12 @@ pub(crate) fn reevaluate_offline(
     artifacts: Vec<OfflineArtifact>,
     record: &Artifact,
 ) -> Result<VerificationV1, RecordError> {
+    let redacted = artifacts
+        .iter()
+        .filter_map(|item| Some((item.artifact.artifact_id.clone(), item.redacted.clone()?)))
+        .collect();
     let snapshot = EvidenceSnapshot {
+        redacted,
         artifacts: artifacts
             .into_iter()
             .map(|item| SnapshotArtifact {
@@ -893,6 +919,7 @@ impl<'a> LiveEvidence<'a> {
                     && lineage.version == RECORD_TRANSFORMATION_VERSION
             }),
             retracted,
+            redacted: None,
         })
     }
 }
@@ -2019,7 +2046,10 @@ fn read_record_labeled(
 }
 
 fn parse_record(artifact: &Artifact, read: EvidenceRead) -> Result<RetainedRecord, RecordError> {
-    if Sha256Digest::of(&read.bytes) != artifact.digest || !read.record_lineage {
+    if Sha256Digest::of(&read.bytes) != artifact.digest
+        || !read.record_lineage
+        || read.redacted.is_some()
+    {
         return Err(RecordError::DigestMismatch);
     }
     let record: VerificationV1 =
@@ -2164,7 +2194,7 @@ fn observations_from_record(
             continue;
         };
         let read = evidence.read(reference)?;
-        if Sha256Digest::of(&read.bytes) != reference.digest {
+        if !read.holds(reference) {
             return Err(RecordError::DigestMismatch);
         }
         let id = flow.flow_id.ok_or(RecordError::MissingOriginal)?;

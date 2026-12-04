@@ -181,6 +181,7 @@ impl RecordEvidence for FakeEvidence {
             inputs,
             record_lineage: true,
             retracted,
+            redacted: None,
         })
     }
 
@@ -2570,6 +2571,7 @@ fn immutable_snapshot_reevaluates_and_detects_missing_or_tampered_original() {
     let bytes = fixture.evidence.bytes.lock().unwrap();
     let inputs = fixture.evidence.inputs.lock().unwrap();
     let mut snapshot = EvidenceSnapshot {
+        redacted: Default::default(),
         artifacts: bytes
             .iter()
             .map(|(id, data)| SnapshotArtifact {

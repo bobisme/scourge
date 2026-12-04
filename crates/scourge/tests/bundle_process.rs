@@ -281,3 +281,104 @@ fn the_check_executes_nothing_and_sends_nothing() {
     assert!(!directory.path().join("hook-ran").exists());
     assert!(!root.join("hook-ran").exists());
 }
+
+const FIXTURE_V2: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/contracts/bundle/redacted-v2"
+);
+
+/// A private copy of a checked-in bundle tree.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// bn-3d3o: the checked-in v2 bundle, whose flows carry two declared values
+/// redacted in place, re-evaluates every obligation with the stock binary,
+/// vouches for its report view, and a tampered redacted original fails with a
+/// named reason.
+#[test]
+fn a_recipient_rechecks_flows_redacted_in_place_and_sees_tampering() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("bundle");
+    copy_tree(Path::new(FIXTURE_V2), &root);
+    let path = root.to_str().unwrap();
+    let response = json(
+        &scourge(directory.path(), &["--json", "bundle", "check", path])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let check = &response["bundle_check"];
+    assert_eq!(check["integrity"]["status"], "passed");
+    assert_eq!(check["views"], json!(["report/snapshot.md"]));
+    let finding = &check["findings"][0];
+    assert_eq!(
+        finding["stated_at_snapshot"]["caveat"]["code"],
+        "shared_custody"
+    );
+    let record = &finding["records"][0];
+    assert_eq!(record["reevaluation"], "agreed");
+    assert_eq!(record["over_redacted_originals"], true);
+    assert!(
+        record["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|obligation| obligation["inspectability"] == "checkable")
+    );
+    let text = scourge(directory.path(), &["bundle", "check", path])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    for line in [
+        "record  V-5c0f1e2d3c4b5a69788796a5b4c3d2e1  reevaluation agreed  over redacted originals\n",
+        "evidence  flow  redacted in place  13\n",
+        "evidence  identity_probe  redacted in place  4\n",
+        "obligation  capability  checkable\n",
+        "obligation  reproduction  checkable\n",
+        "caveat  shared_custody  ",
+        "view  report/snapshot.md  vouched\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text}");
+    }
+
+    // One byte of a redacted original changed under its promised digest.
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+    let redacted = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["form"] == "redacted_in_place")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut bytes = fs::read(root.join(&redacted)).unwrap();
+    bytes[0] ^= 1;
+    fs::remove_file(root.join(&redacted)).unwrap();
+    fs::write(root.join(&redacted), bytes).unwrap();
+    let text = scourge(directory.path(), &["bundle", "check", path])
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(6), "{text:?}");
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("failure  digest_mismatch  {redacted}\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("obligation  oracle  uncheckable  "),
+        "{stdout}"
+    );
+}
