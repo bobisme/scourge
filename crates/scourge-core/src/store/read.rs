@@ -951,7 +951,7 @@ impl<'a> Snapshot<'a> {
         let recovery_query = if self.schema_version < RECOVERY_QUERY_SCHEMA_VERSION {
             None
         } else {
-            super::recovery::recorded_query(self.db, run_id)?
+            super::recovery::recorded_query(self.db, run_id, self.schema_version)?
         };
         let refused_before_dispatch = acceptance.run.steps.is_empty()
             && audit

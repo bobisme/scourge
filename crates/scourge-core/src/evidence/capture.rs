@@ -75,6 +75,26 @@ pub struct CaptureState {
     pub last_position: Option<u64>,
     pub attachments: Vec<Attachment>,
     pub finalized: Option<Finalized>,
+    /// Investigation sealed the handle but never committed its finalization:
+    /// a `capture finalize` was killed between the seal and the commit
+    /// (bn-1qtz). A sealed handle accepts only the identical finalize request
+    /// that sealed it; [`Evidence::finish_sealed`] resends it.
+    pub sealed: bool,
+}
+
+/// What [`Evidence::remove_import_leftovers`] found and removed under
+/// Investigation's `state/tmp`: the `capture-import_*.tmp` files a killed
+/// `capture finalize` left while it copied staged items into the case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ImportLeftovers {
+    /// Leftover files removed.
+    pub removed: u64,
+    /// Their total size.
+    pub bytes: u64,
+    /// How many of them held exactly the bytes of one of this capture's
+    /// items; the rest were cut short by the kill or came from another
+    /// killed finalize.
+    pub of_capture: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -296,14 +316,21 @@ impl Evidence {
         {
             return Err(EvidenceError::Integrity);
         }
-        let finalized = match item["seal"].as_str() {
-            Some("open") if item.get("finalized").is_none() => None,
-            Some("finalized") => Some(read_finalized(
-                &capture,
-                &attachments,
-                &item["finalized"],
-                &body["capture_finalization"],
-            )?),
+        let (finalized, sealed) = match item["seal"].as_str() {
+            Some("open") if item.get("finalized").is_none() => (None, false),
+            // Sealed, finalization not committed: the finalize was killed
+            // after the seal. Its staging is kept (`capture recover` names a
+            // `resend_finalize` next step).
+            Some("sealed") if item.get("finalized").is_none() => (None, true),
+            Some("finalized") => (
+                Some(read_finalized(
+                    &capture,
+                    &attachments,
+                    &item["finalized"],
+                    &body["capture_finalization"],
+                )?),
+                false,
+            ),
             _ => return Err(EvidenceError::Protocol),
         };
         Ok(CaptureState {
@@ -311,7 +338,66 @@ impl Evidence {
             last_position,
             attachments,
             finalized,
+            sealed,
         })
+    }
+
+    /// Finish a finalize that was killed after Investigation sealed the
+    /// handle (bn-1qtz). A sealed handle accepts nothing but the identical
+    /// sealing request ("If `seal` is not `open`, resend the identical
+    /// `finalize`", `investigation docs producer`), and a different request
+    /// under the same key is refused with `IDEMPOTENCY_KEY_REUSED` and
+    /// changes nothing.
+    ///
+    /// Every Scourge finalize of a capture uses the one key
+    /// `capture/finalize/HANDLE`, declares every accepted attachment key in
+    /// position order and expects the last accepted position (the verifier's
+    /// [`Self::finalize`] call and reconciliation's interrupted seal). Only
+    /// the completion it claimed is not recoverable from the sealed
+    /// inventory, so this resends the complete request and, if Investigation
+    /// refuses it as a different request, the interrupted one. The result is
+    /// the finalization the verifier itself asked for; nothing is attached,
+    /// rerun or re-sealed.
+    pub fn finish_sealed(&self, state: &CaptureState) -> EvidenceResult<Finalized> {
+        if !state.sealed || state.finalized.is_some() {
+            return Err(EvidenceError::Conflict);
+        }
+        let keys = state
+            .attachments
+            .iter()
+            .map(|attachment| attachment.key.as_str())
+            .collect::<Vec<_>>();
+        match self.finalize(
+            &state.capture,
+            state.last_position,
+            Completion::Complete,
+            &keys,
+        ) {
+            Err(EvidenceError::Conflict) => self.finalize(
+                &state.capture,
+                state.last_position,
+                Completion::Interrupted,
+                &keys,
+            ),
+            finished => finished,
+        }
+    }
+
+    /// Remove the `capture-import_*.tmp` leftovers of a killed `capture
+    /// finalize` from Investigation's `state/tmp` (bn-1qtz). Investigation
+    /// describes such a file as the non-canonical leftover of an interrupted
+    /// write, to be removed only while no command runs, and never removes
+    /// one itself. This holds the workspace commit lock, which every
+    /// committing Investigation command (finalize among them) holds while it
+    /// writes, so no running finalize owns a file removed here. The bytes of
+    /// `capture`'s items count toward [`ImportLeftovers::of_capture`].
+    pub fn remove_import_leftovers(&self, capture: &Finalized) -> EvidenceResult<ImportLeftovers> {
+        let digests = capture
+            .original_artifacts
+            .iter()
+            .map(|original| original.attachment.digest.clone())
+            .collect();
+        self.backend.remove_import_leftovers(&digests)
     }
 
     fn retained_capture(&self, capture: &Capture, run: Option<&RunId>) -> EvidenceResult<Value> {
@@ -532,6 +618,163 @@ mod tests {
         assert!(
             matches!(finalized, Err(EvidenceError::Protocol)),
             "the finalize call was given too short a deadline: {finalized:?}"
+        );
+    }
+
+    /// bn-1qtz: a `capture finalize` killed after Investigation sealed the
+    /// handle. The fake answers as the pinned Investigation does for that
+    /// handle: `capture recover` reports `seal: "sealed"` with no
+    /// finalization, a finalize under the same key that differs from the
+    /// sealing request is refused (`IDEMPOTENCY_KEY_REUSED`, mapped to
+    /// `Conflict`) and commits nothing, and only the identical request
+    /// commits the manifest. The verifier sealed this one as interrupted.
+    #[test]
+    fn a_finalize_killed_after_the_seal_is_finished_by_resending_the_sealing_request() {
+        use std::{cell::RefCell, rc::Rc};
+        const CASE: &str = "case_01a24021-c8ca-7c62-993d-be1261ec4d25";
+        const HANDLE: &str = "handle_01a24026-fb7e-74e0-b870-197e3b219cec";
+        const RUN: &str = "run_01a24026-fb7e-74e0-b870-198ffbd01b50";
+        const SCOURGE_RUN: &str = "R-e2e85cb36e84422883ac26933a79f6d2";
+        let investigation = probe(ExecutionEffects::default()).investigation().clone();
+        let items = [
+            ("edit-surface-start", b"start".as_slice()),
+            ("flow-1", b"one"),
+        ];
+        let artifacts = items
+            .iter()
+            .enumerate()
+            .map(|(index, (key, bytes))| {
+                json!({
+                    "role": "original-output", "availability": "staged",
+                    "digest": hash(&Sha256Digest::of(bytes)), "size_bytes": bytes.len(),
+                    "receipt": {
+                        "handle": HANDLE, "run_id": RUN, "result": "already_accepted",
+                        "key": key, "position": index + 1,
+                        "request_digest": hash(&Sha256Digest::of(key.as_bytes())),
+                        "accepted_at": "2026-12-04T08:23:46Z",
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let manifest = hash(&Sha256Digest::of(b"sealed manifest"));
+        let sealing = json!(["interrupted", false]);
+        let committed = Rc::new(RefCell::new(false));
+        let finalizes = Rc::new(RefCell::new(Vec::<Value>::new()));
+        let (state, sent) = (committed.clone(), finalizes.clone());
+        let fake_identity = investigation.clone();
+        let backend = super::super::transport::Investigation::fake_fixture(
+            move |args, payload, _deadline| {
+                let committed = *state.borrow();
+                let receipt = json!({
+                    "handle": HANDLE, "run_id": RUN, "finalization": "finalized_partial",
+                    "manifest_digest": manifest, "missing_positions": [],
+                    "commit": {
+                        "command_id": command_key("capture/finalize", HANDLE).unwrap(),
+                        "transaction_id": "tx_01a24026-fb7e-74e0-b870-1997ea50bea4",
+                    },
+                });
+                match args {
+                    ["capture", "recover", "--handle", HANDLE] => {
+                        let mut item = json!({
+                            "case_id": CASE, "run_id": RUN, "handle": HANDLE,
+                            "external_run_id": SCOURGE_RUN,
+                            "producer": {"name": "scourge", "version": "0.1.0"},
+                            "artifacts": artifacts, "last_position": artifacts.len(),
+                            "seal": if committed { "finalized" } else { "sealed" },
+                        });
+                        if committed {
+                            item["finalized"] = receipt;
+                        }
+                        Ok(json!({"handles": [item]}))
+                    }
+                    ["--case", CASE, "show", RUN, "--depth", "full"] => {
+                        let inventory = items
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (key, bytes))| {
+                                json!({
+                                    "key": key, "position": index + 1,
+                                    "retention": {
+                                        "state": "retained",
+                                        "digest": hash(&Sha256Digest::of(bytes)),
+                                        "size_bytes": bytes.len(),
+                                        "artifact_ref": {
+                                            "id": format!("art_01a24169-e811-7033-a53d-b90f212c9b1{index}"),
+                                            "revision": 1,
+                                        },
+                                    },
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(json!({
+                            "result": "record_shown", "id": RUN,
+                            "record": {"header": {"case_id": CASE}, "body": {
+                                "external_ref": SCOURGE_RUN, "producer": ACTOR,
+                                "capture": {
+                                    "handle": HANDLE, "protocol": PROTOCOL,
+                                    "metadata": {"scourge_investigation": fake_identity},
+                                },
+                                "capture_finalization": committed.then(|| json!({
+                                    "finalization": "finalized_partial",
+                                    "manifest": {"digest": manifest},
+                                    "artifacts": inventory,
+                                })),
+                            }},
+                        }))
+                    }
+                    ["capture", "finalize", "--input", "-"] => {
+                        let request = payload.unwrap().clone();
+                        sent.borrow_mut().push(request.clone());
+                        let identical =
+                            json!([request["completion"], request["strict_artifact_inventory"]])
+                                == sealing
+                                && request["declared_artifacts"]
+                                    == json!(["edit-surface-start", "flow-1"])
+                                && request["expected_last_position"] == 2;
+                        if !identical {
+                            return Err(EvidenceError::Conflict);
+                        }
+                        *state.borrow_mut() = true;
+                        Ok(receipt)
+                    }
+                    other => panic!("unexpected Investigation call {other:?}"),
+                }
+            },
+        );
+        let evidence = Evidence {
+            backend,
+            case_id: CASE.into(),
+            execution_effects: None,
+            probe_artifact: None,
+            retained_capture: None,
+            retained_reads: Vec::new(),
+        };
+        let handle: CaptureHandle = HANDLE.parse().unwrap();
+        let run: RunId = SCOURGE_RUN.parse().unwrap();
+
+        let sealed = evidence.recover_for_run(&handle, &run).unwrap();
+        assert!(sealed.sealed, "a sealed handle is read, not refused");
+        assert_eq!(sealed.finalized, None);
+        assert_eq!(sealed.last_position, Some(2));
+
+        let finished = evidence.finish_sealed(&sealed).unwrap();
+        assert!(
+            !finished.complete,
+            "the verifier's interrupted claim stands"
+        );
+        assert_eq!(finished.original_artifacts.len(), 2);
+        let sent = finalizes.borrow();
+        assert_eq!(sent.len(), 2, "complete was refused, interrupted committed");
+        assert_eq!(sent[0]["completion"], "complete");
+        assert_eq!(sent[1]["completion"], "interrupted");
+        assert!(sent.iter().all(|request| request["key"] == sent[0]["key"]));
+
+        let state = evidence.recover_for_run(&handle, &run).unwrap();
+        assert!(!state.sealed);
+        assert_eq!(state.finalized, Some(finished));
+        assert!(
+            matches!(evidence.finish_sealed(&state), Err(EvidenceError::Conflict)),
+            "a committed capture is never finalized again"
         );
     }
 }

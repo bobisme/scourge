@@ -306,6 +306,70 @@ impl Investigation {
         Ok(reply)
     }
 
+    /// Remove every `capture-import_*.tmp` file in the workspace's
+    /// `state/tmp` while holding Investigation's workspace commit lock
+    /// (`state/locks/commit.lock`), the lock a committing command such as
+    /// `capture finalize` takes before it writes and holds until it exits.
+    /// No running command can own such a file while the lock is held here,
+    /// which is Investigation's condition for removing an interrupted
+    /// write's leftover. The wait for the lock is bounded by
+    /// [`STAGING_WAIT`]; a busy workspace removes nothing.
+    pub(super) fn remove_import_leftovers(
+        &self,
+        digests: &std::collections::BTreeSet<Sha256Digest>,
+    ) -> Result<super::ImportLeftovers> {
+        let state = self.workspace.join("state");
+        for directory in [&state, &state.join("tmp"), &state.join("locks")] {
+            let metadata = fs::symlink_metadata(directory)?;
+            if !metadata.is_dir() {
+                return Err(EvidenceError::CaseRoot);
+            }
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(state.join("locks/commit.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(EvidenceError::CaseRoot);
+        }
+        lock_until(&lock, Instant::now() + STAGING_WAIT)?;
+        let mut leftovers = super::ImportLeftovers {
+            removed: 0,
+            bytes: 0,
+            of_capture: 0,
+        };
+        let tmp = state.join("tmp");
+        for entry in fs::read_dir(&tmp)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !(name.starts_with("capture-import_") && name.ends_with(".tmp")) {
+                continue;
+            }
+            let path = tmp.join(name);
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?
+                .take(MAX_ARTIFACT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            let held =
+                bytes.len() <= MAX_ARTIFACT_BYTES && digests.contains(&Sha256Digest::of(&bytes));
+            fs::remove_file(&path)?;
+            leftovers.removed += 1;
+            leftovers.bytes = leftovers.bytes.saturating_add(metadata.len());
+            leftovers.of_capture += u64::from(held);
+        }
+        File::open(&tmp)?.sync_all()?;
+        drop(lock);
+        Ok(leftovers)
+    }
+
     fn run(&self, command: &mut Command, stdin: Option<&File>, deadline: Instant) -> Result<Value> {
         interpret(process::run(command, stdin, deadline, MAX_RESPONSE_BYTES)?)
     }
@@ -883,6 +947,78 @@ mod tests {
         ));
         drop(held);
         lock_until(&contender, Instant::now() + timeout).unwrap();
+    }
+
+    /// bn-1qtz: a `capture finalize` killed while it imported staged items
+    /// leaves `capture-import_*.tmp` files under `state/tmp` that no
+    /// Investigation command removes. They are removed only under the
+    /// workspace commit lock, every one is counted with its size, and those
+    /// holding one of the capture's item bytes are told apart from a file the
+    /// kill cut short. Other files are not touched.
+    #[test]
+    fn a_killed_finalize_import_leftovers_are_removed_under_the_commit_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        for directory in ["tmp", "locks"] {
+            fs::create_dir_all(state.join(directory)).unwrap();
+        }
+        fs::write(state.join("locks/commit.lock"), b"").unwrap();
+        let tmp = state.join("tmp");
+        let leftovers = [
+            (
+                "capture-import_01a2402f-f8f8-72f0-a94d-d60a3a7805c7.tmp",
+                &b"item one"[..],
+            ),
+            (
+                "capture-import_01a2402f-f900-7ba2-9e81-d62512706d36.tmp",
+                b"item two",
+            ),
+            (
+                "capture-import_01a2402f-fa47-7c23-8cdb-e8c3998dad47.tmp",
+                b"item th",
+            ),
+        ];
+        for (name, bytes) in leftovers {
+            fs::write(tmp.join(name), bytes).unwrap();
+            fs::set_permissions(tmp.join(name), Permissions::from_mode(0o400)).unwrap();
+        }
+        fs::write(tmp.join("retire-run_1"), b"another command's file").unwrap();
+        let mut backend = Investigation::execution_probe();
+        backend.workspace = root.path().to_path_buf();
+        let items = [b"item one".as_slice(), b"item two", b"item three"]
+            .into_iter()
+            .map(Sha256Digest::of)
+            .collect();
+
+        // A command holding the commit lock may still own the files.
+        let held = File::open(state.join("locks/commit.lock")).unwrap();
+        held.try_lock().unwrap();
+        assert!(matches!(
+            backend.remove_import_leftovers(&items),
+            Err(EvidenceError::StagingBusy)
+        ));
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 4, "nothing removed");
+        drop(held);
+
+        let removed = backend.remove_import_leftovers(&items).unwrap();
+        assert_eq!(
+            removed,
+            crate::evidence::ImportLeftovers {
+                removed: 3,
+                bytes: 23,
+                of_capture: 2,
+            }
+        );
+        let kept = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["retire-run_1"]);
+        assert_eq!(
+            backend.remove_import_leftovers(&items).unwrap().removed,
+            0,
+            "a repeat finds nothing"
+        );
     }
 
     #[test]

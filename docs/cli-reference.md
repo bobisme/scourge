@@ -1141,7 +1141,7 @@ Options:
       --engagement <ID>
           Select an engagement within the workspace
 
-If the run's verifier died while publishing, this finishes only the publication the verifier declared for the run, from Investigation's receipt for that intent. A capture that only recovery could seal keeps its originals and answers EVIDENCE_INCOMPLETE. This sends no target traffic and never creates or retries a run.
+If the run's verifier died while publishing, this finishes only the publication the verifier declared for the run, from Investigation's receipt for that intent. A capture that only recovery could seal keeps its originals and answers EVIDENCE_INCOMPLETE. A capture whose finalize was killed after Investigation sealed it is finished by resending the verifier's identical finalize request, and the killed import's leftovers in Investigation's state/tmp are removed and counted (reconciliation.query.import_leftovers). This sends no target traffic and never creates or retries a run.
 ```
 
 ### `scourge run cancel`

@@ -8,7 +8,10 @@ use super::{
 use crate::{
     canonical::Sha256Digest,
     domain::CleanupObjectOutcome,
-    evidence::{Capture, CaptureHandle, CaptureState, Completion, Evidence, Finalized, Original},
+    evidence::{
+        Capture, CaptureHandle, CaptureState, Completion, Evidence, Finalized, ImportLeftovers,
+        Original,
+    },
     ids::{ArtifactId, RequestKey, WireText},
     rounds::{
         DispatchFailure, PreDispatchRefusal, decode_retained_refusal_instrument, flow_original_key,
@@ -28,6 +31,9 @@ const RUN_CANCEL: &str = "run.cancel";
 pub(super) const RUN_DISPOSE: &str = "run.dispose";
 /// The schema that added `run_dispositions` (migration 21).
 pub(super) const DISPOSITION_SCHEMA_VERSION: usize = 21;
+/// The schema whose `run_recovery_queries` records a finished sealed capture
+/// and its import leftovers (migration 24, bn-1qtz).
+pub(super) const SEALED_CAPTURE_SCHEMA_VERSION: usize = 24;
 
 /// The audit operation that records why a run's acquisition failed (bn-1hxx).
 pub(super) const RUN_ACQUISITION_FAILURE: &str = "run.acquisition.failure";
@@ -147,8 +153,17 @@ pub enum CaptureSeal {
     Open,
     /// The run's own execution had already finalized the capture.
     Finalized,
-    /// Reconciliation finalized the open capture as interrupted.
+    /// Reconciliation finalized the open capture as interrupted, or finished
+    /// the verifier's own interrupted finalize that a kill left sealed.
     Interrupted,
+    /// The verifier's complete finalize was killed after Investigation
+    /// sealed the handle; reconciliation resent the identical request and
+    /// Investigation committed the manifest (bn-1qtz).
+    Finished,
+    /// Investigation sealed the handle but its finalization is still not
+    /// committed: resending the sealing request failed. Investigation keeps
+    /// the staging and the run has no published originals.
+    Sealed,
 }
 
 /// The durable record of plan §7.5 recovery for an interrupted run: query
@@ -164,6 +179,11 @@ pub struct RecoveryQuery {
     pub live_jobs: Option<Vec<u64>>,
     pub capture: CaptureSeal,
     pub originals_linked: u64,
+    /// The `capture-import_*.tmp` files a killed finalize left in
+    /// Investigation's `state/tmp`, removed once reconciliation finished that
+    /// finalize. Null when no sealed finalize was finished or the workspace
+    /// stayed busy.
+    pub import_leftovers: Option<ImportLeftovers>,
 }
 
 /// The reads reconciliation may make of the bound instrument and of the run's
@@ -184,6 +204,11 @@ pub(crate) trait RecoveryServices {
         last_position: Option<u64>,
         keys: &[&str],
     ) -> Option<Finalized>;
+    /// Resend the identical finalize that sealed `state` ([`Evidence::finish_sealed`]).
+    fn finish_sealed(&self, state: &CaptureState) -> Option<Finalized>;
+    /// Remove the leftovers of the killed finalize of `finalized`
+    /// ([`Evidence::remove_import_leftovers`]).
+    fn remove_import_leftovers(&self, finalized: &Finalized) -> Option<ImportLeftovers>;
     fn link_original(
         &self,
         store: &mut Store,
@@ -231,6 +256,14 @@ impl RecoveryServices for LiveRecovery<'_> {
         self.evidence
             .finalize(capture, last_position, Completion::Interrupted, keys)
             .ok()
+    }
+
+    fn finish_sealed(&self, state: &CaptureState) -> Option<Finalized> {
+        self.evidence.finish_sealed(state).ok()
+    }
+
+    fn remove_import_leftovers(&self, finalized: &Finalized) -> Option<ImportLeftovers> {
+        self.evidence.remove_import_leftovers(finalized).ok()
     }
 
     fn link_original(
@@ -376,13 +409,14 @@ impl Store {
         if !exact.trusted_evidence
             || current.state == RunState::Finalized
             || super::reconciled_run(&self.db, run)?
-            || recorded_query(&self.db, run)?.is_some()
+            || recorded_query(&self.db, run, super::MIGRATIONS.len())?.is_some()
         {
             return Ok(None);
         }
         let instrument = services.query_instrument();
         let mut capture = CaptureSeal::None;
         let mut originals_linked = 0;
+        let mut import_leftovers = None;
         if let Some(handle) = &exact.capture_handle {
             capture = CaptureSeal::Open;
             let finalized = match services.recover_capture(handle, run) {
@@ -392,6 +426,21 @@ impl Store {
                 }) => {
                     capture = CaptureSeal::Finalized;
                     Some(finalized)
+                }
+                // bn-1qtz: the finalize was killed after the seal. Nothing
+                // can be attached to a sealed handle; finish the finalize
+                // the verifier asked for, then clear what the killed import
+                // left in Investigation's state/tmp.
+                Some(sealed) if sealed.sealed => {
+                    capture = CaptureSeal::Sealed;
+                    services.finish_sealed(&sealed).inspect(|finished| {
+                        capture = if finished.complete {
+                            CaptureSeal::Finished
+                        } else {
+                            CaptureSeal::Interrupted
+                        };
+                        import_leftovers = services.remove_import_leftovers(finished);
+                    })
                 }
                 Some(open) => {
                     // Retain the instrument's own replies beside what the
@@ -450,6 +499,7 @@ impl Store {
             live_jobs: instrument.live_jobs,
             capture,
             originals_linked,
+            import_leftovers,
         }))
     }
 
@@ -847,13 +897,13 @@ impl Store {
             if let Some(query) = &query {
                 insert_recovery_query(&tx, run, query)?;
             }
-            let recorded = recorded_query(&tx, run)?;
+            let recorded = recorded_query(&tx, run, super::MIGRATIONS.len())?;
             (commit(tx, RUN_RECONCILE, run.as_str())?, recorded)
         } else {
             let revision = super::run_metadata_revision(&tx, run)?
                 .map(|(revision, _)| revision)
                 .ok_or(StoreError::Integrity)?;
-            (revision, recorded_query(&tx, run)?)
+            (revision, recorded_query(&tx, run, super::MIGRATIONS.len())?)
         };
         exact.acceptance.run = update;
         Ok(RunReconciliation {
@@ -978,23 +1028,36 @@ fn insert_recovery_query(
         .transpose()
         .map_err(|_| StoreError::CounterRange)?;
     let live_jobs = query.live_jobs.as_ref().map(json).transpose()?;
+    let count = |value: u64| i64::try_from(value).map_err(|_| StoreError::CounterRange);
+    let leftovers = query
+        .import_leftovers
+        .map(|left| {
+            Ok::<_, StoreError>((
+                count(left.removed)?,
+                count(left.bytes)?,
+                count(left.of_capture)?,
+            ))
+        })
+        .transpose()?;
     one(tx.execute(
         "INSERT INTO run_recovery_queries
-             (run_id, observed_at, units_left, live_jobs, capture, originals_linked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (run_id, observed_at, units_left, live_jobs, capture, originals_linked,
+              leftovers_removed, leftovers_bytes, leftovers_of_capture)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             run.as_str(),
             query.observed_at.as_str(),
             units_left,
             live_jobs,
             tag(query.capture)?,
-            i64::try_from(query.originals_linked).map_err(|_| StoreError::CounterRange)?,
+            count(query.originals_linked)?,
+            leftovers.map(|left| left.0),
+            leftovers.map(|left| left.1),
+            leftovers.map(|left| left.2),
         ],
     )?)
 }
 
-/// The recovery query recorded for a run, if any. A store opened before
-/// migration 19 has none.
 /// The operator's disposition of the run, if one is recorded. The caller
 /// checks the schema has `run_dispositions` ([`DISPOSITION_SCHEMA_VERSION`]).
 pub(super) fn run_disposition(
@@ -1047,15 +1110,27 @@ pub(super) fn run_acquisition_failure(
     .transpose()
 }
 
+/// The recovery query recorded for a run, if any. `schema_version` is the
+/// store's: one opened before migration 19 has no query, and one opened
+/// before migration 24 has no import leftovers.
 pub(super) fn recorded_query(
     db: &rusqlite::Connection,
     run: &RunId,
+    schema_version: usize,
 ) -> Result<Option<RecoveryQuery>> {
-    type Row = (String, Option<i64>, Option<String>, String, i64);
+    type Leftovers = (Option<i64>, Option<i64>, Option<i64>);
+    type Row = (String, Option<i64>, Option<String>, String, i64, Leftovers);
+    let leftovers = if schema_version < SEALED_CAPTURE_SCHEMA_VERSION {
+        "NULL, NULL, NULL"
+    } else {
+        "leftovers_removed, leftovers_bytes, leftovers_of_capture"
+    };
     let row: Option<Row> = db
         .query_row(
-            "SELECT observed_at, units_left, live_jobs, capture, originals_linked
-             FROM run_recovery_queries WHERE run_id=?1",
+            &format!(
+                "SELECT observed_at, units_left, live_jobs, capture, originals_linked, {leftovers}
+                 FROM run_recovery_queries WHERE run_id=?1"
+            ),
             [run.as_str()],
             |row| {
                 Ok((
@@ -1064,25 +1139,38 @@ pub(super) fn recorded_query(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    (row.get(5)?, row.get(6)?, row.get(7)?),
                 ))
             },
         )
         .optional()?;
-    row.map(|(observed_at, units_left, live_jobs, capture, linked)| {
-        Ok(RecoveryQuery {
-            observed_at: observed_at.try_into().map_err(|_| StoreError::Decode)?,
-            units_left: units_left
-                .map(u64::try_from)
-                .transpose()
-                .map_err(|_| StoreError::Decode)?,
-            live_jobs: live_jobs
-                .map(|value| json_value::<Vec<u64>>(&value))
-                .transpose()?,
-            capture: serde_json::from_value(serde_json::Value::String(capture))
-                .map_err(|_| StoreError::Decode)?,
-            originals_linked: u64::try_from(linked).map_err(|_| StoreError::Decode)?,
-        })
-    })
+    let count = |value: i64| u64::try_from(value).map_err(|_| StoreError::Decode);
+    row.map(
+        |(observed_at, units_left, live_jobs, capture, linked, leftovers)| {
+            Ok(RecoveryQuery {
+                observed_at: observed_at.try_into().map_err(|_| StoreError::Decode)?,
+                units_left: units_left
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| StoreError::Decode)?,
+                live_jobs: live_jobs
+                    .map(|value| json_value::<Vec<u64>>(&value))
+                    .transpose()?,
+                capture: serde_json::from_value(serde_json::Value::String(capture))
+                    .map_err(|_| StoreError::Decode)?,
+                originals_linked: u64::try_from(linked).map_err(|_| StoreError::Decode)?,
+                import_leftovers: match leftovers {
+                    (None, None, None) => None,
+                    (Some(removed), Some(bytes), Some(of_capture)) => Some(ImportLeftovers {
+                        removed: count(removed)?,
+                        bytes: count(bytes)?,
+                        of_capture: count(of_capture)?,
+                    }),
+                    _ => return Err(StoreError::Decode),
+                },
+            })
+        },
+    )
     .transpose()
 }
 

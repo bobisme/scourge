@@ -3267,6 +3267,7 @@ fn qualified_investigation_original_authenticates_refusal_and_rejects_nearby_cap
             refusal_original.attachment.clone(),
         ],
         finalized: Some(finalized.clone()),
+        sealed: false,
     };
     let reads = vec![
         (start_artifact.clone(), start_bytes.clone()),
@@ -4614,6 +4615,10 @@ struct ScriptedRecovery {
     units_left: Option<u64>,
     capture: Option<CaptureState>,
     attach_fails: bool,
+    /// The resend of a sealed capture's finalize fails (bn-1qtz).
+    finish_fails: bool,
+    /// What removing a killed finalize's import leftovers reports.
+    leftovers: Option<crate::evidence::ImportLeftovers>,
     refusal: Option<(Evidence, Teapot)>,
     calls: std::cell::RefCell<Vec<String>>,
 }
@@ -4624,6 +4629,8 @@ impl ScriptedRecovery {
             units_left,
             capture,
             attach_fails: false,
+            finish_fails: false,
+            leftovers: None,
             refusal: None,
             calls: Default::default(),
         }
@@ -4644,6 +4651,12 @@ impl ScriptedRecovery {
                 }
                 if call.starts_with("finalize ") {
                     state.finalized = Some(scripted_finalized(&state.attachments));
+                }
+                if call.starts_with("finish ") && !self.finish_fails {
+                    let mut finished = scripted_finalized(&state.attachments);
+                    finished.complete = true;
+                    state.finalized = Some(finished);
+                    state.sealed = false;
                 }
             }
             state
@@ -4704,6 +4717,30 @@ impl super::recovery::RecoveryServices for ScriptedRecovery {
             .borrow_mut()
             .push(format!("finalize {last_position:?} {}", keys.join(",")));
         self.state().and_then(|state| state.finalized)
+    }
+
+    fn finish_sealed(&self, state: &CaptureState) -> Option<Finalized> {
+        let keys = state
+            .attachments
+            .iter()
+            .map(|attachment| attachment.key.as_str())
+            .collect::<Vec<_>>();
+        self.calls.borrow_mut().push(format!(
+            "finish {:?} {}",
+            state.last_position,
+            keys.join(",")
+        ));
+        self.state().and_then(|state| state.finalized)
+    }
+
+    fn remove_import_leftovers(
+        &self,
+        finalized: &Finalized,
+    ) -> Option<crate::evidence::ImportLeftovers> {
+        self.calls
+            .borrow_mut()
+            .push(format!("leftovers {}", finalized.original_artifacts.len()));
+        self.leftovers
     }
 
     fn link_original(
@@ -4774,6 +4811,7 @@ fn scripted_capture(
         last_position: (!attachments.is_empty()).then_some(attachments.len() as u64),
         finalized: finalized.then(|| scripted_finalized(&attachments)),
         attachments,
+        sealed: false,
     }
 }
 
@@ -4934,6 +4972,7 @@ fn not_started_evidence_settles_the_effect_but_not_the_charge() {
             missing_positions: Vec::new(),
             transaction_id: "fixture transaction".to_owned(),
         }),
+        sealed: false,
     };
     let evidence = Evidence::retained_capture_fixture(
         run.id.clone(),
@@ -5046,6 +5085,117 @@ fn reconcile_seals_an_open_capture_and_links_only_retained_originals() {
     assert_eq!(reconciled.query, None);
     assert!(services.calls().is_empty());
     assert_eq!(recorded_queries(&store), queries);
+}
+
+/// bn-1qtz: the verifier's `capture finalize` was killed after
+/// Investigation sealed the handle (the 30-second bridge deadline in
+/// scg-f46-ruou2kn7), so the run stayed declared with every step recorded and
+/// its capture sealed but uncommitted. Nothing can be attached to a sealed
+/// handle and it must not be re-sealed as interrupted: reconciliation resends
+/// the verifier's own finalize, links the originals it retained, removes the
+/// killed import's leftovers and records all of it once. A resend that fails
+/// settles the run with the capture still sealed and nothing removed.
+#[test]
+fn reconcile_finishes_a_finalize_killed_after_the_seal() {
+    use crate::{evidence::ImportLeftovers, rounds::RoundFlow};
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "sealed");
+    let first = observed_identity_step(RoundFlow::I1, 41);
+    let second = observed_identity_step(RoundFlow::I2, 42);
+    for step in [&first, &second] {
+        let mut intent = step.clone();
+        intent.instrument_reference = None;
+        intent.effects = None;
+        intent.flows.clear();
+        store.record_step(&run.id, &intent).unwrap();
+        store.record_step(&run.id, step).unwrap();
+    }
+    let one = crate::rounds::flow_original_key(1, first.number, "request", 41);
+    let two = crate::rounds::flow_original_key(1, second.number, "request", 42);
+    let mut capture = scripted_capture(
+        &handle,
+        &["edit-surface-start", &one, &two, "edit-surface-end"],
+        false,
+    );
+    capture.sealed = true;
+    let leftovers = ImportLeftovers {
+        removed: 90,
+        bytes: 162_816,
+        of_capture: 89,
+    };
+    let mut services = ScriptedRecovery::new(Some(1900), Some(capture.clone()));
+    services.leftovers = Some(leftovers);
+
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &run.id, &services)
+        .unwrap();
+    assert!(reconciled.committed);
+    assert_eq!(reconciled.acceptance.run.state, RunState::Finalized);
+    let query = reconciled.query.clone().unwrap();
+    assert_eq!(query.capture, super::CaptureSeal::Finished);
+    assert_eq!(query.originals_linked, 2);
+    assert_eq!(query.import_leftovers, Some(leftovers));
+    assert_eq!(query.units_left, Some(1900));
+    assert_eq!(
+        services.calls(),
+        [
+            "query".to_owned(),
+            format!("finish Some(4) edit-surface-start,{one},{two},edit-surface-end"),
+            "leftovers 4".to_owned(),
+            format!("link {} 41", first.number),
+            format!("link {} 42", second.number),
+        ],
+        "nothing is attached to the sealed handle and it is not re-sealed"
+    );
+
+    // A repeat replays the recorded outcome and calls nothing.
+    let later = ScriptedRecovery::new(Some(2000), Some(capture.clone()));
+    let again = store
+        .reconcile_run_with_services(&scope, &run.id, &later)
+        .unwrap();
+    assert!(!again.committed);
+    assert_eq!(again.revision, reconciled.revision);
+    assert_eq!(again.query, Some(query.clone()));
+    assert!(later.calls().is_empty());
+    let shown = ReadStore::open(&_dir.path().join("state.sqlite3"))
+        .unwrap()
+        .recover(&scope, RecoverySelector::Run(&run.id))
+        .unwrap();
+    assert_eq!(shown.recovery_query, Some(query));
+
+    // The resend fails: the run settles with the capture still sealed,
+    // nothing linked, attached or removed.
+    let (failed, _, failed_handle) = accepted_recovery_run(
+        &mut store,
+        &scope,
+        &lead,
+        &manifest,
+        &artifact,
+        "resend-fails",
+    );
+    let mut step = recovery_step(&Sha256Digest::of(b"sealed, resend fails"));
+    store.record_step(&failed.id, &step).unwrap();
+    step.effects = Some(Effect::Unknown);
+    store.record_step(&failed.id, &step).unwrap();
+    let mut capture = scripted_capture(&failed_handle, &["edit-surface-start"], false);
+    capture.sealed = true;
+    let mut services = ScriptedRecovery::new(None, Some(capture));
+    services.finish_fails = true;
+    services.leftovers = Some(leftovers);
+    let reconciled = store
+        .reconcile_run_with_services(&scope, &failed.id, &services)
+        .unwrap();
+    let query = reconciled.query.unwrap();
+    assert_eq!(query.capture, super::CaptureSeal::Sealed);
+    assert_eq!(query.originals_linked, 0);
+    assert_eq!(query.import_leftovers, None);
+    assert_eq!(
+        services.calls(),
+        ["query", "finish Some(1) edit-surface-start"]
+    );
 }
 
 /// A cancel-triggered reconcile is plan §7.5's recovery too: it queries the

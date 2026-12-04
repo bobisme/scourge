@@ -2826,7 +2826,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "run_recovery_queries",
-            "run_id observed_at units_left live_jobs capture originals_linked",
+            "run_id observed_at units_left live_jobs capture originals_linked leftovers_removed leftovers_bytes leftovers_of_capture",
         ),
         (
             "run_steps",

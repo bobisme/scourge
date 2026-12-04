@@ -38,7 +38,7 @@ pub enum RunCommand {
     Show(RunShowArgs),
     /// Reconcile an existing run from durable local and retained evidence.
     #[command(
-        after_help = "If the run's verifier died while publishing, this finishes only the publication the verifier declared for the run, from Investigation's receipt for that intent. A capture that only recovery could seal keeps its originals and answers EVIDENCE_INCOMPLETE. This sends no target traffic and never creates or retries a run."
+        after_help = "If the run's verifier died while publishing, this finishes only the publication the verifier declared for the run, from Investigation's receipt for that intent. A capture that only recovery could seal keeps its originals and answers EVIDENCE_INCOMPLETE. A capture whose finalize was killed after Investigation sealed it is finished by resending the verifier's identical finalize request, and the killed import's leftovers in Investigation's state/tmp are removed and counted (reconciliation.query.import_leftovers). This sends no target traffic and never creates or retries a run."
     )]
     Reconcile {
         /// The original service-issued run ID.
@@ -479,6 +479,13 @@ fn reconcile_response(
         && reconciled.query.as_ref().is_some_and(|query| {
             matches!(query.capture, CaptureSeal::Interrupted | CaptureSeal::Open)
         });
+    // bn-1qtz: the verifier's finalize was killed after Investigation sealed
+    // the handle, and resending the sealing request did not commit it.
+    let sealed_capture = report_capture
+        && reconciled
+            .query
+            .as_ref()
+            .is_some_and(|query| query.capture == CaptureSeal::Sealed);
     let mut response = if reconciled.effects == Effect::Unknown {
         context.failure(
             ErrorCode::EffectUnknown,
@@ -490,6 +497,13 @@ fn reconcile_response(
         context.failure(
             *code,
             "The run's own pending publication could not be finished; nothing was repeated. See publication.state.",
+            CommitStatus::Committed,
+            reconciled.effects,
+        )
+    } else if sealed_capture {
+        context.failure(
+            ErrorCode::EvidenceIncomplete,
+            "The run's capture is sealed but Investigation never committed its finalization, and resending the sealing request failed: its staged originals stay in Investigation's staging, none is published, and it has no oracle result. A new verification is a new run.",
             CommitStatus::Committed,
             reconciled.effects,
         )
@@ -968,6 +982,7 @@ mod tests {
                     live_jobs: Some(Vec::new()),
                     capture: CaptureSeal::Interrupted,
                     originals_linked: 2,
+                    import_leftovers: None,
                 }),
             },
             None,
@@ -1003,6 +1018,7 @@ mod tests {
                 "live_jobs": [],
                 "capture": "interrupted",
                 "originals_linked": 2,
+                "import_leftovers": null,
             })
         );
     }
@@ -1021,6 +1037,7 @@ mod tests {
                 live_jobs: Some(Vec::new()),
                 capture,
                 originals_linked: 9,
+                import_leftovers: None,
             }),
         }
     }
@@ -1054,6 +1071,31 @@ mod tests {
         );
         assert!(sealed.ok);
         assert_eq!(sealed.result.as_ref().unwrap().as_str(), "reconciled");
+        // bn-1qtz: reconciliation finished the verifier's own complete
+        // finalize that a kill left sealed; it reconciles like the
+        // verifier's own seal.
+        let finished = reconcile_response(
+            &context,
+            reconciled(Effect::Observed, CaptureSeal::Finished),
+            None,
+            true,
+        );
+        assert!(finished.ok);
+        assert_eq!(
+            finished.extensions["reconciliation"]["query"]["capture"],
+            "finished"
+        );
+        // A capture still sealed after a failed resend publishes nothing.
+        let still_sealed = reconcile_response(
+            &context,
+            reconciled(Effect::Observed, CaptureSeal::Sealed),
+            None,
+            true,
+        );
+        let error = still_sealed.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::EvidenceIncomplete);
+        assert_eq!(error.commit_status, CommitStatus::Committed);
+        assert!(error.message.as_str().contains("sealed"));
     }
 
     /// Plan §7.5 "record stored, chain head not advanced": a pending

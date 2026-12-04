@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub use capture::{
-    Attachment, Capture, CaptureHandle, CaptureState, Completion, Finalized, Original,
+    Attachment, Capture, CaptureHandle, CaptureState, Completion, Finalized, ImportLeftovers,
+    Original,
 };
 pub(crate) use read_scope::ReadScope;
 use transport::Investigation;

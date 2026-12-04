@@ -523,6 +523,18 @@ as the error's variant path, such as `Evidence.BackendTimeout`: at the end of
 `scourge show RUN` and `scourge run show RUN` print as `acquisition_failure`.
 The cause holds identifiers only, never a status, message or request body.
 
+If the verifier was killed while Investigation committed the run's capture
+(after the seal, before the commit), `scourge run reconcile RUN` finishes that
+commit: it resends the verifier's identical finalize request, which is the
+only request a sealed capture accepts, and links the originals it retains.
+It then removes the `capture-import_*.tmp` files the killed commit left in
+Investigation's `state/tmp`, while it holds Investigation's commit lock.
+`reconciliation.query` records `capture: "finished"` (or `"interrupted"` if
+the verifier had sealed the capture as interrupted) and `import_leftovers`:
+the files removed, their total size, and how many held this capture's
+items. If the resend fails, the capture stays `"sealed"`, nothing is
+removed, and the run answers `EVIDENCE_INCOMPLETE`.
+
 #### Declare the target's routes
 
 The compiled registry resolves the engagement's references (`resource.orders`,
