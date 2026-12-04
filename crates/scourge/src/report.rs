@@ -74,6 +74,24 @@ impl ReportArgs {
     }
 }
 
+/// The audience asked for, or the engagement's declared one.
+pub(crate) fn audience(
+    asked: Option<ReportAudienceArg>,
+    declaration: &[u8],
+) -> Result<Audience, ()> {
+    match asked {
+        Some(ReportAudienceArg::Internal) => Ok(Audience::Internal),
+        Some(ReportAudienceArg::ThirdParty) => Ok(Audience::ThirdParty),
+        None => match EngagementDraft::parse_toml(declaration) {
+            Ok(draft) => Ok(match draft.settings().audience {
+                ReportAudience::Internal => Audience::Internal,
+                ReportAudience::ThirdParty => Audience::ThirdParty,
+            }),
+            Err(_) => Err(()),
+        },
+    }
+}
+
 /// Where the views are written, relative to the workspace root.
 const REPORTS_DIR: &str = ".scourge/generated/reports";
 
@@ -91,22 +109,15 @@ pub(crate) fn execute(
             return usage(&context, KIND_UNIMPLEMENTED);
         }
     };
-    let audience = match args.audience {
-        Some(ReportAudienceArg::Internal) => Audience::Internal,
-        Some(ReportAudienceArg::ThirdParty) => Audience::ThirdParty,
-        None => match EngagementDraft::parse_toml(declaration) {
-            Ok(draft) => match draft.settings().audience {
-                ReportAudience::Internal => Audience::Internal,
-                ReportAudience::ThirdParty => Audience::ThirdParty,
-            },
-            Err(_) => {
-                return fail(
-                    &context,
-                    ErrorCode::SchemaInvalid,
-                    "The engagement declaration is invalid.",
-                );
-            }
-        },
+    let audience = match audience(args.audience, declaration) {
+        Ok(audience) => audience,
+        Err(()) => {
+            return fail(
+                &context,
+                ErrorCode::SchemaInvalid,
+                "The engagement declaration is invalid.",
+            );
+        }
     };
     let store = match workspace.open_coordination() {
         Ok(store) => store,
@@ -192,7 +203,7 @@ pub(crate) fn execute(
     response
 }
 
-fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
+pub(crate) fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
     let code = error.code();
     let message = match (&error, code) {
         (ReadError::NoCoherentRead, _) => {

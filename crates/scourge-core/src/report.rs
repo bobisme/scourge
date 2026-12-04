@@ -31,8 +31,9 @@ use crate::{
     },
     wire::{
         self, Applicability, Artifact, Checkpoint, Cleanup, Custody, Effect, Enforcement, Exposure,
-        FunctionalResult, OracleResult, PolicySource, Profile, PropertyResult, RecordKind,
-        Reproduction, RetestMode, TargetIsolation, Timestamp, VersionedDigest,
+        FunctionalResult, OracleResult, PolicySource, Profile, Property, PropertyResult,
+        RecordKind, Reproduction, RetestMode, TargetIsolation, Timestamp, VersionedDigest,
+        VersionedId,
     },
 };
 
@@ -241,6 +242,15 @@ pub struct ReportRecord {
     pub not_tested: Vec<WireText>,
 }
 
+/// What the finding claims: the property tested under its template, as the
+/// latest record states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportClaim {
+    pub property: Property,
+    pub template: VersionedId,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportFinding {
@@ -254,6 +264,8 @@ pub struct ReportFinding {
     pub status_record: Option<VerificationId>,
     pub deciding_record: Option<VerificationId>,
     pub policy_source: Option<PolicySource>,
+    /// The bounded claim; absent for a lead with no record.
+    pub claim: Option<ReportClaim>,
     pub caveat: Caveat,
     pub objections: Vec<ReportObjection>,
     pub records: Vec<ReportRecord>,
@@ -553,6 +565,10 @@ fn finding(selected: &SelectedRead, audience: Audience, freshness: Freshness) ->
             .finding
             .as_ref()
             .and_then(|finding| finding.policy_source),
+        claim: selected.records.last().map(|linked| ReportClaim {
+            property: linked.record.property.clone(),
+            template: linked.record.template.clone(),
+        }),
         caveat,
         objections,
         records,
@@ -843,6 +859,21 @@ fn write_finding(out: &mut String, finding: &ReportFinding) {
     if let Some(source) = &finding.policy_source {
         let _ = writeln!(out, "- Policy source: {}", label(source));
     }
+    if let Some(claim) = &finding.claim {
+        let _ = writeln!(
+            out,
+            "- Claim: property {} under template {} version {}, bounded by the records below and what each did not test",
+            code(
+                claim
+                    .property
+                    .id
+                    .as_ref()
+                    .map_or("unnamed", WireText::as_str)
+            ),
+            code(claim.template.id.as_str()),
+            code(claim.template.version.as_str()),
+        );
+    }
     let _ = writeln!(
         out,
         "- Strongest caveat: {} {}",
@@ -948,6 +979,10 @@ fn write_finding(out: &mut String, finding: &ReportFinding) {
             out,
             "- Record artifact: {}",
             artifact(&item.evidence.record)
+        );
+        let _ = writeln!(
+            out,
+            "- Evidence files: in a bundle exported for this snapshot, each artifact digest below names `files/sha256/<digest>`; `scourge bundle check` lists each as shipped or omitted"
         );
         let of = item.evidence.parts.len();
         for (index, part) in item.evidence.parts.iter().enumerate() {

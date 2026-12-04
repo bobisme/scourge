@@ -198,6 +198,14 @@ retest-fixture-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/retest-fixture-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
+# Check an exported report and bundle in a clean network-less bwrap jail that
+# follows only docs/recipient-instructions.md (bn-1td), on the native
+# Teapot, Investigation and Hallpass.
+[positional-arguments]
+recipient-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/recipient-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored
 

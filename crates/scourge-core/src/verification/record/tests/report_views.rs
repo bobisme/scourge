@@ -167,6 +167,19 @@ fn f43_verified_and_fixed_retest_both_shown_then_disputed() {
     assert!(markdown.contains("retest of `V-status-positive`: no_violation_within_tested_scope"));
     assert!(markdown.contains("separate_principals"));
     assert_eq!(fixed.caveat.code, "fixed_within_tested_scope");
+    // The bounded claim is named, and the way from an original to a bundle
+    // file is stated once per record (bn-1td).
+    let claim = fixed
+        .claim
+        .as_ref()
+        .expect("a finding with records has a claim");
+    assert!(markdown.contains(&format!(
+        "- Claim: property `{}` under template `{}` version `{}`",
+        claim.property.id.as_ref().map_or("unnamed", |id| id.as_str()),
+        claim.template.id.as_str(),
+        claim.template.version.as_str()
+    )));
+    assert_eq!(markdown.matches("- Evidence files: in a bundle").count(), 2);
 
     object(&mut history, "reviewer", "the retest used a stale session");
     let (disputed_report, markdown, _) =

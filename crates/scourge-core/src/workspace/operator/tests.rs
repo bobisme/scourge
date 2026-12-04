@@ -97,6 +97,7 @@ fn a_header_credential_carries_its_scheme_and_stays_redacted() {
         session: "alice_verify".parse().unwrap(),
         kind,
         secret: Secret("s3cr3t-token".to_owned()),
+        source: "/never-read".into(),
     };
     let bearer = credential(CredentialKind::Header {
         name: "Authorization".to_owned(),

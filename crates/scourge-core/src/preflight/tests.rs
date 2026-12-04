@@ -283,6 +283,7 @@ impl Fixture {
             target: self.engagement.target_version().clone(),
             origin: TargetOrigin::parse("https://offline.invalid").unwrap(),
             paired_origin: None,
+            credential_sources: Vec::new(),
             environment_kind: crate::wire::EnvironmentKind::Simulated,
             custody: Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,

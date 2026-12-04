@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{
     check::{
-        CheckError, CheckReport, EVALUATED_OBLIGATIONS, FailureKind, Inspectability,
+        Availability, CheckError, CheckReport, EVALUATED_OBLIGATIONS, FailureKind, Inspectability,
         IntegrityStatus, LocalOracles, MAX_MANIFEST_BYTES, ManifestError, ProvenanceReason,
         ProvenanceStatus, RecordCheck, Reevaluation, Uncheckable, check, read_manifest,
     },
@@ -124,6 +124,7 @@ fn export_genuine(omit: &[Channel], freshness: Freshness, edit: impl FnOnce(&mut
         &ExportOptions {
             secrets: Vec::new(),
             omit: omit.iter().copied().collect(),
+            views: Default::default(),
         },
         &root,
     )
@@ -249,6 +250,65 @@ fn a_complete_bundle_passes_integrity_and_every_obligation_is_rechecked() {
         Sha256Digest::of(&fs::read(bundle.root.join(MANIFEST_PATH)).unwrap()),
         report.manifest_digest
     );
+}
+
+#[test]
+fn a_recipient_finds_the_claim_custody_effects_and_where_each_original_is() {
+    // bn-1td: what a reviewer needs without the producer's help is in the
+    // check result itself, not only in the manifest.
+    let bundle = complete();
+    let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+    let manifest = manifest_of(&bundle.root);
+    let finding = &report.findings[0];
+    assert_eq!(finding.claim, manifest.findings[0].claim);
+    assert!(finding.claim.property.is_some() && finding.claim.template.is_some());
+    assert!(!finding.claim.not_tested.is_empty());
+    let record = only_record(&report);
+    let custody = record.custody.as_ref().expect("custody label");
+    assert_eq!(custody.custody, manifest.findings[0].custody[0].custody);
+    assert_eq!(
+        custody.qualifies_for_audience,
+        manifest.findings[0].custody[0].qualifies_for_audience
+    );
+    let effects = record.effects.as_ref().expect("effects label");
+    assert_eq!(
+        effects.cleanup,
+        manifest.findings[0].challenges.effects[0].cleanup
+    );
+    assert!(!record.evidence.is_empty());
+    for link in &record.evidence {
+        assert_eq!(link.availability, Availability::Shipped);
+        assert!(
+            manifest
+                .files
+                .iter()
+                .any(|file| file.digest == link.digest && file.form == Form::Original),
+            "{link:?} is not a shipped original"
+        );
+    }
+}
+
+#[test]
+fn an_omitted_channel_is_listed_with_its_cause_beside_each_cited_original() {
+    let bundle = export_genuine(&[Channel::Flow], Freshness::Current, |_| {});
+    let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+    let record = only_record(&report);
+    let flows: Vec<_> = record
+        .evidence
+        .iter()
+        .filter(|link| link.channel == Channel::Flow)
+        .collect();
+    assert!(!flows.is_empty());
+    for link in flows {
+        assert_eq!(
+            link.availability,
+            Availability::Omitted {
+                cause: OmissionReason::Excluded
+            }
+        );
+    }
+    // Custody and effects are still stated: they do not depend on the flows.
+    assert!(record.custody.is_some() && record.effects.is_some());
 }
 
 #[test]

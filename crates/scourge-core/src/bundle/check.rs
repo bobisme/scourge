@@ -304,6 +304,9 @@ pub struct FindingCheck {
     /// The status as the bundle states it at the named snapshot. Not
     /// recomputed: a historical receipt authorizes nothing.
     pub stated_at_snapshot: StatusAtSnapshot,
+    /// The bounded claim as the bundle states it: property, template, what
+    /// each record observed and what was not tested.
+    pub claim: super::manifest::ClaimSection,
     pub records: Vec<RecordCheck>,
 }
 
@@ -317,7 +320,48 @@ pub struct RecordCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_registry_digest: Option<Sha256Digest>,
     pub reevaluation: Reevaluation,
+    /// The custody tier as acquired, as the bundle states it. Export never
+    /// changes it.
+    pub custody: Option<CustodyLabel>,
+    /// The record's effects and cleanup, as the bundle states them.
+    pub effects: Option<EffectsLabel>,
+    /// Every artifact the record cites, and whether this bundle ships it or
+    /// declares it omitted.
+    pub evidence: Vec<EvidenceLink>,
     pub obligations: Vec<ObligationCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CustodyLabel {
+    pub custody: crate::wire::Custody,
+    pub qualifies_for_audience: bool,
+    pub target_isolation: crate::wire::TargetIsolation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EffectsLabel {
+    pub effects: crate::wire::Effect,
+    pub cleanup: crate::wire::Cleanup,
+}
+
+/// One cited artifact and where this recipient finds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvidenceLink {
+    pub channel: Channel,
+    pub artifact_id: String,
+    pub digest: Sha256Digest,
+    pub availability: Availability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Availability {
+    /// Shipped as the original; the file is `files/sha256/<digest>`.
+    Shipped,
+    /// Declared omitted by the producer.
+    Omitted { cause: OmissionReason },
+    /// Shipped but damaged, or cited without being declared.
+    IntegrityFailure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -683,7 +727,7 @@ impl<'a> Checker<'a> {
         finding: &FindingSections,
         records: &BTreeMap<VerificationId, (Artifact, VerificationV1)>,
     ) -> FindingCheck {
-        let checked = finding
+        let checked: Vec<RecordCheck> = finding
             .records
             .iter()
             .map(|record_id| match records.get(record_id) {
@@ -691,11 +735,36 @@ impl<'a> Checker<'a> {
                 None => self.unavailable_record(record_id),
             })
             .collect();
+        let checked: Vec<RecordCheck> = checked
+            .into_iter()
+            .map(|mut record: RecordCheck| {
+                record.custody = finding
+                    .custody
+                    .iter()
+                    .find(|section| section.record_id == record.record_id)
+                    .map(|section| CustodyLabel {
+                        custody: section.custody,
+                        qualifies_for_audience: section.qualifies_for_audience,
+                        target_isolation: section.target_isolation,
+                    });
+                record.effects = finding
+                    .challenges
+                    .effects
+                    .iter()
+                    .find(|section| section.record_id == record.record_id)
+                    .map(|section| EffectsLabel {
+                        effects: section.effects,
+                        cleanup: section.cleanup,
+                    });
+                record
+            })
+            .collect();
         self.check_linked_runs(finding, records);
         let records = checked;
         FindingCheck {
             lead_id: finding.lead_id.clone(),
             stated_at_snapshot: finding.status.clone(),
+            claim: finding.claim.clone(),
             records,
         }
     }
@@ -753,6 +822,9 @@ impl<'a> Checker<'a> {
             oracle: None,
             operator_registry_digest: None,
             reevaluation: Reevaluation::NotRun,
+            custody: None,
+            effects: None,
+            evidence: Vec::new(),
             obligations: ALL_OBLIGATIONS
                 .iter()
                 .map(|obligation| uncheckable(*obligation, vec![reason]))
@@ -786,8 +858,20 @@ impl<'a> Checker<'a> {
             citations.push((experiment.clone(), Channel::Experiment));
         }
         let mut unavailable: BTreeSet<Uncheckable> = BTreeSet::new();
+        let mut evidence = Vec::new();
         for (cited, channel) in &citations {
-            if let Some(reason) = self.availability(cited, *channel) {
+            let reason = self.availability(cited, *channel);
+            evidence.push(EvidenceLink {
+                channel: *channel,
+                artifact_id: cited.artifact_id.as_str().to_owned(),
+                digest: cited.digest.clone(),
+                availability: match reason {
+                    None => Availability::Shipped,
+                    Some(Uncheckable::Omitted { cause, .. }) => Availability::Omitted { cause },
+                    Some(_) => Availability::IntegrityFailure,
+                },
+            });
+            if let Some(reason) = reason {
                 unavailable.insert(reason);
             }
         }
@@ -833,6 +917,9 @@ impl<'a> Checker<'a> {
             oracle: Some(record.oracle.clone()),
             operator_registry_digest: record.operator_registry_digest.clone(),
             reevaluation,
+            custody: None,
+            effects: None,
+            evidence,
             obligations,
         }
     }

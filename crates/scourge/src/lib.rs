@@ -164,7 +164,7 @@ pub enum Command {
         after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
     )]
     Serve(broker::ServeArgs),
-    /// Check a reproduction bundle offline. Needs no workspace.
+    /// Check a reproduction bundle offline (no workspace needed), or export one.
     Bundle {
         #[command(subcommand)]
         action: Option<bundle::BundleCommand>,
@@ -306,6 +306,9 @@ impl Command {
             Self::Bundle {
                 action: Some(bundle::BundleCommand::Check(_)),
             } => "bundle check",
+            Self::Bundle {
+                action: Some(bundle::BundleCommand::Export(_)),
+            } => "bundle export",
             Self::Bundle { action: None } => "bundle",
         }
     }
@@ -1169,6 +1172,22 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         };
         return retest::execute(context, &selected, engagement, declaration, args);
     }
+    if let Command::Bundle {
+        action: Some(bundle::BundleCommand::Export(args)),
+    } = &invocation.command
+    {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(value) => value,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return bundle::execute_export(context, &selected, engagement, declaration, args);
+    }
     if let Command::Report(args) = &invocation.command {
         let (name, declaration) = match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
@@ -1275,6 +1294,9 @@ fn write_human(
     stderr: &mut impl Write,
 ) -> io::Result<()> {
     if bundle::write_human(response, format, stdout, stderr)? {
+        return Ok(());
+    }
+    if bundle::write_export_human(response, stdout)? {
         return Ok(());
     }
     if report::write_human(response, format, stdout, stderr)? {

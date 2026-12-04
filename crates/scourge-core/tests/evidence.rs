@@ -867,6 +867,7 @@ fn bundle_export_reads_by_id_and_records_redaction_lineage() {
     let options = ExportOptions {
         secrets: vec![Secret::new(BUNDLE_SECRET).unwrap()],
         omit: Default::default(),
+        views: Default::default(),
     };
     let destination = fixture.root.path().join("bundle");
     let exported = bundle::export(evidence, &selection, &options, &destination).unwrap();

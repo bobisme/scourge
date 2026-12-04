@@ -147,6 +147,15 @@ channel.
   reference, and its citations read by ID with digests checked. A mismatch
   is `INTEGRITY_FAILURE` and no bundle is written.
 
+`scourge bundle export [--audience A] [--omit CHANNEL]... [--secret-file PATH]...
+[--output PATH]` calls it for every lead of the engagement at one named
+snapshot, as `report` reads them, and writes
+`.scourge/generated/bundles/<snapshot id>/` unless `--output` names the
+destination. The snapshot id is the one `report` names for the same audience.
+The export is refused with exit 6, and writes nothing, when the snapshot fails
+integrity or a declared secret remains. With no `--secret-file` nothing is
+redacted.
+
 The native witness is
 `bundle_export_reads_by_id_and_records_redaction_lineage` in
 `crates/scourge-core/tests/evidence.rs`; run it with
@@ -170,6 +179,16 @@ nothing outside `PATH` (plan §10.2, INV-15). It returns three separate results
 | Integrity | `integrity.status`, `integrity.failures[]` | `passed` or `failed`; each failure has a `kind` and a `subject` (a promised path, artifact ID or record ID, never file content) |
 | Provenance | `provenance.status`, `provenance.reason` | always `unestablished`, `unsigned` in v1 (below) |
 | Inspectability | `findings[].records[].obligations[]` | per record and obligation (plan §5.4): `checkable`, or `uncheckable` with `reasons` |
+
+Per finding the report also carries `claim` (the property and template, what
+each record observed, and what was not tested), and per record `custody` (tier,
+whether it qualifies for the audience, target isolation), `effects` (effects
+and cleanup) and `evidence`: each cited artifact with its channel and
+`availability`, which is `shipped`, `omitted` with its `cause`, or
+`integrity_failure`. All of these are as the bundle states them; the manifest
+sections they come from are compared with the shipped records (integrity).
+`--without-oracle` checks as a recipient with no oracle of the recorded
+version.
 
 The response also carries `manifest_digest` (SHA-256 of the manifest bytes
 checked), `snapshot` and `audience` exactly as the manifest names them, and,

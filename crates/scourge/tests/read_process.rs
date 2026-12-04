@@ -1354,6 +1354,78 @@ fn no_native_reads(fixture: &Fixture) {
         .output()
         .unwrap();
     doctor::empty(&empty);
+    // The report and the bundle commands join the read-only surface (INV-15).
+    // This workspace has no verifier runtime, so `report` and `bundle export`
+    // refuse before they read anything; `bundle check` needs no workspace and
+    // checks the checked-in complete bundle. None of them reaches the sink,
+    // starts a process or opens a watched path, and none changes a store.
+    let complete =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/contracts/bundle/complete");
+    for (args, code, error) in [
+        (
+            vec![
+                "--workspace",
+                root,
+                "--engagement",
+                SCOPE,
+                "--json",
+                "report",
+            ],
+            ErrorCode::CapabilityUnavailable,
+            true,
+        ),
+        (
+            vec![
+                "--workspace",
+                root,
+                "--engagement",
+                SCOPE,
+                "--json",
+                "report",
+                "--audience",
+                "third_party",
+            ],
+            ErrorCode::CapabilityUnavailable,
+            true,
+        ),
+        (
+            vec![
+                "--workspace",
+                root,
+                "--engagement",
+                SCOPE,
+                "--json",
+                "bundle",
+                "export",
+            ],
+            ErrorCode::CapabilityUnavailable,
+            true,
+        ),
+        (
+            vec!["--json", "bundle", "check", complete.to_str().unwrap()],
+            ErrorCode::UsageError,
+            false,
+        ),
+    ] {
+        let output = guarded(binary).args(&args).output().unwrap();
+        let envelope: ResponseV1 = wire::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!("{args:?} printed no response: {output:?}");
+        });
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("read guard"),
+            "{args:?} {output:?}"
+        );
+        assert_eq!(envelope.effects, Effect::None, "{args:?}");
+        if error {
+            assert_eq!(envelope.error.unwrap().code, code, "{args:?} {output:?}");
+        } else {
+            // The recipient's check reads the bundle and says integrity passed.
+            assert!(envelope.ok, "{args:?} {output:?}");
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["bundle_check"]["integrity"]["status"], "passed");
+            let _ = code;
+        }
+    }
     for (args, code) in [
         (&[][..], 0),
         (&["status"][..], 0),

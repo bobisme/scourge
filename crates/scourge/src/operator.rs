@@ -285,6 +285,13 @@ pub(crate) fn init(
         bound.hallpass = Some(admitted);
     }
     bound.paired_origin = runtime.paired_origin.clone();
+    // Where each bound credential value lives, by path only: an export reads
+    // them to redact every one of them from a bundle (INV-23).
+    bound.credential_sources = runtime
+        .credentials
+        .iter()
+        .map(|credential| credential.source.clone())
+        .collect();
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| (error.code(), None))
         .and_then(|adapter| {

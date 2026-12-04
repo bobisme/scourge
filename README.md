@@ -4,7 +4,7 @@
 
 Scourge is a security verification tool for AI agents and human testers. An agent explores a target with ordinary tools and records what it sees as **leads**. Scourge then decides, with ordinary code, which leads are **verified findings**. The verifier re-runs the test itself, with fresh canaries and controls.
 
-> **Status: M1 walking skeleton complete; M2 in progress. Not a release.** The CLI can create and inspect workspaces, record leads, preview verification without target traffic, and run the M1 `web-authz/private-object-read` verifier through qualified Teapot and Investigation executables. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Retest, report, and release qualification remain future work in M2 and later milestones. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [M1 check inventory](docs/m1-checks.md) lists native qualification commands and milestone gates.
+> **Status: M1 walking skeleton complete; M2 in progress. Not a release.** The CLI can create and inspect workspaces, record leads, preview verification without target traffic, and run the M1 `web-authz/private-object-read` verifier through qualified Teapot and Investigation executables. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Release qualification remains future work in M2 and later milestones. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [M1 check inventory](docs/m1-checks.md) lists native qualification commands and milestone gates.
 
 ## The problem
 
@@ -89,6 +89,73 @@ oracle result. `--audience third_party` counts only records acquired in isolated
 custody as verified or fixed and shows the others beside them with their
 tier. Only `--kind review` is implemented; `reproduction` and `summary` are
 planned for M2.
+
+### Hand a report and bundle to a reviewer
+
+The producer writes both and sends nothing:
+
+```sh
+scourge report --audience third_party
+scourge bundle export --audience third_party
+```
+
+`bundle export` writes `.scourge/generated/bundles/<snapshot id>/` (or
+`--output PATH`). It reads every cited artifact again by ID and ships it byte
+for byte, and it writes the Markdown and JSON report of the very snapshot it
+exports into `report/` inside the bundle, so the pair always agrees. It
+redacts every credential the operator bound with `init --runtime` (read back
+from the recorded source files); `--secret-file PATH` only adds values. An
+export that cannot read a bound source, or would ship a bound credential, is
+refused. Because the verifier's flows carry the session cookie, a redacted
+bundle's flow and identity-probe originals are declared omitted (cause
+`redacted`) and the recipient cannot re-evaluate: capability, observation,
+causality, oracle and reproduction read `uncheckable`, while claim, target,
+policy, setup, freshness and disclosure stay checkable. `--omit CHANNEL`
+leaves a whole channel out the same way (cause `excluded`). The broker refuses
+`bundle export` from a worker: it ships the verifier's flows. Send the
+reviewer the bundle directory, a `scourge` binary and
+[docs/recipient-instructions.md](docs/recipient-instructions.md), and nothing
+else. `just recipient-check` rehearses this on a clean jail (below).
+
+The recipient needs no workspace, network, store or model. In the export
+directory:
+
+```sh
+./checker/scourge --version
+./checker/scourge bundle check bundle
+./checker/scourge --format json bundle check bundle
+./checker/scourge bundle check bundle --without-oracle
+```
+
+`bundle check` returns three separate results. Exit 0 means integrity passed,
+whatever provenance and inspectability say; exit 6 means it failed.
+
+| Result | Reads as |
+|---|---|
+| `integrity passed` | Every promised file is present with its stated digest, and each record agrees with its manifest sections. |
+| `integrity failed`, `failure <kind> <subject>` | A file is missing or altered, or a record disagrees. Do not rely on the bundle. |
+| `provenance unestablished unsigned` | Nothing proves who produced it; version 1 bundles are unsigned. Compare `manifest_digest` with the producer over a channel you trust. |
+| `finding ... as stated at the snapshot` | The producer's status at the named snapshot. History. It is not recomputed, and it authorizes nothing. |
+| `claim`, `applicability` | The property and template the finding is about, how many things were not tested, and how far a fix holds. |
+| `custody <tier> qualifies for audience yes/no` | The tier the evidence was acquired in. For a third party only `isolated` counts as verified. |
+| `effects <x> cleanup <y>` | Residual effect on the target: anything but `cleanup complete` leaves something behind. |
+| `reevaluation agreed` | The recipient's oracle re-ran the original bytes and got the record's result. |
+| `reevaluation not run` | The recipient could not. Each `obligation ... uncheckable` line says why; this is not an integrity failure. |
+| `evidence <channel> shipped N` | The originals are in `bundle/files/sha256/<digest>`. |
+| `evidence <channel> omitted (excluded or redacted) N` | The producer declared them left out. Whatever depends on them is uncheckable. |
+| `obligation <name> uncheckable recorded oracle version not installed` | The recipient's checker lacks the recorded oracle, so it did not re-evaluate. `--without-oracle` shows this case on a build that has the oracle. |
+
+The report (`bundle/report/<snapshot>.md`) gives, per finding, the `Claim`, the
+`Strongest caveat`, the status and deciding records, a table with each
+record's custody, effects and cleanup, and `Not tested` lines. Its
+`Original:` digests name the files under `bundle/files/sha256/`.
+`just recipient-check TEAPOT INVESTIGATION HALLPASS` exports a third-party
+bundle with its report (credentials redacted automatically) and one with a channel omitted,
+then runs only the commands in `docs/recipient-instructions.md` inside a
+`bwrap --unshare-all` jail with a tmpfs home that holds only the export, and
+reconciles record IDs, the snapshot, custody labels and evidence links across
+the Markdown, the JSON and the checker's output. It also checks the recipient
+without the oracle, and that `report` runs with no network.
 
 ### Bind an external target (no demo)
 

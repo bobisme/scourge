@@ -372,6 +372,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("BYTES") => vec!["4096".into(), "99".into()],
             // Not loopback: serve refuses the relay before binding anything.
             Some("HOST:PORT") => vec!["10.0.0.1:80".into()],
+            Some("CHANNEL") => vec!["flow".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs an explicit safe seed"),
             None => vec![word.clone()],
         };

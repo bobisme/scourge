@@ -303,6 +303,7 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("SECS") => vec!["1".into()],
             Some("BYTES") => vec!["4096".into()],
             Some("HOST:PORT") => vec!["10.0.0.1:80".into()],
+            Some("CHANNEL") => vec!["flow".into()],
             Some(name) => panic!("new CLI fixture value {name:?} needs a seed here"),
             None => vec![word.clone()],
         };
@@ -496,6 +497,7 @@ fn operator_only(seed: &[String]) -> bool {
             words.as_slice(),
             ["serve" | "init" | "demo" | "repair", ..]
                 | ["engagement", "add" | "check" | "draft", ..]
+                | ["bundle", "export", ..]
         )
 }
 

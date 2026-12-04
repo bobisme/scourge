@@ -145,6 +145,9 @@ pub struct SessionCredential {
     pub session: SessionName,
     pub kind: CredentialKind,
     pub secret: Secret,
+    /// The operator's file the value was read from. Recorded in the binding
+    /// as a path, so an export can redact the value without keeping it.
+    pub source: PathBuf,
 }
 
 impl SessionCredential {
@@ -800,6 +803,7 @@ pub fn load_runtime(
                 })?,
                 kind,
                 secret,
+                source: source.clone(),
             });
         }
     }

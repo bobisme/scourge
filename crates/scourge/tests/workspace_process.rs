@@ -366,7 +366,10 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
             if matches!(
                 example,
-                "report" | "report --audience third_party --format json"
+                "report"
+                    | "report --audience third_party --format json"
+                    | "bundle export --audience third_party"
+                    | "bundle export --omit flow --secret-file ~/creds/alice"
             ) {
                 // A report re-evaluates retained originals: this passive
                 // workspace has no verifier runtime, so it refuses and
@@ -377,12 +380,10 @@ fn generated_help_examples_run_against_passive_local_rows() {
                     if !argv.contains(&"--format") {
                         argv.splice(0..0, ["--format", "json"]);
                     }
-                    let response = json(
-                        run(&argv),
-                        i32::from(ErrorCode::CapabilityUnavailable.exit_code()),
-                    );
+                    let expected = ErrorCode::CapabilityUnavailable;
+                    let response = json(run(&argv), i32::from(expected.exit_code()));
                     let error = response.error.unwrap();
-                    assert_eq!(error.code, ErrorCode::CapabilityUnavailable, "{example}");
+                    assert_eq!(error.code, expected, "{example}");
                     assert_eq!(response.effects, Effect::None, "{example}");
                     assert!(!root.join(".scourge/generated").exists(), "{example}");
                 }
@@ -436,7 +437,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
     }
     assert_eq!(seen.len(), 20);
     assert_eq!(demo_examples.len(), 2);
-    assert_eq!(report_examples.len(), 2);
+    assert_eq!(report_examples.len(), 4);
 }
 #[test]
 fn init_add_select_and_invalid_binding_are_process_visible() {

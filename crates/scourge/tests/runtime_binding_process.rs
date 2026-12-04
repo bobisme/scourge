@@ -83,6 +83,7 @@ fn runtime(declaration: &[u8]) -> VerifierRuntimeAuthority {
         target: manifest.target_version().clone(),
         origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
         paired_origin: None,
+        credential_sources: Vec::new(),
         environment_kind: EnvironmentKind::Simulated,
         custody: Custody::Shared,
         target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,

@@ -272,6 +272,7 @@ fn options(omit: &[Channel]) -> ExportOptions {
     ExportOptions {
         secrets: vec![Secret::new(SECRET).unwrap()],
         omit: omit.iter().copied().collect(),
+        views: Default::default(),
     }
 }
 
@@ -415,6 +416,50 @@ fn every_promised_file_resolves_and_tiers_survive_for_a_third_party() {
     assert_eq!(manifest.snapshot.chain, snapshot_name().chain);
     assert_eq!(manifest.snapshot.coordination_revision, 7);
     assert_eq!(manifest.checking.checkpoint, snapshot_name().chain);
+}
+
+#[test]
+fn report_views_ship_beside_the_manifest_and_are_scanned_for_secrets() {
+    let fixture = Fixture::new();
+    let record = fixture.record("V-isolated", "isolated");
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push("L-1".parse().unwrap(), read(vec![record], Status::Verified))
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut with_views = options(&[]);
+    with_views
+        .views
+        .insert("snapshot.md".into(), b"# a report".to_vec());
+    let destination = directory.path().join("bundle");
+    export_with(&fixture.store, &selection, &with_views, &destination).unwrap();
+    assert_eq!(
+        fs::read(destination.join("report/snapshot.md")).unwrap(),
+        b"# a report"
+    );
+    // A view that carries a declared secret refuses the export and writes nothing.
+    let mut leaking = options(&[]);
+    leaking
+        .views
+        .insert("snapshot.md".into(), format!("token {SECRET}").into_bytes());
+    let refused = directory.path().join("refused");
+    assert!(matches!(
+        export_with(&fixture.store, &selection, &leaking, &refused),
+        Err(ExportError::SecretRemains)
+    ));
+    assert!(!refused.exists());
+    // A view name is a bare file name.
+    let mut nested = options(&[]);
+    nested.views.insert("../escape".into(), b"x".to_vec());
+    assert!(
+        export_with(
+            &fixture.store,
+            &selection,
+            &nested,
+            &directory.path().join("nested")
+        )
+        .is_err()
+    );
 }
 
 #[test]

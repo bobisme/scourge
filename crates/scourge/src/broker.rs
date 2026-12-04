@@ -345,6 +345,9 @@ pub(crate) enum WorkerRefusal {
     /// `show teapot:flow:N`, or `lead add --flow N` for a flow a verifier run
     /// recorded: the verifier's flows stay outside the boundary (INV-49).
     VerifierFlow,
+    /// `bundle export`: the bundle ships the verifier's flows and identity
+    /// probes, which carry its session material (INV-49, INV-23).
+    VerifierExport,
     /// A disposition of a lead with linked verification records, or a change
     /// to the class, property or slots those records bind (INV-39).
     RecordedLead,
@@ -361,6 +364,7 @@ impl WorkerRefusal {
             Self::OperatorSetup => "worker-operator-setup",
             Self::VerifierSession => "worker-verifier-session",
             Self::VerifierFlow => "worker-verifier-flow",
+            Self::VerifierExport => "worker-verifier-export",
             Self::RecordedLead => "worker-recorded-lead",
             Self::LocalRepair => "worker-local-repair",
         }
@@ -380,6 +384,9 @@ impl WorkerRefusal {
             }
             Self::VerifierFlow => {
                 "Flows recorded by verifier runs stay outside the worker boundary. Use run show for run metadata."
+            }
+            Self::VerifierExport => {
+                "A bundle ships the flows the verifier recorded. Only the operator exports one, outside the worker boundary."
             }
             Self::LocalRepair => {
                 "Repairing the local record index rewrites coordination state from the evidence store. Only the operator runs it, outside the worker boundary."
@@ -417,6 +424,9 @@ impl WorkerRefusal {
                 action: Some(EngagementCommand::Check(_)),
             } => Some(Self::VerifierSession),
             Command::Repair { .. } => Some(Self::LocalRepair),
+            Command::Bundle {
+                action: Some(crate::bundle::BundleCommand::Export(_)),
+            } => Some(Self::VerifierExport),
             Command::Show {
                 id: Some(ObjectId::TeapotFlow(_)),
                 ..

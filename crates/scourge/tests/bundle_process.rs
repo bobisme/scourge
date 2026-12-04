@@ -115,13 +115,37 @@ fn a_recipient_checks_the_complete_bundle_without_a_workspace() {
     for line in [
         "integrity  passed\n",
         "provenance  unestablished  unsigned\n",
-        "snapshot  current  coordination 11  chain record-test#1  registry ",
+        "snapshot  current  coordination 11  chain record-test#1 head ",
+        " registry ",
         "finding  L-record-test  verified  as stated at the snapshot\n",
         "record  V-5c0f1e2d3c4b5a69788796a5b4c3d2e1  reevaluation agreed\n",
         "obligation  observation  checkable\n",
+        "evidence  flow  shipped  13\n",
+        "custody  ",
+        "effects  ",
+        "claim  property ",
     ] {
         assert!(text.contains(line), "{line:?} in {text}");
     }
+    // The recipient's `--without-oracle` says what it could not re-evaluate
+    // and exits 0: integrity is intact (F-45, bn-1td).
+    let bare = scourge(
+        directory.path(),
+        &["bundle", "check", path, "--without-oracle"],
+    )
+    .output()
+    .unwrap();
+    assert!(bare.status.success(), "{bare:?}");
+    let bare = String::from_utf8(bare.stdout).unwrap();
+    for line in [
+        "integrity  passed\n",
+        "reevaluation not run\n",
+        "obligation  oracle  uncheckable  recorded oracle version not installed\n",
+        "obligation  claim  checkable\n",
+    ] {
+        assert!(bare.contains(line), "{line:?} in {bare}");
+    }
+    assert!(!bare.contains("reevaluation agreed"), "{bare}");
 }
 
 #[test]

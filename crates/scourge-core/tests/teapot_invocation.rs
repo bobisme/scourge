@@ -4070,6 +4070,7 @@ requests = 100
         ))
         .unwrap(),
         paired_origin: None,
+        credential_sources: Vec::new(),
         environment_kind: scourge_core::wire::EnvironmentKind::Simulated,
         custody: scourge_core::wire::Custody::Shared,
         target_isolation: scourge_core::wire::TargetIsolation::SeparatePrincipalsUnconfined,

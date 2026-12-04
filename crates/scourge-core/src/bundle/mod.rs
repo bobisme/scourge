@@ -163,6 +163,10 @@ pub struct ExportOptions {
     pub secrets: Vec<Secret>,
     /// Channels left out entirely; each is declared with its obligations.
     pub omit: BTreeSet<Channel>,
+    /// Report views of the same snapshot, written beside the manifest under
+    /// `report/` by file name. The manifest does not list or authenticate
+    /// them. They are checked for declared secrets like every other byte.
+    pub views: BTreeMap<String, Vec<u8>>,
 }
 
 /// One lead read at the bundle's named snapshot.
@@ -291,7 +295,12 @@ pub(crate) fn export_with(
     // Refuse an unusable destination before reading or recording anything.
     destination_parent(destination)?;
     let assembled = assemble(source, selection, options)?;
-    write_bundle(destination, &assembled.manifest_bytes, &assembled.files)?;
+    write_bundle(
+        destination,
+        &assembled.manifest_bytes,
+        &assembled.files,
+        &options.views,
+    )?;
     Ok(Exported {
         path: destination.to_path_buf(),
         manifest_digest: Sha256Digest::of(&assembled.manifest_bytes),
@@ -510,6 +519,10 @@ fn assemble(
         || files
             .iter()
             .any(|(path, bytes)| redactor.found_in(path.as_bytes()) || redactor.found_in(bytes))
+        || options
+            .views
+            .iter()
+            .any(|(name, bytes)| redactor.found_in(name.as_bytes()) || redactor.found_in(bytes))
     {
         return Err(ExportError::SecretRemains);
     }
@@ -890,6 +903,7 @@ fn write_bundle(
     destination: &Path,
     manifest: &[u8],
     files: &BTreeMap<String, Vec<u8>>,
+    views: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), ExportError> {
     let (parent, name) = destination_parent(destination)?;
     let staging = parent.join(format!(
@@ -908,6 +922,18 @@ fn write_bundle(
             write_new(&staging.join(path), bytes)?;
         }
         write_new(&staging.join(MANIFEST_PATH), manifest)?;
+        if !views.is_empty() {
+            let report_dir = staging.join("report");
+            fs::DirBuilder::new().mode(0o700).create(&report_dir)?;
+            for (name, bytes) in views {
+                // A bare file name: never a path.
+                if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                    return Err(ExportError::Destination);
+                }
+                write_new(&report_dir.join(name), bytes)?;
+            }
+            File::open(&report_dir)?.sync_all()?;
+        }
         for directory in [files_dir.as_path(), &staging.join("files"), &staging] {
             File::open(directory)?.sync_all()?;
         }

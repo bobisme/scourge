@@ -1002,6 +1002,7 @@ pub(crate) fn bound_runtime(
         target: manifest.target_version().clone(),
         origin,
         paired_origin: None,
+        credential_sources: Vec::new(),
         environment_kind,
         custody: manifest.settings().required_custody,
         target_isolation: match manifest.settings().required_custody {
@@ -1174,6 +1175,7 @@ mod tests {
             target: manifest.target_version().clone(),
             origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
             paired_origin: None,
+            credential_sources: Vec::new(),
             environment_kind: EnvironmentKind::Simulated,
             custody: Custody::Shared,
             target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,

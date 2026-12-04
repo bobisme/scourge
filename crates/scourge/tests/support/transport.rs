@@ -7,7 +7,7 @@
 //! client printed. Unset or `direct` runs the binary itself.
 //!
 //! The broker refuses operator commands from the worker (bn-3qi8): `init`,
-//! `demo`, `engagement add|check|draft` and `show teapot:flow:N`. In
+//! `demo`, `engagement add|check|draft`, `bundle export` and `show teapot:flow:N`. In
 //! isolated custody the operator runs those outside the worker boundary, so
 //! the wrapper runs them directly, as the operator would. `broker_process`
 //! pins the refusals themselves.
@@ -81,7 +81,7 @@ for word in "$@"; do
     if [ -z "$first" ]; then first=$word; elif [ -z "$second" ]; then second=$word; fi
 done
 case "$first:$second" in
-init:*|demo:*|engagement:add|engagement:check|engagement:draft) exec "$real" "$@" ;;
+init:*|demo:*|engagement:add|engagement:check|engagement:draft|bundle:export) exec "$real" "$@" ;;
 show:*) [ -n "$flow" ] && exec "$real" "$@" ;;
 esac
 sock="$dir/broker-$$.sock"

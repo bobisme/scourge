@@ -128,6 +128,7 @@ fn runtime(root: &Path, manifest: &ManifestRevision) -> VerifierRuntimeAuthority
         target: manifest.target_version().clone(),
         origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
         paired_origin: None,
+        credential_sources: Vec::new(),
         environment_kind: EnvironmentKind::Simulated,
         // Runtime authority accepts only these labels until the isolated
         // tier records its own (bn-2ds1); the broker's refusals do not read
@@ -621,6 +622,12 @@ fn f49_verifier_flows_and_sessions_stay_outside_the_worker() {
             &["engagement", "check", "--plan"],
             "worker-verifier-session",
         ),
+        // A bundle ships verifier flows and identity probes (bn-1td).
+        (&["bundle", "export"], "worker-verifier-export"),
+        (
+            &["bundle", "export", "--audience", "third_party"],
+            "worker-verifier-export",
+        ),
     ] {
         assert_refused(&world, args, ErrorCode::AuthorityRequired, reason);
     }
@@ -639,6 +646,30 @@ fn f49_verifier_flows_and_sessions_stay_outside_the_worker() {
     let (output, _) = world.worker(&["lead", "add", "explored", "--flow", "7"]);
     assert!(!output.status.success());
     assert!(world.teapot_calls().is_some(), "the passive lookup ran");
+}
+
+/// INV-23 (bn-1td): an export redacts every credential the operator bound,
+/// read back from the sources the binding recorded. A binding that recorded
+/// none cannot prove a credential stays out of the bundle, so it exports
+/// nothing, and nothing is written under .scourge/generated.
+#[test]
+fn an_export_without_recorded_credential_sources_is_refused_and_writes_nothing() {
+    let world = World::new();
+    let (output, value) = world.operator(&["bundle", "export", "--audience", "third_party"]);
+    assert!(!output.status.success(), "{value:#}");
+    assert_eq!(
+        value["error"]["code"], "CAPABILITY_UNAVAILABLE",
+        "{value:#}"
+    );
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("records no operator credential sources"),
+        "{value:#}"
+    );
+    assert!(!world.workspace.join(".scourge/generated").exists());
+    assert_eq!(world.teapot_calls(), None);
 }
 
 #[test]

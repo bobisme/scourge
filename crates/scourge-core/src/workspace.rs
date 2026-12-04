@@ -196,6 +196,10 @@ pub struct VerifierRuntimeAuthority {
     /// Only the operator's runtime file sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_origin: Option<crate::rounds::TargetOrigin>,
+    /// The operator's credential source files, by path. Never the values: an
+    /// export reads them to redact each bound credential (INV-23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_sources: Vec<PathBuf>,
     /// Operator-admitted environment classification for verification records.
     pub environment_kind: crate::wire::EnvironmentKind,
     /// The custody tier the operator bound: the engagement's
@@ -2317,6 +2321,7 @@ pub(crate) mod runtime_authority_tests {
             target: manifest.target_version().clone(),
             origin: crate::rounds::TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
             paired_origin: None,
+            credential_sources: Vec::new(),
             environment_kind: crate::wire::EnvironmentKind::Simulated,
             custody: crate::wire::Custody::Shared,
             target_isolation: crate::wire::TargetIsolation::SeparatePrincipalsUnconfined,
