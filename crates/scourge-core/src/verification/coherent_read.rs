@@ -203,6 +203,10 @@ pub struct LinkedRecord {
     pub artifact: Artifact,
     pub record: VerificationV1,
     pub standing: RecordStanding,
+    /// For a run published as linked records (record-round-limit.md), every
+    /// part's record artifact in chain order; `artifact` is the last part and
+    /// `record` the run's view over all parts. Empty for a run of one record.
+    pub parts: Vec<Artifact>,
 }
 
 /// The outcome of re-evaluating one record from its retained originals.
@@ -433,22 +437,48 @@ fn named_read(name: SnapshotName, freshness: Freshness, projection: Projection) 
 
 /// Re-evaluate each of the lead's linked records from the captured originals
 /// with the same evidence gate the status function applies to S and D.
+///
+/// A run published as linked records is one entry: the run's view under its
+/// last part, re-evaluated over every part, with every part's artifact. When
+/// the chain's records do not form whole runs, every record is listed as it
+/// is and reads as an integrity failure; no run is shown shorter than it is.
 fn linked_records(
     lead: &LeadId,
     captured: &LinkedEvidenceSnapshot,
     registry: &RegistrySnapshot,
 ) -> Vec<LinkedRecord> {
-    captured
-        .records()
-        .iter()
-        .filter(|(_, record)| &record.lead_id == lead)
-        .map(|(artifact, record)| LinkedRecord {
-            artifact: artifact.clone(),
-            record: record.clone(),
-            standing: match status::evidence_standing(captured, artifact, record, registry) {
-                Some(true) => RecordStanding::Agrees,
-                Some(false) => RecordStanding::Stale,
-                None => RecordStanding::IntegrityFailure,
+    let standing =
+        |artifact, record| match status::evidence_standing(captured, artifact, record, registry) {
+            Some(true) => RecordStanding::Agrees,
+            Some(false) => RecordStanding::Stale,
+            None => RecordStanding::IntegrityFailure,
+        };
+    let Ok(runs) = captured.runs() else {
+        return captured
+            .records()
+            .iter()
+            .filter(|(_, record)| &record.lead_id == lead)
+            .map(|(artifact, record)| LinkedRecord {
+                artifact: artifact.clone(),
+                record: record.clone(),
+                standing: RecordStanding::IntegrityFailure,
+                parts: Vec::new(),
+            })
+            .collect();
+    };
+    runs.iter()
+        .filter(|run| &run.record().lead_id == lead)
+        .map(|run| LinkedRecord {
+            artifact: run.artifact().clone(),
+            record: run.record().clone(),
+            standing: standing(run.artifact(), run.record()),
+            parts: if run.is_linked() {
+                run.parts()
+                    .iter()
+                    .map(|(artifact, _)| artifact.clone())
+                    .collect()
+            } else {
+                Vec::new()
             },
         })
         .collect()
@@ -492,10 +522,12 @@ fn project(
         {
             return None;
         }
-        let (_, record) = captured
-            .records()
+        // S names a run; its k of n counts every part's rounds.
+        let runs = captured.runs().ok()?;
+        let record = runs
             .iter()
-            .find(|(_, record)| &record.record_id == status_record)?;
+            .map(|run| run.record())
+            .find(|record| &record.record_id == status_record)?;
         let applicability = match computed.applicability {
             status::Applicability::AsObserved => Applicability::AsObserved,
             status::Applicability::StillViolated => Applicability::StillViolated,
@@ -543,11 +575,9 @@ fn project(
         .map(|(finding, caveat)| (Some(finding), caveat))
         .unwrap_or((None, None));
     let status_record = computed.status_record.as_ref().and_then(|id| {
-        captured
-            .records()
-            .iter()
-            .find(|(_, record)| &record.record_id == id)
-            .cloned()
+        captured.runs().ok()?.iter().find_map(|run| {
+            (&run.record().record_id == id).then(|| (run.artifact().clone(), run.record().clone()))
+        })
     });
     Projection {
         computed,

@@ -65,14 +65,15 @@ requires each piece, so a broken implementation fails the lane:
 Three leads reach `verified` (object read of a doc, state change of a sheet
 through its container routes, and through the alternate write route).
 
-With --record-cap (bn-4khu) the target is the --header-api proxy and its two
-leads. For each lead, `verify --plan` and `verify` with `--rounds 4`, under
-both profiles, must be refused as CAPABILITY_UNAVAILABLE naming a maximum of
-3 rounds, with no run and no request at the proxy. Then each lead runs an
-intermittent verify of the maximum, 3 rounds: the record must cite every
-round, report 3 of 3, and fit the pinned Investigation (at most 64 inputs).
-The lane prints each record's input count beside the bound it was planned
-under.
+With --record-cap (bn-4khu, bn-2a1o) the target is the --header-api proxy and
+its two leads. For each lead, `verify --plan` under both profiles must name
+1, 2 and 4 records for 3, 4 and 10 rounds, with no request at the proxy. Then
+each lead runs a keyed intermittent verify of 10 rounds: one run, published
+as 4 linked records (parts 1 to 4 on consecutive sequences), each within the
+pinned Investigation's 64 inputs, reporting k of 10. The lane prints each
+record's input count beside its bound. The same request key replays the run
+with no request and no new record; `show` of a part, `run show` and `status`
+read the run as one.
 """
 
 import argparse
@@ -750,17 +751,23 @@ def check_owed_cleanup(scourge_bin, workspace, seen, violations):
         fail(f"the verifier used a route built from the unusable key: {violations[:3]}")
 
 
-def record_inputs(investigation, workspace, evidence_workspace, run_id):
-    """The input Artifact revisions Investigation holds for a run's record:
-    the transforms of the record artifact, read from Investigation itself."""
+def run_records(workspace, run_id):
+    """The run's records in the local index, in chain order: record id,
+    sequence, part index, part count, artifact and evidence case."""
     store = sqlite3.connect(f"file:{workspace / '.scourge/state.sqlite3'}?mode=ro", uri=True)
     try:
-        (artifact, case) = store.execute(
-            "SELECT v.artifact_id, c.evidence_case_id FROM verifications v "
-            "JOIN publication_candidates c ON c.intent_id = v.intent_id WHERE v.run_id = ?",
-            (run_id,)).fetchone()
+        return store.execute(
+            "SELECT v.record_id, v.sequence, v.part_index, v.part_of, v.artifact_id, "
+            "c.evidence_case_id FROM verifications v "
+            "JOIN publication_candidates c ON c.intent_id = v.intent_id "
+            "WHERE v.run_id = ? ORDER BY v.sequence", (run_id,)).fetchall()
     finally:
         store.close()
+
+
+def record_inputs(investigation, evidence_workspace, artifact, case):
+    """The input Artifact revisions Investigation holds for one record: the
+    transforms of the record artifact, read from Investigation itself."""
     shown = json.loads(subprocess.run(
         [str(investigation), "--format", "json", "--workspace", str(evidence_workspace),
          "--case", case, "show", artifact, "--depth", "full"],
@@ -771,8 +778,12 @@ def record_inputs(investigation, workspace, evidence_workspace, run_id):
 
 
 def check_record_cap(scourge_bin, workspace, leads, seen, investigation, evidence_workspace):
-    """bn-4khu: over-cap rounds are refused before any run or request, under
-    both profiles; a run of the maximum records every round."""
+    """bn-2a1o: a verify of more rounds than one record can cite is planned
+    and run as linked records that share its run id, under both profiles and
+    both oracles. A 10-round intermittent run publishes 4 records (3, 3, 3
+    and 1 rounds), each within the pinned Investigation's input limit, and
+    reports k of 10. A keyed resubmission replays and sends nothing; show,
+    run show and status read the run as one."""
     lead_ids = []
     for text_, claim_class, property_name, slots in leads:
         slot_args = [arg for slot in slots for arg in ("--slot", slot)]
@@ -782,42 +793,78 @@ def check_record_cap(scourge_bin, workspace, leads, seen, investigation, evidenc
     before = len(seen)
     for lead_id, claim_class in lead_ids:
         for profile in ("controlled", "intermittent"):
-            for plan in (["--plan"], []):
-                code, refused = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
-                                        *plan, "--profile", profile, "--rounds", "4",
-                                        expect_ok=False)
-                label = f"{claim_class} {profile} {'plan' if plan else 'verify'} --rounds 4"
-                limit = refused.get("record_rounds") or {}
-                if refused.get("ok") or (refused.get("error") or {}).get("code") != \
-                        "CAPABILITY_UNAVAILABLE" or limit.get("max_rounds") != 3 \
-                        or refused.get("run_id") is not None:
-                    fail(f"{label} was not refused naming the maximum: {json.dumps(refused)[:600]}")
-                print(f"{label}: refused (exit {code}), max_rounds {limit['max_rounds']}, "
-                      f"{limit['inputs_per_round']} inputs per round + {limit['fixed_inputs']} "
-                      f"fixed, limit {limit['max_inputs']}")
+            for rounds, records in (("3", 1), ("4", 2), ("10", 4)):
+                _, planned = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
+                                     "--plan", "--profile", profile, "--rounds", rounds)
+                plan = (planned.get("experiment") or {}).get("record_plan") or {}
+                label = f"{claim_class} {profile} verify --plan --rounds {rounds}"
+                if plan.get("records") != records or plan.get("max_rounds_per_record") != 3:
+                    fail(f"{label} does not plan {records} records: {json.dumps(planned)[:600]}")
+                print(f"{label}: {plan['records']} record(s) of at most "
+                      f"{plan['max_rounds_per_record']} rounds, {plan['inputs_per_round']} inputs "
+                      f"per round + {plan['fixed_inputs']} fixed, limit {plan['max_inputs']}")
     if len(seen) != before:
-        fail(f"an over-cap verify sent traffic: {seen[before:][:5]}")
-    _, runs = scourge(scourge_bin, "--workspace", workspace, "list", "runs")
-    if runs.get("runs"):
-        fail(f"an over-cap verify left a run: {json.dumps(runs['runs'])[:400]}")
-    print(f"over-cap refusals: 0 requests at the target, 0 runs")
+        fail(f"a verify plan sent traffic: {seen[before:][:5]}")
+    print("verify plans: 0 requests at the target")
 
     for lead_id, claim_class in lead_ids:
-        code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
-                                "--profile", "intermittent", "--rounds", "3", expect_ok=False)
-        show(f"verify --profile intermittent --rounds 3 ({claim_class})", verdict)
+        verify = ["--workspace", workspace, "verify", lead_id, "--profile", "intermittent",
+                  "--rounds", "10"]
+        code, verdict = scourge(scourge_bin, *verify, expect_ok=False)
+        show(f"verify --profile intermittent --rounds 10 ({claim_class})", verdict)
         finding = verdict.get("finding") or {}
         run = verdict.get("run") or {}
+        listed = (verdict.get("verification") or {}).get("records") or []
         if code != 0 or run.get("oracle_result") != "true" \
-                or (finding.get("true_rounds"), finding.get("declared_rounds")) != (3, 3):
-            fail(f"the 3-round intermittent run of {claim_class} did not record 3 of 3 "
+                or finding.get("declared_rounds") != 10 or not finding.get("true_rounds"):
+            fail(f"the 10-round intermittent run of {claim_class} did not report k of 10 "
                  f"(exit {code}): {json.dumps(verdict)[:800]}")
-        inputs = record_inputs(investigation, workspace, evidence_workspace, run["id"])
+        k = finding["true_rounds"]
+        rows = run_records(workspace, run["id"])
         per_round = 12 if claim_class.endswith("state-change") else 13
-        if inputs > 64 or inputs > 18 + per_round * 3:
-            fail(f"the {claim_class} record cites {inputs} inputs, over its planned bound")
-        print(f"{claim_class}: 3 of 3 rounds recorded; the record cites {inputs} inputs "
-              f"(bound {18 + per_round * 3}, limit 64)")
+        if [(part, of) for _, _, part, of, _, _ in rows] != [(1, 4), (2, 4), (3, 4), (4, 4)] \
+                or [sequence - rows[0][1] for _, sequence, *_ in rows] != [0, 1, 2, 3] \
+                or [item["record_id"] for item in listed] != [row[0] for row in rows]:
+            fail(f"the run of {claim_class} is not 4 linked records on consecutive sequences: "
+                 f"{rows} {json.dumps(listed)[:400]}")
+        if verdict["verification"]["record_id"] != rows[-1][0]:
+            fail("the verify names a record other than the run's last part")
+        for (record_id, sequence, part, of, artifact, case), rounds in zip(rows, (3, 3, 3, 1)):
+            inputs = record_inputs(investigation, evidence_workspace, artifact, case)
+            bound = 18 + per_round * rounds
+            if inputs > 64 or inputs > bound:
+                fail(f"part {part} of {claim_class} cites {inputs} inputs, over its bound {bound}")
+            print(f"{claim_class}: part {part} of {of} ({record_id}, sequence {sequence}) cites "
+                  f"{inputs} inputs for {rounds} round(s) (bound {bound}, limit 64)")
+        print(f"{claim_class}: one run {run['id']}, 4 linked records, {k} of 10 rounds true")
+
+        # The run's issued request key, resubmitted with the same input.
+        key = verdict.get("request_key")
+        sent = len(seen)
+        code, replay = scourge(scourge_bin, *verify, "--request-key", key, expect_ok=False)
+        if code != 0 or replay.get("result") != "replayed" or replay["run"]["id"] != run["id"] \
+                or replay["recovery"]["target_requests"] != 0 or len(seen) != sent \
+                or run_records(workspace, run["id"]) != rows:
+            fail(f"the keyed resubmission of {claim_class} did not replay: "
+                 f"{json.dumps(replay)[:600]} ({len(seen) - sent} requests)")
+        print(f"keyed resubmission {key}: replayed run {run['id']}, 0 requests, same 4 records")
+
+        _, shown = scourge(scourge_bin, "--workspace", workspace, "show", rows[1][0])
+        part = (shown.get("record") or shown).get("part") or find_key(shown, "part")
+        listed = find_key(shown, "run_records") or []
+        if (part or {}).get("index") != 2 or len(listed) != 4:
+            fail(f"show of part 2 does not name its place and its run: {json.dumps(shown)[:600]}")
+        _, by_run = scourge(scourge_bin, "--workspace", workspace, "run", "show", run["id"])
+        if [item["record_id"] for item in by_run.get("records") or []] != [r[0] for r in rows]:
+            fail(f"run show does not list the run's records: {json.dumps(by_run)[:600]}")
+        _, lead_shown = scourge(scourge_bin, "--workspace", workspace, "show", lead_id,
+                                "--depth", "full")
+        finding = lead_shown.get("finding") or {}
+        if (finding.get("true_rounds"), finding.get("declared_rounds")) != (k, 10) \
+                or finding.get("status") != "verified":
+            fail(f"the lead's status does not report {k} of 10: {json.dumps(lead_shown)[:600]}")
+        print(f"show part 2, run show and the lead's status read one run: "
+              f"{finding['status']}, {k} of 10")
 
 
 def show(label, response):
@@ -921,8 +968,7 @@ def main():
                              "collection (bn-1oe2)")
     parser.add_argument("--record-cap", action="store_true",
                         help="the --header-api target: a verify of more rounds than one record "
-                             "can cite is refused before any run or request, and a run of the "
-                             "maximum records every round (bn-4khu)")
+                             "can cite is published as linked records (bn-4khu, bn-2a1o)")
     args = parser.parse_args()
     if args.retest_alt:
         args.routed = True
@@ -1138,8 +1184,9 @@ def main():
             check_record_cap(scourge_bin, workspace, leads, seen, args.investigation.resolve(),
                              operator / "home" / "evidence-root" / "workspace")
             scan_for_secrets(secrets, [workspace, base / "state"])
-            print("operator-runtime-check: OK (record-cap): every over-cap verify refused "
-                  "before any run or request; each 3-round intermittent run recorded 3 of 3")
+            print("operator-runtime-check: OK (record-cap): plans name their records; each "
+                  "10-round intermittent run published 4 linked records and reported k of 10; "
+                  "a keyed resubmission replayed with no request")
             return
 
         verified = []

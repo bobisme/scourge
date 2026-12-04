@@ -1655,7 +1655,7 @@ fn metadata_receipts_cannot_mutate_execution_cleanup_or_publication() {
                 store
                     .publication_for_reconciliation(&run.id)
                     .unwrap()
-                    .is_none()
+                    .is_empty()
             );
             let counts: (i64, i64, i64) = store
                 .db
@@ -2164,10 +2164,7 @@ fn pending_publication_keeps_its_snapshot_after_cleanup_advances() {
     let mut reopened = Store::open(dir.path().join("state.sqlite3")).unwrap();
     assert_eq!(acquisition.stage(&mut reopened).unwrap(), staged_revision);
     assert_eq!(
-        reopened
-            .publication_for_reconciliation(run)
-            .unwrap()
-            .as_ref(),
+        reopened.publication_for_reconciliation(run).unwrap().last(),
         Some(intent)
     );
     let staged = reopened.staged_publication(intent).unwrap().unwrap();
@@ -2283,7 +2280,7 @@ fn only_the_acquired_candidate_may_replace_a_superseded_intent() {
                 store
                     .publication_for_reconciliation(&intent.run_id)
                     .unwrap()
-                    .as_ref(),
+                    .last(),
                 Some(intent)
             );
         }
@@ -2791,7 +2788,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "publication_intents",
-            "id engagement_id run_id record_id record_digest expected_sequence expected_digest state artifact_id candidate_required",
+            "id engagement_id run_id record_id record_digest expected_sequence expected_digest state artifact_id candidate_required part_index part_of",
         ),
         (
             "recorded_checks",
@@ -2839,7 +2836,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "verifications",
-            "record_id engagement_id sequence run_id lead_id artifact_id record_digest intent_id",
+            "record_id engagement_id sequence run_id lead_id artifact_id record_digest intent_id part_index part_of",
         ),
     ];
     let mut tables = store
@@ -3472,6 +3469,67 @@ fn migration_v12_reconstructs_completed_intent_artifact_receipts() {
     assert_eq!(legacy.run.as_str(), "R-legacy");
     assert_eq!(legacy.oracle_id, None);
     assert_eq!(legacy.limitations, None);
+
+    // Migration 20 (bn-2a1o): every earlier record is part 1 of 1 of its run,
+    // the index keeps its rows, keys and head, and a run's records are unique
+    // by part rather than by run.
+    let records = reader
+        .snapshot(|snapshot| {
+            snapshot
+                .scope("legacy-publication".parse().unwrap())?
+                .run_records(&"R-legacy".parse().unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| (
+                r.record_id.as_str().to_owned(),
+                r.sequence,
+                r.part_index,
+                r.part_of
+            ))
+            .collect::<Vec<_>>(),
+        [("V-legacy".to_owned(), 1, 1, 1)]
+    );
+    drop(reader);
+    let raw = Connection::open(&path).unwrap();
+    let parts: (i64, i64, i64, i64) = raw
+        .query_row(
+            "SELECT v.part_index, v.part_of, i.part_index, i.part_of
+             FROM verifications v JOIN publication_intents i ON i.id=v.intent_id
+             WHERE v.record_id='V-legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(parts, (1, 1, 1, 1));
+    let indexes = raw
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='publication_intents'
+             AND name LIKE 'publication_one_live_run%'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(indexes, ["publication_one_live_run_part"]);
+    let table: String = raw
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='verifications'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(table.contains("UNIQUE (run_id, part_index)"), "{table}");
+    assert!(!table.contains("run_id TEXT NOT NULL UNIQUE"), "{table}");
+    let violations: i64 = raw
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
 }
 
 #[test]

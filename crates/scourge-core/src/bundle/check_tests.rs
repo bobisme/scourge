@@ -430,6 +430,29 @@ fn a_disagreement_on_reevaluation_fails_integrity() {
 }
 
 #[test]
+fn a_linked_run_with_a_part_missing_fails_integrity() {
+    // The producer shipped the second and last part of a run without its
+    // first. Every digest matches and the part re-evaluates on its own; only
+    // the run is broken, and it is never read as a shorter run.
+    let bundle = export_genuine(&[], Freshness::Current, |record| {
+        record["part"] = json!({"index": 2, "of": 2, "first_round": 1, "last_round": 1});
+    });
+    let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+    let record_id = bundle.genuine.verification.record_id.as_str().to_owned();
+    assert_eq!(
+        failures(&report),
+        [(FailureKind::LinkedRunBroken, record_id)]
+    );
+
+    // The same record as a run of one record is whole.
+    let whole = export_genuine(&[], Freshness::Current, |_| {});
+    assert_eq!(
+        failures(&check(&whole.root, &LocalOracles::installed()).unwrap()),
+        []
+    );
+}
+
+#[test]
 fn a_section_that_contradicts_its_record_fails_integrity() {
     let bundle = complete();
     let mut manifest = manifest_of(&bundle.root);

@@ -206,6 +206,11 @@ pub struct ReportTarget {
 pub struct EvidenceReferences {
     pub record: Artifact,
     pub originals: Vec<Artifact>,
+    /// A run published as linked records (record-round-limit.md): every
+    /// part's record artifact in chain order, the last being `record`.
+    /// Absent for a run of one record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Artifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +504,7 @@ fn finding(selected: &SelectedRead, audience: Audience, freshness: Freshness) ->
                 evidence: EvidenceReferences {
                     record: linked.artifact.clone(),
                     originals: originals(record),
+                    parts: linked.parts.clone(),
                 },
                 limits: custody.limits,
                 not_tested: record.limitations.clone(),
@@ -943,6 +949,15 @@ fn write_finding(out: &mut String, finding: &ReportFinding) {
             "- Record artifact: {}",
             artifact(&item.evidence.record)
         );
+        let of = item.evidence.parts.len();
+        for (index, part) in item.evidence.parts.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "- Record part {} of {of}: {}",
+                index + 1,
+                artifact(part)
+            );
+        }
         for original in &item.evidence.originals {
             let _ = writeln!(out, "- Original: {}", artifact(original));
         }

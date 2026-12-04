@@ -20,6 +20,8 @@ const RECORD: &[u8] =
     include_bytes!("../../../fixtures/contracts/scourge-v1/verification-record.json");
 const OPERATOR_RECORD: &[u8] =
     include_bytes!("../../../fixtures/contracts/scourge-v1/verification-record-operator.json");
+const PART_RECORD: &[u8] =
+    include_bytes!("../../../fixtures/contracts/scourge-v1/verification-record-part.json");
 const INTENT: &[u8] =
     include_bytes!("../../../fixtures/contracts/scourge-v1/publication-intent.json");
 const REQUEST: &[u8] = include_bytes!("../../../fixtures/contracts/scourge-v1/request-input.json");
@@ -160,6 +162,52 @@ fn operator_registry_digest_is_optional_and_absent_for_built_in_records() {
     let mut malformed = canonical::parse(OPERATOR_RECORD).unwrap();
     malformed["operator_registry_digest"] = json!("not-a-digest");
     assert!(wire::from_slice::<VerificationV1>(&canonical::to_vec(&malformed).unwrap()).is_err());
+}
+
+/// A run longer than one record can cite is published as linked records; a
+/// part names its place and its rounds keep their run-wide numbers. A run of
+/// one record has no `part`, so its bytes are as before.
+#[test]
+fn a_record_part_is_optional_and_closed() {
+    let single: VerificationV1 = wire::from_slice(RECORD).unwrap();
+    assert!(single.part.is_none());
+    assert!(
+        !canonical::parse(&wire::to_vec(&single).unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("part")
+    );
+    let part: VerificationV1 = round_trip(PART_RECORD);
+    let declared = part.part.as_ref().unwrap();
+    assert_eq!(
+        (
+            declared.index,
+            declared.of,
+            declared.first_round,
+            declared.last_round
+        ),
+        (2, 4, 4, 4)
+    );
+    assert_eq!(part.rounds[0].number, 4);
+    for (field, value) in [
+        ("extra", json!(1)),
+        ("index", json!("2")),
+        ("of", json!(-1)),
+    ] {
+        let mut malformed = canonical::parse(PART_RECORD).unwrap();
+        malformed["part"][field] = value;
+        assert!(
+            wire::from_slice::<VerificationV1>(&canonical::to_vec(&malformed).unwrap()).is_err(),
+            "{field}"
+        );
+    }
+    let mut missing = canonical::parse(PART_RECORD).unwrap();
+    missing["part"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_round");
+    assert!(wire::from_slice::<VerificationV1>(&canonical::to_vec(&missing).unwrap()).is_err());
 }
 
 #[test]

@@ -272,6 +272,10 @@ pub enum FailureKind {
     ReevaluationDisagrees,
     /// Re-evaluation refused the originals (malformed or inconsistent).
     ReevaluationFailed,
+    /// A run published as linked records has a part missing, repeated or out
+    /// of order among its finding's records, or its parts disagree. The run
+    /// is never read as a shorter run.
+    LinkedRunBroken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -679,7 +683,7 @@ impl<'a> Checker<'a> {
         finding: &FindingSections,
         records: &BTreeMap<VerificationId, (Artifact, VerificationV1)>,
     ) -> FindingCheck {
-        let records = finding
+        let checked = finding
             .records
             .iter()
             .map(|record_id| match records.get(record_id) {
@@ -687,10 +691,36 @@ impl<'a> Checker<'a> {
                 None => self.unavailable_record(record_id),
             })
             .collect();
+        self.check_linked_runs(finding, records);
+        let records = checked;
         FindingCheck {
             lead_id: finding.lead_id.clone(),
             stated_at_snapshot: finding.status.clone(),
             records,
+        }
+    }
+
+    /// The finding's records, in the order it lists them, must form whole
+    /// runs: each part of a linked run present once, in part order, on
+    /// consecutive sequences and chained by digest (plan §5.1;
+    /// record-round-limit.md). A run with a part missing, repeated or out of
+    /// order is broken, never a shorter run.
+    fn check_linked_runs(
+        &mut self,
+        finding: &FindingSections,
+        records: &BTreeMap<VerificationId, (Artifact, VerificationV1)>,
+    ) {
+        let listed = finding
+            .records
+            .iter()
+            .filter_map(|record_id| records.get(record_id).cloned())
+            .collect::<Vec<_>>();
+        // The subject is the first part listed: a record ID, never content.
+        let Some((_, first_part)) = listed.iter().find(|(_, record)| record.part.is_some()) else {
+            return;
+        };
+        if crate::verification::linked::runs(&listed).is_err() {
+            self.fail(FailureKind::LinkedRunBroken, first_part.record_id.as_str());
         }
     }
 

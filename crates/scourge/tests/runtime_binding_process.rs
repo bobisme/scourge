@@ -356,15 +356,13 @@ fn an_intermittent_plan_records_its_declared_rounds_and_refuses_fewer_than_two()
     }
 }
 
-// bn-4khu: every round is retained in the run's one record, and the pinned
-// Investigation refuses a record past 64 inputs. A verify declared with more
-// rounds than one record of its oracle can cite is refused, in the plan and
-// at admission, under both profiles and for both oracles, before any run row
-// or adapter: every runtime path is `/never-open`, so a run that got further
-// would fail with another code. The refusal names the maximum. At the
-// maximum, admission goes on and fails only on the unreachable runtime.
+// A verify of more rounds than one record can cite is admitted (bn-2a1o):
+// the run is published as linked records of at most the oracle's per-record
+// rounds, which share its run ID. The plan says how many records, for both
+// profiles and both oracles; admission goes on and fails only on the
+// unreachable runtime, as it does at the per-record maximum.
 #[test]
-fn a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run() {
+fn a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records() {
     let world = World::with(&edited(
         "allow_effects = [\"observe\", \"plant\"]",
         "allow_effects = [\"observe\", \"plant\", \"mutate\"]",
@@ -388,70 +386,51 @@ fn a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run(
         leads.push((class, added["lead"]["id"].as_str().unwrap().to_owned()));
     }
     for (class, id) in &leads {
+        let per_round = if class.ends_with("state-change") {
+            12
+        } else {
+            13
+        };
         for profile in ["controlled", "intermittent"] {
-            for plan in [true, false] {
-                let mut words = vec!["--engagement", "demo", "verify", id.as_str()];
-                if plan {
-                    words.push("--plan");
-                }
-                words.extend(["--profile", profile, "--rounds", "4"]);
-                let (ok, refused) = world.json(&words);
-                let label = format!("{class} {profile} plan={plan}");
-                assert!(!ok, "{label}: {refused:#}");
-                assert_eq!(
-                    refused["error"]["code"], "CAPABILITY_UNAVAILABLE",
-                    "{label}: {refused:#}"
+            for (rounds, records) in [("3", 1), ("4", 2), ("10", 4)] {
+                let label = format!("{class} {profile} rounds={rounds}");
+                let (ok, planned) = world.json(&[
+                    "--engagement",
+                    "demo",
+                    "verify",
+                    id,
+                    "--plan",
+                    "--profile",
+                    profile,
+                    "--rounds",
+                    rounds,
+                ]);
+                assert!(ok, "{label}: {planned:#}");
+                assert!(planned.get("record_rounds").is_none(), "{planned:#}");
+                let plan = &planned["experiment"]["record_plan"];
+                assert_eq!(plan["records"], records, "{label}: {planned:#}");
+                assert_eq!(plan["max_rounds_per_record"], 3, "{label}");
+                assert_eq!(plan["max_inputs"], 64, "{label}");
+                assert_eq!(plan["fixed_inputs"], 18, "{label}");
+                assert_eq!(plan["inputs_per_round"], per_round, "{label}");
+                let (ok, admitted) = world.json(&[
+                    "--engagement",
+                    "demo",
+                    "verify",
+                    id,
+                    "--profile",
+                    profile,
+                    "--rounds",
+                    rounds,
+                ]);
+                assert!(!ok, "{label}: {admitted:#}");
+                assert_ne!(
+                    admitted["error"]["code"], "CAPABILITY_UNAVAILABLE",
+                    "{label}: {admitted:#}"
                 );
-                assert_eq!(refused["effects"], "none", "{label}");
-                assert!(refused["run_id"].is_null(), "{label}: {refused:#}");
-                let limit = &refused["record_rounds"];
-                assert_eq!(limit["declared_rounds"], 4, "{label}: {refused:#}");
-                assert_eq!(limit["max_rounds"], 3, "{label}: {refused:#}");
-                assert_eq!(limit["max_inputs"], 64, "{label}");
-                assert_eq!(limit["fixed_inputs"], 18, "{label}");
-                let per_round = if class.ends_with("state-change") {
-                    12
-                } else {
-                    13
-                };
-                assert_eq!(limit["inputs_per_round"], per_round, "{label}");
-                assert_eq!(refused["advice"][0]["type"], "record-rounds", "{label}");
-                assert!(
-                    refused["advice"][0]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("--rounds 3 or fewer"),
-                    "{label}: {refused:#}"
-                );
+                assert!(admitted.get("record_rounds").is_none(), "{admitted:#}");
+                assert!(admitted["run_id"].is_null(), "{admitted:#}");
             }
-            // At the maximum the plan is offered and admission goes on, to
-            // fail only on the unreachable runtime.
-            let (ok, planned) = world.json(&[
-                "--engagement",
-                "demo",
-                "verify",
-                id,
-                "--plan",
-                "--profile",
-                profile,
-                "--rounds",
-                "3",
-            ]);
-            assert!(ok, "{class} {profile}: {planned:#}");
-            assert!(planned.get("record_rounds").is_none(), "{planned:#}");
-            let (ok, admitted) = world.json(&[
-                "--engagement",
-                "demo",
-                "verify",
-                id,
-                "--profile",
-                profile,
-                "--rounds",
-                "3",
-            ]);
-            assert!(!ok, "{admitted:#}");
-            assert!(admitted.get("record_rounds").is_none(), "{admitted:#}");
-            assert!(admitted["run_id"].is_null(), "{admitted:#}");
         }
     }
     let (ok, runs) = world.json(&["--engagement", "demo", "list", "runs"]);

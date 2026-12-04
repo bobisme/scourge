@@ -173,11 +173,13 @@
       "verifier": "verifier",
       "retest": "retest?",
       "operator_registry_digest": "sha256?",
+      "part": "record_part?",
       "limitations": "string[]",
       "started_at": "timestamp",
       "finished_at": "timestamp"
     },
     "artifact": {"artifact_id": "string", "digest": "sha256"},
+    "record_part": {"index": "uint", "of": "uint", "first_round": "uint", "last_round": "uint"},
     "property": {"id": "string?", "digest": "sha256"},
     "policy_rule": {"id": "string", "revision": "uint", "digest": "sha256"},
     "slot": {"name": "string", "source": "slot_source", "supplied_by": "string", "digest": "sha256"},
@@ -254,7 +256,7 @@
   "extensible_shapes": ["scourge.response.v1"],
   "optional_fields": {
     "scourge.response.v1": ["finding_caveats"],
-    "scourge.verification.v1": ["operator_registry_digest"],
+    "scourge.verification.v1": ["operator_registry_digest", "part"],
     "verify_arguments": ["profile"],
     "finding": ["true_rounds", "declared_rounds"]
   }

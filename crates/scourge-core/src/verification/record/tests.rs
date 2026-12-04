@@ -33,6 +33,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
 
 use super::*;
+use crate::verification::oracle::Verdict;
 
 const PRIMARY: &str = "0123456789abcdef0123456789abcdef";
 const CONTROL: &str = "fedcba9876543210fedcba9876543210";
@@ -43,6 +44,9 @@ struct FakeEvidence {
     inputs: Arc<Mutex<HashMap<String, Vec<Artifact>>>>,
     receipts: Arc<Mutex<HashMap<String, Artifact>>>,
     fail_writes: Arc<AtomicBool>,
+    /// When set, new record writes succeed this many more times and then
+    /// fail as a lost Investigation write would.
+    writes_left: Arc<Mutex<Option<usize>>>,
     /// Artifacts withdrawn in the store. A descendant of one is withdrawn too,
     /// as in Investigation, which labels the bytes and refuses their use.
     withdrawn: Arc<Mutex<Vec<String>>>,
@@ -90,6 +94,14 @@ impl RecordEvidence for FakeEvidence {
     fn store(&self, key: &str, bytes: &[u8], inputs: &[Artifact]) -> Result<Artifact, RecordError> {
         if self.fail_writes.load(Ordering::Relaxed) {
             return Err(RecordError::Evidence(EvidenceError::Backend));
+        }
+        if !self.receipts.lock().unwrap().contains_key(key) {
+            let mut left = self.writes_left.lock().unwrap();
+            match left.as_mut() {
+                Some(0) => return Err(RecordError::Evidence(EvidenceError::Backend)),
+                Some(left) => *left -= 1,
+                None => {}
+            }
         }
         if let Some(artifact) = self.receipts.lock().unwrap().get(key).cloned() {
             let retained = self
@@ -4011,6 +4023,7 @@ fn two_true_rounds_in_three_qualify_only_for_the_intermittent_profile() {
     );
 }
 
+mod linked_runs;
 mod report_views;
 mod status_properties;
 

@@ -16,6 +16,7 @@
 
 pub mod coherent_read;
 pub mod decode;
+pub mod linked;
 pub mod observations;
 pub mod oracle;
 pub mod record;

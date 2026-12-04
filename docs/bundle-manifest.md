@@ -207,6 +207,7 @@ Integrity fails (INV-04) when:
 | `undeclared_omission`, `record_missing` | A cited artifact or listed record is neither shipped as an original nor declared omitted. |
 | `reevaluation_disagrees` | The local oracle re-evaluated the shipped originals and disagrees with the record. |
 | `reevaluation_failed` | Re-evaluation refused the originals as malformed or inconsistent. |
+| `linked_run_broken` | A run published as linked records (`part` in each record) has a part missing, repeated or out of order among its finding's records, or its parts disagree on the run. The subject is the first part listed. |
 
 A declared omission and an unavailable oracle are never integrity failures
 (F-45).

@@ -1,7 +1,9 @@
 # How many rounds one record cites, and how longer runs will be recorded
 
-**Status** · Adopted 2026-12-03 (bn-4khu). The refusal is built. Linked
-records are chosen but not built; the work that remains is listed at the end.
+**Status** · Adopted 2026-12-03 (bn-4khu). Linked records are built
+(bn-2a1o, 2026-12-03): Decision 3 records how. The bn-4khu refusal of a run
+longer than one record is replaced by linked records; only the request
+ceiling now bounds a run's rounds.
 
 ## Context
 
@@ -30,7 +32,7 @@ planned bound exactly. bn-esx7 measured 53 for a state-change record of
 3 rounds. That record had one duplicate reading, so it cited one input less.
 Four rounds would cite 70 and 66 inputs. Both are over 64.
 
-## Decision 1: one limit, refused before any run
+## Decision 1: one limit per record
 
 `scourge_core::rounds::RecordRoundLimit::for_oracle` computes the limit for
 an oracle:
@@ -44,22 +46,14 @@ max_rounds = (64 − RECORD_FIXED_INPUTS) / inputs_per_round
 `1 + 2 + accounting::MAX_RUN_READINGS`. For both shipped oracles the limit is
 3 rounds. A new oracle or round shape gets its own limit from the same rule.
 
-Three callers use this limit:
-
-- `verify --plan` (`lead::plan`) refuses before it resolves or samples
-  anything.
-- Admission (`verify::live`) refuses after the experiment is frozen and
-  before the run row, the locks, the pass check or any adapter.
-- `retest` fits its plan with `RetestRun::fit(alternates, max_rounds)`. A plan
-  that does not fit gets the same refusal. `retest --plan` still prints the
-  statistical round count unfitted (for example, 80 rounds for F-46),
-  because that count is the sampling plan and not a run it offers.
-
-The refusal is `CAPABILITY_UNAVAILABLE` with effects `none`. It has a
-`record_rounds` extension (`declared_rounds`, `max_rounds`,
-`inputs_per_round`, `fixed_inputs`, `max_inputs`) and a `record-rounds`
-advice that names the maximum. Both profiles get the same refusal. So today
-an intermittent run declares 2 or 3 rounds, and it reports k of 2 or k of 3.
+bn-4khu refused a run of more rounds than this, in `verify --plan` and at
+admission, as `CAPABILITY_UNAVAILABLE` with a `record_rounds` extension.
+bn-2a1o removed that refusal: the limit is now the size of each part of a
+linked run (Decision 3). `verify --plan` reports it in
+`experiment.record_plan` (`records`, `max_rounds_per_record`,
+`inputs_per_round`, `fixed_inputs`, `max_inputs`), and `retest --plan` adds
+`records` and `max_rounds_per_record` to its `retest` section for its
+statistical count, including any paired baseline rounds.
 
 ## Decision 2: longer runs become linked records that share a run ID
 
@@ -90,45 +84,82 @@ cite:
    artifact, the fixed inputs would be 4. That gives (64 − 4) / 13 = 4
    rounds, which does not help a run of 10 or 80 rounds.
 
-### What remains to build linked records
+## Decision 3: how linked records are built (bn-2a1o)
 
-This is a separate bone. bn-1g9c depends on it.
-
-1. **Record schema.** Add an optional `part` member to
-   `scourge.verification.v1` with `index`, `of`, `first_round` and
-   `last_round`. Rounds keep their run-wide `number`. Add the member to the
-   contract registry and the schema checks.
-2. **Store.** Migration 020 or later. Two constraints allow only one record
-   per run: `verifications.run_id UNIQUE`, and the unique index
-   `publication_one_live_run` (one pending or complete intent per run). The
-   migration replaces both with uniqueness on `(run_id, part_index)`. The
-   publication intent and the candidate rows also carry the part.
-3. **Publication and recovery.** Write the intents for every part before the
-   first link. The parts of a run take consecutive sequences, with no other
-   record between them. Recovery finishes the remaining parts in order. A run
-   that has a missing part, or parts that are not consecutive, is `broken`
-   (`INTEGRITY_FAILURE`). It is never read as a shorter run.
-4. **Status (plan §5.1, §5.3).** Judge the run, not the part. A run's
-   standing is the worst standing of its parts. The intermittent rule counts
-   true rounds over all parts against the declared n, so a run of 2 true
-   rounds in part 1 and 0 in part 2 is `true`. The status record S and the
-   deciding record D name the run's last part. Reads report k of the
-   declared n.
-5. **Admission.** The per-record limit becomes the size of each part. The
-   total is then bounded only by the request ceiling and the pass, and a
-   separate check of the part count can be added.
-6. **Readers.** `show`, `run show`, the bundle check and re-evaluation
-   handle parts. A retest's baseline names a run, which is the set of its
-   parts.
+1. **Record schema.** `scourge.verification.v1` has an optional
+   `part {index, of, first_round, last_round}` (shape `record_part`). A run
+   that fits one record has no `part`, so its bytes are as before. A longer
+   run is ⌈n / max_rounds⌉ records of at most `max_rounds` rounds each
+   (`verification::linked::part_ranges`), with `of` ≥ 2. Rounds keep their
+   run-wide `number`.
+2. **What each part says.** Each part's `result`, `exposure` and
+   `reproduction` summarize its own rounds, with the same rule as a single
+   record, so each part re-evaluates on its own from its own originals. Every
+   other field is the run's and must be equal in every part. A retest's
+   `retest` pair is decided once over every round of the run and repeated in
+   each part. A part's own re-evaluation checks only the pair's shape; the
+   pair is checked against all the run's rounds when the run is read
+   (`retest::consistent` on the run's view).
+3. **Store.** Migration 020 adds `part_index` and `part_of` to
+   `publication_intents` and `verifications` (default 1 of 1 for every
+   earlier row), replaces `verifications.run_id UNIQUE` with
+   `UNIQUE (run_id, part_index)`, and replaces `publication_one_live_run`
+   with `publication_one_live_run_part`. Candidate rows are keyed by their
+   intent, so they carry the part through it. Triggers: the intent of part
+   k > 1 must name part k − 1's expected sequence + 1 and record digest, and
+   part k − 1 must be pending; a chain row of part k > 1 must sit directly on
+   part k − 1's row.
+4. **Publication: one link transaction.** All parts' records are built
+   before anything is written. Their intents are staged in one transaction
+   (part 1 expects the head, part k expects part k − 1). Every part is then
+   written to Investigation under its own intent key, read back and
+   re-evaluated. Then all parts are linked in one coordination transaction.
+   We chose this over linking part by part: no reader can ever see part of a
+   run on the chain, so a crash between parts never yields a partial k, and
+   no rule is needed to keep other runs from linking between parts. If the
+   head moved, every part is superseded together and the run is rebuilt on
+   the new head. Reconciliation (`reconcile_publication`) finishes all
+   pending parts of the run. `run reconcile` does not yet finish
+   publications (bn-3rtt), as before.
+5. **Readers.** `verification::linked::runs` is the one place that groups a
+   chain's records into runs. A run with a part missing, repeated, out of
+   order, not on consecutive sequences, not chained by digest, with rounds
+   that do not continue, or with parts that disagree on the run is an error;
+   every reader reports `INTEGRITY_FAILURE` and never a shorter run.
+   - Status and the coherent finding judge the run's view: every part's
+     rounds under the last part's artifact and record ID. S and D name the
+     last part; k of n counts all parts' rounds.
+   - Re-evaluation of the last part re-evaluates every part: a broken part
+     breaks the run, otherwise a retracted or unevaluable part makes it
+     stale (the worst standing of its parts).
+   - A retest's baseline names the run's last part and that part's digest,
+     which chains every part before it. bn-3jst's check is unchanged: the
+     baseline must be an earlier run of the chain with that exact digest.
+   - The local index checks the part columns (`Scope::run_records`): `show`
+     of a part names its `part` and its `run_records`; `run show` and
+     `show <run>` list a linked run's `records`.
+   - `bundle check` fails a finding whose listed records do not form whole
+     runs (`linked_run_broken`).
+   - `scourge report` (bn-1vw) lists a linked run as one record entry: the
+     run's view under its last part, re-evaluated over every part, its
+     observed k of n over all rounds, every part's originals, and every part's
+     record artifact in `evidence.parts`. If the chain's records do not form
+     whole runs, the finding is in the integrity failure section.
+6. **Admission.** The record limit is no longer a refusal. A run is bounded
+   by the request ceiling and the pass, checked at preflight before any send.
+   A retest fits one record when it can and otherwise keeps its planned
+   rounds.
 
 ## Consequences
 
-- No run can send traffic that its record cannot cite. The fast test is
-  `a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run`.
-  The native lane is `just record-cap-check`.
-- bn-1g9c (F-46) plans a 10-round baseline and retests of 14 and 80 rounds.
-  That needs linked records. At 3 rounds per record, the baseline is 4
-  records, the 14-round retest is 5 records, and the 80-round retest is
-  27 records. Until linked records exist, an intermittent run cites at most
-  3 rounds. The F-46 figures (59% and 5% miss probability) cannot be
-  reached with 3 rounds.
+- A run of any number of rounds within the request ceiling records every
+  round. A run of one record is unchanged on the wire and in the store.
+- The fast tests are in
+  `crates/scourge-core/src/verification/record/tests/linked_runs.rs`,
+  `verification::linked::tests`, `bundle::check_tests` and
+  `a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records`.
+  The native lane is `just record-cap-check`: a 10-round intermittent run
+  publishes 4 records and reports k of 10. On 2026-12-03 its parts cited 57,
+  57, 57 and 31 inputs (object read) and 54, 54, 54 and 30 (state change).
+- bn-1g9c (F-46) can now plan a 10-round baseline (4 records) and retests of
+  14 and 80 rounds (5 and 27 records).

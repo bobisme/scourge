@@ -153,7 +153,16 @@ def validate_record(record):
         require((retest["mode"] == "paired") == (retest["paired_baseline_target"] is not None), "paired baseline identity")
     for observation in [record, *record["rounds"]]:
         require((observation["result"] == "true") == (observation["exposure"] is not None), "exposure")
-    for number, round_record in enumerate(record["rounds"], start=1):
+    # A run longer than one record can cite is published as linked records;
+    # each part keeps its rounds' run-wide numbers (record-round-limit.md).
+    part = record.get("part")
+    first_round = 1
+    if part is not None:
+        require(2 <= part["of"] and 1 <= part["index"] <= part["of"], "part position")
+        require(part["first_round"] <= part["last_round"], "part rounds")
+        require(len(record["rounds"]) == part["last_round"] - part["first_round"] + 1, "part round count")
+        first_round = part["first_round"]
+    for number, round_record in enumerate(record["rounds"], start=first_round):
         require(round_record["number"] == number, "round order")
         require(round_record["phase"] in phases, "round phase")
         if round_record["result"] == "invalid":
@@ -322,6 +331,20 @@ class CrossLaneContracts(unittest.TestCase):
         validate_record(operator)
         self.assertEqual(operator["operator_registry_digest"], "e" * 64)
         validate_record(dict(record, operator_registry_digest=None))
+        linked = read_json(EXAMPLES / "verification-record-part.json")
+        validate_record(linked)
+        self.assertEqual(linked["part"], {"index": 2, "of": 4, "first_round": 4, "last_round": 4})
+        validate_record(dict(record, part=None))
+        for broken in [
+            dict(linked["part"], index=5),
+            dict(linked["part"], of=1, index=1),
+            dict(linked["part"], first_round=5),
+            dict(linked["part"], last_round=5),
+        ]:
+            with self.subTest(part=broken), self.assertRaises(ValueError):
+                validate_record(dict(linked, part=broken))
+        with self.assertRaises(ValueError):
+            validate_record(dict(linked, part=dict(linked["part"], extra=1)))
         with self.assertRaises(ValueError):
             validate_record(dict(record, operator_registry_digest="not-a-digest"))
         for key in SHAPES["scourge.verification.v1"].keys() - OPTIONAL_FIELDS["scourge.verification.v1"]:

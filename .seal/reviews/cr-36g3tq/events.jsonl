@@ -1,0 +1,3 @@
+{"ts":"2026-12-04T00:42:24.497592941Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-36g3tq","jj_change_id":"detached:1d6d5193eab8ec5cc85412383b2225aae524749a","scm_kind":"git","scm_anchor":"detached:1d6d5193eab8ec5cc85412383b2225aae524749a","initial_commit":"1d6d5193eab8ec5cc85412383b2225aae524749a","base_commit":"5d574aa91f503640448487d7299f08f0a42e11f7","title":"bn-2a1o"}}
+{"ts":"2026-12-04T00:42:24.664765817Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-36g3tq","target_commit":"1d6d5193eab8ec5cc85412383b2225aae524749a"}}
+{"ts":"2026-12-04T00:42:27.036701703Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-36g3tq","final_commit":"1d6d5193eab8ec5cc85412383b2225aae524749a"}}

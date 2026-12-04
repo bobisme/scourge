@@ -431,7 +431,6 @@ fn plan_against(
         &lead.lead_id,
         rounds.planned,
         &[],
-        lead::PlannedRounds::Statistical,
     );
     // Live retest is not offered yet, and a live verify is not a retest.
     response
@@ -450,6 +449,21 @@ fn plan_against(
     });
     section["requests_per_round"] = json!(per_round);
     section["required_requests"] = json!(total);
+    // The statistical count, with any paired baseline, is one run; past what
+    // one record can cite it is published as linked records.
+    if let Some(limit) = response
+        .extensions
+        .get("experiment")
+        .and_then(|experiment| experiment["record_plan"]["max_rounds_per_record"].as_u64())
+    {
+        let run_rounds = rounds
+            .planned
+            .saturating_add(paired_baseline_rounds.unwrap_or(0));
+        section["records"] = json!(scourge_core::verification::linked::record_count(
+            run_rounds, limit
+        ));
+        section["max_rounds_per_record"] = json!(limit);
+    }
     if response.ok {
         response
             .advice
@@ -883,6 +897,11 @@ exit 99
         );
         assert_eq!(retest["requests_per_round"], per_round);
         assert_eq!(retest["required_requests"], 80 * per_round);
+        // The statistical count is one run, published as linked records of
+        // at most three rounds each (bn-2a1o).
+        assert_eq!(retest["max_rounds_per_record"], 3);
+        assert_eq!(retest["records"], 27);
+        assert_eq!(experiment["record_plan"]["records"], 27);
         let message = advice_of(&plan, "retest-rounds");
         assert!(
             message.starts_with(&format!("Plans 80 rounds, {} requests.", 80 * per_round)),
@@ -909,12 +928,15 @@ exit 99
         );
         assert!(advice_of(&short, "retest-rounds-short").contains("at most inconclusive"));
         assert_eq!(short["retest"]["required_requests"], 14 * per_round);
+        assert_eq!(short["retest"]["records"], 5);
 
         // Paired adds the vulnerable build's baseline rounds to the cost.
         let paired = world.plan(&baseline, Mode::Paired, None);
         assert_eq!(paired["retest"]["mode"], "paired");
         assert_eq!(paired["retest"]["paired_baseline_rounds"], 10);
         assert_eq!(paired["retest"]["required_requests"], 90 * per_round);
+        // The paired baseline's rounds are in the same run.
+        assert_eq!(paired["retest"]["records"], 30);
         world.assert_sink_untouched();
 
         positive_control(&world.teapot, &world.sink);

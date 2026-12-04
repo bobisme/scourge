@@ -212,6 +212,7 @@ pub(crate) fn show_response(context: &Context, recovery: &RunRecovery) -> Respon
     response.run = Some(run_summary(run));
     response.effects = Effect::None;
     attach_recovery(&mut response, recovery, recovery.established_effects());
+    crate::read::attach_run_records(&mut response, recovery.records.clone());
     if recovery.unresolved() {
         response.blockers.push(ErrorCode::EffectUnknown);
     }
@@ -555,6 +556,7 @@ mod tests {
             run_revision: 8,
             store_revision: 9,
             recovery_query: None,
+            records: Vec::new(),
             audit: vec![RunAuditEvent {
                 revision: 3,
                 operation: "request.accept".parse().unwrap(),

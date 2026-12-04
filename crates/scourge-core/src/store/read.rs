@@ -34,6 +34,8 @@ const REQUEST_KEYS_SCHEMA_VERSION: usize = 3;
 const RUN_EXPERIMENT_SCHEMA_VERSION: usize = 9;
 const RUN_RECOVERY_SCHEMA_VERSION: usize = 15;
 const RECOVERY_QUERY_SCHEMA_VERSION: usize = 19;
+/// The first schema that records a run as linked records (migration 20).
+const LINKED_RECORDS_SCHEMA_VERSION: usize = 20;
 
 pub struct ReadStore {
     /// The WAL connection, opened once the store has its sidecars. A store an
@@ -715,6 +717,10 @@ pub struct RunRecovery {
     /// What `run reconcile` read from the instrument and did with the
     /// capture when it first reconciled this interrupted run (§7.5).
     pub recovery_query: Option<super::RecoveryQuery>,
+    /// The records the run was published as, in part order: none before
+    /// publication, one for a run of one record, one per part for a linked
+    /// run (record-round-limit.md).
+    pub records: Vec<RunRecord>,
 }
 
 impl RunRecovery {
@@ -862,6 +868,7 @@ impl<'a> Snapshot<'a> {
             && audit
                 .iter()
                 .any(|event| event.operation.as_str() == super::RUN_PREFLIGHT_REFUSAL);
+        let records = run_records_in(self.db, self.schema_version, &scope.engagement, run_id)?;
         Ok(RunRecovery {
             acceptance,
             input,
@@ -874,6 +881,7 @@ impl<'a> Snapshot<'a> {
             audit,
             cleanup,
             recovery_query,
+            records,
         })
     }
 
@@ -1051,6 +1059,20 @@ pub struct RecordView {
     /// The oracle's reason codes across the record's rounds, in order and
     /// without repeats. `None` for an index-only record.
     pub reason_codes: Option<Vec<String>>,
+    /// The part of its run this record is, when the run was published as
+    /// linked records (`None` for a run of one record).
+    pub part: Option<crate::wire::RecordPart>,
+    /// Every record of this record's run, in part order.
+    pub run_records: Vec<RunRecord>,
+}
+
+/// One record a run was published as.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RunRecord {
+    pub record_id: VerificationId,
+    pub sequence: u64,
+    pub part_index: u64,
+    pub part_of: u64,
 }
 
 pub struct FlowView {
@@ -1662,6 +1684,20 @@ impl Scope<'_> {
             return Err(StoreError::Integrity);
         }
         let reason_codes = distinct_reason_codes(&record);
+        // A part is read with its run: the index must name this record where
+        // its bytes do, and the run must have every part in order.
+        let run_records = self.run_records(&run)?;
+        let indexed = run_records
+            .iter()
+            .find(|candidate| &candidate.record_id == id)
+            .ok_or(StoreError::Integrity)?;
+        let declared = record
+            .part
+            .as_ref()
+            .map_or((1, 1), |part| (part.index, part.of));
+        if (indexed.part_index, indexed.part_of) != declared {
+            return Err(StoreError::Integrity);
+        }
         Ok(RecordView {
             id: id.clone(),
             sequence,
@@ -1678,26 +1714,39 @@ impl Scope<'_> {
                     .collect(),
             ),
             reason_codes: Some(reason_codes),
+            part: record.part,
+            run_records,
         })
     }
 
-    /// The oracle's reason codes for the run's published record, when the
-    /// record's authenticated bytes are retained locally.
+    /// The oracle's reason codes for the run's published records, across
+    /// every part in order and without repeats, when the records'
+    /// authenticated bytes are retained locally.
     pub fn run_reason_codes(&self, run: &RunId) -> Result<Option<Vec<String>>> {
-        let record: Option<String> = self
-            .db
-            .query_row(
-                "SELECT record_id FROM verifications WHERE engagement_id=? AND run_id=?
-                 ORDER BY sequence LIMIT 1",
-                params![self.engagement.as_str(), run.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(record) = record else {
+        let records = self.run_records(run)?;
+        if records.is_empty() {
             return Ok(None);
-        };
-        let id: VerificationId = record.parse().map_err(|_| StoreError::Decode)?;
-        Ok(self.record(&id)?.reason_codes)
+        }
+        let mut codes: Vec<String> = Vec::new();
+        for record in records {
+            let Some(found) = self.record(&record.record_id)?.reason_codes else {
+                return Ok(None);
+            };
+            for code in found {
+                if !codes.contains(&code) {
+                    codes.push(code);
+                }
+            }
+        }
+        Ok(Some(codes))
+    }
+
+    /// The records a run was published as, in part order. A run of one
+    /// record has one, part 1 of 1. The parts of a linked run must be parts 1
+    /// to `of`, each once, on consecutive chain sequences; anything else is
+    /// an integrity failure, never a shorter run.
+    pub fn run_records(&self, run: &RunId) -> Result<Vec<RunRecord>> {
+        run_records_in(self.db, self.schema_version, &self.engagement, run)
     }
 
     /// Return only a locally recorded flow reference. In particular, its
@@ -1761,6 +1810,8 @@ fn index_record(
         oracle_id: None,
         oracle_version: None,
         oracle_digest: None,
+        part: None,
+        run_records: Vec::new(),
         limitations: None,
         reason_codes: None,
     }
@@ -1810,6 +1861,53 @@ fn decode_run(row: RunRow) -> Result<RunView> {
         },
         effects: tag_value(&row.effects)?,
     })
+}
+
+/// The records a run was published as, in part order (see
+/// [`Scope::run_records`]).
+fn run_records_in(
+    db: &Connection,
+    schema_version: usize,
+    engagement: &EngagementId,
+    run: &RunId,
+) -> Result<Vec<RunRecord>> {
+    let sql = if schema_version < LINKED_RECORDS_SCHEMA_VERSION {
+        "SELECT record_id, sequence, 1, 1 FROM verifications
+         WHERE engagement_id=? AND run_id=? ORDER BY sequence"
+    } else {
+        "SELECT record_id, sequence, part_index, part_of FROM verifications
+         WHERE engagement_id=? AND run_id=? ORDER BY sequence"
+    };
+    let mut query = db.prepare(sql)?;
+    let records = query
+        .query_map(params![engagement.as_str(), run.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (record, sequence, part_index, part_of) = row?;
+            Ok(RunRecord {
+                record_id: record.parse().map_err(|_| StoreError::Decode)?,
+                sequence: unsigned(sequence)?,
+                part_index: unsigned(part_index)?,
+                part_of: unsigned(part_of)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let of = records.len() as u64;
+    for (position, record) in records.iter().enumerate() {
+        if record.part_index != position as u64 + 1
+            || record.part_of != of
+            || (position > 0 && record.sequence != records[position - 1].sequence + 1)
+        {
+            return Err(StoreError::Integrity);
+        }
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

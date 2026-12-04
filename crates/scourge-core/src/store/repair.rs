@@ -23,7 +23,7 @@ use crate::{
     wire::{Checkpoint, VerificationV1},
 };
 
-/// The index's immutability triggers, as version 12 defines them. A rebuild
+/// The index's immutability triggers, as version 20 defines them. A rebuild
 /// lifts them inside its transaction and installs these exact definitions
 /// again, so a repair also restores a trigger that damage removed. A test
 /// compares them with a freshly migrated store.
@@ -43,10 +43,20 @@ WHEN NOT EXISTS (
       AND i.run_id = NEW.run_id
       AND i.record_id = NEW.record_id
       AND i.record_digest = NEW.record_digest
+      AND i.part_index = NEW.part_index
+      AND i.part_of = NEW.part_of
       AND i.expected_sequence + 1 = NEW.sequence
       AND e.head_sequence = i.expected_sequence
       AND e.head_digest IS i.expected_digest
 )
+  OR (NEW.part_index > 1 AND NOT EXISTS (
+      SELECT 1 FROM verifications previous
+      WHERE previous.engagement_id = NEW.engagement_id
+        AND previous.run_id = NEW.run_id
+        AND previous.part_index = NEW.part_index - 1
+        AND previous.part_of = NEW.part_of
+        AND previous.sequence + 1 = NEW.sequence
+  ))
 BEGIN
     SELECT RAISE(ABORT, 'invalid verification publication');
 END"#,
@@ -168,6 +178,8 @@ struct LinkedIntent {
     expected_sequence: u64,
     expected_digest: Option<Sha256Digest>,
     artifact_id: ArtifactId,
+    part_index: u64,
+    part_of: u64,
 }
 
 struct Derived {
@@ -266,8 +278,8 @@ impl Store {
         for d in &derived {
             tx.execute(
                 "INSERT INTO verifications (record_id, engagement_id, sequence, run_id, lead_id,
-                     artifact_id, record_digest, intent_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     artifact_id, record_digest, intent_id, part_index, part_of)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     d.row.record_id.as_str(),
                     engagement.as_str(),
@@ -277,6 +289,8 @@ impl Store {
                     d.row.artifact_id.as_str(),
                     d.row.record_digest.as_str(),
                     d.row.intent_id,
+                    integer(d.row.part_index)?,
+                    integer(d.row.part_of)?,
                 ],
             )?;
             tick(&mut steps)?;
@@ -330,7 +344,8 @@ fn linked_intents(db: &Connection, engagement: &EngagementId) -> Result<Vec<Link
         other => other.into(),
     })?;
     let mut query = db.prepare(
-        "SELECT id, run_id, record_id, record_digest, expected_sequence, expected_digest, artifact_id
+        "SELECT id, run_id, record_id, record_digest, expected_sequence, expected_digest, artifact_id,
+                part_index, part_of
          FROM publication_intents
          WHERE engagement_id=? AND state='complete'
          ORDER BY expected_sequence, id",
@@ -345,12 +360,13 @@ fn linked_intents(db: &Connection, engagement: &EngagementId) -> Result<Vec<Link
                 row.get::<_, i64>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                (row.get::<_, i64>(7)?, row.get::<_, i64>(8)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(intent_id, run, record, digest, sequence, expected, artifact)| {
+            |(intent_id, run, record, digest, sequence, expected, artifact, (index, of))| {
                 Ok(LinkedIntent {
                     intent_id,
                     run_id: run.parse().map_err(|_| StoreError::Integrity)?,
@@ -365,6 +381,8 @@ fn linked_intents(db: &Connection, engagement: &EngagementId) -> Result<Vec<Link
                         .ok_or(StoreError::Integrity)?
                         .parse()
                         .map_err(|_| StoreError::Integrity)?,
+                    part_index: unsigned(index)?,
+                    part_of: unsigned(of)?,
                 })
             },
         )
@@ -408,6 +426,11 @@ fn check_chain(
             || record.record_id != row.record_id
             || record.run_id != row.run_id
             || record.prev_record_digest != previous
+            || record
+                .part
+                .as_ref()
+                .map_or((1, 1), |part| (part.index, part.of))
+                != (row.part_index, row.part_of)
         {
             return Err(mismatch());
         }
@@ -437,7 +460,8 @@ fn index_matches(
         return Ok(false);
     }
     let mut query = tx.prepare(
-        "SELECT record_id, sequence, run_id, lead_id, artifact_id, record_digest, intent_id
+        "SELECT record_id, sequence, run_id, lead_id, artifact_id, record_digest, intent_id,
+                part_index, part_of
          FROM verifications WHERE engagement_id=? ORDER BY sequence",
     )?;
     let stored = query
@@ -450,6 +474,8 @@ fn index_matches(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -464,6 +490,8 @@ fn index_matches(
                 d.row.artifact_id.as_str().to_owned(),
                 d.row.record_digest.as_str().to_owned(),
                 d.row.intent_id.clone(),
+                integer(d.row.part_index)?,
+                integer(d.row.part_of)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;

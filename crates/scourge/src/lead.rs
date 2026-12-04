@@ -706,16 +706,6 @@ pub fn duplicate(
     }
 }
 
-/// What a plan's round count is. A `verify --plan` count is the run it
-/// offers, so it must fit one record. A `retest --plan` count is the
-/// statistical plan's total, which live retest fits to the record limit
-/// before it runs, so it is shown as planned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlannedRounds {
-    OneRecord,
-    Statistical,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     mut context: Context,
@@ -725,7 +715,6 @@ pub fn plan(
     id: &LeadId,
     round_count: u64,
     preview_slots: &[SlotValue],
-    rounds: PlannedRounds,
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
     let draft = match parse_engagement(declaration) {
@@ -762,19 +751,16 @@ pub fn plan(
     ) {
         return response;
     }
-    // A run of more rounds than its one record can cite is refused here as it
-    // is at admission, from the same per-oracle limit, before any sample.
-    if rounds == PlannedRounds::OneRecord
-        && let Some(limit) = current
-            .lead
-            .class
-            .as_ref()
-            .and_then(|class| registered_template(class.as_str()).ok())
-            .and_then(|template| RecordRoundLimit::for_oracle(&template.oracle))
-        && !limit.admits(round_count)
-    {
-        return crate::verify::record_rounds_refusal(&context, round_count, limit);
-    }
+    // One record cites at most `max_rounds` rounds of the lead's oracle; a
+    // longer run is published as linked records of that size that share its
+    // run ID (record-round-limit.md). The plan says how many.
+    let record_plan = current
+        .lead
+        .class
+        .as_ref()
+        .and_then(|class| registered_template(class.as_str()).ok())
+        .and_then(|template| RecordRoundLimit::for_oracle(&template.oracle))
+        .map(|limit| record_plan_json(round_count, limit));
     let mut experiment = json!({
         "lead_id": current.lead.lead_id,
         "lead_revision": current.lead.revision,
@@ -789,6 +775,9 @@ pub fn plan(
         "producer_confidence_is_evidence": false,
         "target_traffic": false,
     });
+    if let Some(record_plan) = record_plan {
+        experiment["record_plan"] = record_plan;
+    }
     if current.lead.class.is_some() {
         let result = bound_verification_plan(
             workspace,
@@ -1715,6 +1704,18 @@ pub(crate) fn fail(context: &Context, code: ErrorCode, message: &'static str) ->
 
 fn wire(value: &str) -> Result<WireText, scourge_core::ids::InvalidText> {
     value.parse()
+}
+
+/// How a run of `rounds` rounds is recorded: one record when it fits, else
+/// linked records of at most `max_rounds` rounds that share its run ID.
+pub(crate) fn record_plan_json(rounds: u64, limit: RecordRoundLimit) -> serde_json::Value {
+    json!({
+        "records": scourge_core::verification::linked::record_count(rounds, limit.max_rounds),
+        "max_rounds_per_record": limit.max_rounds,
+        "inputs_per_round": limit.inputs_per_round,
+        "fixed_inputs": limit.fixed_inputs,
+        "max_inputs": limit.max_inputs,
+    })
 }
 
 #[cfg(test)]

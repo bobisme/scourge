@@ -589,6 +589,7 @@ fn show(
                     .extensions
                     .insert("experiment_digest".into(), json!(details.experiment_digest));
             }
+            attach_run_records(&mut response, scope.run_records(&id)?);
             // An invalid result names the oracle's own reasons (bn-1hx0).
             if response.run.as_ref().and_then(|run| run.oracle_result)
                 == Some(OracleResult::Invalid)
@@ -635,6 +636,12 @@ fn show(
             if let Some(codes) = record.reason_codes.filter(|codes| !codes.is_empty()) {
                 details["reason_codes"] = json!(codes);
             }
+            // A part of a linked run names its place and every record of its
+            // run; the run, not the part, is what status judges.
+            if let Some(part) = &record.part {
+                details["part"] = json!(part);
+                details["run_records"] = json!(record.run_records);
+            }
             response.extensions.insert("record".into(), details);
         }
         ObjectId::TeapotFlow(id) => {
@@ -652,6 +659,17 @@ fn show(
         }
     }
     Ok((response, finding_lead))
+}
+
+/// The records a run longer than one record can cite was published as. They
+/// share its run ID (record-round-limit.md). A run of one record shows none.
+pub(crate) fn attach_run_records(
+    response: &mut ResponseV1,
+    records: Vec<scourge_core::store::read::RunRecord>,
+) {
+    if records.len() > 1 {
+        response.extensions.insert("records".into(), json!(records));
+    }
 }
 
 fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {

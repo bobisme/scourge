@@ -333,8 +333,18 @@ impl StatusComputer {
         if lead != snapshot.lead() {
             return integrity();
         }
-        let records: Vec<_> = snapshot
-            .records()
+        // The run is judged, not the part (plan §5.1, §5.3): each run on the
+        // chain is one record here, under its last part's artifact and
+        // record ID, with every part's rounds. A run with a missing,
+        // duplicated or out-of-order part breaks the chain.
+        let Ok(runs) = snapshot.runs() else {
+            return integrity();
+        };
+        let runs: Vec<(crate::wire::Artifact, crate::wire::VerificationV1)> = runs
+            .iter()
+            .map(|run| (run.artifact().clone(), run.record().clone()))
+            .collect();
+        let records: Vec<_> = runs
             .iter()
             .filter(|(_, record)| &record.lead_id == lead)
             .collect();
@@ -567,9 +577,11 @@ pub(crate) fn standing_true_records(
     snapshot: &LinkedEvidenceSnapshot,
     registry: &RegistrySnapshot,
 ) -> Vec<(VerificationId, Custody)> {
-    snapshot
-        .records()
-        .iter()
+    let Ok(runs) = snapshot.runs() else {
+        return Vec::new();
+    };
+    runs.iter()
+        .map(|run| (run.artifact(), run.record()))
         .filter_map(|(artifact, record)| {
             if &record.lead_id != snapshot.lead()
                 || record.kind != RecordKind::Verify

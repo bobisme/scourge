@@ -555,3 +555,103 @@ fn inv23_a_seeded_secret_appears_in_neither_view() {
         assert!(!markdown.contains("Qm7v20Xc"));
     }
 }
+
+/// bn-2a1o: a run published as linked records is one run in the report. S
+/// and D name its last part, its observed k of n counts every part's rounds,
+/// and its evidence names every part. A part missing from the chain puts the
+/// finding in the integrity failure section; no shorter run is shown.
+#[test]
+fn a_linked_run_is_one_run_and_a_missing_part_is_an_integrity_failure() {
+    use super::linked_runs::{SEVEN, intermittent, run_of};
+
+    let run = run_of(&SEVEN);
+    let mut publication = publication_store(&run, OracleResult::True);
+    let published = evaluate_and_publish_with(
+        &run.evidence,
+        &mut publication.store,
+        run.acquisition(),
+        intermittent(),
+    )
+    .unwrap();
+    let parts = &published.parts;
+    assert_eq!(parts.len(), 3);
+    let last = &parts[2];
+    let read = crate::store::read::ReadStore::open(&publication.path).unwrap();
+    let select_with = |tamper: &dyn Fn(&mut LinkedEvidenceSnapshot)| {
+        collect(
+            &read,
+            &run.engagement,
+            Leads::All,
+            Audience::Internal,
+            3,
+            |_| Ok(Some(serde_json::json!({"sequence": 1}))),
+            |chain, lead| {
+                let mut captured = capture_linked_with(&run.evidence, chain, lead)?;
+                tamper(&mut captured);
+                Ok(captured)
+            },
+        )
+        .unwrap()
+    };
+
+    let (report, markdown, _) = render(&select_with(&|_| {}), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Passed, "{report:#?}");
+    let finding = only(&report, SectionName::VerifiedOpen);
+    assert_eq!(finding.status_record.as_ref(), Some(&last.record.record_id));
+    assert_eq!(
+        finding.deciding_record.as_ref(),
+        Some(&last.record.record_id)
+    );
+    let [record] = finding.records.as_slice() else {
+        panic!("one run, one entry: {:#?}", finding.records);
+    };
+    assert_eq!(record.record_id, last.record.record_id);
+    assert_eq!(record.run_id, run.run);
+    assert_eq!(record.reevaluation, Reevaluation::Agrees);
+    let observed = record.observed.as_ref().unwrap();
+    assert_eq!((observed.true_rounds, observed.rounds), (4, 7));
+    assert_eq!(record.evidence.record, last.artifact);
+    assert_eq!(
+        record.evidence.parts,
+        parts
+            .iter()
+            .map(|part| part.artifact.clone())
+            .collect::<Vec<_>>()
+    );
+    // Every part's originals, not only the last part's.
+    for part in parts {
+        for original in part
+            .record
+            .rounds
+            .iter()
+            .flat_map(|round| round.flows.iter().filter_map(|flow| flow.original.as_ref()))
+        {
+            assert!(record.evidence.originals.contains(original));
+        }
+    }
+    assert!(markdown.contains("4/7 rounds"), "{markdown}");
+    assert!(markdown.contains("- Record part 1 of 3:"), "{markdown}");
+
+    // The middle part is missing from the chain the report reads.
+    let (report, markdown, _) = render(
+        &select_with(&|captured| {
+            captured.records.remove(1);
+        }),
+        Audience::Internal,
+    );
+    assert_eq!(report.integrity, Integrity::Failed);
+    assert!(section(&report, SectionName::VerifiedOpen).is_empty());
+    let failed = only(&report, SectionName::IntegrityFailure);
+    assert_eq!(failed.applicability, Applicability::Unestablished);
+    assert!(failed.records.iter().all(|record| record.reevaluation
+        == Reevaluation::IntegrityFailure
+        && record.observed.is_none()));
+    assert!(!markdown.contains("/7 rounds"), "{markdown}");
+    // Out of order: the last two parts swapped.
+    let (report, _, _) = render(
+        &select_with(&|captured| captured.records.swap(1, 2)),
+        Audience::Internal,
+    );
+    assert_eq!(report.integrity, Integrity::Failed);
+    only(&report, SectionName::IntegrityFailure);
+}

@@ -279,6 +279,18 @@ pub fn consistent(record: &VerificationV1, owner_failed: &[bool]) -> bool {
         return false;
     }
     let is_paired = retest.mode == RetestMode::Paired;
+    if record.part.is_some() {
+        // One part of a linked retest holds a slice of the run's rounds and
+        // the run's pair. The pair is judged over every part of the run
+        // (`linked::runs`, then this function on the run's view); a part
+        // alone only has to keep the shape a retest round can have.
+        return is_paired == retest.paired_baseline_target.is_some()
+            && record
+                .rounds
+                .iter()
+                .all(|round| round.phase != RoundPhase::Verify)
+            && (is_paired || paired(&record.rounds).next().is_none());
+    }
     let has_baseline_rounds = paired(&record.rounds).next().is_some();
     if is_paired != retest.paired_baseline_target.is_some()
         || is_paired != has_baseline_rounds

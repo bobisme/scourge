@@ -90,18 +90,21 @@ object whose returned key the rule cannot use and fails unless `run show` and
 `status` list the object as owed cleanup and no removal was sent. The script
 scans for every credential value in Scourge's output and stored files.
 
-`just record-cap-check TEAPOT INVESTIGATION HALLPASS` (bn-4khu) uses the
-header-API target and both of its leads. One record cites at most 3 rounds of
-either shipped oracle ([record round limit ADR](adr/record-round-limit.md)).
-For each lead, `verify --plan` and `verify` with `--rounds 4`, under both
-profiles, must be refused as `CAPABILITY_UNAVAILABLE`, with
-`record_rounds.max_rounds` 3, no run and no request at the proxy. Then each
-lead runs `verify --profile intermittent --rounds 3`. The script reads the
-record's input count from Investigation and fails unless the record reports
-3 of 3 within its planned bound. The run of 2026-12-03 measured 57 inputs for
-the object read and 54 for the state change. The fast form is
-`a_verify_with_more_rounds_than_one_record_can_cite_is_refused_before_any_run`
-in `runtime_binding_process.rs`. Host lane, outside `just check`.
+`just record-cap-check TEAPOT INVESTIGATION HALLPASS` (bn-4khu, bn-2a1o) uses
+the header-API target and both of its leads. One record cites at most 3
+rounds of either shipped oracle; a longer run is published as linked records
+that share its run ID ([record round limit ADR](adr/record-round-limit.md)).
+For each lead, `verify --plan` under both profiles must name 1, 2 and 4
+records for 3, 4 and 10 rounds, with no request at the proxy. Then each lead
+runs `verify --profile intermittent --rounds 10`. The script fails unless the
+run is 4 records (parts 1 to 4 of 4 on consecutive sequences), each within its
+planned input bound as read from Investigation, and the finding reports k of
+10. The run's issued request key must then replay the run with no request
+and no new record, and `show` of part 2, `run show` and the lead's status must
+read the run as one. The run of 2026-12-03 published 4 records per lead, 10 of 10 true, citing 57, 57, 57 and 31 inputs (object read) and 54, 54, 54 and 30 (state change). The fast forms
+are in `verification/record/tests/linked_runs.rs` and
+`a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records` in
+`runtime_binding_process.rs`. Host lane, outside `just check`.
 
 ## Crash matrix runner (M2.3)
 

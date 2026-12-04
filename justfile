@@ -157,10 +157,11 @@ operator-registry-check teapot investigation hallpass:
     python3 -B scripts/operator-runtime-check.py --put-routes --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --round2 --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
-# A verify of more rounds than one record can cite is refused before any run
-# or request, under both profiles and both oracles, and an intermittent run of
-# the maximum records every round within the pinned Investigation's input
-# limit (bn-4khu). Same executables and loopback as operator-runtime-check.
+# A verify of more rounds than one record can cite is planned with its record
+# count, and a 10-round intermittent run publishes 4 linked records that
+# share its run id, each within the pinned Investigation's input limit, and
+# reports k of 10; a keyed resubmission replays (bn-4khu, bn-2a1o). Same
+# executables and loopback as operator-runtime-check.
 [positional-arguments]
 record-cap-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture

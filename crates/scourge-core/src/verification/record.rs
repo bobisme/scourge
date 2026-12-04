@@ -43,8 +43,8 @@ use crate::{
 use crate::verification::{
     CleanupDetail, CompiledOracle, ContentCoding, DecodeLimits, Decoding, Evaluation, FaultCause,
     FieldName, FlowId, ObjectKey, OracleRef, PlantDetail, PlantedCanary as ObservationCanary,
-    SavedFlow, SavedObservations, Subject, Verdict, decode as decode_body, evaluate, registry,
-    retest, supervise,
+    SavedFlow, SavedObservations, Subject, decode as decode_body, evaluate, registry, retest,
+    supervise,
 };
 
 mod state_change;
@@ -182,12 +182,19 @@ pub struct StoredVerification {
     pub disposition: Disposition,
 }
 
-/// A record durably linked to its engagement chain through its verifier-owned
-/// write-ahead intent.
+/// A run durably linked to its engagement chain through its verifier-owned
+/// write-ahead intents.
+///
+/// `stored` is the run as every reader judges it: for a run of one record,
+/// that record; for a linked run, the run's view over its parts
+/// ([`crate::verification::linked`]) under the last part's artifact and
+/// record ID. `publication` is the last part's receipt. `parts` lists every
+/// record the run was published as, in chain order.
 #[derive(Clone, Debug)]
 pub struct PublishedVerification {
     pub stored: StoredVerification,
     pub publication: PublicationReceipt,
+    pub parts: Vec<StoredVerification>,
 }
 
 /// Typed failures at the record boundary. No failure can be promoted to a
@@ -532,18 +539,48 @@ impl LinkedEvidenceSnapshot {
         &self.events
     }
 
+    /// The chain's records grouped into runs, in sequence order
+    /// ([`crate::verification::linked::runs`]). A run with a missing,
+    /// duplicated or out-of-order part is an error, which every reader
+    /// reports as an integrity failure.
+    pub fn runs(
+        &self,
+    ) -> Result<
+        Vec<crate::verification::linked::LinkedRun<'_>>,
+        crate::verification::linked::LinkError,
+    > {
+        crate::verification::linked::runs(&self.records)
+    }
+
+    /// The exact linked record that `(artifact, record)` names: a record on
+    /// the chain itself, or a run's view under its last part's artifact. A
+    /// run's parts share one experiment, so the last part stands for all.
+    fn linked_record(
+        &self,
+        artifact: &Artifact,
+        record: &VerificationV1,
+    ) -> Result<&VerificationV1, RecordError> {
+        if let Some((_, stored)) = self
+            .records
+            .iter()
+            .find(|(linked, stored)| linked == artifact && stored == record)
+        {
+            return Ok(stored);
+        }
+        let runs = self.runs().map_err(|_| RecordError::InvalidRecord)?;
+        let run = runs
+            .iter()
+            .find(|run| run.artifact() == artifact && run.record() == record)
+            .ok_or(RecordError::InvalidRecord)?;
+        Ok(&run.parts().last().ok_or(RecordError::InvalidRecord)?.1)
+    }
+
     pub(crate) fn experiment(
         &self,
         artifact: &Artifact,
         record: &VerificationV1,
     ) -> Result<FrozenExperiment, RecordError> {
-        if !self
-            .records
-            .iter()
-            .any(|(linked, stored)| linked == artifact && stored == record)
-        {
-            return Err(RecordError::InvalidRecord);
-        }
+        let record = self.linked_record(artifact, record)?;
         let retained = read_record(&self.evidence, artifact)?;
         if &retained.record != record {
             return Err(RecordError::InvalidRecord);
@@ -555,11 +592,48 @@ impl LinkedEvidenceSnapshot {
     }
 
     /// Re-evaluate a retained record entirely from this immutable snapshot.
+    ///
+    /// The last part of a linked run stands for the run: every part is
+    /// re-evaluated from its own originals and the run's standing is the
+    /// worst of them. A part that is broken makes the run broken; otherwise a
+    /// retracted part, or one this build cannot evaluate, makes it stale. A
+    /// retest's pair must then be no stronger than all the run's rounds
+    /// allow. The run's view is returned.
     pub fn reevaluate(&self, artifact: &Artifact) -> Result<VerificationV1, RecordError> {
         if !self.records.iter().any(|(linked, _)| linked == artifact) {
             return Err(RecordError::InvalidRecord);
         }
-        snapshot_record(&self.evidence, artifact)
+        let runs = self.runs().map_err(|_| RecordError::InvalidRecord)?;
+        let Some(run) = runs
+            .iter()
+            .find(|run| run.is_linked() && run.artifact() == artifact)
+        else {
+            return snapshot_record(&self.evidence, artifact);
+        };
+        let mut stale = None;
+        let mut owner_failed = Vec::new();
+        for (part, _) in run.parts() {
+            match snapshot_record_evaluated(&self.evidence, part) {
+                Ok((_, failed)) => owner_failed.extend(failed),
+                Err(error)
+                    if matches!(
+                        error,
+                        RecordError::OracleUnavailable
+                            | RecordError::Evidence(EvidenceError::Withdrawn { .. })
+                    ) =>
+                {
+                    stale.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = stale {
+            return Err(error);
+        }
+        if !retest::consistent(run.record(), &owner_failed) {
+            return Err(RecordError::ReevaluationMismatch);
+        }
+        Ok(run.record().clone())
     }
 }
 
@@ -652,6 +726,10 @@ fn capture_linked_with(
         }
         records.push((index.record.clone(), record));
     }
+    // The chain is read as whole runs: a run with a missing, duplicated or
+    // out-of-order part breaks the chain's check and is never read as a
+    // shorter run.
+    crate::verification::linked::runs(&records).map_err(|_| RecordError::InvalidRecord)?;
     Ok(LinkedEvidenceSnapshot {
         evidence: snapshot,
         records,
@@ -747,6 +825,15 @@ fn snapshot_record(
     evidence: &impl RecordEvidence,
     artifact: &Artifact,
 ) -> Result<VerificationV1, RecordError> {
+    snapshot_record_evaluated(evidence, artifact).map(|(record, _)| record)
+}
+
+/// As [`snapshot_record`], also giving which rounds showed the owner's path
+/// failing, so a linked retest's pair can be judged over the whole run.
+fn snapshot_record_evaluated(
+    evidence: &impl RecordEvidence,
+    artifact: &Artifact,
+) -> Result<(VerificationV1, Vec<bool>), RecordError> {
     let retained = read_record(evidence, artifact)?;
     // Missing originals are integrity failures even when the oracle is unavailable.
     for input in &retained.inputs {
@@ -763,7 +850,12 @@ fn snapshot_record(
     if !reevaluation_matches(&retained.record, &evaluated) {
         return Err(RecordError::ReevaluationMismatch);
     }
-    Ok(retained.record)
+    let owner_failed = evaluated
+        .rounds
+        .iter()
+        .map(retest::owner_path_failed)
+        .collect();
+    Ok((retained.record, owner_failed))
 }
 
 struct LiveEvidence<'a> {
@@ -945,6 +1037,32 @@ fn evaluate_and_prepare_with(
     acquisition: Acquisition<'_>,
     context: VerificationContext,
 ) -> Result<PreparedVerification, RecordError> {
+    let mut parts = evaluate_and_prepare_run_with(evidence, acquisition, context)?;
+    if parts.len() != 1 {
+        return Err(RecordError::Schema);
+    }
+    Ok(parts.remove(0))
+}
+
+/// The most rounds one record of this oracle cites; a longer run is written
+/// as linked records of at most this many rounds each.
+fn part_rounds(oracle: &crate::wire::VersionedDigest) -> Result<usize, RecordError> {
+    crate::rounds::RecordRoundLimit::for_oracle(oracle)
+        .and_then(|limit| usize::try_from(limit.max_rounds).ok())
+        .filter(|rounds| *rounds > 0)
+        .ok_or(RecordError::OracleUnavailable)
+}
+
+/// Evaluate a sealed acquisition once and prepare every record its run is
+/// published as. A run that fits one record gives one candidate without
+/// `part`. A longer run gives one candidate per part, in chain order: part
+/// `k` takes the sequence after part `k - 1` and names its digest as its
+/// predecessor, so every part is fixed before any is written.
+fn evaluate_and_prepare_run_with(
+    evidence: &impl RecordEvidence,
+    acquisition: Acquisition<'_>,
+    context: VerificationContext,
+) -> Result<Vec<PreparedVerification>, RecordError> {
     let evidence_case_id = evidence.case_id();
     if acquisition
         .settlement
@@ -984,20 +1102,6 @@ fn evaluate_and_prepare_with(
     let candidate_only = |index: usize| {
         retest_run.is_none_or(|retest| retest.phases[index] == RoundPhase::RetestCandidate)
     };
-    let summary = summarize(
-        evaluated
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| candidate_only(*index))
-            .map(|(_, (_, evaluation))| evaluation),
-    );
-    let record_id = VerificationId::generate();
-    let run_nonce: RunNonce = record_id
-        .as_str()
-        .strip_prefix("V-")
-        .expect("generated verification ID has its prefix")
-        .parse()
-        .expect("generated UUID token is a 128-bit lowercase nonce");
     let property = acquisition
         .experiment
         .property
@@ -1007,10 +1111,16 @@ fn evaluate_and_prepare_with(
         .iter()
         .map(|(_, evaluation)| retest::owner_path_failed(evaluation))
         .collect::<Vec<_>>();
+    let evaluations = evaluated
+        .iter()
+        .map(|(_, evaluation)| evaluation.clone())
+        .collect::<Vec<_>>();
     let mut rounds = evaluated
         .into_iter()
         .map(|(round, evaluation)| record_round(round, evaluation, acquisition.experiment, oracle))
         .collect::<Result<Vec<_>, _>>()?;
+    // A retest's two results are the run's, decided over every round of the
+    // run; each part of a linked retest carries the same pair.
     let retest = match retest_run {
         None => None,
         Some(executed) => {
@@ -1036,86 +1146,147 @@ fn evaluate_and_prepare_with(
             })
         }
     };
-    let record = VerificationV1 {
-        schema: VerificationV1Tag::VerificationV1,
-        record_id: record_id.clone(),
-        kind: if retest.is_some() {
-            RecordKind::Retest
-        } else {
-            RecordKind::Verify
-        },
-        engagement: acquisition.engagement.clone(),
-        sequence: context.sequence,
-        prev_record_digest: context.prev_record_digest,
-        lead_id: context.lead_id,
-        lead_revision: context.lead_revision,
-        engagement_revision: acquisition.experiment.engagement.revision,
-        property: Property {
-            id: Some(wire_text(property.label.as_str())?),
-            digest: property.digest.clone(),
-        },
-        policy_rule: context.policy_rule,
-        slots: slots(acquisition.experiment)?,
-        profile: context.profile,
-        template: acquisition.experiment.template.clone(),
-        experiment_digest: acquisition.experiment_digest.clone(),
-        oracle: acquisition.experiment.oracle.clone(),
-        validation: DeterministicTag::Deterministic,
-        run_id: acquisition.run.clone(),
-        run_nonce,
-        rounds,
-        result: summary.result,
-        exposure: summary.exposure,
-        reproduction: summary.reproduction,
-        target: context.target,
-        environment_kind: context.environment_kind,
-        custody: context.custody,
-        target_isolation: context.target_isolation,
-        enforcement: context.enforcement,
-        destination_time_enforced: context.destination_time_enforced,
-        request_ceiling_enforced: context.request_ceiling_enforced,
-        accounting: acquisition.accounting.clone(),
-        edit_surface_start: context.edit_surface_start,
-        edit_surface_end: context.edit_surface_end,
-        effects: context.effects,
-        cleanup: acquisition.cleanup,
-        instrument: context.instrument,
-        verifier: context.verifier,
-        retest,
-        operator_registry_digest: context.operator_registry_digest,
-        limitations: oracle
-            .known_misses()
-            .iter()
-            .map(|miss| wire_text(miss))
-            .collect::<Result<_, _>>()?,
-        started_at: context.started_at,
-        finished_at: context.finished_at,
-    };
+    let slots = slots(acquisition.experiment)?;
+    let limitations = oracle
+        .known_misses()
+        .iter()
+        .map(|miss| wire_text(miss))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ranges = crate::verification::linked::part_ranges(
+        rounds.len(),
+        part_rounds(&acquisition.experiment.oracle)?,
+    );
+    let of = u64::try_from(ranges.len()).map_err(|_| RecordError::Schema)?;
+    let mut sequence = context.sequence;
+    let mut predecessor = context.prev_record_digest.clone();
+    let mut prepared = Vec::with_capacity(ranges.len());
+    for (index, range) in ranges.into_iter().enumerate() {
+        let summary = summarize(
+            range
+                .clone()
+                .filter(|index| candidate_only(*index))
+                .map(|index| &evaluations[index]),
+        );
+        let part_rounds = rounds[range.clone()].to_vec();
+        let part = (of > 1).then(|| crate::wire::RecordPart {
+            index: index as u64 + 1,
+            of,
+            first_round: part_rounds.first().map_or(0, |round| round.number),
+            last_round: part_rounds.last().map_or(0, |round| round.number),
+        });
+        let record_id = VerificationId::generate();
+        let run_nonce: RunNonce = record_id
+            .as_str()
+            .strip_prefix("V-")
+            .expect("generated verification ID has its prefix")
+            .parse()
+            .expect("generated UUID token is a 128-bit lowercase nonce");
+        let record = VerificationV1 {
+            schema: VerificationV1Tag::VerificationV1,
+            record_id: record_id.clone(),
+            kind: if retest.is_some() {
+                RecordKind::Retest
+            } else {
+                RecordKind::Verify
+            },
+            engagement: acquisition.engagement.clone(),
+            sequence,
+            prev_record_digest: predecessor.clone(),
+            lead_id: context.lead_id.clone(),
+            lead_revision: context.lead_revision,
+            engagement_revision: acquisition.experiment.engagement.revision,
+            property: Property {
+                id: Some(wire_text(property.label.as_str())?),
+                digest: property.digest.clone(),
+            },
+            policy_rule: context.policy_rule.clone(),
+            slots: slots.clone(),
+            profile: context.profile,
+            template: acquisition.experiment.template.clone(),
+            experiment_digest: acquisition.experiment_digest.clone(),
+            oracle: acquisition.experiment.oracle.clone(),
+            validation: DeterministicTag::Deterministic,
+            run_id: acquisition.run.clone(),
+            run_nonce,
+            rounds: part_rounds,
+            result: summary.result,
+            exposure: summary.exposure,
+            reproduction: summary.reproduction,
+            target: context.target.clone(),
+            environment_kind: context.environment_kind,
+            custody: context.custody,
+            target_isolation: context.target_isolation,
+            enforcement: context.enforcement,
+            destination_time_enforced: context.destination_time_enforced,
+            request_ceiling_enforced: context.request_ceiling_enforced,
+            accounting: acquisition.accounting.clone(),
+            edit_surface_start: context.edit_surface_start.clone(),
+            edit_surface_end: context.edit_surface_end.clone(),
+            effects: context.effects,
+            cleanup: acquisition.cleanup,
+            instrument: context.instrument.clone(),
+            verifier: context.verifier.clone(),
+            retest: retest.clone(),
+            operator_registry_digest: context.operator_registry_digest.clone(),
+            part,
+            limitations: limitations.clone(),
+            started_at: context.started_at.clone(),
+            finished_at: context.finished_at.clone(),
+        };
 
-    let bytes = wire::to_vec(&record).map_err(|_| RecordError::Schema)?;
-    let inputs = record
-        .lineage_inputs(acquisition.experiment_artifact)
-        .map_err(lineage_error)?;
-    // Preparation verifies that the referenced originals remain readable, but
-    // does not store the candidate record. Publication can therefore persist
-    // its intent before the first record write.
-    let reevaluated = evidence.read_scope(|reader| {
-        check_readable_inputs(reader, &inputs)?;
-        reevaluate_record(reader, &record, &inputs)
-    })?;
-    if !reevaluation_matches(&record, &reevaluated) {
-        return Err(RecordError::ReevaluationMismatch);
+        let bytes = wire::to_vec(&record).map_err(|_| RecordError::Schema)?;
+        let inputs = record
+            .lineage_inputs(acquisition.experiment_artifact)
+            .map_err(lineage_error)?;
+        // Preparation verifies that the referenced originals remain readable,
+        // but does not store the candidate record. Publication can therefore
+        // persist every part's intent before the first record write.
+        let reevaluated = evidence.read_scope(|reader| {
+            check_readable_inputs(reader, &inputs)?;
+            reevaluate_record(reader, &record, &inputs)
+        })?;
+        if !reevaluation_matches(&record, &reevaluated) {
+            return Err(RecordError::ReevaluationMismatch);
+        }
+        let reasons = retest::deciding_rounds(&record)
+            .flat_map(|(_, round)| round.reason_codes.iter().cloned())
+            .collect::<Vec<_>>();
+        predecessor = Some(Sha256Digest::of(&bytes));
+        sequence = sequence.checked_add(1).ok_or(RecordError::Schema)?;
+        prepared.push(PreparedVerification {
+            bytes,
+            inputs,
+            disposition: disposition(record.result, &reasons),
+            evidence_case_id: evidence_case_id.map(str::to_owned),
+            record,
+        });
     }
-    let reasons = retest::deciding_rounds(&record)
-        .flat_map(|(_, round)| round.reason_codes.iter().cloned())
-        .collect::<Vec<_>>();
-    Ok(PreparedVerification {
-        bytes,
-        inputs,
-        disposition: disposition(record.result, &reasons),
-        evidence_case_id: evidence_case_id.map(str::to_owned),
-        record,
-    })
+    // The run is judged as one record: its parts must link, and a retest's
+    // pair must be no stronger than every round of the run allows.
+    if prepared.len() > 1 {
+        let linked = prepared
+            .iter()
+            .map(|part| {
+                (
+                    Artifact {
+                        artifact_id: "art_prepared_part"
+                            .parse()
+                            .expect("a valid placeholder artifact ID"),
+                        digest: Sha256Digest::of(&part.bytes),
+                    },
+                    part.record.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let runs = crate::verification::linked::runs(&linked).map_err(|_| RecordError::Schema)?;
+        let [run] = runs.as_slice() else {
+            return Err(RecordError::Schema);
+        };
+        if !retest::consistent(run.record(), &owner_failed) {
+            return Err(RecordError::ReevaluationMismatch);
+        }
+    }
+    Ok(prepared)
 }
 
 fn store_prepared(
@@ -1172,24 +1343,48 @@ fn evaluate_and_publish_with(
             .checked_add(1)
             .ok_or(StoreError::CounterRange)?;
         context.prev_record_digest = head.record_digest.clone();
-        let prepared = evaluate_and_prepare_with(evidence, acquisition.clone(), context.clone())?;
-        let intent = PublicationIntentV1 {
-            schema: PublicationIntentV1Tag::PublicationIntentV1,
-            intent_id: PublicationIntentId::generate(),
-            engagement: acquisition.engagement.clone(),
-            run_id: acquisition.run.clone(),
-            record_id: prepared.record.record_id.clone(),
-            record_digest: Sha256Digest::of(&prepared.bytes),
-            expected_head: head,
-            state: PublicationState::Pending,
-            artifact_id: None,
-        };
+        let prepared =
+            evaluate_and_prepare_run_with(evidence, acquisition.clone(), context.clone())?;
+        // Each part names the part before it as its expected head, so the
+        // intents for every part are durable before the first link.
+        let mut intents: Vec<PublicationIntentV1> = Vec::with_capacity(prepared.len());
+        for part in &prepared {
+            let expected_head = match intents.last() {
+                None => head.clone(),
+                Some(previous) => crate::wire::Checkpoint {
+                    engagement: acquisition.engagement.clone(),
+                    sequence: previous
+                        .expected_head
+                        .sequence
+                        .checked_add(1)
+                        .ok_or(StoreError::CounterRange)?,
+                    record_digest: Some(previous.record_digest.clone()),
+                },
+            };
+            intents.push(PublicationIntentV1 {
+                schema: PublicationIntentV1Tag::PublicationIntentV1,
+                intent_id: PublicationIntentId::generate(),
+                engagement: acquisition.engagement.clone(),
+                run_id: acquisition.run.clone(),
+                record_id: part.record.record_id.clone(),
+                record_digest: Sha256Digest::of(&part.bytes),
+                expected_head,
+                state: PublicationState::Pending,
+                artifact_id: None,
+            });
+        }
         let staged = if let Some(execution) = acquisition.settlement {
-            store.settle_and_stage_publication(execution, &intent, &prepared)
+            let parts = intents.iter().zip(&prepared).collect::<Vec<_>>();
+            store.settle_and_stage_publication(execution, &parts)
         } else {
             #[cfg(test)]
             {
-                store.stage_publication_fixture(&intent, &prepared.bytes, &prepared.inputs)
+                let parts = intents
+                    .iter()
+                    .zip(&prepared)
+                    .map(|(intent, part)| (intent, part.bytes.as_slice(), part.inputs.as_slice()))
+                    .collect::<Vec<_>>();
+                store.stage_publication_parts_fixture(&parts)
             }
             #[cfg(not(test))]
             {
@@ -1201,7 +1396,7 @@ fn evaluate_and_publish_with(
             Err(StoreError::HeadMoved) => continue,
             Err(error) => return Err(error.into()),
         }
-        match finish_staged_publication(evidence, store, &intent) {
+        match finish_staged_publication(evidence, store, &intents) {
             Ok(published) => return Ok(published),
             Err(PublicationError::Store(StoreError::HeadMoved)) => continue,
             Err(error) => return Err(error),
@@ -1215,17 +1410,75 @@ fn reconcile_publication_with(
     store: &mut Store,
     run: &RunId,
 ) -> Result<PublishedVerification, PublicationError> {
-    let intent = store
-        .publication_for_reconciliation(run)?
-        .ok_or(StoreError::SelectorNotFound)?;
-    finish_staged_publication(evidence, store, &intent)
+    let intents = store.publication_for_reconciliation(run)?;
+    if intents.is_empty() {
+        return Err(StoreError::SelectorNotFound.into());
+    }
+    finish_staged_publication(evidence, store, &intents)
 }
 
+/// Write every part of a run to Investigation under its own intent key, read
+/// each back and re-evaluate it, then link all parts in one coordination
+/// transaction. A crash between two Investigation writes leaves nothing on
+/// the chain; reconciliation finishes the same parts from their durable
+/// intents and staged bytes.
 fn finish_staged_publication(
     evidence: &impl RecordEvidence,
     store: &mut Store,
-    intent: &PublicationIntentV1,
+    intents: &[PublicationIntentV1],
 ) -> Result<PublishedVerification, PublicationError> {
+    let mut checked = Vec::with_capacity(intents.len());
+    for intent in intents {
+        checked.push(check_staged_publication(evidence, store, intent)?);
+    }
+    let receipts = store.complete_publications(&checked)?;
+    let mut parts = Vec::with_capacity(checked.len());
+    for publication in checked {
+        let record = publication.retained.record;
+        let reasons = retest::deciding_rounds(&record)
+            .flat_map(|(_, round)| round.reason_codes.iter().cloned())
+            .collect::<Vec<_>>();
+        parts.push(StoredVerification {
+            artifact: publication.artifact,
+            disposition: disposition(record.result, &reasons),
+            record,
+        });
+    }
+    let publication = receipts.into_iter().last().ok_or(StoreError::Integrity)?;
+    let stored = if let [single] = parts.as_slice() {
+        single.clone()
+    } else {
+        let linked = parts
+            .iter()
+            .map(|part| (part.artifact.clone(), part.record.clone()))
+            .collect::<Vec<_>>();
+        let runs =
+            crate::verification::linked::runs(&linked).map_err(|_| RecordError::InvalidRecord)?;
+        let [run] = runs.as_slice() else {
+            return Err(RecordError::InvalidRecord.into());
+        };
+        let record = run.record().clone();
+        let reasons = retest::deciding_rounds(&record)
+            .flat_map(|(_, round)| round.reason_codes.iter().cloned())
+            .collect::<Vec<_>>();
+        StoredVerification {
+            artifact: run.artifact().clone(),
+            disposition: disposition(record.result, &reasons),
+            record,
+        }
+    };
+    Ok(PublishedVerification {
+        stored,
+        publication,
+        parts,
+    })
+}
+
+fn check_staged_publication(
+    evidence: &impl RecordEvidence,
+    store: &mut Store,
+    intent: &PublicationIntentV1,
+) -> Result<VerifiedPublication, PublicationError> {
     let staged = store.staged_publication(intent)?;
     let evidence_case_id = evidence.case_id();
     if staged
@@ -1274,27 +1527,11 @@ fn finish_staged_publication(
         }
         Ok(retained)
     })?;
-    let checked = VerifiedPublication {
+    Ok(VerifiedPublication {
         intent: intent.intent_id.clone(),
         artifact,
         retained,
         evidence_case_id: evidence_case_id.map(str::to_owned),
-    };
-    let publication = store.complete_publication(&checked)?;
-    let record = checked.retained.record;
-    let reasons = record
-        .rounds
-        .iter()
-        .flat_map(|round| round.reason_codes.iter().cloned())
-        .collect::<Vec<_>>();
-    let stored = StoredVerification {
-        artifact: checked.artifact,
-        disposition: disposition(record.result, &reasons),
-        record,
-    };
-    Ok(PublishedVerification {
-        stored,
-        publication,
     })
 }
 
@@ -1705,44 +1942,9 @@ struct Summary {
 }
 
 fn summarize<'a>(evaluations: impl Iterator<Item = &'a Evaluation>) -> Summary {
-    let evaluations = evaluations.collect::<Vec<_>>();
-    let true_count = evaluations
-        .iter()
-        .filter(|evaluation| evaluation.result == Verdict::True)
-        .count();
-    let result = if evaluations
-        .iter()
-        .any(|evaluation| evaluation.result == Verdict::Error)
-    {
-        OracleResult::Error
-    } else if evaluations.is_empty()
-        || evaluations
-            .iter()
-            .any(|evaluation| evaluation.result == Verdict::Invalid)
-    {
-        OracleResult::Invalid
-    } else if true_count > 0 {
-        OracleResult::True
-    } else {
-        OracleResult::False
-    };
-    let exposure = if result == OracleResult::True
-        && evaluations
-            .iter()
-            .any(|evaluation| evaluation.exposure == Some(Exposure::Unauthenticated))
-    {
-        Some(Exposure::Unauthenticated)
-    } else if result == OracleResult::True {
-        Some(Exposure::CrossPrincipal)
-    } else {
-        None
-    };
-    let reproduction = match result {
-        OracleResult::True if true_count == evaluations.len() => Reproduction::Reproduced,
-        OracleResult::True => Reproduction::Intermittent,
-        OracleResult::False => Reproduction::NotReproduced,
-        OracleResult::Invalid | OracleResult::Error => Reproduction::NotAttempted,
-    };
+    let (result, exposure, reproduction) = crate::verification::linked::summarize(
+        evaluations.map(|evaluation| (OracleResult::from(evaluation.result), evaluation.exposure)),
+    );
     Summary {
         result,
         exposure,

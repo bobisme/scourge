@@ -68,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("017_check_cleanup.sql"),
     include_str!("018_lead_event_history.sql"),
     include_str!("019_recovery_query.sql"),
+    include_str!("020_linked_records.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -2000,28 +2001,37 @@ impl Store {
         record_bytes: &[u8],
         inputs: &[Artifact],
     ) -> Result<u64> {
-        self.stage_publication_inner(intent, record_bytes, inputs, None, None)
+        self.stage_publication_inner(&[(intent, record_bytes, inputs)], None, None)
     }
 
-    /// Settle an exact acquired run and its verifier-evaluated candidate in
-    /// one transaction. An exact retry returns the original staging receipt.
+    /// Stage every part of a fixture run in one transaction.
+    #[cfg(test)]
+    pub(crate) fn stage_publication_parts_fixture(
+        &mut self,
+        parts: &[(&PublicationIntentV1, &[u8], &[Artifact])],
+    ) -> Result<u64> {
+        self.stage_publication_inner(parts, None, None)
+    }
+
+    /// Settle an exact acquired run and the verifier-evaluated candidates of
+    /// every record it is published as, in one transaction. An exact retry
+    /// returns the original staging receipt.
     pub(crate) fn settle_and_stage_publication(
         &mut self,
         execution: &ExecutedRounds,
-        intent: &PublicationIntentV1,
-        evaluated: &PreparedVerification,
+        parts: &[(&PublicationIntentV1, &PreparedVerification)],
     ) -> Result<u64> {
-        let (record_bytes, inputs, case_id) = evaluated.staged_material();
-        if case_id != Some(execution.evidence_case_id()) {
-            return Err(StoreError::Conflict);
+        let mut staged = Vec::with_capacity(parts.len());
+        let mut case = None;
+        for (intent, evaluated) in parts {
+            let (record_bytes, inputs, case_id) = evaluated.staged_material();
+            if case_id != Some(execution.evidence_case_id()) {
+                return Err(StoreError::Conflict);
+            }
+            case = case_id;
+            staged.push((*intent, record_bytes, inputs));
         }
-        self.stage_publication_inner(
-            intent,
-            record_bytes,
-            inputs,
-            Some(execution.settlement()),
-            case_id,
-        )
+        self.stage_publication_inner(&staged, Some(execution.settlement()), case)
     }
 
     #[cfg(test)]
@@ -2034,106 +2044,123 @@ impl Store {
         inputs: &[Artifact],
     ) -> Result<u64> {
         self.stage_publication_inner(
-            intent,
-            record_bytes,
-            inputs,
+            &[(intent, record_bytes, inputs)],
             Some((acceptance, acquired)),
             Some(FIXTURE_EVIDENCE_CASE),
         )
     }
 
+    /// Write the intent and candidate of every part of one run, in part
+    /// order, in one transaction (plan §7.5; record-round-limit.md). Part 1
+    /// names the current checkpoint; each later part names the part before
+    /// it. So every part's intent is durable before the first link.
     fn stage_publication_inner(
         &mut self,
-        intent: &PublicationIntentV1,
-        record_bytes: &[u8],
-        inputs: &[Artifact],
+        parts: &[(&PublicationIntentV1, &[u8], &[Artifact])],
         acquisition: Option<(&RunAcceptance, &Run)>,
         evidence_case_id: Option<&str>,
     ) -> Result<u64> {
-        if intent.engagement != intent.expected_head.engagement
-            || intent.state != PublicationState::Pending
-            || intent.artifact_id.is_some()
-        {
+        let Some((first, _, _)) = parts.first() else {
             return Err(StoreError::Conflict);
+        };
+        let of = u64::try_from(parts.len()).map_err(|_| StoreError::Conflict)?;
+        let mut encoded_inputs = Vec::with_capacity(parts.len());
+        for (position, (intent, _, inputs)) in parts.iter().enumerate() {
+            if intent.engagement != intent.expected_head.engagement
+                || intent.engagement != first.engagement
+                || intent.run_id != first.run_id
+                || intent.state != PublicationState::Pending
+                || intent.artifact_id.is_some()
+            {
+                return Err(StoreError::Conflict);
+            }
+            if position > 0 {
+                let previous = parts[position - 1].0;
+                if intent.expected_head.sequence
+                    != previous
+                        .expected_head
+                        .sequence
+                        .checked_add(1)
+                        .ok_or(StoreError::CounterRange)?
+                    || intent.expected_head.record_digest.as_ref() != Some(&previous.record_digest)
+                {
+                    return Err(StoreError::Conflict);
+                }
+            }
+            encoded_inputs.push(encode_publication_inputs(inputs)?);
         }
-        let encoded_inputs = encode_publication_inputs(inputs)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = publication_by_id(&tx, &intent.intent_id)?;
-        if let Some(stored) = &existing {
-            if !same_intent_identity(stored, intent) {
+        let mut existing = Vec::with_capacity(parts.len());
+        for (position, (intent, record_bytes, inputs)) in parts.iter().enumerate() {
+            let Some(stored) = publication_by_id(&tx, &intent.intent_id)? else {
+                continue;
+            };
+            if !same_intent_identity(&stored, intent)
+                || publication_part(&tx, &intent.intent_id)? != (position as u64 + 1, of)
+            {
                 return Err(StoreError::Conflict);
             }
             let staged = publication_candidate_in(&tx, intent)?.ok_or(StoreError::Integrity)?;
-            if staged.record_bytes != record_bytes
-                || staged.inputs != inputs
+            if staged.record_bytes != *record_bytes
+                || staged.inputs != *inputs
                 || staged.evidence_case_id.as_deref() != evidence_case_id
             {
                 return Err(StoreError::Conflict);
             }
-        } else {
-            let (_, head) = checkpoint_in(&tx, &intent.engagement)?;
-            if head != intent.expected_head {
-                return Err(StoreError::HeadMoved);
-            }
-            if exists(
-                &tx,
-                "SELECT 1 FROM publication_intents WHERE run_id=? AND state IN ('pending','complete')",
-                [intent.run_id.as_str()],
-            )? {
+            existing.push(stored);
+        }
+        if !existing.is_empty() {
+            // An exact retry of a staging that committed: every part exists.
+            if existing.len() != parts.len() {
                 return Err(StoreError::Conflict);
             }
-        }
-        if let Some(stored) = &existing {
-            if stored.state == "pending" {
-                require_keyed_publication_settlement(&tx, intent)?;
+            for (stored, (intent, _, _)) in existing.iter().zip(parts) {
+                if stored.state == "pending" {
+                    require_keyed_publication_settlement(&tx, intent)?;
+                }
             }
-            return publication_intent_revision(&tx, &intent.intent_id);
+            return publication_intent_revision(&tx, &first.intent_id);
         }
+        let (_, head) = checkpoint_in(&tx, &first.engagement)?;
+        if head != first.expected_head {
+            return Err(StoreError::HeadMoved);
+        }
+        if exists(
+            &tx,
+            "SELECT 1 FROM publication_intents WHERE run_id=? AND state IN ('pending','complete')",
+            [first.run_id.as_str()],
+        )? {
+            return Err(StoreError::Conflict);
+        }
+        let records = parts
+            .iter()
+            .map(|(intent, record_bytes, _)| decode_publication_record(intent, record_bytes))
+            .collect::<Result<Vec<_>>>()?;
+        let merged = linked_run_view(parts, &records)?;
         if let Some((acceptance, acquired)) = acquisition {
-            let record = decode_publication_record(intent, record_bytes)?;
             let case_id = evidence_case_id.ok_or(StoreError::Integrity)?;
-            settle_publication_run(&tx, acceptance, acquired, intent, &record, inputs, case_id)?;
-            validate_publication_record_fields(&tx, intent, &record)?;
+            let settled = parts
+                .iter()
+                .zip(&records)
+                .map(|((intent, _, inputs), record)| (*intent, record, *inputs))
+                .collect::<Vec<_>>();
+            settle_publication_run(&tx, acceptance, acquired, &settled, &merged, case_id)?;
+            for ((intent, _, _), record) in parts.iter().zip(&records) {
+                validate_publication_record_fields(&tx, intent, record)?;
+            }
         } else {
             #[cfg(test)]
             {
-                require_unkeyed_publication(&tx, intent)?;
-                validate_publication_record(&tx, intent, record_bytes)?;
+                require_unkeyed_publication(&tx, first)?;
+                for (intent, record_bytes, _) in parts {
+                    validate_publication_record(&tx, intent, record_bytes)?;
+                }
             }
             #[cfg(not(test))]
             return Err(StoreError::Conflict);
         }
-        tx.execute(
-            "INSERT INTO publication_intents
-             (id, engagement_id, run_id, record_id, record_digest, expected_sequence,
-              expected_digest, state, artifact_id, candidate_required)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, 1)",
-            params![
-                intent.intent_id.as_str(),
-                intent.engagement.as_str(),
-                intent.run_id.as_str(),
-                intent.record_id.as_str(),
-                intent.record_digest.as_str(),
-                integer(intent.expected_head.sequence)?,
-                intent
-                    .expected_head
-                    .record_digest
-                    .as_ref()
-                    .map(|v| v.as_str())
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO publication_candidates (intent_id, record_bytes, inputs, evidence_case_id)
-             VALUES (?, ?, ?, ?)",
-            params![
-                intent.intent_id.as_str(),
-                record_bytes,
-                encoded_inputs,
-                evidence_case_id
-            ],
-        )?;
         #[cfg(test)]
         let operation = if acquisition.is_some() {
             VERIFIED_PUBLICATION_INTENT
@@ -2142,7 +2169,45 @@ impl Store {
         };
         #[cfg(not(test))]
         let operation = VERIFIED_PUBLICATION_INTENT;
-        commit(tx, operation, intent.intent_id.as_str())
+        let mut revision = 0;
+        for (position, ((intent, record_bytes, _), encoded_inputs)) in
+            parts.iter().zip(&encoded_inputs).enumerate()
+        {
+            tx.execute(
+                "INSERT INTO publication_intents
+                 (id, engagement_id, run_id, record_id, record_digest, expected_sequence,
+                  expected_digest, state, artifact_id, candidate_required, part_index, part_of)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, 1, ?, ?)",
+                params![
+                    intent.intent_id.as_str(),
+                    intent.engagement.as_str(),
+                    intent.run_id.as_str(),
+                    intent.record_id.as_str(),
+                    intent.record_digest.as_str(),
+                    integer(intent.expected_head.sequence)?,
+                    intent
+                        .expected_head
+                        .record_digest
+                        .as_ref()
+                        .map(|v| v.as_str()),
+                    integer(position as u64 + 1)?,
+                    integer(of)?,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO publication_candidates (intent_id, record_bytes, inputs, evidence_case_id)
+                 VALUES (?, ?, ?, ?)",
+                params![
+                    intent.intent_id.as_str(),
+                    record_bytes,
+                    encoded_inputs,
+                    evidence_case_id
+                ],
+            )?;
+            revision = advance(&tx, operation, intent.intent_id.as_str())?;
+        }
+        tx.commit()?;
+        Ok(revision)
     }
 
     /// Load the immutable replay material for an exact verifier intent.
@@ -2170,13 +2235,19 @@ impl Store {
     /// ```
     /// ```compile_fail
     /// use scourge_core::store::Store;
-    /// let _ = Store::complete_publication;
+    /// let _ = Store::complete_publications;
     /// ```
     /// ```compile_fail
     /// use scourge_core::store::Store;
     /// let _ = Store::complete_legacy_publication_reconciliation;
     /// ```
     pub fn publication(&self, run: &RunId) -> Result<Option<PublicationIntentV1>> {
+        Ok(publication_in(&self.db, run)?.pop())
+    }
+
+    /// Every live publication of a run, in part order: one for a run of one
+    /// record, one per part for a linked run.
+    pub fn publications(&self, run: &RunId) -> Result<Vec<PublicationIntentV1>> {
         publication_in(&self.db, run)
     }
 
@@ -2193,29 +2264,33 @@ impl Store {
 
     /// Check a pending intent's execution authority before reconciliation
     /// accesses Investigation. Complete historical receipts are read-only.
-    pub fn publication_for_reconciliation(
-        &self,
-        run: &RunId,
-    ) -> Result<Option<PublicationIntentV1>> {
+    pub fn publication_for_reconciliation(&self, run: &RunId) -> Result<Vec<PublicationIntentV1>> {
         let tx = self.db.unchecked_transaction()?;
-        let intent = publication_in(&tx, run)?;
-        if let Some(pending) = intent
-            .as_ref()
+        let intents = publication_in(&tx, run)?;
+        for pending in intents
+            .iter()
             .filter(|intent| intent.state == PublicationState::Pending)
         {
             require_keyed_publication_settlement(&tx, pending)?;
         }
-        Ok(intent)
+        Ok(intents)
     }
 
-    /// Link a publication whose exact receipt, bytes, ordered lineage and
-    /// oracle evaluation were checked by the registered verifier.
-    pub(crate) fn complete_publication(
+    /// Link the publications of one run whose exact receipts, bytes, ordered
+    /// lineage and oracle evaluation were checked by the registered verifier.
+    ///
+    /// Link every part of one run in one transaction, in part order, each on
+    /// top of the one before it. Either every part is linked or none is, so
+    /// no reader ever sees part of a run on the chain.
+    pub(crate) fn complete_publications(
         &mut self,
-        verified: &VerifiedPublication,
-    ) -> Result<PublicationReceipt> {
-        let (intent, artifact, record_bytes, inputs, case_id) = verified.staged_material();
-        self.complete_publication_inner(intent, artifact, record_bytes, inputs, case_id)
+        verified: &[VerifiedPublication],
+    ) -> Result<Vec<PublicationReceipt>> {
+        let parts = verified
+            .iter()
+            .map(VerifiedPublication::staged_material)
+            .collect::<Vec<_>>();
+        self.complete_publication_inner(&parts)
     }
 
     #[cfg(test)]
@@ -2233,110 +2308,173 @@ impl Store {
         let case_id = staged
             .as_ref()
             .and_then(|staged| staged.evidence_case_id.as_deref());
-        self.complete_publication_inner(intent, artifact, record_bytes, inputs, case_id)
+        let mut receipts =
+            self.complete_publication_inner(&[(intent, artifact, record_bytes, inputs, case_id)])?;
+        receipts.pop().ok_or(StoreError::Integrity)
     }
 
+    #[allow(clippy::type_complexity)]
     fn complete_publication_inner(
         &mut self,
-        intent: &PublicationIntentId,
-        artifact: &Artifact,
-        record_bytes: &[u8],
-        inputs: &[Artifact],
-        evidence_case_id: Option<&str>,
-    ) -> Result<PublicationReceipt> {
-        if artifact.digest != Sha256Digest::of(record_bytes) {
+        parts: &[(
+            &PublicationIntentId,
+            &Artifact,
+            &[u8],
+            &[Artifact],
+            Option<&str>,
+        )],
+    ) -> Result<Vec<PublicationReceipt>> {
+        if parts.is_empty() {
             return Err(StoreError::Integrity);
         }
-        let record: VerificationV1 = crate::canonical::from_canonical_slice(record_bytes)
-            .map_err(|_| StoreError::Integrity)?;
+        let mut records = Vec::with_capacity(parts.len());
+        for (_, artifact, record_bytes, _, _) in parts {
+            if artifact.digest != Sha256Digest::of(record_bytes) {
+                return Err(StoreError::Integrity);
+            }
+            let record: VerificationV1 = crate::canonical::from_canonical_slice(record_bytes)
+                .map_err(|_| StoreError::Integrity)?;
+            records.push(record);
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored = publication_by_id(&tx, intent)?.ok_or(StoreError::SelectorNotFound)?;
-        let mut publication = decode_publication(stored)?;
-        if publication.state == PublicationState::Pending {
-            require_keyed_publication_settlement(&tx, &publication)?;
-        }
-        if publication_candidate_required(&tx, intent)? {
-            let staged =
-                publication_candidate_in(&tx, &publication)?.ok_or(StoreError::Integrity)?;
-            if staged.record_bytes != record_bytes
-                || staged.inputs != inputs
-                || staged
-                    .evidence_case_id
-                    .as_deref()
-                    .is_some_and(|case_id| Some(case_id) != evidence_case_id)
+        let of = u64::try_from(parts.len()).map_err(|_| StoreError::Integrity)?;
+        let mut publications = Vec::with_capacity(parts.len());
+        for (position, ((intent, artifact, record_bytes, inputs, evidence_case_id), record)) in
+            parts.iter().zip(&records).enumerate()
+        {
+            let stored = publication_by_id(&tx, intent)?.ok_or(StoreError::SelectorNotFound)?;
+            let publication = decode_publication(stored)?;
+            if publication_part(&tx, intent)? != (position as u64 + 1, of)
+                || publication.run_id != records[0].run_id
             {
                 return Err(StoreError::Integrity);
             }
-        }
-        validate_publication_candidate(&tx, &publication, artifact, &record)?;
-        let index = verification_index(&record, artifact.clone());
-        match publication.state {
-            PublicationState::Complete => {
-                if publication.artifact_id.as_ref() != Some(&artifact.artifact_id)
-                    || !verification_matches(&tx, intent, &index)?
+            if publication.state == PublicationState::Pending {
+                require_keyed_publication_settlement(&tx, &publication)?;
+            }
+            if publication_candidate_required(&tx, intent)? {
+                let staged =
+                    publication_candidate_in(&tx, &publication)?.ok_or(StoreError::Integrity)?;
+                if staged.record_bytes != *record_bytes
+                    || staged.inputs != *inputs
+                    || staged
+                        .evidence_case_id
+                        .as_deref()
+                        .is_some_and(|case_id| Some(case_id) != *evidence_case_id)
                 {
                     return Err(StoreError::Integrity);
                 }
-                let revision =
-                    publication_revision(&tx, "publication.link", record.record_id.as_str())?;
-                return Ok(PublicationReceipt {
-                    revision,
-                    intent: publication,
-                    index,
-                });
+            }
+            validate_publication_candidate(&tx, &publication, artifact, record)?;
+            publications.push(publication);
+        }
+        let state = publications[0].state;
+        if publications
+            .iter()
+            .any(|publication| publication.state != state)
+        {
+            return Err(StoreError::Integrity);
+        }
+        match state {
+            PublicationState::Complete => {
+                let mut receipts = Vec::with_capacity(parts.len());
+                for (((intent, artifact, _, _, _), record), publication) in
+                    parts.iter().zip(&records).zip(publications)
+                {
+                    let index = verification_index(record, (*artifact).clone());
+                    if publication.artifact_id.as_ref() != Some(&artifact.artifact_id)
+                        || !verification_matches(&tx, intent, &index)?
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    let revision =
+                        publication_revision(&tx, "publication.link", record.record_id.as_str())?;
+                    receipts.push(PublicationReceipt {
+                        revision,
+                        intent: publication,
+                        index,
+                    });
+                }
+                return Ok(receipts);
             }
             PublicationState::Superseded => {
-                if publication.artifact_id.as_ref() != Some(&artifact.artifact_id) {
-                    return Err(StoreError::Integrity);
+                for ((_, artifact, _, _, _), publication) in parts.iter().zip(&publications) {
+                    if publication.artifact_id.as_ref() != Some(&artifact.artifact_id) {
+                        return Err(StoreError::Integrity);
+                    }
                 }
                 return Err(StoreError::HeadMoved);
             }
             PublicationState::Pending => {}
         }
-        let (_, head) = checkpoint_in(&tx, &publication.engagement)?;
-        if head != publication.expected_head {
-            one(tx.execute(
-                "UPDATE publication_intents SET state='superseded', artifact_id=? WHERE id=? AND state='pending'",
-                params![artifact.artifact_id.as_str(), intent.as_str()],
-            )?)?;
-            commit(tx, "publication.supersede", intent.as_str())?;
+        let (_, head) = checkpoint_in(&tx, &publications[0].engagement)?;
+        if head != publications[0].expected_head {
+            // The whole run is rebuilt on the new head: every part's intent is
+            // retired with the receipt its record was written under.
+            for ((intent, artifact, _, _, _), _) in parts.iter().zip(&publications) {
+                one(tx.execute(
+                    "UPDATE publication_intents SET state='superseded', artifact_id=? WHERE id=? AND state='pending'",
+                    params![artifact.artifact_id.as_str(), intent.as_str()],
+                )?)?;
+                advance(&tx, "publication.supersede", intent.as_str())?;
+            }
+            tx.commit()?;
             return Err(StoreError::HeadMoved);
         }
-        tx.execute(
-            "INSERT INTO verifications (record_id, engagement_id, sequence, run_id, lead_id, artifact_id, record_digest, intent_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![index.record_id.as_str(), index.engagement.as_str(), integer(index.sequence)?, index.run_id.as_str(),
-                index.lead_id.as_str(), index.record.artifact_id.as_str(), index.record.digest.as_str(), intent.as_str()],
-        )?;
-        one(tx.execute(
-            "UPDATE engagements SET head_sequence=?1, head_digest=?2 WHERE id=?3
-             AND head_sequence+1=?1 AND head_sequence=?4 AND head_digest IS ?5",
-            params![
-                integer(index.sequence)?,
-                index.record.digest.as_str(),
-                index.engagement.as_str(),
-                integer(publication.expected_head.sequence)?,
-                publication
-                    .expected_head
-                    .record_digest
-                    .as_ref()
-                    .map(|v| v.as_str())
-            ],
-        )?)?;
-        one(tx.execute(
-            "UPDATE publication_intents SET state='complete', artifact_id=? WHERE id=? AND state='pending'",
-            params![artifact.artifact_id.as_str(), intent.as_str()],
-        )?)?;
-        let revision = commit(tx, "publication.link", index.record_id.as_str())?;
-        publication.state = PublicationState::Complete;
-        publication.artifact_id = Some(artifact.artifact_id.clone());
-        Ok(PublicationReceipt {
-            revision,
-            intent: publication,
-            index,
-        })
+        let mut receipts = Vec::with_capacity(parts.len());
+        for (position, (((intent, artifact, _, _, _), record), mut publication)) in
+            parts.iter().zip(&records).zip(publications).enumerate()
+        {
+            let index = verification_index(record, (*artifact).clone());
+            tx.execute(
+                "INSERT INTO verifications (record_id, engagement_id, sequence, run_id, lead_id,
+                 artifact_id, record_digest, intent_id, part_index, part_of)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    index.record_id.as_str(),
+                    index.engagement.as_str(),
+                    integer(index.sequence)?,
+                    index.run_id.as_str(),
+                    index.lead_id.as_str(),
+                    index.record.artifact_id.as_str(),
+                    index.record.digest.as_str(),
+                    intent.as_str(),
+                    integer(position as u64 + 1)?,
+                    integer(of)?,
+                ],
+            )?;
+            one(tx.execute(
+                "UPDATE engagements SET head_sequence=?1, head_digest=?2 WHERE id=?3
+                 AND head_sequence+1=?1 AND head_sequence=?4 AND head_digest IS ?5",
+                params![
+                    integer(index.sequence)?,
+                    index.record.digest.as_str(),
+                    index.engagement.as_str(),
+                    integer(publication.expected_head.sequence)?,
+                    publication
+                        .expected_head
+                        .record_digest
+                        .as_ref()
+                        .map(|v| v.as_str())
+                ],
+            )?)?;
+            one(tx.execute(
+                "UPDATE publication_intents SET state='complete', artifact_id=? WHERE id=? AND state='pending'",
+                params![artifact.artifact_id.as_str(), intent.as_str()],
+            )?)?;
+            let revision = advance(&tx, "publication.link", index.record_id.as_str())?;
+            publication.state = PublicationState::Complete;
+            publication.artifact_id = Some(artifact.artifact_id.clone());
+            receipts.push(PublicationReceipt {
+                revision,
+                intent: publication,
+                index,
+            });
+        }
+        tx.commit()?;
+        Ok(receipts)
     }
 }
 
@@ -2348,21 +2486,39 @@ fn reconciled_run(db: &Connection, run: &RunId) -> Result<bool> {
     )
 }
 
-fn publication_in(db: &Connection, run: &RunId) -> Result<Option<PublicationIntentV1>> {
+fn publication_in(db: &Connection, run: &RunId) -> Result<Vec<PublicationIntentV1>> {
     let mut query = db.prepare(
         "SELECT id, engagement_id, run_id, record_id, record_digest,
-                expected_sequence, expected_digest, state, artifact_id
+                expected_sequence, expected_digest, state, artifact_id, part_index, part_of
          FROM publication_intents
-         WHERE run_id=? AND state IN ('pending','complete') ORDER BY id LIMIT 2",
+         WHERE run_id=? AND state IN ('pending','complete') ORDER BY part_index, id",
     )?;
     let rows = query
-        .query_map([run.as_str()], publication_row)?
+        .query_map([run.as_str()], |row| {
+            Ok((
+                publication_row(row)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    match rows.as_slice() {
-        [] => Ok(None),
-        [row] => Ok(Some(decode_publication(row.clone())?)),
-        _ => Err(StoreError::Integrity),
+    // One live run: parts 1 to `of`, each once, all of one state.
+    let of = rows.len();
+    let mut intents = Vec::with_capacity(of);
+    for (position, (row, index, part_of)) in rows.into_iter().enumerate() {
+        if unsigned(index)? != position as u64 + 1 || unsigned(part_of)? != of as u64 {
+            return Err(StoreError::Integrity);
+        }
+        let intent = decode_publication(row)?;
+        if intents
+            .first()
+            .is_some_and(|first: &PublicationIntentV1| first.state != intent.state)
+        {
+            return Err(StoreError::Integrity);
+        }
+        intents.push(intent);
     }
+    Ok(intents)
 }
 
 #[derive(Clone)]
@@ -2672,15 +2828,68 @@ fn decode_publication_record(
     crate::canonical::from_canonical_slice(record_bytes).map_err(|_| StoreError::Integrity)
 }
 
+/// The part number and part count an intent was staged as. A row written
+/// before migration 20 is part 1 of 1.
+fn publication_part(db: &Connection, intent: &PublicationIntentId) -> Result<(u64, u64)> {
+    let (index, of): (i64, i64) = db
+        .query_row(
+            "SELECT part_index, part_of FROM publication_intents WHERE id=?",
+            [intent.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::SelectorNotFound)?;
+    Ok((unsigned(index)?, unsigned(of)?))
+}
+
+/// The run view of the records one staging writes. A run of one record is
+/// that record, without `part`. The parts of a linked run must link exactly
+/// as every reader reads them back (`linked::runs`).
+fn linked_run_view(
+    parts: &[(&PublicationIntentV1, &[u8], &[Artifact])],
+    records: &[VerificationV1],
+) -> Result<VerificationV1> {
+    if let [record] = records {
+        return if record.part.is_none() {
+            Ok(record.clone())
+        } else {
+            Err(StoreError::Integrity)
+        };
+    }
+    let linked = parts
+        .iter()
+        .zip(records)
+        .map(|((intent, _, _), record)| {
+            Ok((
+                Artifact {
+                    artifact_id: "art_staged_part"
+                        .parse()
+                        .map_err(|_| StoreError::Integrity)?,
+                    digest: intent.record_digest.clone(),
+                },
+                record.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let runs = crate::verification::linked::runs(&linked).map_err(|_| StoreError::Integrity)?;
+    match runs.as_slice() {
+        [run] if run.parts().len() == records.len() => Ok(run.record().clone()),
+        _ => Err(StoreError::Integrity),
+    }
+}
+
+/// Settle the acquired run once for all the records it is published as.
+/// `run` is the run's view over those records; `parts` are the records with
+/// their intents and ordered inputs.
 fn settle_publication_run(
     tx: &Transaction<'_>,
     original: &RunAcceptance,
     acquired: &Run,
-    intent: &PublicationIntentV1,
-    record: &VerificationV1,
-    inputs: &[Artifact],
+    parts: &[(&PublicationIntentV1, &VerificationV1, &[Artifact])],
+    run: &VerificationV1,
     evidence_case_id: &str,
 ) -> Result<()> {
+    let record = run;
     if acquired.id != original.run.id
         || acquired.request_key != original.run.request_key
         || acquired.engagement != original.run.engagement
@@ -2726,11 +2935,13 @@ fn settle_publication_run(
         return Err(StoreError::Conflict);
     }
     let experiment = linked_experiment(tx, acquired)?;
-    let expected_inputs = record
-        .lineage_inputs(&experiment)
-        .map_err(|_| StoreError::Integrity)?;
-    if inputs != expected_inputs {
-        return Err(StoreError::Conflict);
+    for (_, part, inputs) in parts {
+        let expected_inputs = part
+            .lineage_inputs(&experiment)
+            .map_err(|_| StoreError::Integrity)?;
+        if *inputs != expected_inputs.as_slice() {
+            return Err(StoreError::Conflict);
+        }
     }
 
     let mut settled = acquired.clone();
@@ -2741,7 +2952,16 @@ fn settle_publication_run(
     let (revision, operation) =
         run_metadata_revision(tx, &acquired.id)?.ok_or(StoreError::Integrity)?;
     if operation == RUN_PUBLICATION_SETTLE {
-        require_rebuilt_settlement(tx, intent, record, inputs, evidence_case_id)?;
+        for (position, (intent, part, inputs)) in parts.iter().enumerate() {
+            require_rebuilt_settlement(
+                tx,
+                intent,
+                part,
+                inputs,
+                evidence_case_id,
+                position as u64 + 1,
+            )?;
+        }
         return Ok(());
     }
     if !is_request_acceptance(&operation)
@@ -2861,8 +3081,10 @@ fn settled_publication_material(
         || accepted.lead_id.as_ref() != Some(&record.lead_id)
         || accepted.lead_revision != Some(record.lead_revision)
         || accepted.engagement_revision != record.engagement_revision
-        || input.arguments().get("rounds").and_then(Value::as_u64)
-            != u64::try_from(record.rounds.len()).ok()
+        || !declared_rounds_match(
+            input.arguments().get("rounds").and_then(Value::as_u64),
+            &record,
+        )
         || (record.kind == RecordKind::Verify) != record.retest.is_none()
         || settled.steps.is_empty()
         || !publication_flows_match(&settled, &record)
@@ -2885,6 +3107,7 @@ fn require_rebuilt_settlement(
     record: &VerificationV1,
     inputs: &[Artifact],
     evidence_case_id: &str,
+    part_index: u64,
 ) -> Result<()> {
     let prior = db
         .query_row(
@@ -2892,12 +3115,13 @@ fn require_rebuilt_settlement(
                     p.expected_sequence, p.expected_digest, p.state, p.artifact_id
              FROM publication_intents p
              JOIN audit_events settle ON settle.subject=p.run_id AND settle.operation=?4
-             JOIN audit_events stage ON stage.subject=p.id AND stage.revision=settle.revision+1
+             JOIN audit_events stage ON stage.subject=p.id
+               AND stage.revision=settle.revision+p.part_index
              JOIN audit_events supersede ON supersede.subject=p.id
                AND supersede.operation='publication.supersede' AND supersede.revision>stage.revision
              WHERE p.run_id=?1 AND p.engagement_id=?2 AND p.state='superseded'
                AND p.expected_sequence < ?3 AND p.artifact_id IS NOT NULL
-               AND stage.operation=?5
+               AND stage.operation=?5 AND p.part_index=?6
              ORDER BY stage.revision LIMIT 1",
             params![
                 intent.run_id.as_str(),
@@ -2905,6 +3129,7 @@ fn require_rebuilt_settlement(
                 integer(intent.expected_head.sequence)?,
                 RUN_PUBLICATION_SETTLE,
                 VERIFIED_PUBLICATION_INTENT,
+                integer(part_index)?,
             ],
             publication_row,
         )
@@ -2916,7 +3141,9 @@ fn require_rebuilt_settlement(
         || prior.record_id == intent.record_id
         || staged.inputs != inputs
         || staged.evidence_case_id.as_deref() != Some(evidence_case_id)
-        || !exists(
+        // A later part names the part before it, staged beside it and not
+        // yet linked; only part 1 names a record already on the chain.
+        || (part_index == 1 && !exists(
             db,
             "SELECT 1 FROM verifications WHERE engagement_id=?1 AND sequence=?2 AND record_digest=?3",
             params![
@@ -2928,7 +3155,7 @@ fn require_rebuilt_settlement(
                     .as_ref()
                     .map(Sha256Digest::as_str),
             ],
-        )?
+        )?)
     {
         return Err(StoreError::Conflict);
     }
@@ -2972,24 +3199,61 @@ fn require_unbound_import_key(db: &Connection, run: &RunId) -> Result<()> {
     Ok(())
 }
 
+/// Whether a record's rounds are the declared run's: all of them for a run
+/// of one record; for a part, the slice it names, with the last part ending
+/// at the declared count.
+fn declared_rounds_match(declared: Option<u64>, record: &VerificationV1) -> bool {
+    let Some(declared) = declared else {
+        return false;
+    };
+    match &record.part {
+        None => u64::try_from(record.rounds.len()).ok() == Some(declared),
+        Some(part) => {
+            part.last_round <= declared && (part.index != part.of || part.last_round == declared)
+        }
+    }
+}
+
+/// Whether a record's flows are exactly the acquired run's, round for round.
+/// A part matches the steps of the rounds it names; a run of one record, or
+/// the run's view over all its parts, matches every step.
 fn publication_flows_match(acquired: &Run, record: &VerificationV1) -> bool {
     let (step_rounds, remainder) = acquired
         .steps
         .as_chunks::<{ FROZEN_STEPS_PER_ROUND as usize }>();
+    let offset = record
+        .part
+        .as_ref()
+        .map_or(Some(0), |part| part.first_round.checked_sub(1))
+        .and_then(|offset| usize::try_from(offset).ok());
+    let Some(offset) = offset else {
+        return false;
+    };
+    let last = record
+        .part
+        .as_ref()
+        .is_none_or(|part| part.index == part.of);
+    let Some(end) = offset.checked_add(record.rounds.len()) else {
+        return false;
+    };
     remainder.is_empty()
-        && step_rounds.len() == record.rounds.len()
+        && (if last {
+            step_rounds.len() == end
+        } else {
+            step_rounds.len() >= end
+        })
         && acquired
             .steps
             .iter()
             .enumerate()
             .all(|(index, step)| step.number == index as u64 + 1)
-        && step_rounds
+        && step_rounds[offset..end]
             .iter()
             .zip(&record.rounds)
             .enumerate()
             .all(|(index, (steps, round))| {
                 let flows = steps.iter().flat_map(|step| &step.flows);
-                round.number == index as u64 + 1
+                round.number == (offset + index) as u64 + 1
                     && (record.kind == RecordKind::Verify) == (round.phase == RoundPhase::Verify)
                     && flows.clone().count() == round.flows.len()
                     && flows.zip(&round.flows).all(|(flow, candidate)| {
