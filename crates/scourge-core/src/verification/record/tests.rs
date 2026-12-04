@@ -1197,6 +1197,8 @@ fn retest_run(mode: RetestMode, required_rounds: u64) -> crate::rounds::RetestRu
         rounds_per_route: 1,
         required_rounds,
         paired: None,
+        profile: Profile::RuntimeControlledV1,
+        intermittent: None,
     }
 }
 
@@ -1260,6 +1262,109 @@ fn a_retest_record_stores_the_two_results_apart_and_reevaluates_from_originals()
         FunctionalResult::PreservedWithinTestedScope
     );
     assert!(snapshot_record(&fixture.evidence, &stored.artifact).is_ok());
+}
+
+/// F-46: a retest of an intermittent baseline states the miss probability of
+/// the rounds it ran. A 2-in-10 baseline bounds its rate at 0.0368; 14 clean
+/// rounds miss an unfixed target with probability 0.5918 and are only
+/// `inconclusive`, and 80 clean rounds miss with 0.0500 and pass.
+#[test]
+fn an_intermittent_retest_states_the_miss_probability_of_its_rounds() {
+    use crate::planning::retest::{Baseline, miss_probability, rate_lower_bound, round_plan};
+    let bound = rate_lower_bound(2, 10);
+    assert_eq!(format!("{:.4}", miss_probability(bound, 14)), "0.5918");
+    assert_eq!(format!("{:.4}", miss_probability(bound, 80)), "0.0499");
+    let baseline = Baseline {
+        record_id: "V-00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        record_digest: Sha256Digest::of(b"baseline record"),
+        profile: Profile::RuntimeIntermittentV1,
+        oracle: fixture(F2Case::False).experiment.oracle.clone(),
+        experiment_digest: Sha256Digest::of(b"experiment"),
+        true_rounds: 2,
+        rounds: 10,
+    };
+    let plan = round_plan(&baseline, None, Some(14)).unwrap();
+    assert_eq!((plan.required, plan.planned), (80, 14));
+    let sampling = plan.intermittent.unwrap();
+    let basis = crate::rounds::IntermittentBasis {
+        baseline_true: sampling.baseline_true,
+        baseline_rounds: sampling.baseline_rounds,
+        rate_lower_bound: sampling.rate_lower_bound,
+        miss_threshold: sampling.miss_threshold,
+        planned_rounds: 14,
+    };
+    let fixture = fixture(F2Case::False);
+    let executed = ExecutedRetest {
+        run: crate::rounds::RetestRun {
+            profile: Profile::RuntimeIntermittentV1,
+            intermittent: Some(basis),
+            required_rounds: plan.required,
+            ..retest_run(RetestMode::Sequential, 80)
+        },
+        phases: vec![RoundPhase::RetestCandidate],
+        paired_target: None,
+    };
+    let stored = evaluate_and_store_with(
+        &fixture.evidence,
+        retest_acquisition(&fixture, &executed),
+        context(),
+    )
+    .unwrap();
+    // The record carries the baseline's profile, not the context's default.
+    assert_eq!(stored.record.profile, Profile::RuntimeIntermittentV1);
+    let retest = stored.record.retest.as_ref().unwrap();
+    assert_eq!(retest.property_result, PropertyResult::Inconclusive);
+    let sampling = retest.intermittent_sampling.as_ref().unwrap();
+    assert_eq!(
+        (
+            sampling.baseline_true,
+            sampling.baseline_rounds,
+            sampling.planned_rounds
+        ),
+        (2, 10, 14)
+    );
+    assert_eq!(sampling.completed_rounds, 1);
+    assert_eq!(sampling.rate_lower_bound.as_str(), "0.0368");
+    assert_eq!(sampling.miss_threshold.as_str(), "0.05");
+    assert_eq!(
+        sampling.miss_probability.as_str(),
+        format!("{:.4}", miss_probability(bound, 1))
+    );
+    // The stored figures re-evaluate; a sampling that misstates its rounds
+    // is not what this build wrote.
+    let evaluated = snapshot_record(&fixture.evidence, &stored.artifact).unwrap();
+    assert_eq!(&evaluated, &stored.record);
+    let mut forged = stored.record.clone();
+    forged
+        .retest
+        .as_mut()
+        .unwrap()
+        .intermittent_sampling
+        .as_mut()
+        .unwrap()
+        .miss_probability = "0.0100".parse().unwrap();
+    assert!(!crate::verification::retest::consistent(&forged, &[false]));
+    // The stored bound is rounded to four places: 14 and 80 rounds still
+    // agree with the unrounded figures the plan states.
+    for (rounds, stated) in [(14_u64, "0.5918"), (80, "0.0499")] {
+        assert_eq!(format!("{:.4}", miss_probability(bound, rounds)), stated);
+        let mut rounded = stored.record.clone();
+        let sampling = rounded
+            .retest
+            .as_mut()
+            .unwrap()
+            .intermittent_sampling
+            .as_mut()
+            .unwrap();
+        sampling.completed_rounds = rounds;
+        sampling.miss_probability = stated.parse().unwrap();
+        let candidate = rounded.rounds[0].clone();
+        rounded.rounds = vec![candidate; rounds as usize];
+        assert!(
+            crate::verification::retest::consistent(&rounded, &vec![false; rounds as usize]),
+            "{rounds} rounds"
+        );
+    }
 }
 
 /// A retest cannot claim more than its rounds show: a stored pair stronger

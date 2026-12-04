@@ -317,7 +317,29 @@ pub fn consistent(record: &VerificationV1, owner_failed: &[bool]) -> bool {
             retest.functional_result,
             FunctionalResult::Inconclusive | FunctionalResult::NotTested
         );
-    property_ok && functional_ok
+    property_ok && functional_ok && sampling_consistent(record, retest)
+}
+
+/// A stored sampling states the rounds the build under test ran and the miss
+/// probability of exactly those rounds at the stored rate bound (F-46). The
+/// bound is stored to four places and the probability is computed from the
+/// unrounded bound, so the check allows for that rounding and no more.
+fn sampling_consistent(record: &VerificationV1, retest: &crate::wire::Retest) -> bool {
+    /// The most the stored bound's rounding moves the probability at any
+    /// round count (about 5e-4 at the worst), with room for its own rounding.
+    const ROUNDING: f64 = 1e-3;
+    let Some(sampling) = &retest.intermittent_sampling else {
+        return true;
+    };
+    let (Ok(rate), Ok(stated)) = (
+        sampling.rate_lower_bound.as_str().parse::<f64>(),
+        sampling.miss_probability.as_str().parse::<f64>(),
+    ) else {
+        return false;
+    };
+    let completed = candidates(&record.rounds).count() as u64;
+    sampling.completed_rounds == completed
+        && (stated - crate::planning::retest::miss_probability(rate, completed)).abs() <= ROUNDING
 }
 
 /// The rounds that decide a record's own `result`: every round of a verify,

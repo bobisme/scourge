@@ -67,6 +67,13 @@ pub enum ProfileArg {
 }
 
 impl ProfileArg {
+    const fn of(profile: Profile) -> Self {
+        match profile {
+            Profile::RuntimeControlledV1 => Self::Controlled,
+            Profile::RuntimeIntermittentV1 => Self::Intermittent,
+        }
+    }
+
     const fn wire(self) -> Profile {
         match self {
             Self::Controlled => Profile::RuntimeControlledV1,
@@ -172,8 +179,8 @@ pub(crate) fn live(
 ) -> ResponseV1 {
     let profile = match kind {
         Live::Verify(profile) => profile,
-        // A retest plans its own rounds under the controlled profile.
-        Live::Retest(_) => ProfileArg::Controlled,
+        // A retest runs under its baseline's profile (F-46).
+        Live::Retest(retest) => ProfileArg::of(retest.profile),
     };
     context.engagement = Some(engagement.clone());
     if rounds == 0 && matches!(kind, Live::Verify(_)) {
@@ -821,6 +828,9 @@ pub(crate) fn live(
         response
             .extensions
             .insert("retest".into(), crate::retest::result_json(record, retest));
+        response
+            .advice
+            .extend(crate::retest::sampling_advice(retest));
     }
     response.advice.extend(no_admitted_rule(badge.as_ref()));
     let mut verification = json!({
@@ -1586,6 +1596,20 @@ mod gate_message_tests {
                 super::acquisition_edit_message(reason).contains(&format!("({code})")),
                 "{code}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    /// F-46: a retest runs under its baseline's profile, so the record it
+    /// publishes names `runtime-intermittent.v1` for an intermittent baseline.
+    #[test]
+    fn a_retest_takes_its_baselines_profile() {
+        for profile in [Profile::RuntimeControlledV1, Profile::RuntimeIntermittentV1] {
+            assert_eq!(ProfileArg::of(profile).wire(), profile);
         }
     }
 }

@@ -1044,6 +1044,43 @@ fn evaluate_and_prepare_with(
     Ok(parts.remove(0))
 }
 
+/// The sampling a retest of an intermittent baseline states: the baseline's
+/// k of n, the bound of its rate, and the probability that an unfixed target
+/// shows no true round in the rounds the build under test actually ran (F-46).
+fn intermittent_sampling(
+    basis: Option<crate::rounds::IntermittentBasis>,
+    rounds: &[Round],
+) -> Result<Option<wire::IntermittentSampling>, RecordError> {
+    let Some(basis) = basis else {
+        return Ok(None);
+    };
+    let completed = rounds
+        .iter()
+        .filter(|round| round.phase == RoundPhase::RetestCandidate)
+        .count() as u64;
+    let probability = |value: f64| {
+        format!("{value:.4}")
+            .parse()
+            .map_err(|_| RecordError::Schema)
+    };
+    Ok(Some(wire::IntermittentSampling {
+        baseline_true: basis.baseline_true,
+        baseline_rounds: basis.baseline_rounds,
+        planned_rounds: basis.planned_rounds,
+        completed_rounds: completed,
+        rate_lower_bound: probability(basis.rate_lower_bound)?,
+        miss_threshold: basis
+            .miss_threshold
+            .to_string()
+            .parse()
+            .map_err(|_| RecordError::Schema)?,
+        miss_probability: probability(crate::planning::retest::miss_probability(
+            basis.rate_lower_bound,
+            completed,
+        ))?,
+    }))
+}
+
 /// The most rounds one record of this oracle cites; a longer run is written
 /// as linked records of at most this many rounds each.
 fn part_rounds(oracle: &crate::wire::VersionedDigest) -> Result<usize, RecordError> {
@@ -1139,7 +1176,7 @@ fn evaluate_and_prepare_run_with(
                 baseline_digest: executed.run.baseline_digest.clone(),
                 baseline_record: executed.run.baseline_record.clone(),
                 functional_result: results.functional,
-                intermittent_sampling: None,
+                intermittent_sampling: intermittent_sampling(executed.run.intermittent, &rounds)?,
                 mode: executed.run.mode,
                 paired_baseline_target: executed.paired_target.clone(),
                 property_result: results.property,
@@ -1201,7 +1238,8 @@ fn evaluate_and_prepare_run_with(
             },
             policy_rule: context.policy_rule.clone(),
             slots: slots.clone(),
-            profile: context.profile,
+            // A retest is published under the profile of its baseline.
+            profile: retest_run.map_or(context.profile, |executed| executed.run.profile),
             template: acquisition.experiment.template.clone(),
             experiment_digest: acquisition.experiment_digest.clone(),
             oracle: acquisition.experiment.oracle.clone(),

@@ -29,6 +29,18 @@ show the violation is `inconclusive`. After the real fix it runs
 record and the passing retest, a third-party report does not present the
 shared-custody finding as verified, an objection shows `disputed`, and no
 session token appears in either view. Exits nonzero on the first mismatch.
+
+With --intermittent (bn-1g9c, F-46) the target is one fixture instance whose
+`intermittent_order_patch` is seeded to accept 2 of every 10 orders (seed 0).
+A state-change lead is verified as an intermittent run of 10 rounds (k of n =
+2 of 10, 4 linked records). The flaw is then repaired and the finding retested
+with 14 rounds, which is `inconclusive` with a stated miss probability of 59%
+(5 linked records), and with the plan's 80 rounds, which is
+`no_violation_within_tested_scope` with 5% (27 linked records). Both retests
+run under the baseline's profile and store the sampling they rest on. The
+whole scenario runs twice on fresh fixtures and workspaces and must give the
+same round-by-round outcomes (same seed, same result). The 80-round retest is
+long.
 """
 
 import argparse
@@ -39,6 +51,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -65,9 +78,14 @@ def fail(message):
 base.fail = fail
 
 
+# Seconds one scourge command may run. The 80-round intermittent retest
+# publishes 27 linked records and runs far longer than any other command.
+COMMAND_TIMEOUT = [900]
+
+
 def scourge(binary, *args, expect_ok=True):
     result = subprocess.run([str(binary), "--format", "json", *map(str, args)],
-                            capture_output=True, text=True, timeout=900, check=False)
+                            capture_output=True, text=True, timeout=COMMAND_TIMEOUT[0], check=False)
     try:
         response = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -96,6 +114,23 @@ def set_mode(origin, secret, mode):
     with urllib.request.urlopen(request, timeout=10) as reply:
         if reply.status != 204:
             fail(f"setting {ISSUE} to {mode} answered {reply.status}")
+
+
+def post_fix(origin, secret, issue, body):
+    request = urllib.request.Request(
+        f"{origin}/app/_fix/{issue}", data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json", "X-Fixture-Admin-Secret": secret})
+    with urllib.request.urlopen(request, timeout=10) as reply:
+        if reply.status != 204:
+            fail(f"setting {issue} to {body} answered {reply.status}")
+
+
+SEEDED = {"mode": "vulnerable", "seed": 0, "successes": 2, "rounds": 10}
+# Seed 0 accepts orders 1 and 5 of the first ten (fixtures/target/README.md).
+BASELINE_ROUNDS = ["false", "true", "false", "false", "false",
+                   "true", "false", "false", "false", "false"]
+# The percentages F-46 states, and the four-place figures behind them.
+F46 = {14: ("0.5918", 59, 5), 80: ("0.0499", 5, 27)}
 
 
 def start_cookie_proxy(upstream_port, tokens):
@@ -145,6 +180,170 @@ def write_pass(path, ports):
     path.chmod(0o600)
 
 
+def intermittent_run(args, scourge_bin, fixture_bin):
+    """One F-46 scenario on a fresh fixture and workspace. Returns the
+    round-by-round outcomes of the baseline and of each retest."""
+    hallpass = args.hallpass.resolve()
+    # Scratch goes under TMPDIR (the default tempfile location), not /tmp.
+    root = Path(tempfile.mkdtemp(prefix="scg-f46-"))
+    operator, workspace = root / "operator", root / "workspace"
+    operator.mkdir(mode=0o700)
+    (operator / "creds").mkdir(mode=0o700)
+    processes, engine_stop = [], None
+    try:
+        proc, origin, port, secret = start_instance(fixture_bin, operator / "build-under-test")
+        processes = [proc]
+        credentials = {}
+        for session, password in base.ACCOUNTS.items():
+            user = session.replace("_", "-")
+            source = operator / "creds" / session
+            source.write_text(base.login(origin, user, password) + "\n")
+            source.chmod(0o600)
+            credentials[session] = source
+        passfile = operator / "pass.toml"
+        write_pass(passfile, [port])
+        checked = json.loads(subprocess.run(
+            [str(hallpass), "--format", "json", "check", str(passfile)],
+            capture_output=True, text=True, check=True).stdout)
+        if checked.get("result") != "ok" or checked.get("problems"):
+            fail(f"hallpass check refused the pass: {checked.get('problems')}")
+        # The state-change oracle needs the mutate effect.
+        text = base.ENGAGEMENT.read_text()
+        allowed = text.replace('allow_effects = ["observe", "plant"]',
+                               'allow_effects = ["observe", "plant", "mutate"]')
+        if allowed == text:
+            fail("the example engagement moved: allow_effects not found")
+        engagement = operator / "engagement.toml"
+        engagement.write_text(allowed)
+        runtime = operator / "runtime.toml"
+        lines = [
+            'schema_version = "scourge.operator-runtime.v1"',
+            f'origin = "{origin}"',
+            'environment = "simulated"',
+            f'home = "{operator / "home"}"',
+            f'pass = "{passfile}"',
+            'owner = "alice"',
+            "",
+            "[executables]",
+            f'teapot = "{args.teapot.resolve()}"',
+            f'investigation = "{args.investigation.resolve()}"',
+        ]
+        for session, source in credentials.items():
+            lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
+                      f'source = "{source}"']
+        runtime.write_text("\n".join(lines) + "\n")
+        runtime.chmod(0o600)
+        _, bound = base.scourge(scourge_bin, "init", workspace, "--engagement", engagement,
+                                "--runtime", runtime)
+        engine_stop = bound["host_steps"][0]["argv"]
+        ws = ["--workspace", workspace]
+
+        post_fix(origin, secret, "intermittent_order_patch", SEEDED)
+        _, lead = base.scourge(scourge_bin, *ws, "lead", "add", "bob changes alice's order",
+                               "--class", "web-authz/state-change", "--property", "orders",
+                               "--slot", "other=bob")
+        lead_id = lead["lead"]["id"]
+        finding = f"finding:{lead_id}"
+
+        def outcomes(response):
+            """The result of each round, in order, over every record of the
+            run, read from the records as published: (results, phases,
+            profiles, record count)."""
+            store = sqlite3.connect(f"file:{workspace / '.scourge/state.sqlite3'}?mode=ro", uri=True)
+            try:
+                rows = store.execute(
+                    "SELECT c.record_bytes FROM verifications v JOIN publication_candidates c "
+                    "ON c.intent_id = v.intent_id WHERE v.run_id = ? ORDER BY v.sequence",
+                    (response["run"]["id"],)).fetchall()
+            finally:
+                store.close()
+            records = [json.loads(row[0]) for row in rows]
+            rounds = [round_ for record in records for round_ in record["rounds"]]
+            return ([round_["result"] for round_ in rounds], [round_["phase"] for round_ in rounds],
+                    sorted({record["profile"] for record in records}), len(records))
+
+        # Baseline: 2 of 10, as 4 linked records.
+        _, verdict = base.scourge(scourge_bin, *ws, "verify", lead_id, "--profile",
+                                  "intermittent", "--rounds", "10")
+        found = verdict["finding"]
+        baseline, _, profiles, records = outcomes(verdict)
+        if profiles != ["runtime-intermittent.v1"]:
+            fail(f"the baseline records are published under {profiles}")
+        if (verdict["run"]["oracle_result"], found["status"], found["true_rounds"],
+                found["declared_rounds"], records) != ("true", "verified", 2, 10, 4):
+            fail(f"the baseline is not 2 of 10 in 4 records: {json.dumps(verdict)[:800]}")
+        if baseline != BASELINE_ROUNDS:
+            fail(f"the seeded baseline rounds are {baseline}, expected {BASELINE_ROUNDS}")
+        print(f"baseline: {lead_id} verified, {found['true_rounds']} of {found['declared_rounds']} "
+              f"rounds true in {records} linked records: {','.join(baseline)}")
+
+        # The plan states the records and the miss probability before anything runs.
+        for rounds, (miss, percent, parts) in F46.items():
+            _, plan = base.scourge(scourge_bin, *ws, "retest", finding, "--plan", "--rounds", rounds)
+            section = plan["retest"]
+            sampling = section["intermittent_sampling"]
+            if (section["records"], sampling["miss_probability"], section["rounds"]["required"]) \
+                    != (parts, miss, 80):
+                fail(f"retest --plan --rounds {rounds}: {json.dumps(section)[:800]}")
+            print(f"retest --plan --rounds {rounds}: {section['records']} records, "
+                  f"miss probability {sampling['miss_probability']} ({percent}%)")
+
+        # Repair the flaw: every retest round must now find the write refused.
+        # The intermittent schedule replaces the default cross-user write
+        # flaw while armed, so both are repaired.
+        post_fix(origin, secret, "intermittent_order_patch", {"mode": "real"})
+        post_fix(origin, secret, "cross_user_order_patch", {"mode": "real"})
+        results = {}
+        for rounds, (miss, percent, parts) in F46.items():
+            code, response = base.scourge(scourge_bin, *ws, "retest", finding, "--rounds", rounds,
+                                          expect_ok=False)
+            if not response.get("ok"):
+                fail(f"retest --rounds {rounds} refused: {json.dumps(response.get('error'))} "
+                     f"{json.dumps(response.get('advice'))}")
+            observed = response["retest"]
+            sampling = observed["intermittent_sampling"]
+            want = "inconclusive" if rounds == 14 else "no_violation_within_tested_scope"
+            if observed["property_result"] != want \
+                    or observed["functional_result"] != "preserved_within_tested_scope" \
+                    or observed["profile"] != "runtime-intermittent.v1" \
+                    or observed["rounds"]["on_build_under_test"] != rounds \
+                    or (sampling["baseline_true"], sampling["baseline_rounds"]) != (2, 10) \
+                    or (sampling["planned_rounds"], sampling["completed_rounds"]) != (rounds, rounds) \
+                    or sampling["miss_probability"] != miss or sampling["miss_threshold"] != "0.05":
+                fail(f"retest --rounds {rounds}: {json.dumps(observed)[:1000]}")
+            if not any(item["type"] == "retest-miss-probability" and f"({percent}%)" in item["message"]
+                       for item in response["advice"]):
+                fail(f"retest --rounds {rounds} states no {percent}% miss probability: "
+                     f"{json.dumps(response['advice'])[:600]}")
+            outcome, phases, profiles, records = outcomes(response)
+            if records != parts or outcome != ["false"] * rounds \
+                    or phases != ["retest_candidate"] * rounds \
+                    or profiles != ["runtime-intermittent.v1"]:
+                fail(f"retest --rounds {rounds}: {records} records, outcomes {outcome}, "
+                     f"phases {sorted(set(phases))}, profiles {profiles}")
+            results[rounds] = outcome
+            print(f"retest --rounds {rounds}: property_result={observed['property_result']} "
+                  f"functional_result={observed['functional_result']}, {records} linked records, "
+                  f"miss probability {sampling['miss_probability']} ({percent}%) against "
+                  f"threshold {sampling['miss_threshold']}")
+        _, shown = base.scourge(scourge_bin, *ws, "status")
+        print(f"status after the retests: {shown.get('result')}")
+        return {"baseline": baseline, **{f"retest-{n}": r for n, r in results.items()}}
+    finally:
+        if engine_stop:
+            subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
+        if not os.environ.get("RETEST_CHECK_KEEP"):
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scourge", type=Path, required=True)
@@ -152,11 +351,25 @@ def main():
     parser.add_argument("--teapot", type=Path, required=True)
     parser.add_argument("--investigation", type=Path, required=True)
     parser.add_argument("--hallpass", type=Path, required=True)
+    parser.add_argument("--intermittent", action="store_true",
+                        help="the F-46 intermittent retest scenario, run twice (long)")
     args = parser.parse_args()
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
     hallpass = args.hallpass.resolve()
     if base.sha256(hallpass) != base.HALLPASS_PIN:
         fail("the Hallpass executable does not match the recorded pin")
+    if args.intermittent:
+        COMMAND_TIMEOUT[0] = 4 * 3600
+        first = intermittent_run(args, scourge_bin, fixture_bin)
+        print("--- the same scenario again, on a fresh fixture and workspace")
+        second = intermittent_run(args, scourge_bin, fixture_bin)
+        if first != second:
+            fail(f"the same seed gave different rounds: {first} then {second}")
+        print("same seed: baseline and both retests repeat round for round")
+        print("retest-fixture-check: OK (intermittent): 2 of 10 baseline in 4 records; 14 rounds "
+              "inconclusive at 59% miss (5 records); 80 rounds no_violation_within_tested_scope "
+              "at 5% (27 records)")
+        return
     truth = json.loads(GROUND_TRUTH.read_text())["fix_modes"]["modes"]
 
     root = make_scratch("scg-rt-", keep=bool(os.environ.get("RETEST_CHECK_KEEP")))

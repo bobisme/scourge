@@ -278,6 +278,25 @@ pub struct RetestRun {
     pub required_rounds: u64,
     /// Rounds on the vulnerable build, in paired mode only.
     pub paired: Option<PairedRun>,
+    /// The baseline's profile. A retest runs, and its record is published,
+    /// under the profile its baseline declared (F-46).
+    pub profile: crate::wire::Profile,
+    /// What an intermittent baseline's sampling plan rests on; `None` for a
+    /// controlled baseline.
+    pub intermittent: Option<IntermittentBasis>,
+}
+
+/// The facts of an intermittent baseline that the retest's record states its
+/// miss probability from (plan 6.8, F-46).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntermittentBasis {
+    pub baseline_true: u64,
+    pub baseline_rounds: u64,
+    /// The one-sided 95% lower bound of the baseline's rate.
+    pub rate_lower_bound: f64,
+    pub miss_threshold: f64,
+    /// The rounds the plan asked for on the build under test.
+    pub planned_rounds: u64,
 }
 
 /// The paired baseline: where the vulnerable build answers and how many
@@ -374,6 +393,18 @@ pub struct ExecutedRetest {
     /// The phase of each round, in round order.
     pub phases: Vec<RoundPhase>,
     pub paired_target: Option<Target>,
+}
+
+/// Whether the registered recipe of `oracle` can run a retest in `mode`. A
+/// sequential retest runs on every recipe; a paired one needs rounds on the
+/// vulnerable build, which the state-change recipe does not run yet.
+pub fn retest_supported(oracle: &crate::wire::VersionedDigest, mode: RetestMode) -> bool {
+    match crate::operations::Recipe::for_oracle(oracle) {
+        Ok(recipe) => {
+            mode == RetestMode::Sequential || recipe != crate::operations::Recipe::StateChange
+        }
+        Err(_) => false,
+    }
 }
 
 /// How many read routes besides the primary one the registry declares for
@@ -2471,12 +2502,18 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
     if operations.recipe == Recipe::StateChange {
-        // A retest of a state-change recipe is not built: every round of one
-        // is a plain verify round on the bound origin.
+        // Every round of a state-change run is the same twelve steps on the
+        // bound origin: a verify's rounds, or a sequential retest's rounds on
+        // the build under test (F-46). A paired retest would need rounds on
+        // the vulnerable build and is refused before it runs
+        // ([`retest_supported`]).
         let Some(first) = specs.first() else {
             return Err(RoundError::AdmissionMismatch);
         };
-        if specs.iter().any(|spec| spec.phase != RoundPhase::Verify) {
+        if specs
+            .iter()
+            .any(|spec| spec.phase == RoundPhase::PairedBaseline || spec.origin != first.origin)
+        {
             return Err(RoundError::AdmissionMismatch);
         }
         return acquire_state_change_rounds(
@@ -4227,6 +4264,29 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         );
     }
 
+    /// F-46: a state-change claim retests sequentially, so an intermittent
+    /// write flaw can be retested; its paired retest needs rounds on the
+    /// vulnerable build and is refused before it runs.
+    #[test]
+    fn a_state_change_claim_retests_sequentially_and_not_paired() {
+        let oracle = |id: &str| crate::wire::VersionedDigest {
+            id: id.parse().unwrap(),
+            version: "1".parse().unwrap(),
+            digest: Sha256Digest::of(id.as_bytes()),
+        };
+        let change = oracle("web.forbidden-state-change");
+        let read = oracle("web.private-object-read");
+        for (oracle, mode, supported) in [
+            (&change, RetestMode::Sequential, true),
+            (&change, RetestMode::Paired, false),
+            (&read, RetestMode::Sequential, true),
+            (&read, RetestMode::Paired, true),
+            (&oracle("web.unknown"), RetestMode::Sequential, false),
+        ] {
+            assert_eq!(retest_supported(oracle, mode), supported, "{mode:?}");
+        }
+    }
+
     #[test]
     fn a_retest_is_fitted_to_the_rounds_one_record_can_cite() {
         let run = |per_route, paired: Option<u64>| RetestRun {
@@ -4243,6 +4303,8 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
                 rounds,
             }),
+            profile: crate::wire::Profile::RuntimeControlledV1,
+            intermittent: None,
         };
         let max = record_limit(crate::verification::registry::ORACLE_ID).max_rounds;
         // Two rounds over a primary and one alternate route: one each.
@@ -7410,6 +7472,8 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             rounds_per_route: per_route,
             required_rounds: per_route,
             paired: None,
+            profile: crate::wire::Profile::RuntimeControlledV1,
+            intermittent: None,
         };
         let total = retest
             .total_rounds(operations.alternates.len() as u64)

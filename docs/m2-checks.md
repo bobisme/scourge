@@ -710,7 +710,7 @@ Investigation for the rebuild, the repeat and a missing original.
 | F-13 | Failure effects (store test and the budget-draw row) | bn-2kqf |
 | F-44 | Real-backend accounting, outside spender: `just budget-check` | bn-398i |
 | F-15–F-19, F-47 | Live fix checks | bn-akc7 (`just retest-fixture-check TEAPOT INVESTIGATION HALLPASS`, plus the in-process `each_fixture_fix_mode_produces_its_specified_property_and_functional_pair`) |
-| F-46 | Intermittent retest | bn-isz7, bn-1g9c |
+| F-46 | Intermittent retest: miss probability and profile carry-through (`verification::record::tests::an_intermittent_retest_states_the_miss_probability_of_its_rounds`, `planning::retest::tests::f46_*`); native: `just intermittent-retest-check TEAPOT INVESTIGATION HALLPASS` (2-in-10 seeded baseline, 14 and 80 round retests, run twice; the 80-round retest is long) | bn-isz7, bn-1g9c |
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
 | F-23, F-24, F-43 | Fix applicability, report (report views: `verification::record::tests::report_views`, `f23_*` and `f43_*`; native: `just retest-fixture-check` runs `scourge report` after the real fix) | bn-3jst, bn-1vw |
 | F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw (native: `just recipient-check TEAPOT INVESTIGATION HALLPASS`, a clean network-less jail that follows `docs/recipient-instructions.md`) |

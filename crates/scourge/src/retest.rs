@@ -15,7 +15,7 @@ use scourge_core::{
         check_sequential, current_experiment, round_plan,
     },
     response::Context,
-    rounds::{PairedRun, RetestRun},
+    rounds::{IntermittentBasis, PairedRun, RetestRun},
     verification::{
         coherent_read::Freshness,
         retest::{Basis, decide},
@@ -199,13 +199,6 @@ fn run_against(
     baseline: &Baseline,
     args: &RetestArgs,
 ) -> ResponseV1 {
-    if baseline.intermittent() {
-        return fail(
-            &context,
-            ErrorCode::CapabilityUnavailable,
-            "Retesting an intermittent baseline is not available yet; plan it with --plan.",
-        );
-    }
     let current = match current_experiment(workspace, &engagement, lead) {
         Ok(value) => value,
         Err(code) => {
@@ -228,6 +221,13 @@ fn run_against(
             lead,
             baseline,
             &planned,
+        );
+    }
+    if !scourge_core::rounds::retest_supported(&current.oracle, args.mode.wire()) {
+        return fail(
+            &context,
+            ErrorCode::CapabilityUnavailable,
+            "A paired retest of this claim class is not available: its recipe does not run rounds on the vulnerable build. Retest sequentially.",
         );
     }
     let rounds = match round_plan(baseline, current.miss_threshold, args.rounds) {
@@ -267,6 +267,14 @@ fn run_against(
         rounds_per_route: rounds.planned,
         required_rounds: rounds.required,
         paired,
+        profile: baseline.profile,
+        intermittent: rounds.intermittent.as_ref().map(|plan| IntermittentBasis {
+            baseline_true: plan.baseline_true,
+            baseline_rounds: plan.baseline_rounds,
+            rate_lower_bound: plan.rate_lower_bound,
+            miss_threshold: plan.miss_threshold,
+            planned_rounds: rounds.planned,
+        }),
     };
     crate::verify::live(
         context,
@@ -340,6 +348,8 @@ pub(crate) fn result_json(record: &VerificationV1, retest: &Retest) -> Value {
         },
         "paired_baseline_reproduced": figures.paired_reproduced,
         "paired_baseline_target": retest.paired_baseline_target.as_ref().map(|target| &target.origin),
+        "profile": record.profile,
+        "intermittent_sampling": retest.intermittent_sampling,
         "record_id": record.record_id,
     })
 }
@@ -572,6 +582,31 @@ fn rounds_advice(baseline: &Baseline, rounds: &RoundPlan, total: Option<u64>) ->
             ),
         ),
     }
+}
+
+/// What the run says of an intermittent baseline's sampling: the probability
+/// that an unfixed target shows no true round in the rounds that ran (F-46).
+pub(crate) fn sampling_advice(retest: &Retest) -> Option<Advice> {
+    let sampling = retest.intermittent_sampling.as_ref()?;
+    let percent = sampling.miss_probability.as_str().parse::<f64>().ok()? * 100.0;
+    let enough = retest.property_result == PropertyResult::NoViolationWithinTestedScope;
+    Some(advice(
+        if enough {
+            AdviceLevel::Info
+        } else {
+            AdviceLevel::Warn
+        },
+        "retest-miss-probability",
+        &format!(
+            "The baseline was true in {} of {} rounds. {} rounds ran on the build under test of the {} planned; an unfixed target would show no violation in all of them with probability {} ({percent:.0}%), against the threshold {}.",
+            sampling.baseline_true,
+            sampling.baseline_rounds,
+            sampling.completed_rounds,
+            sampling.planned_rounds,
+            sampling.miss_probability.as_str(),
+            sampling.miss_threshold.as_str(),
+        ),
+    ))
 }
 
 fn advice(level: AdviceLevel, kind: &str, message: &str) -> Advice {
@@ -1011,8 +1046,8 @@ exit 99
 
     /// F-19: a live sequential retest whose oracle or experiment changed
     /// since the baseline is refused before any run exists, and paired mode
-    /// is offered. An intermittent baseline and a paired retest with no
-    /// bound vulnerable build are refused too. None of them sends anything.
+    /// is offered. A paired retest with no bound vulnerable build is refused
+    /// too. None of them sends anything.
     #[test]
     fn a_live_retest_that_cannot_be_compared_is_refused_before_any_traffic() {
         let world = World::new();
@@ -1025,16 +1060,6 @@ exit 99
         assert_eq!(refused["retest"]["sequential"]["reason"], "oracle_changed");
         assert!(advice_of(&refused, "sequential-invalid").contains("--mode paired"));
         assert!(refused.get("run").is_none() || refused["run"].is_null());
-
-        let intermittent = world.baseline(2, 10);
-        let refused = run(&world, &intermittent, Mode::Sequential);
-        assert_eq!(refused["error"]["code"], "CAPABILITY_UNAVAILABLE");
-        assert!(
-            refused["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("intermittent")
-        );
 
         let mut controlled = world.baseline(1, 1);
         controlled.profile = Profile::RuntimeControlledV1;

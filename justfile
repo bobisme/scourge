@@ -206,6 +206,16 @@ recipient-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/recipient-check.py --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
+# F-46 on the native pins (bn-1g9c): a 2-in-10 seeded baseline verified as an
+# intermittent run of 10 rounds, then retested after the repair with 14 rounds
+# (inconclusive, 59% miss) and 80 rounds (no_violation_within_tested_scope,
+# 5% miss), twice on fresh fixtures to show the same seed repeats every round.
+# The 80-round retest is long. Scratch goes under TMPDIR.
+[positional-arguments]
+intermittent-retest-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/retest-fixture-check.py --intermittent --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 _demo-orphan-check:
     cargo test --offline --locked -p scourge-core --lib -- workspace::demo::tests::sigkill_orphan_helper_writes_only_into_the_receipted_abandoned_attempt --exact --ignored
 
