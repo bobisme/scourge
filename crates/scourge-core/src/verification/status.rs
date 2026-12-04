@@ -595,7 +595,7 @@ pub(crate) fn standing_true_records(
         .collect()
 }
 
-fn evidence_standing(
+pub(crate) fn evidence_standing(
     snapshot: &LinkedEvidenceSnapshot,
     artifact: &crate::wire::Artifact,
     record: &crate::wire::VerificationV1,

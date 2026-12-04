@@ -491,6 +491,8 @@ exit 77
                 vec!["verify", &flow_id, "--plan"],
                 vec!["verify", "L-seeded", "--plan"],
                 vec!["retest", &id, "--plan"],
+                vec!["report"],
+                vec!["report", "--audience", "third_party"],
                 vec!["run", "show", "R-absent"],
                 vec!["show", "R-absent"],
                 vec!["lead", "withdraw", "L-absent"],

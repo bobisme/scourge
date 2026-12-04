@@ -19,6 +19,7 @@ pub mod operator_registry;
 pub mod planning;
 pub mod policy;
 pub mod preflight;
+pub mod report;
 pub mod request;
 pub mod response;
 pub mod rounds;

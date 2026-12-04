@@ -1,0 +1,557 @@
+//! The review report's Markdown and strict JSON views over real linked
+//! histories (plan §10.3, bn-1vw). Each history is published through the
+//! same evaluator path the status property tests use, read at one named
+//! snapshot by `coherent_read::collect`, and rendered by `report`.
+
+use std::cell::{Cell, RefCell};
+
+use super::status_properties::{History, Rule, RunKind, record_id};
+use super::*;
+use crate::{
+    domain::{LeadEvent, LeadEventKind},
+    report::{self, Integrity, Kind, Reevaluation, ReportFinding, ReportV1, SectionName},
+    verification::{
+        coherent_read::{CoherentSelection, Freshness, Leads, collect},
+        status::Audience,
+    },
+    wire::{Applicability, PropertyResult},
+};
+
+const SECRET: &str = "seeded-report-secret-Qm7v20Xc";
+
+fn select(history: &History, audience: Audience) -> CoherentSelection {
+    collect(
+        &history.read,
+        &history.engagement,
+        Leads::All,
+        audience,
+        3,
+        |_| Ok(Some(serde_json::json!({"sequence": 1}))),
+        |chain, lead| capture_linked_with(&history.evidence, chain, lead),
+    )
+    .unwrap()
+}
+
+/// Build the report and render both views; check that they agree.
+fn render(selection: &CoherentSelection, audience: Audience) -> (ReportV1, String, Vec<u8>) {
+    let report = report::build(Kind::Review, audience, selection).unwrap();
+    let markdown = report::render_markdown(&report);
+    let json = report::render_json(&report).unwrap();
+    // The JSON view is strict and closed: it decodes back to the same value.
+    let decoded: ReportV1 = crate::canonical::from_canonical_slice(&json).unwrap();
+    assert_eq!(decoded, report);
+    // Both views name the same snapshot, statuses and records.
+    assert!(markdown.contains(&format!("Snapshot `{}`", report.snapshot.id.as_str())));
+    for section in &report.sections {
+        for finding in &section.findings {
+            let heading = format!("### `{}` (", finding.lead_id.as_str());
+            let at = markdown.find(&heading).expect("finding in Markdown");
+            let status = serde_json::to_value(finding.status).unwrap();
+            assert!(markdown[at..].starts_with(&format!("{heading}{}", status.as_str().unwrap())));
+            for (label, record) in [
+                ("Status record", &finding.status_record),
+                ("Deciding record", &finding.deciding_record),
+            ] {
+                let shown = record
+                    .as_ref()
+                    .map_or("none".to_owned(), |id| format!("`{}`", id.as_str()));
+                assert!(
+                    markdown[at..].contains(&format!("- {label}: {shown}")),
+                    "{label} for {}",
+                    finding.lead_id.as_str()
+                );
+            }
+        }
+    }
+    (report, markdown, json)
+}
+
+fn section(report: &ReportV1, name: SectionName) -> &[ReportFinding] {
+    &report
+        .sections
+        .iter()
+        .find(|section| section.name == name)
+        .unwrap()
+        .findings
+}
+
+fn only(report: &ReportV1, name: SectionName) -> &ReportFinding {
+    let findings = section(report, name);
+    assert_eq!(findings.len(), 1, "{name:?}: {report:#?}");
+    &findings[0]
+}
+
+fn object(history: &mut History, actor: &str, reason: &str) {
+    let (_, head) = history.store.checkpoint(&history.engagement).unwrap();
+    history
+        .store
+        .append_lead_event(&LeadEvent {
+            lead_id: history.lead.lead_id.clone(),
+            lead_revision: history.lead.revision,
+            kind: LeadEventKind::Objection {
+                chain_sequence: head.sequence,
+                chain_digest: head.record_digest,
+            },
+            actor: actor.parse().unwrap(),
+            reason: reason.parse().unwrap(),
+            evidence: Vec::new(),
+            recorded_at: "2026-11-24T00:01:00Z".parse().unwrap(),
+        })
+        .unwrap();
+}
+
+/// F-43: the verified record and the later passing retest are both shown,
+/// with the applicability the deciding record gives. An open objection then
+/// shows `disputed`, and both records stay (INV-42).
+#[test]
+fn f43_verified_and_fixed_retest_both_shown_then_disputed() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.publish(
+        "fix",
+        RunKind::Retest {
+            baseline: "positive",
+            property: PropertyResult::NoViolationWithinTestedScope,
+        },
+        Custody::Isolated,
+        0,
+        3,
+    );
+    let (report, markdown, _) = render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Passed);
+    assert!(section(&report, SectionName::VerifiedOpen).is_empty());
+    let fixed = only(&report, SectionName::VerifiedFixedWithinTestedScope);
+    assert_eq!(fixed.applicability, Applicability::FixedWithinTestedScope);
+    assert_eq!(fixed.status_record, Some(record_id("positive")));
+    assert_eq!(fixed.deciding_record, Some(record_id("fix")));
+    let records: Vec<_> = fixed
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.record_id.clone(),
+                record.role.clone(),
+                record.reevaluation,
+                record.observed.as_ref().map(|observed| observed.result),
+            )
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (
+                record_id("positive"),
+                Some(report::RecordRole::Status),
+                Reevaluation::Agrees,
+                Some(OracleResult::True),
+            ),
+            (
+                record_id("fix"),
+                Some(report::RecordRole::Deciding),
+                Reevaluation::Agrees,
+                Some(OracleResult::False),
+            ),
+        ]
+    );
+    // Each record names its originals by ID and digest and its target
+    // isolation; the fix names its baseline.
+    for record in &fixed.records {
+        assert!(!record.evidence.originals.is_empty());
+        assert!(markdown.contains(&format!(
+            "- Original: `{} {}`",
+            record.evidence.originals[0].artifact_id.as_str(),
+            record.evidence.originals[0].digest.as_str()
+        )));
+    }
+    assert!(markdown.contains("| `V-status-fix` | deciding | retest | agrees | false 0/"));
+    assert!(markdown.contains("retest of `V-status-positive`: no_violation_within_tested_scope"));
+    assert!(markdown.contains("separate_principals"));
+    assert_eq!(fixed.caveat.code, "fixed_within_tested_scope");
+
+    object(&mut history, "reviewer", "the retest used a stale session");
+    let (disputed_report, markdown, _) =
+        render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_ne!(disputed_report.snapshot.id, report.snapshot.id);
+    assert!(
+        section(
+            &disputed_report,
+            SectionName::VerifiedFixedWithinTestedScope
+        )
+        .is_empty()
+    );
+    let disputed = only(&disputed_report, SectionName::DisputedOrRefuted);
+    assert_eq!(disputed.status, crate::bundle::manifest::Status::Disputed);
+    assert_eq!(disputed.caveat.code, "disputed");
+    assert_eq!(disputed.objections.len(), 1);
+    assert_eq!(disputed.objections[0].state, "unresolved");
+    assert_eq!(disputed.records.len(), 2);
+    assert!(markdown.contains("- Objection 1: unresolved"));
+}
+
+/// F-43, second half: an objection committed while the report collects
+/// yields either the newer complete view or the older named one, labeled
+/// historical. Never a mixed read.
+#[test]
+fn f43_objection_during_collection_yields_newer_or_older_named_view() {
+    for attempts in [1, 2] {
+        let mut history = History::new(Rule::OwnerOnly);
+        history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+        let (_, head) = history.store.checkpoint(&history.engagement).unwrap();
+        let event = LeadEvent {
+            lead_id: history.lead.lead_id.clone(),
+            lead_revision: history.lead.revision,
+            kind: LeadEventKind::Objection {
+                chain_sequence: head.sequence,
+                chain_digest: head.record_digest,
+            },
+            actor: "reviewer".parse().unwrap(),
+            reason: "slow objection".parse().unwrap(),
+            evidence: Vec::new(),
+            recorded_at: "2026-11-24T00:01:00Z".parse().unwrap(),
+        };
+        let History {
+            read,
+            store,
+            evidence,
+            engagement,
+            ..
+        } = &mut history;
+        let writer = RefCell::new(store);
+        let committed = Cell::new(false);
+        let selection = collect(
+            read,
+            engagement,
+            Leads::All,
+            Audience::Internal,
+            attempts,
+            |_| Ok(Some(serde_json::json!({"sequence": 1}))),
+            |chain, lead| {
+                let captured = capture_linked_with(&*evidence, chain, lead);
+                if !committed.replace(true) {
+                    writer.borrow_mut().append_lead_event(&event).unwrap();
+                }
+                captured
+            },
+        )
+        .unwrap();
+        let latest = read
+            .snapshot(|snapshot| snapshot.checkpoint(engagement))
+            .unwrap();
+        let (report, markdown, _) = render(&selection, Audience::Internal);
+        if attempts == 1 {
+            assert_eq!(selection.freshness, Freshness::Historical);
+            assert!(report.snapshot.coordination_revision < latest.0);
+            assert!(markdown.contains(" (historical)"));
+            assert!(
+                report
+                    .limits
+                    .iter()
+                    .any(|limit| limit.starts_with("Historical"))
+            );
+            let finding = only(&report, SectionName::VerifiedOpen);
+            assert!(finding.objections.is_empty());
+            assert_eq!(finding.caveat.code, "historical");
+        } else {
+            assert_eq!(selection.freshness, Freshness::Current);
+            assert_eq!(report.snapshot.coordination_revision, latest.0);
+            assert!(markdown.contains(" (current)"));
+            let finding = only(&report, SectionName::DisputedOrRefuted);
+            assert_eq!(finding.objections.len(), 1);
+        }
+    }
+}
+
+/// F-50 and the audience limits: isolated true, then shared true, then a
+/// shared retest that passes. Internally the finding is verified on the
+/// later record and fixed; for a third party it is verified on the isolated
+/// record with applicability unestablished, and the two later records are
+/// shown beside it with their tiers, not dropped.
+#[test]
+fn f50_audience_limits_and_tiers_are_shown() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("isolated", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.publish("shared", RunKind::Positive, Custody::Shared, 0, 3);
+    history.publish(
+        "fix",
+        RunKind::Retest {
+            baseline: "shared",
+            property: PropertyResult::NoViolationWithinTestedScope,
+        },
+        Custody::Shared,
+        0,
+        5,
+    );
+    let (internal, _, _) = render(&select(&history, Audience::Internal), Audience::Internal);
+    let fixed = only(&internal, SectionName::VerifiedFixedWithinTestedScope);
+    assert_eq!(fixed.status_record, Some(record_id("shared")));
+    assert_eq!(fixed.deciding_record, Some(record_id("fix")));
+    assert_eq!(fixed.records.len(), 3);
+    assert!(
+        fixed
+            .records
+            .iter()
+            .all(|record| record.qualifies_for_audience)
+    );
+    assert!(
+        internal
+            .limits
+            .iter()
+            .any(|limit| limit.starts_with("Written for the internal"))
+    );
+    assert!(
+        internal
+            .limits
+            .iter()
+            .any(|limit| limit.contains("shared custody"))
+    );
+
+    let (third, markdown, _) = render(
+        &select(&history, Audience::ThirdParty),
+        Audience::ThirdParty,
+    );
+    assert_ne!(third.snapshot.id, internal.snapshot.id);
+    assert!(section(&third, SectionName::VerifiedFixedWithinTestedScope).is_empty());
+    let open = only(&third, SectionName::VerifiedOpen);
+    assert_eq!(open.status_record, Some(record_id("isolated")));
+    assert_eq!(open.applicability, Applicability::Unestablished);
+    assert_eq!(open.caveat.code, "applicability_unestablished");
+    let tiers: Vec<_> = open
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.record_id.clone(),
+                record.custody,
+                record.qualifies_for_audience,
+            )
+        })
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            (record_id("isolated"), Custody::Isolated, true),
+            (record_id("shared"), Custody::Shared, false),
+            (record_id("fix"), Custody::Shared, false),
+        ]
+    );
+    assert!(
+        third
+            .limits
+            .iter()
+            .any(|limit| limit.starts_with("Written for a third party"))
+    );
+    assert!(markdown.contains("- Audience: third_party"));
+    assert!(markdown.contains("| `V-status-fix` | - | retest | agrees |"));
+    assert!(markdown.contains("| shared | no |"));
+
+    // With only shared-custody true records, a third party sees a finding
+    // that is not qualified for it: never verified, never a lead.
+    let mut shared = History::new(Rule::OwnerOnly);
+    shared.publish("shared", RunKind::Positive, Custody::Shared, 0, 1);
+    let (third, markdown, _) = render(&select(&shared, Audience::ThirdParty), Audience::ThirdParty);
+    let finding = only(&third, SectionName::NotQualifiedForAudience);
+    assert!(!finding.qualified_for_audience);
+    assert_eq!(finding.caveat.code, "not_qualified_for_audience");
+    assert!(section(&third, SectionName::VerifiedOpen).is_empty());
+    assert!(section(&third, SectionName::Leads).is_empty());
+    assert!(
+        third
+            .limits
+            .iter()
+            .any(|limit| limit.starts_with("No finding is verified"))
+    );
+    assert!(markdown.contains("## Findings not qualified for this audience (1)"));
+}
+
+/// F-52: a missing original for the deciding record fails integrity, and
+/// the finding does not read as fixed.
+#[test]
+fn f52_missing_original_of_a_deciding_record_fails_integrity() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.publish(
+        "fix",
+        RunKind::Retest {
+            baseline: "positive",
+            property: PropertyResult::NoViolationWithinTestedScope,
+        },
+        Custody::Isolated,
+        0,
+        3,
+    );
+    history.lose_original("fix");
+    let (report, markdown, _) = render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Failed);
+    assert!(section(&report, SectionName::VerifiedFixedWithinTestedScope).is_empty());
+    let failed = only(&report, SectionName::IntegrityFailure);
+    assert_eq!(failed.applicability, Applicability::Unestablished);
+    let fix = failed
+        .records
+        .iter()
+        .find(|record| record.record_id == record_id("fix"))
+        .unwrap();
+    assert_eq!(fix.reevaluation, Reevaluation::IntegrityFailure);
+    assert!(fix.observed.is_none());
+    assert!(markdown.contains("- Integrity: failed"));
+
+    // The same for the status record.
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.lose_original("positive");
+    let (report, _, _) = render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Failed);
+    only(&report, SectionName::IntegrityFailure);
+}
+
+/// F-23: a record whose stored verdict disagrees with a re-evaluation of its
+/// originals is an integrity failure, and the stored verdict is not shown.
+#[test]
+fn f23_a_stored_verdict_that_disagrees_with_reevaluation_is_an_integrity_failure() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish(
+        "conflict",
+        RunKind::ConflictingVerdict,
+        Custody::Isolated,
+        0,
+        1,
+    );
+    let (report, markdown, json) =
+        render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Failed);
+    let failed = only(&report, SectionName::IntegrityFailure);
+    assert_eq!(failed.caveat.code, "integrity_failure");
+    let record = &failed.records[0];
+    assert_eq!(record.record_id, record_id("conflict"));
+    assert_eq!(record.reevaluation, Reevaluation::IntegrityFailure);
+    // The stored record says true; neither view repeats it.
+    assert_eq!(history.record("conflict").1.result, OracleResult::True);
+    assert!(record.observed.is_none());
+    assert!(
+        markdown.contains(
+            "| `V-status-conflict` | status_and_deciding | verify | integrity_failure | withheld |"
+        ),
+        "{markdown}"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert!(!value.to_string().contains("\"result\":\"true\""));
+    for name in [SectionName::VerifiedOpen, SectionName::DisputedOrRefuted] {
+        assert!(section(&report, name).is_empty());
+    }
+}
+
+/// F-48, INV-48: a Teapot finding imported at `certain`, and one Teapot
+/// marked fixed, are leads. Neither is verified or fixed in the report.
+/// F-35: with no verified finding the report says so within its tested
+/// scope and never calls the target secure.
+#[test]
+fn f48_f35_instrument_findings_are_leads_and_no_finding_is_not_secure() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("negative", RunKind::Negative, Custody::Isolated, 0, 1);
+    for (id, confidence) in [("L-teapot-a", "certain"), ("L-teapot-b", "fixed")] {
+        let mut lead = history.lead.clone();
+        lead.lead_id = id.parse().unwrap();
+        lead.revision = 1;
+        lead.origin = LeadOrigin::Teapot;
+        lead.source_ref = Some("teapot:finding:7".parse().unwrap());
+        lead.producer_confidence = Some(confidence.parse().unwrap());
+        history
+            .store
+            .append_lead_revision(&history.engagement, &lead)
+            .unwrap();
+    }
+    let (report, markdown, json) =
+        render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(report.integrity, Integrity::Passed);
+    let leads = section(&report, SectionName::Leads);
+    assert_eq!(leads.len(), 3);
+    for lead in leads {
+        assert_eq!(lead.status, crate::bundle::manifest::Status::Lead);
+        assert_ne!(lead.applicability, Applicability::FixedWithinTestedScope);
+        if lead.origin == LeadOrigin::Teapot {
+            assert_eq!(lead.caveat.code, "instrument_conclusion");
+            assert!(lead.records.is_empty());
+        } else {
+            assert_eq!(
+                lead.last_outcome,
+                Some(crate::bundle::manifest::LastOutcome::False)
+            );
+        }
+    }
+    for name in [
+        SectionName::VerifiedOpen,
+        SectionName::VerifiedFixedWithinTestedScope,
+        SectionName::Conditional,
+        SectionName::NotQualifiedForAudience,
+    ] {
+        assert!(section(&report, name).is_empty());
+    }
+    // Instrument confidence is not evidence and is not repeated.
+    for word in ["\"certain\"", "\"fixed\""] {
+        assert!(
+            !String::from_utf8_lossy(&json).contains(word),
+            "{word}: {}",
+            String::from_utf8_lossy(&json)
+        );
+    }
+    assert!(markdown.contains("## Verified findings (0)"));
+    assert!(markdown.contains("No verified finding is not a statement that the target is secure"));
+    assert!(markdown.contains("No finding is verified for this audience within the tested scope."));
+    assert!(markdown.contains("What an instrument concludes is a lead here."));
+}
+
+/// INV-23: a secret seeded into every free-text channel a report could read
+/// (lead text, objection actor and reason, an imported lead's title,
+/// endpoint, confidence and slot) appears nowhere in either view.
+#[test]
+fn inv23_a_seeded_secret_appears_in_neither_view() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.lead.revision += 1;
+    history.lead.text = format!("session cookie {SECRET} was reused")
+        .parse()
+        .unwrap();
+    history
+        .store
+        .append_lead_revision(&history.engagement, &history.lead)
+        .unwrap();
+    object(
+        &mut history,
+        &format!("actor-{SECRET}"),
+        &format!("token {SECRET}"),
+    );
+    let mut imported = history.lead.clone();
+    imported.lead_id = "L-teapot".parse().unwrap();
+    imported.revision = 1;
+    imported.origin = LeadOrigin::Teapot;
+    imported.text = format!("title {SECRET}").parse().unwrap();
+    imported.endpoint = Some(format!("/orders?token={SECRET}").parse().unwrap());
+    imported.producer_confidence = Some(SECRET.parse().unwrap());
+    imported.slots = [(
+        "other".parse().unwrap(),
+        serde_json::json!(format!("bob-{SECRET}")),
+    )]
+    .into();
+    history
+        .store
+        .append_lead_revision(&history.engagement, &imported)
+        .unwrap();
+    for audience in [Audience::Internal, Audience::ThirdParty] {
+        let selection = select(&history, audience);
+        // The secret is in what was read; it is the report that drops it.
+        assert!(
+            selection
+                .leads
+                .iter()
+                .flat_map(|selected| &selected.read.events)
+                .any(|event| event.reason.as_str().contains(SECRET))
+        );
+        let (_, markdown, json) = render(&selection, audience);
+        assert!(!markdown.contains(SECRET));
+        assert!(
+            !json
+                .windows(SECRET.len())
+                .any(|window| window == SECRET.as_bytes())
+        );
+        assert!(!markdown.contains("Qm7v20Xc"));
+    }
+}

@@ -4011,6 +4011,7 @@ fn two_true_rounds_in_three_qualify_only_for_the_intermittent_profile() {
     );
 }
 
+mod report_views;
 mod status_properties;
 
 /// Status property test for objections (§5.5, INV-42). Every sequence of up

@@ -41,6 +41,7 @@ pub mod qualification;
 mod read;
 mod relay;
 mod repair;
+mod report;
 mod retest;
 mod run;
 mod verify;
@@ -155,6 +156,9 @@ pub enum Command {
         after_help = "Example:\n  scourge retest \"finding:$lead_id\" --plan\n\nPlanning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. Without --plan the retest runs those rounds on the bound build and stores property_result and functional_result apart, never merged. --mode paired also re-runs the vulnerable build, which the operator binds as paired_baseline_origin in the runtime file. A record cites at most three rounds, so a retest that needs more is refused; plan fewer with --rounds."
     )]
     Retest(retest::RetestArgs),
+    /// Write the review report for one named snapshot. Sends no traffic.
+    #[command(after_help = report::AFTER_HELP)]
+    Report(report::ReportArgs),
     /// Serve the broker socket for an isolated worker.
     #[command(
         after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
@@ -297,6 +301,7 @@ impl Command {
             Self::Repair { action: None } => "repair",
             Self::Verify(_) => "verify",
             Self::Retest(_) => "retest",
+            Self::Report(_) => "report",
             Self::Serve(_) => "serve",
             Self::Bundle {
                 action: Some(bundle::BundleCommand::Check(_)),
@@ -577,6 +582,9 @@ fn parse_and_dispatch(
         Command::Repair { action: None } => usage_error("Choose a repair command."),
         Command::Bundle { action: None } => usage_error("Choose a bundle command."),
         Command::Show { id: None, .. } => usage_error("Show requires an explicit ID."),
+        Command::Report(args) if !args.kind_implemented() => {
+            usage_error(report::KIND_UNIMPLEMENTED)
+        }
         Command::List(args) if !args.valid_status() => {
             usage_error("The status filter is invalid for this noun.")
         }
@@ -1161,6 +1169,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         };
         return retest::execute(context, &selected, engagement, declaration, args);
     }
+    if let Command::Report(args) = &invocation.command {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(value) => value,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return report::execute(context, &selected, engagement, declaration, args);
+    }
     if let Some(runtime) = added_runtime {
         verifier_runtime_outcome(&mut response, &runtime);
     }
@@ -1254,6 +1275,9 @@ fn write_human(
     stderr: &mut impl Write,
 ) -> io::Result<()> {
     if bundle::write_human(response, format, stdout, stderr)? {
+        return Ok(());
+    }
+    if report::write_human(response, format, stdout, stderr)? {
         return Ok(());
     }
     if let Some(help) = response

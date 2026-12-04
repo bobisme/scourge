@@ -24,7 +24,11 @@ referee's ground truth names (plan 6.8, F-15 to F-18, F-47):
 It also checks that the two results are stored apart in the record, that the
 finding's applicability follows the deciding record, that a paired retest
 passes on a real fix, and that a paired retest whose vulnerable build does not
-show the violation is `inconclusive`. Exits nonzero on the first mismatch.
+show the violation is `inconclusive`. After the real fix it runs
+`scourge report` (bn-1vw): both views name one snapshot with the verified
+record and the passing retest, a third-party report does not present the
+shared-custody finding as verified, an objection shows `disputed`, and no
+session token appears in either view. Exits nonzero on the first mismatch.
 """
 
 import argparse
@@ -238,6 +242,41 @@ def main():
             print(f"{label}: property_result={got[0]} functional_result={got[1]} "
                   f"applicability={applicability}")
 
+        tokens_seen = list(tokens) + list(tokens.values())
+
+        def report(*extra):
+            """Run `scourge report`; check both views name one snapshot."""
+            _, response = base.scourge(scourge_bin, *ws, "report", *extra)
+            view = response["report"]
+            files = response["report_files"]
+            markdown = Path(files["markdown"]).read_text()
+            written = json.loads(Path(files["json"]).read_text())
+            if written != view:
+                fail("the written JSON view differs from the response's report")
+            if f"Snapshot `{view['snapshot']['id']}`" not in markdown:
+                fail("the Markdown view does not name the JSON view's snapshot")
+            for finding in (f for section in view["sections"] for f in section["findings"]):
+                head = markdown.index(f"### `{finding['lead_id']}` ({finding['status']}")
+                for label, key in (("Status record", "status_record"),
+                                   ("Deciding record", "deciding_record")):
+                    shown = f"`{finding[key]}`" if finding[key] else "none"
+                    if f"- {label}: {shown}" not in markdown[head:]:
+                        fail(f"the Markdown view does not name the {key} {finding[key]}")
+                for record in finding["records"]:
+                    if record["reevaluation"] != "agrees":
+                        fail(f"record {record['record_id']} did not re-evaluate: {record['reevaluation']}")
+                    if record["target_isolation"] not in markdown:
+                        fail("the Markdown view omits a record's target isolation")
+            for token in tokens_seen:
+                for name, text in (("markdown", markdown), ("json", json.dumps(view)),
+                                   ("response", json.dumps(response))):
+                    if token in text:
+                        fail(f"a session token appears in the report {name}")
+            return view
+
+        def section(view, name):
+            return next(s for s in view["sections"] if s["name"] == name)["findings"]
+
         # Sequential retests of the fixture's fix switches, in the order the
         # ground truth lists them.
         # broken_login goes last: its owner cannot sign in, so what the plant
@@ -265,6 +304,38 @@ def main():
             if mode in ("partial_route", "partial_field", "removed_route") \
                     and applicability not in ("still_violated", "unestablished"):
                 fail(f"{mode}: applicability {applicability}")
+            if mode != "real":
+                continue
+            # F-43: the verified record and the passing retest, both shown.
+            view = report("--audience", "internal")
+            fixed = section(view, "verified_fixed_within_tested_scope")
+            if [f["lead_id"] for f in fixed] != [lead_id] or view["integrity"] != "passed":
+                fail(f"report after the real fix: {json.dumps(view)[:600]}")
+            finding_view = fixed[0]
+            roles = {r["record_id"]: r["role"] for r in finding_view["records"]}
+            if (roles.get(finding_view["status_record"]) != "status"
+                    or roles.get(finding_view["deciding_record"]) != "deciding"
+                    or finding_view["applicability"] != "fixed_within_tested_scope"):
+                fail(f"report roles after the real fix: {json.dumps(finding_view)[:600]}")
+            print(f"report: {lead_id} verified on {finding_view['status_record']}, "
+                  f"fixed_within_tested_scope by {finding_view['deciding_record']}, "
+                  f"snapshot {view['snapshot']['id'][:16]}")
+            # F-50: shared custody does not make it verified for a third party.
+            third = report("--audience", "third_party")
+            if [f["lead_id"] for f in section(third, "not_qualified_for_audience")] != [lead_id] \
+                    or section(third, "verified_open") or section(third, "verified_fixed_within_tested_scope"):
+                fail(f"third-party report: {json.dumps(third['sections'])[:600]}")
+            if third["snapshot"]["id"] == view["snapshot"]["id"]:
+                fail("the third-party report names the internal report's snapshot")
+            print("report: third party sees a shared-custody finding as not qualified")
+            # An open objection shows disputed and hides nothing (INV-42).
+            base.scourge(scourge_bin, *ws, "finding", "object", finding,
+                         "--reason", "retest observed a stale session")
+            disputed = report()
+            entries = section(disputed, "disputed_or_refuted")
+            if [f["lead_id"] for f in entries] != [lead_id] or len(entries[0]["records"]) != 2:
+                fail(f"report after an objection: {json.dumps(disputed['sections'])[:600]}")
+            print("report: an open objection shows disputed with both records")
 
         # Paired: the vulnerable build shows a fresh true, the fixed one does not.
         set_mode(a_origin, a_secret, "real")

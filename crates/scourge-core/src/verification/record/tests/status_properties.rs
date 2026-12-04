@@ -21,14 +21,14 @@ use crate::{
 const SEEDS: [u64; 4] = [0x5354_0001, 0x5354_0002, 0x5354_0003, 0x5354_0004];
 
 #[derive(Clone, Copy, Debug)]
-enum Rule {
+pub(super) enum Rule {
     Absent,
     OwnerOnly,
     Authenticated,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum RunKind {
+pub(super) enum RunKind {
     Positive,
     Negative,
     Invalid,
@@ -102,7 +102,7 @@ fn captured(name: &'static str, kind: RunKind, custody: Custody, deployment: u8)
     }
 }
 
-fn record_id(name: &str) -> VerificationId {
+pub(super) fn record_id(name: &str) -> VerificationId {
     format!("V-status-{name}").parse().unwrap()
 }
 
@@ -541,19 +541,19 @@ fn manifest(rule: Rule, parent: Option<&ManifestRevision>) -> ManifestRevision {
     }
 }
 
-struct History {
+pub(super) struct History {
     _directory: tempfile::TempDir,
-    store: Store,
-    read: ReadStore,
-    evidence: FakeEvidence,
-    engagement: EngagementId,
-    lead: LeadRevision,
+    pub(super) store: Store,
+    pub(super) read: ReadStore,
+    pub(super) evidence: FakeEvidence,
+    pub(super) engagement: EngagementId,
+    pub(super) lead: LeadRevision,
     manifest: ManifestRevision,
     records: Vec<(Artifact, VerificationV1)>,
 }
 
 impl History {
-    fn new(rule: Rule) -> Self {
+    pub(super) fn new(rule: Rule) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("status.sqlite3");
         let mut history = Self {
@@ -597,7 +597,7 @@ impl History {
             .unwrap();
     }
 
-    fn publish(
+    pub(super) fn publish(
         &mut self,
         name: &str,
         kind: RunKind,
@@ -764,11 +764,20 @@ impl History {
         self.records.push((artifact, record));
     }
 
-    fn record(&self, name: &str) -> &(Artifact, VerificationV1) {
+    pub(super) fn record(&self, name: &str) -> &(Artifact, VerificationV1) {
         self.records
             .iter()
             .find(|(_, r)| r.record_id == record_id(name))
             .unwrap()
+    }
+
+    /// Remove the first round's first original flow of a published record.
+    pub(super) fn lose_original(&mut self, name: &'static str) {
+        self.apply(&Step {
+            action: Action::LoseOriginal(name),
+            second: 0,
+            generated_noise: false,
+        });
     }
 
     fn apply(&mut self, step: &Step) {

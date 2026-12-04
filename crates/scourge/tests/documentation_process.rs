@@ -67,10 +67,7 @@ fn every_printed_future_command_is_milestone_labelled_and_unadvertised() {
                 && !document.contains("Live verification is\nplanned for M1."),
             "{name} retains a stale M1 future label"
         );
-        for (future, milestone) in [
-            ("scourge report", "planned for M2"),
-            ("scourge retest", "planned for M2"),
-        ] {
+        for (future, milestone) in [("`reproduction`", "planned for M2")] {
             for paragraph in document
                 .split("\n\n")
                 .filter(|paragraph| paragraph.contains(future))
@@ -87,8 +84,27 @@ fn every_printed_future_command_is_milestone_labelled_and_unadvertised() {
     let help = help.extensions["help"].as_str().unwrap();
     assert!(help.contains("retest FINDING runs it."));
 
-    for future in ["report", "retest"] {
-        let refused = response(command().arg(future).output().unwrap(), 2);
+    // A report kind this build does not render is refused as usage, before
+    // any workspace is read, and help does not advertise it.
+    let help = response(command().args(["help", "report"]).output().unwrap(), 0);
+    let help = help.extensions["help"].as_str().unwrap();
+    assert!(help.contains("Only --kind review is implemented in this build."));
+    assert!(!help.contains("reproduction") && !help.contains("summary"));
+    for kind in ["reproduction", "summary"] {
+        let refused = response(
+            command().args(["report", "--kind", kind]).output().unwrap(),
+            2,
+        );
+        let error = refused.error.unwrap();
+        assert_eq!(error.code, ErrorCode::UsageError);
+        assert_eq!(error.commit_status, CommitStatus::NotCommitted);
+        assert!(error.message.as_str().contains("Only --kind review"));
+        assert_eq!(refused.effects, Effect::None);
+    }
+
+    // `retest` without a FINDING is still a usage error.
+    {
+        let refused = response(command().arg("retest").output().unwrap(), 2);
         let error = refused.error.unwrap();
         assert_eq!(error.code, ErrorCode::UsageError);
         assert_eq!(error.commit_status, CommitStatus::NotCommitted);

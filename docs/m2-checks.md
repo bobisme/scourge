@@ -629,7 +629,7 @@ Investigation for the rebuild, the repeat and a missing original.
 | F-15–F-19, F-47 | Live fix checks | bn-akc7 (`just retest-fixture-check TEAPOT INVESTIGATION HALLPASS`, plus the in-process `each_fixture_fix_mode_produces_its_specified_property_and_functional_pair`) |
 | F-46 | Intermittent retest | bn-isz7, bn-1g9c |
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
-| F-23, F-24, F-43 | Fix applicability, report | bn-3jst, bn-1vw |
+| F-23, F-24, F-43 | Fix applicability, report (report views: `verification::record::tests::report_views`, `f23_*` and `f43_*`; native: `just retest-fixture-check` runs `scourge report` after the real fix) | bn-3jst, bn-1vw |
 | F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw |
 | F-27 | Live cleanup, prior objects | bn-18gy |
 | F-29 | Inert evidence (objection retention is `f29_refuting_a_verified_finding_that_cites_a_target_response_is_an_objection`) | bn-22ck |
@@ -640,7 +640,7 @@ Investigation for the rebuild, the repeat and a missing original.
 | F-49 | Broker refuses verifier material; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |
 | F-33, F-34, F-35 | Scored trials and adjudication | bn-33g4, bn-1p5h, bn-xg39 |
 | F-41 | Second-oracle qualification | bn-9ddv, bn-hnf5 |
-| F-48 | Report treatment | bn-1vw |
+| F-48 | Report treatment (`report_views::f48_f35_instrument_findings_are_leads_and_no_finding_is_not_secure`) | bn-1vw |
 | F-51 | Operator check and draft | bn-3jd, bn-28q, bn-iv7 (M1.11) |
 
 ## M0 additions

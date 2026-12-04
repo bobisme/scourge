@@ -76,7 +76,19 @@ valid, how many rounds the retest needs and what they cost in requests. The
 live `scourge retest FINDING` runs it and stores `property_result` and
 `functional_result` apart (never merged); `--mode paired` also re-runs the
 vulnerable build, bound by the operator as `paired_baseline_origin` in the
-runtime file. `scourge report` is planned for M2.
+runtime file.
+
+`scourge report` writes the review report for one named snapshot as Markdown
+and strict JSON under `.scourge/generated/reports/` and sends nothing. It
+reads every lead at one snapshot of the coordination store, the evidence store
+and the oracle registry, computes each finding's status with the function
+`status` and `show` use, and re-evaluates every linked record from its
+retained originals; a record that does not re-evaluate, or whose original is
+missing, is an integrity failure (exit 6) and is shown without its stored
+oracle result. `--audience third_party` counts only records acquired in isolated
+custody as verified or fixed and shows the others beside them with their
+tier. Only `--kind review` is implemented; `reproduction` and `summary` are
+planned for M2.
 
 ### Bind an external target (no demo)
 

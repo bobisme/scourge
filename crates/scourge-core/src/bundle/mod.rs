@@ -828,7 +828,7 @@ pub(crate) fn record_effects(record: &VerificationV1) -> RecordEffects {
     }
 }
 
-fn status_labels(
+pub(crate) fn status_labels(
     status: status::Status,
 ) -> (
     manifest::Status,
@@ -861,7 +861,7 @@ fn status_labels(
     }
 }
 
-fn applicability(value: status::Applicability) -> wire::Applicability {
+pub(crate) fn applicability(value: status::Applicability) -> wire::Applicability {
     match value {
         status::Applicability::AsObserved => wire::Applicability::AsObserved,
         status::Applicability::StillViolated => wire::Applicability::StillViolated,

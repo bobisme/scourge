@@ -1,0 +1,306 @@
+//! `report [--kind review] [--audience internal|third_party]`: the review
+//! report at one named snapshot, as Markdown and strict JSON (plan §10.3).
+//!
+//! The report reads every lead of the engagement for one audience through the
+//! shared coherent read and status function, re-evaluating each linked record
+//! from its retained originals (INV-04). It opens no instrument and sends no
+//! traffic. It writes both views under the workspace's `.scourge/generated/`
+//! and returns the JSON view in the response.
+
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+};
+
+use clap::{Args, ValueEnum};
+use scourge_core::{
+    engagement::{EngagementDraft, ReportAudience},
+    evidence::EvidenceError,
+    ids::EngagementId,
+    report::{self, Integrity, Kind, ReportV1},
+    response::Context,
+    verification::{
+        coherent_read::{self, ReadError},
+        status::Audience,
+    },
+    wire::{ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1},
+    workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError},
+};
+use serde_json::json;
+
+use crate::Format;
+
+pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge report\n  scourge report --audience third_party --format json\n\nReads every lead of the engagement at one named snapshot of the coordination store, the evidence store and the oracle registry, computes each finding's status for the audience with the same function status and show use, and re-evaluates every linked record from its retained originals. Opens no instrument and sends no traffic. Writes the Markdown and strict JSON views to .scourge/generated/reports/ and returns the JSON view; text output prints the Markdown.\n\nThe audience defaults to the engagement's declared audience. For third_party only records acquired in isolated custody make a finding verified or fixed; others are shown beside it with their tier. A record whose re-evaluation fails or whose original is missing is an integrity failure (exit 6), shown without its stored oracle result. If the stores move while the report collects, it presents the last complete named snapshot as historical, or says no coherent report could be assembled. Only --kind review is implemented in this build.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ReportKind {
+    /// Findings by section with their records, caveats and limits.
+    Review,
+    #[value(hide = true)]
+    Reproduction,
+    #[value(hide = true)]
+    Summary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ReportAudienceArg {
+    /// Every record qualifies.
+    Internal,
+    /// Only records acquired in isolated custody qualify.
+    #[value(name = "third_party")]
+    ThirdParty,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct ReportArgs {
+    /// The report kind.
+    #[arg(long, value_enum, default_value_t = ReportKind::Review)]
+    pub(crate) kind: ReportKind,
+    /// The audience the report is written for. Defaults to the engagement's.
+    #[arg(long, value_enum)]
+    pub(crate) audience: Option<ReportAudienceArg>,
+}
+
+pub(crate) const KIND_UNIMPLEMENTED: &str =
+    "Only --kind review is implemented in this build; reproduction and summary reports are not.";
+
+impl ReportArgs {
+    /// Whether this build renders the requested kind. Other kinds are refused
+    /// as usage before any workspace is read.
+    pub(crate) fn kind_implemented(&self) -> bool {
+        self.kind == ReportKind::Review
+    }
+}
+
+/// Where the views are written, relative to the workspace root.
+const REPORTS_DIR: &str = ".scourge/generated/reports";
+
+pub(crate) fn execute(
+    mut context: Context,
+    workspace: &BoundWorkspace,
+    engagement: EngagementId,
+    declaration: &[u8],
+    args: &ReportArgs,
+) -> ResponseV1 {
+    context.engagement = Some(engagement.clone());
+    let kind = match args.kind {
+        ReportKind::Review => Kind::Review,
+        ReportKind::Reproduction | ReportKind::Summary => {
+            return usage(&context, KIND_UNIMPLEMENTED);
+        }
+    };
+    let audience = match args.audience {
+        Some(ReportAudienceArg::Internal) => Audience::Internal,
+        Some(ReportAudienceArg::ThirdParty) => Audience::ThirdParty,
+        None => match EngagementDraft::parse_toml(declaration) {
+            Ok(draft) => match draft.settings().audience {
+                ReportAudience::Internal => Audience::Internal,
+                ReportAudience::ThirdParty => Audience::ThirdParty,
+            },
+            Err(_) => {
+                return fail(
+                    &context,
+                    ErrorCode::SchemaInvalid,
+                    "The engagement declaration is invalid.",
+                );
+            }
+        },
+    };
+    let store = match workspace.open_coordination() {
+        Ok(store) => store,
+        Err(error) => {
+            return crate::name_cause(
+                fail(
+                    &context,
+                    error.code(),
+                    "Could not open the coordination store.",
+                ),
+                error,
+            );
+        }
+    };
+    let evidence = match workspace.open_verifier_evidence(&engagement) {
+        Ok(evidence) => evidence,
+        Err(VerifierEvidenceError::Authority(RuntimeAuthorityError::Missing)) => {
+            return fail(
+                &context,
+                ErrorCode::CapabilityUnavailable,
+                "This engagement has no verifier runtime. A report re-evaluates retained originals and needs the operator-bound evidence store.",
+            );
+        }
+        Err(VerifierEvidenceError::Authority(RuntimeAuthorityError::Conflict)) => {
+            return fail(
+                &context,
+                ErrorCode::IntegrityFailure,
+                "The verifier runtime binding conflicts with this engagement.",
+            );
+        }
+        Err(VerifierEvidenceError::Evidence(error)) => return read_failure(&context, error.into()),
+    };
+    let selection = match coherent_read::read_selection_qualified(&store, &evidence, audience, 3) {
+        Ok(selection) => selection,
+        Err(error) => return read_failure(&context, error),
+    };
+    drop(evidence);
+    let report = match report::build(kind, audience, &selection) {
+        Ok(report) => report,
+        Err(_) => {
+            return fail(
+                &context,
+                ErrorCode::IntegrityFailure,
+                "The report could not be encoded.",
+            );
+        }
+    };
+    let value = serde_json::to_value(&report).expect("the report serializes");
+    if report.integrity == Integrity::Failed {
+        // Nothing is exported. The response still names the snapshot and the
+        // findings and records that failed, without their stored oracle results.
+        let mut response = context.failure(
+            ErrorCode::IntegrityFailure,
+            "A record or an original it cites failed re-evaluation at this snapshot. See report.sections, integrity_failure and each record's reevaluation.",
+            CommitStatus::NotCommitted,
+            Effect::None,
+        );
+        response.extensions.insert("report".into(), value);
+        return response;
+    }
+    let files = match write_views(&workspace.root, &report) {
+        Ok(files) => files,
+        Err(error) => {
+            let mut response = context.failure(
+                ErrorCode::DependencyUnavailable,
+                "Could not write the report under .scourge/generated/reports.",
+                CommitStatus::NotCommitted,
+                Effect::None,
+            );
+            response = crate::name_cause(response, error.kind());
+            return response;
+        }
+    };
+    let mut response = context.success("reported");
+    response.extensions.insert("report".into(), value);
+    response.extensions.insert(
+        "report_files".into(),
+        json!({
+            "markdown": files.0.to_string_lossy(),
+            "json": files.1.to_string_lossy(),
+        }),
+    );
+    response
+}
+
+fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
+    let code = error.code();
+    let message = match (&error, code) {
+        (ReadError::NoCoherentRead, _) => {
+            "No coherent report could be assembled: the stores kept moving while it collected. Retry."
+        }
+        (_, ErrorCode::IntegrityFailure) => {
+            "The chain, a linked record or the bound manifest failed an integrity check."
+        }
+        (ReadError::Evidence(EvidenceError::ChangedSnapshot), _) => {
+            "The evidence store changed while the report collected. Retry."
+        }
+        _ => "Could not read the engagement for a report.",
+    };
+    crate::read::ReadFailure::from(error).name(fail(context, code, message))
+}
+
+/// Write both views beside each other, each through a fresh file renamed
+/// into place, in directories this process creates owner-only. A symlink on
+/// the path is refused, never followed.
+fn write_views(root: &Path, report: &ReportV1) -> io::Result<(PathBuf, PathBuf)> {
+    let mut directory = root.to_path_buf();
+    for part in REPORTS_DIR.split('/') {
+        directory.push(part);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("a report directory is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let stem = report.snapshot.id.as_str();
+    let json = report::render_json(report).map_err(io::Error::other)?;
+    let markdown = report::render_markdown(report);
+    let markdown_path = directory.join(format!("{stem}.md"));
+    let json_path = directory.join(format!("{stem}.json"));
+    replace(&directory, &markdown_path, markdown.as_bytes())?;
+    replace(&directory, &json_path, &json)?;
+    fs::File::open(&directory)?.sync_all()?;
+    Ok((markdown_path, json_path))
+}
+
+fn replace(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let staging = directory.join(format!(".partial-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&staging, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result
+}
+
+fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
+    context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
+}
+
+fn usage(context: &Context, message: &'static str) -> ResponseV1 {
+    let mut response = fail(context, ErrorCode::UsageError, message);
+    response.next.push(context.action(
+        ActionEffect::None,
+        ["report", "--help"].map(|word| word.parse().expect("argv word")),
+    ));
+    response
+}
+
+/// Human output: the Markdown view, rendered from the response's JSON view.
+/// An integrity failure's error line goes to stderr.
+pub(crate) fn write_human(
+    response: &ResponseV1,
+    format: Format,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> io::Result<bool> {
+    let Some(value) = response.extensions.get("report") else {
+        return Ok(false);
+    };
+    let Ok(report) = serde_json::from_value::<ReportV1>(value.clone()) else {
+        return Ok(false);
+    };
+    stdout.write_all(report::render_markdown(&report).as_bytes())?;
+    if let Some(files) = response.extensions.get("report_files") {
+        for key in ["markdown", "json"] {
+            if let Some(path) = files[key].as_str() {
+                writeln!(stdout, "written  {path}")?;
+            }
+        }
+    }
+    if let Some(error) = &response.error {
+        if format == Format::Pretty {
+            writeln!(stderr, "[ERROR] {}", error.code.as_str())?;
+            writeln!(stderr, "        {}", error.message.as_str())?;
+        } else {
+            writeln!(
+                stderr,
+                "{}  {}",
+                error.code.as_str(),
+                error.message.as_str()
+            )?;
+        }
+    }
+    Ok(true)
+}

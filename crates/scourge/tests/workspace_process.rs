@@ -338,6 +338,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
     };
     let mut seen = BTreeSet::new();
     let mut demo_examples = BTreeSet::new();
+    let mut report_examples = BTreeSet::new();
     for seed in scourge::cli_action_discovery_seeds()
         .iter()
         .filter(|argv| argv.last().is_some_and(|argument| argument == "--help"))
@@ -361,6 +362,30 @@ fn generated_help_examples_run_against_passive_local_rows() {
             ) {
                 // The qualified loopback tests launch these effectful examples.
                 demo_examples.insert(example.to_owned());
+                continue;
+            }
+            if matches!(
+                example,
+                "report" | "report --audience third_party --format json"
+            ) {
+                // A report re-evaluates retained originals: this passive
+                // workspace has no verifier runtime, so it refuses and
+                // writes nothing. The native retest-fixture-check lane runs
+                // it against a bound runtime.
+                if report_examples.insert(example.to_owned()) {
+                    let mut argv: Vec<&str> = example.split_ascii_whitespace().collect();
+                    if !argv.contains(&"--format") {
+                        argv.splice(0..0, ["--format", "json"]);
+                    }
+                    let response = json(
+                        run(&argv),
+                        i32::from(ErrorCode::CapabilityUnavailable.exit_code()),
+                    );
+                    let error = response.error.unwrap();
+                    assert_eq!(error.code, ErrorCode::CapabilityUnavailable, "{example}");
+                    assert_eq!(response.effects, Effect::None, "{example}");
+                    assert!(!root.join(".scourge/generated").exists(), "{example}");
+                }
                 continue;
             }
             // Exact allowlist checked before executing any rendered example.
@@ -411,6 +436,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
     }
     assert_eq!(seen.len(), 20);
     assert_eq!(demo_examples.len(), 2);
+    assert_eq!(report_examples.len(), 2);
 }
 #[test]
 fn init_add_select_and_invalid_binding_are_process_visible() {

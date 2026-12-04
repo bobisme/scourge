@@ -8,11 +8,12 @@ use crate::verification::{
 };
 use crate::{
     canonical::Sha256Digest,
-    domain::LeadEvent,
+    domain::{LeadEvent, LeadOrigin},
     evidence::{Evidence, EvidenceError},
     ids::{ArtifactId, EngagementId, LeadId, VerificationId},
     store::{
         StoreError,
+        entry::RunAttention,
         read::{LinkedChain, ReadStore},
     },
     wire::{
@@ -172,18 +173,161 @@ pub(crate) fn read_with(
     checkpoint: impl Fn(Option<&ArtifactId>) -> Result<Option<serde_json::Value>, EvidenceError>,
     capture: impl Fn(&LinkedChain, &LeadId) -> Result<LinkedEvidenceSnapshot, RecordError>,
 ) -> Result<CoherentRead, ReadError> {
+    let mut selection = collect(
+        store,
+        engagement,
+        Leads::One(lead),
+        audience,
+        attempts,
+        checkpoint,
+        capture,
+    )?;
+    let selected = selection.leads.pop().ok_or(ReadError::NoCoherentRead)?;
+    Ok(selected.read)
+}
+
+/// One lead read at a selection's named snapshot, with each of its linked
+/// records and that record's own re-evaluation from retained originals.
+#[derive(Debug)]
+pub struct SelectedRead {
+    pub lead: LeadId,
+    pub origin: LeadOrigin,
+    pub read: CoherentRead,
+    pub records: Vec<LinkedRecord>,
+}
+
+/// One linked record and what a re-evaluation of its originals said at the
+/// named snapshot (INV-04).
+#[derive(Debug, Clone)]
+pub struct LinkedRecord {
+    pub artifact: Artifact,
+    pub record: VerificationV1,
+    pub standing: RecordStanding,
+}
+
+/// The outcome of re-evaluating one record from its retained originals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordStanding {
+    /// The originals re-evaluate to the stored record.
+    Agrees,
+    /// The record is stale: retracted evidence, or an oracle version this
+    /// build cannot evaluate or has revoked. Nothing is missing or altered.
+    Stale,
+    /// An original is missing or the re-evaluation disagrees with the record.
+    IntegrityFailure,
+}
+
+/// Every lead of one engagement read for one audience at one named snapshot
+/// of the coordination store, the evidence store and the oracle registry,
+/// with the runs that need attention at that same coordination snapshot.
+#[derive(Debug)]
+pub struct CoherentSelection {
+    pub name: SnapshotName,
+    pub freshness: Freshness,
+    /// The engagement's latest indexed revision at the snapshot.
+    pub engagement_revision: Option<u64>,
+    pub leads: Vec<SelectedRead>,
+    pub attention: RunAttention,
+}
+
+/// Read every lead of the engagement at one named snapshot through the
+/// operator-bound evidence, as [`read_qualified`] reads one.
+pub fn read_selection_qualified(
+    store: &ReadStore,
+    qualified: &VerifierEvidence<'_>,
+    audience: Audience,
+    attempts: usize,
+) -> Result<CoherentSelection, ReadError> {
+    let evidence = qualified.evidence();
+    let pin = qualified.manifest();
+    collect(
+        store,
+        qualified.engagement(),
+        Leads::All,
+        audience,
+        attempts,
+        |_| {
+            evidence
+                .checkpoint_for(&pin.artifact.reference.artifact_id)
+                .map(Some)
+        },
+        |chain, lead| {
+            if !chain.manifests().last().is_some_and(|index| {
+                index.revision() == pin.revision
+                    && index.artifact() == &pin.artifact.reference
+                    && index.pass_digest() == qualified.pass_digest()
+            }) {
+                return Err(RecordError::InvalidRecord);
+            }
+            qualified.check_manifest()?;
+            EvidenceSnapshot::capture_linked(evidence, chain, lead)
+        },
+    )
+}
+
+pub(crate) enum Leads<'a> {
+    One(&'a LeadId),
+    All,
+}
+
+struct Collected {
+    anchor: Option<ArtifactId>,
+    engagement_revision: Option<u64>,
+    projections: Vec<(LeadId, LeadOrigin, Projection, Option<Vec<LinkedRecord>>)>,
+    attention: RunAttention,
+}
+
+/// Copy coordination rows before opening Evidence. An attempt is complete
+/// only if Evidence remained at the same checkpoint throughout collection.
+/// Every lead in one attempt is read from the same coordination transaction
+/// and the same evidence checkpoint, so they share one name.
+pub(crate) fn collect(
+    store: &ReadStore,
+    engagement: &EngagementId,
+    leads: Leads<'_>,
+    audience: Audience,
+    attempts: usize,
+    checkpoint: impl Fn(Option<&ArtifactId>) -> Result<Option<serde_json::Value>, EvidenceError>,
+    capture: impl Fn(&LinkedChain, &LeadId) -> Result<LinkedEvidenceSnapshot, RecordError>,
+) -> Result<CoherentSelection, ReadError> {
+    let all = matches!(leads, Leads::All);
     let result = assemble(
         attempts.min(3),
         || {
-            let (revision, chain_checkpoint, chain) = store.snapshot(|snapshot| {
-                let (revision, checkpoint) = snapshot.checkpoint(engagement)?;
-                let chain = snapshot.scope(engagement.clone())?.linked_chain(lead)?;
-                Ok((revision, checkpoint, chain))
-            })?;
-            let anchor = chain
-                .manifests()
-                .first()
-                .map(|index| index.artifact().artifact_id.clone());
+            let (revision, chain_checkpoint, anchor, engagement_revision, chains, attention) =
+                store.snapshot(|snapshot| {
+                    let (revision, checkpoint) = snapshot.checkpoint(engagement)?;
+                    let scope = snapshot.scope(engagement.clone())?;
+                    let ids = match &leads {
+                        Leads::One(lead) => vec![(*lead).clone()],
+                        Leads::All => scope
+                            .leads(u32::MAX, 0)?
+                            .into_iter()
+                            .map(|view| view.id)
+                            .collect(),
+                    };
+                    let chains = ids
+                        .iter()
+                        .map(|id| scope.linked_chain(id))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let attention = if all {
+                        scope.run_attention()?
+                    } else {
+                        RunAttention::default()
+                    };
+                    let anchor = scope
+                        .manifest_anchor()?
+                        .map(|artifact| artifact.artifact_id);
+                    let engagement_revision = scope.latest_manifest_revision()?;
+                    Ok((
+                        revision,
+                        checkpoint,
+                        anchor,
+                        engagement_revision,
+                        chains,
+                        attention,
+                    ))
+                })?;
             let Some(before) = checkpoint(anchor.as_ref())? else {
                 return Ok(None);
             };
@@ -196,38 +340,83 @@ pub(crate) fn read_with(
             }
             let registry = RegistrySnapshot::compiled();
             let version = registry_version();
-            let captured = capture(&chain, lead);
+            let captured: Vec<_> = chains
+                .iter()
+                .map(|chain| capture(chain, chain.lead()))
+                .collect();
             let after = checkpoint(anchor.as_ref())?;
             if after.as_ref() != Some(&before) {
                 return Ok(None);
             }
-            let captured = match captured {
-                Ok(value) => value,
-                Err(RecordError::Evidence(EvidenceError::ChangedSnapshot)) => return Ok(None),
-                Err(error) => return Err(ReadError::from(error)),
-            };
-            let projection = project(lead, &captured, audience, &registry);
+            let mut projections = Vec::with_capacity(chains.len());
+            for (chain, captured) in chains.iter().zip(captured) {
+                let captured = match captured {
+                    Ok(value) => value,
+                    Err(RecordError::Evidence(EvidenceError::ChangedSnapshot)) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(ReadError::from(error)),
+                };
+                let records = all.then(|| linked_records(chain.lead(), &captured, &registry));
+                projections.push((
+                    chain.lead().clone(),
+                    chain.origin(),
+                    project(chain.lead(), &captured, audience, &registry),
+                    records,
+                ));
+            }
             let name = SnapshotName {
                 coordination_revision: revision,
                 chain: chain_checkpoint,
                 evidence: before,
                 registry_version: version,
             };
-            Ok(Some((name, (anchor, projection))))
+            Ok(Some((
+                name,
+                Collected {
+                    anchor,
+                    engagement_revision,
+                    projections,
+                    attention,
+                },
+            )))
         },
-        |name, (anchor, _)| {
+        |name, collected| {
             let (revision, chain) = store.snapshot(|snapshot| snapshot.checkpoint(engagement))?;
-            let evidence_head = checkpoint(anchor.as_ref())?;
+            let evidence_head = checkpoint(collected.anchor.as_ref())?;
             Ok(revision == name.coordination_revision
                 && chain == name.chain
                 && evidence_head.as_ref() == Some(&name.evidence)
                 && registry_version() == name.registry_version)
         },
     )?;
-    let Some((name, (_, projection), freshness)) = result else {
+    let Some((name, collected, freshness)) = result else {
         return Err(ReadError::NoCoherentRead);
     };
-    Ok(CoherentRead {
+    let leads = collected
+        .projections
+        .into_iter()
+        .map(|(lead, origin, projection, records)| SelectedRead {
+            lead,
+            origin,
+            read: named_read(name.clone(), freshness, projection),
+            records: records.unwrap_or_default(),
+        })
+        .collect();
+    Ok(CoherentSelection {
+        name,
+        freshness,
+        engagement_revision: collected.engagement_revision,
+        leads,
+        attention: collected.attention,
+    })
+}
+
+/// Present a projection at its name. A historical read keeps the computed
+/// status and every record, and drops the projections that claim the present.
+fn named_read(name: SnapshotName, freshness: Freshness, projection: Projection) -> CoherentRead {
+    let current = freshness == Freshness::Current;
+    CoherentRead {
         name,
         freshness,
         computed: projection.computed,
@@ -236,22 +425,33 @@ pub(crate) fn read_with(
         objections: projection.objections,
         lead_revision: projection.lead_revision,
         records: projection.records,
-        finding: if freshness == Freshness::Current {
-            projection.finding
-        } else {
-            None
-        },
-        after_owner_read: if freshness == Freshness::Current {
-            projection.after_owner_read
-        } else {
-            None
-        },
-        status_record: if freshness == Freshness::Current {
-            projection.status_record
-        } else {
-            None
-        },
-    })
+        finding: projection.finding.filter(|_| current),
+        after_owner_read: projection.after_owner_read.filter(|_| current),
+        status_record: projection.status_record.filter(|_| current),
+    }
+}
+
+/// Re-evaluate each of the lead's linked records from the captured originals
+/// with the same evidence gate the status function applies to S and D.
+fn linked_records(
+    lead: &LeadId,
+    captured: &LinkedEvidenceSnapshot,
+    registry: &RegistrySnapshot,
+) -> Vec<LinkedRecord> {
+    captured
+        .records()
+        .iter()
+        .filter(|(_, record)| &record.lead_id == lead)
+        .map(|(artifact, record)| LinkedRecord {
+            artifact: artifact.clone(),
+            record: record.clone(),
+            standing: match status::evidence_standing(captured, artifact, record, registry) {
+                Some(true) => RecordStanding::Agrees,
+                Some(false) => RecordStanding::Stale,
+                None => RecordStanding::IntegrityFailure,
+            },
+        })
+        .collect()
 }
 
 fn project(

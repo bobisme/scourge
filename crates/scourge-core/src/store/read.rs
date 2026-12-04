@@ -920,6 +920,7 @@ pub struct LinkedChain {
     lead: LeadId,
     bindings: Vec<LeadBinding>,
     events: Vec<LeadEvent>,
+    origin: LeadOrigin,
 }
 
 /// The binding-bearing fields of one immutable lead revision.
@@ -968,6 +969,11 @@ impl LinkedChain {
     }
     pub fn events(&self) -> &[LeadEvent] {
         &self.events
+    }
+    /// Where the lead came from. A Teapot origin is a lead's source, never
+    /// evidence (INV-48).
+    pub fn origin(&self) -> LeadOrigin {
+        self.origin
     }
 }
 
@@ -1143,14 +1149,48 @@ impl Scope<'_> {
         if bindings.is_empty() {
             return Err(StoreError::SelectorNotFound);
         }
+        let detail = self.lead_detail(lead)?;
         Ok(LinkedChain {
             engagement: self.engagement.clone(),
             records,
             manifests,
             lead: lead.clone(),
             bindings,
-            events: self.lead_detail(lead)?.events,
+            events: detail.events,
+            origin: detail.lead.origin,
         })
+    }
+
+    /// The latest indexed engagement revision, if any manifest is indexed.
+    pub fn latest_manifest_revision(&self) -> Result<Option<u64>> {
+        self.db
+            .query_row(
+                "SELECT MAX(revision) FROM engagement_revisions WHERE engagement_id=?",
+                [self.engagement.as_str()],
+                |row| row.get::<_, Option<i64>>(0),
+            )?
+            .map(unsigned)
+            .transpose()
+    }
+
+    /// The engagement's first indexed manifest artifact, which anchors the
+    /// evidence store's checkpoint for a read of this engagement.
+    pub fn manifest_anchor(&self) -> Result<Option<Artifact>> {
+        self.db
+            .query_row(
+                "SELECT manifest_artifact_id, manifest_digest FROM engagement_revisions \
+                 WHERE engagement_id=? ORDER BY revision LIMIT 1",
+                [self.engagement.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(artifact, digest)| {
+                Ok(Artifact {
+                    artifact_id: artifact.parse().map_err(|_| StoreError::Decode)?,
+                    digest: digest.parse().map_err(|_| StoreError::Decode)?,
+                })
+            })
+            .transpose()
     }
 
     pub fn entry_status(&self) -> Result<super::entry::EntrySnapshot> {
