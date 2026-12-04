@@ -5114,3 +5114,45 @@ fn a_wal_switch_stopped_after_its_header_recovers_on_open_for_read_entry_and_wri
         opens_for_every_command_class(&image, &workspace, 1);
     }
 }
+
+/// M2.9.2: every lead-scoped event read searches `lead_events_by_lead`. Without
+/// the index each is a scan of the whole table, and a listing of N leads (the
+/// objection counts of `Scope::leads`, which `next` runs) does N scans: with
+/// 10,000 leads `next` took about 22 s. The statements are the ones in
+/// `read.rs` (`Scope::leads`, `Scope::lead`, `Scope::lead_detail`).
+#[test]
+fn lead_scoped_event_reads_search_the_lead_event_index() {
+    let (_dir, store) = open();
+    for statement in [
+        "SELECT lead_revision, kind, actor, reason, evidence_refs, recorded_at
+         FROM lead_events WHERE lead_id=? ORDER BY id",
+        "SELECT l.id, (SELECT MAX(revision) FROM lead_revisions WHERE lead_id=l.id),
+                EXISTS(SELECT 1 FROM verifications WHERE engagement_id=l.engagement_id AND lead_id=l.id),
+                (SELECT count(*) FROM lead_events
+                 WHERE lead_id=l.id AND json_type(kind, '$.objection')='object'),
+                (SELECT count(*) FROM lead_events
+                 WHERE lead_id=l.id AND kind='\"objection_withdrawn\"')
+         FROM leads l WHERE l.engagement_id=? ORDER BY l.id LIMIT ? OFFSET ?",
+    ] {
+        let plan: Vec<String> = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap()
+            .query_map(
+                rusqlite::params_from_iter(["L-0", "1", "0"].into_iter().take(statement.matches('?').count())),
+                |row| row.get(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN lead_events")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("lead_events USING") && step.contains("lead_events_by_lead")),
+            "{plan:#?}"
+        );
+    }
+}

@@ -492,6 +492,138 @@ and `recovery_leaves_a_file_without_the_sqlite_header_alone` in
 `crates/scourge-core/src/store/tests.rs`. A lone `-shm` without its `-wal`
 is still refused (restore the log from a backup).
 
+## CLI latency and the write-ahead log (M2.9.2, evaluation §12)
+
+`just cli-bench DIR OUT` (host lane, outside `just check`; needs GNU
+`/usr/bin/time`) runs the benchmark of evaluation §12 on a release build and
+writes one `scourge.cli-bench.v1` JSON result. `scripts/cli-bench.py
+--self-test`, which `just check` runs, tests its statistics and wal-index
+parsing and validates every committed result in `evals/performance/`.
+
+**Manifest** (in each result's `manifest`). Inputs: 10,000 leads and 50,000
+evidence links. An evidence link here is a Teapot flow reference held by a
+lead revision, the link `lead add --flow` records (5 per lead). The leads
+cycle through four shapes: no class, a ready lead, a lead missing one slot,
+and a class without a property. 2,000 leads also have a `lead set` revision
+and 200 are deferred. That makes 12,000 revisions and 12,200 events. There are
+no runs and no verification records. `crates/scourge-core/examples/cli_bench_driver.rs seed`
+writes them through the store calls of `lead add`, `lead set` and `lead defer`
+(`compare_and_set_lead_revision_with_event`, `append_lead_event`). The CLI
+cannot record a flow without a live Teapot, so the driver writes the flow IDs
+directly; the class, property and slot values are ones the CLI accepts. Budgets: entry, `show` and `next` p95
+under 300 ms; a mutation p95 under 200 ms. Each operation is a new process
+started from the workspace directory and timed from spawn to exit. Entry is
+bare `scourge` (`FORMAT=json`). `show` is a lead at summary depth, and
+`show_full` is the same at `--depth full`. The mutation alternates
+`lead add` and `lead set --text`; each commits with `synchronous=FULL` and
+closes the store before it exits. Readers: none in `quiet`, one in `pinned`,
+one in `export`. Writers: the foreground mutation, and in the reader phases a
+second process that commits back to back. Storage profile: ext4
+(`rw,relatime`) on an NVMe SSD (Samsung SSD 9100 PRO), never tmpfs.
+Machine: AMD Ryzen Threadripper 9970X, 64 logical CPUs, 125 GiB RAM, Linux
+7.3.6. The machine was shared with other agents' builds; each phase records
+its load average (between 29 and 120 in these runs).
+
+**Phases.** Per repeat: `quiet`, 40 rounds of every operation. `pinned`:
+`cli_bench_driver hold` takes one read snapshot through the product's
+`ReadStore::snapshot`, copies every lead's detail and keeps the snapshot open
+for 30 s. That is the slow export that plan §9.1 forbids, run on purpose. The
+rounds continue for 10 s after the reader exits. `export` is the
+same export done as §9.1 requires: the rows are copied in one short snapshot
+(0.13 to 0.20 s) and the 30 s of slow writing comes after. The real `report`
+and `bundle export` need a verifier runtime and an evidence store, so the
+driver stands in for them. A sampler reads the `-wal` size and the wal-index
+header in `-shm` (`mxFrame`, `nBackfill`) every 10 ms. `--phases contention`
+measures mutations alone, then beside a back-to-back loop of `next`, `show`
+or a second writer.
+
+**Results** (`evals/performance/`, ms as p50 / p95 / worst; 40 samples per
+cell in the quiet phase, 38 to 107 in the reader phases).
+
+| Run, repeat | entry | show | next | mutation | load |
+| --- | --- | --- | --- | --- | --- |
+| before index, quiet (n=5) | 7.5 / 16.9 / 16.9 | 10.0 / 14.4 / 14.4 | 19,492 / 27,237 / 27,237 | 28.7 / 70.3 / 70.3 | 55–120 |
+| 1.1 quiet | 6.3 / 6.8 / 7.2 | 5.4 / 6.1 / 6.4 | 178.5 / 184.8 / 188.5 | 26.0 / 32.5 / 39.5 | 29–32 |
+| 1.2 quiet | 6.2 / 15.6 / 30.3 | 5.6 / 25.4 / 30.0 | 179.8 / 204.0 / 320.2 | 49.6 / 156.5 / 327.3 | 67–71 |
+| 1.3 quiet | 6.1 / 6.5 / 6.8 | 5.4 / 6.0 / 6.9 | 173.1 / 180.2 / 199.1 | 40.8 / 49.4 / 102.5 | 48–51 |
+| 2.1 quiet | 5.9 / 7.0 / 54.6 | 5.3 / 37.2 / 49.8 | 174.1 / 198.2 / 204.7 | 36.4 / **333.6** / 403.0 | 58–64 |
+| 2.2 quiet | 8.3 / 47.6 / 71.9 | 7.9 / 47.1 / 56.1 | 239.3 / 290.5 / 304.6 | 45.3 / **422.5** / 460.2 | 36–45 |
+| 2.3 quiet | 16.9 / 31.6 / 43.2 | 14.1 / 25.9 / 29.6 | 320.4 / **445.9** / 459.0 | 60.3 / 73.7 / 560.5 | 93–107 |
+| 1.1 pinned | 7.0 / 15.9 / 23.4 | 6.0 / 21.1 / 78.9 | 180.8 / 269.7 / 294.1 | 41 of 42 refused | 29–43 |
+| 1.2 pinned | 6.6 / 12.7 / 41.3 | 5.7 / 9.7 / 40.4 | 186.3 / 232.7 / 341.1 | 40 of 41 refused | 65–71 |
+| 1.3 pinned | 6.3 / 7.6 / 41.6 | 5.4 / 5.7 / 44.4 | 172.4 / 178.7 / 217.9 | 42 of 43 refused | 35–48 |
+| 2.1 pinned | 6.0 / 50.5 / 61.1 | 5.1 / 39.9 / 49.6 | 170.6 / 201.7 / 231.6 | 40 of 41 refused | 46–58 |
+| 2.2 pinned | 7.7 / 57.5 / 58.5 | 6.0 / 54.1 / 56.2 | 197.1 / 288.4 / 295.0 | 37 of 38 refused | 45–64 |
+| 2.3 pinned | 6.9 / 30.6 / 68.2 | 6.0 / 39.8 / 45.2 | 179.2 / 277.0 / 302.7 | 40 of 41 refused | 80–107 |
+| 1.1 export | 6.2 / 14.3 / 59.1 | 5.2 / 13.4 / 91.7 | 197.2 / 255.8 / 290.3 | 41.3 / **223.7** / 1,104.0 | 43–67 |
+| 1.2 export | 5.2 / 31.7 / 174.4 | 4.6 / 37.1 / 69.1 | 175.1 / 206.0 / 291.4 | 57.6 / **457.6** / 603.7, 6 refused | 51–65 |
+| 1.3 export | 5.3 / 10.2 / 48.5 | 4.6 / 18.2 / 32.3 | 179.3 / **309.1** / 372.4 | 29.6 / 154.1 / 527.7 | 35–42 |
+| 2.1 export | 5.1 / 48.8 / 59.9 | 4.5 / 50.4 / 150.3 | 170.8 / 223.3 / 274.0 | 28.6 / **583.7** / 707.3, 5 refused | 36–46 |
+| 2.2 export | 8.7 / 56.1 / 59.3 | 9.6 / 52.3 / 83.4 | 257.4 / **364.5** / 429.7 | 43.5 / **556.1** / 669.1 | 64–93 |
+| 2.3 export | 7.5 / 12.1 / 68.4 | 6.8 / 24.0 / 38.1 | 240.5 / 284.6 / 323.8 | 32.4 / 124.7 / 524.9 | 76–80 |
+
+The pinned reader's concurrent writer was refused on every attempt (57 or 58
+per repeat, each after about 0.5 s). After the reader exited, writes resumed
+without a refusal; the concurrent writer's p95 in the 10 s after was 228 to
+804 ms. Peak RSS: entry 16.3 MB, `show` 15.2 MB, `next` 28.2 MB, a mutation
+15.8 MB, the reader 11.3 MB. WAL high-water: 1,413 frames (5.8 MB); the
+file never exceeded the size the seeding left (4.2 MB) by more than 1.7 MB.
+After the reader exited, every frame was backfilled or the log restarted
+within 0.002 to 0.78 s (pinned) and 0.006 to 3.1 s (export). `integrity_check`
+was `ok` after every run.
+
+**Findings.**
+
+1. *Fixed: `next` took 19 to 27 s.* Each lead listing (`Scope::leads`, which
+   `next` runs) counts a lead's objections with two subqueries on
+   `lead_events`, and `lead_detail` reads the events by `lead_id`. With no index
+   on `lead_events.lead_id`, `EXPLAIN QUERY PLAN` showed `SCAN lead_events` for
+   each, so 10,000 leads meant 20,000 full scans of 12,200 rows. Migration
+   `022_lead_event_index.sql` adds `lead_events_by_lead (lead_id, id)`. The same
+   listing query went from 11.6 s to 0.03 s in `sqlite3`, and `next` from about
+   20 s to 175 ms. Test:
+   `lead_scoped_event_reads_search_the_lead_event_index` in
+   `crates/scourge-core/src/store/tests.rs`. It fails with the migration
+   removed.
+2. *Gap: a reader that holds its snapshot stops every writer.*
+   `ReadStore::snapshot` holds a shared `flock` on the store directory (the
+   `initialization_lock`) for the whole snapshot closure. A writer's
+   `Store::open` needs the same lock exclusively and gives up after
+   `BUSY_TIMEOUT` (500 ms) with `StoreError::Busy`, which reports
+   `CONFLICTING_RUN`. So the WAL stays bounded under a pinned reader only because
+   no write gets in. Before the index fix, every `next` was such a reader for
+   about 20 s, and 68 of 74 concurrent writes were refused in the export phase.
+   Releasing the lock once SQLite's own read transaction has begun would let
+   writers proceed. That changes the store's lock protocol: a closing writer
+   could checkpoint and remove the sidecars under a `readonly_shm` reader. It
+   needs its own review and fault-harness run, so it is not made here.
+3. *Gap: a reader delays writers for as long as its snapshot lasts.* For the
+   same reason, a mutation waits for every reader already inside a snapshot.
+   Most of `next`'s 175 ms is spent inside its snapshot, reading every lead's
+   detail one query at a time; the `export` driver does the same copy in 0.13
+   to 0.20 s. In `cli-latency-contention-result.json`, mutations alone
+   had a p95 of 40.8 ms (36.6 ms when repeated). Beside a `next` loop the p95
+   was 314.4 ms (p50 162.2, worst 617.0); beside a `show` loop, 54.0 ms;
+   beside a second writer, 224.5 ms. That is why the mutation misses its
+   budget in the reader phases. Faster `next` (one query for all lead
+   details) would shorten the wait but not remove it. The cause is finding 2.
+4. *Load sensitivity.* In run 1 every quiet budget was met in all three
+   repeats (load 29 to 71). In run 2 (load 36 to 107, with other agents'
+   builds on the same NVMe), the quiet mutation p95 was 333.6 and 422.5 ms
+   and the quiet `next` p95 was 445.9 ms. The mutation's cost is its flushes,
+   so its tail follows the shared device. These numbers are this machine under
+   that load, not an idle-machine figure.
+5. *WAL size.* `PersistWal` keeps `state.sqlite3-wal` at its high-water size
+   after a checkpoint, and no `journal_size_limit` is set. The file does not
+   shrink when the reader exits. It is reused from its start, so it stays
+   bounded by the auto-checkpoint threshold (1,000 pages) plus the commits
+   made while a checkpoint is blocked.
+
+**Recorded results.** `cli-latency-before-index-result.json` (before the
+index, 5 rounds), `cli-latency-1-result.json` and `cli-latency-2-result.json`
+(two independent runs, three repeats each), and
+`cli-latency-contention-result.json`.
+
 ## Engagement close and prior objects (M2.3.5)
 
 `scourge engagement close [--accept NAME]...` (bn-18gy, plan §7.7) closes
@@ -762,6 +894,7 @@ and, for F-44 on recorded counters, `tests/teapot_invocation.rs`
 | INV-19, 40 | Live cleanup, prior objects, engagement closure: `just prior-object-check` | bn-18gy |
 | INV-22, 23, 24 | Seeded secrets in reports and exports, adversarial input, refusal | bn-22ck, bn-1jxq, bn-1xki, bn-1vw, bn-bv9 |
 | INV-26 | Storage-fault profile: `just storage-fault-check` | bn-jjy |
+| §9.1 (E§12 latency and WAL) | CLI latency and WAL benchmark: `just cli-bench DIR OUT` | bn-1ia |
 | INV-27 | Bundle evidence handling | bn-bv9, bn-2ey |
 | INV-38 | Isolated custody and scored-harness preflight | bn-3pfw, bn-sdz3 |
 | INV-39 | Broker refuses worker admissions; `crates/scourge/tests/broker_refusal_process.rs` | bn-3qi8 |

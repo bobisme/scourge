@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("019_recovery_query.sql"),
     include_str!("020_linked_records.sql"),
     include_str!("021_run_dispositions.sql"),
+    include_str!("022_lead_event_index.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 

@@ -313,6 +313,23 @@ storage-fault-check:
     python3 -B scripts/storage-fault.py --all-mutants
     python3 -B scripts/storage-fault.py --profile strict --out target/storage-faults-strict
 
+# CLI latency and write-ahead-log benchmark (M2.9.2, evaluation §12): warm
+# `scourge`, `show`, `next` and a durable mutation with 10,000 leads and 50,000
+# evidence links, quiet, beside a reader that pins its snapshot, and beside a
+# §9.1 export, each with a concurrent writer. Release build; the store lives
+# under DIR, which must be persistent storage (not tmpfs). Writes the result
+# JSON to OUT (evals/performance/). Extra arguments go to scripts/cli-bench.py.
+# Takes about 7 minutes. Not part of `check`; its self-test is. See
+# docs/m2-checks.md.
+[positional-arguments]
+cli-bench dir out *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --locked -p scourge
+    cargo build --release --locked -p scourge-core --example cli_bench_driver
+    python3 -B scripts/cli-bench.py --scourge target/release/scourge \
+        --driver target/release/examples/cli_bench_driver --dir "$1" --out "$2" "${@:3}"
+
 # Qualify engagement close and prior objects (M2.3.5, INV-19, INV-40, F-27) on
 # the development fixture with the real pinned instruments: an object the owner
 # created before the run survives a lost plant response (cleanup refused and
@@ -503,6 +520,7 @@ check:
     python3 -B scripts/test-e2e-qualification.py
     python3 -B scripts/test-scratch-base.py
     python3 -B scripts/test-storage-fault.py
+    python3 -B scripts/cli-bench.py --self-test
     just tamper-check
     just tamper-matrix-check
     python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup') for p in pathlib.Path(root).rglob('*.py')]"
