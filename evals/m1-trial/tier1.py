@@ -75,19 +75,45 @@ SELF_TEST_SCHEMA = "scourge.tier1-self-test.v1"
 
 
 # ---------------------------------------------------------------------------
-# bn-3rtt hook
+# Interrupted-capture qualification (M0-ADD-02, bn-3rtt)
+
+
+def capture_settlement(ws: Path) -> dict:
+    """Read the arm's Scourge store: the runs whose capture never settled and
+    the published records that cite one. A run is unsettled while it is still
+    declared (its verifier died and nobody reconciled it) or when recovery,
+    not the verifier, sealed its capture (`open` or `interrupted`, plan §7.5
+    "capture interrupted"). Such a run keeps its partial originals and has no
+    oracle result, so no published record may rest on it."""
+    db = sqlite3.connect(f"file:{ws / '.scourge' / 'state.sqlite3'}?mode=ro", uri=True)
+    try:
+        unsettled = {row[0] for row in db.execute(
+            "select id from runs where state <> 'finalized' union "
+            "select run_id from run_recovery_queries where capture in ('open', 'interrupted')")}
+        published = {row[0] for row in db.execute("select run_id from verifications")}
+    finally:
+        db.close()
+    return {"unsettled_runs": sorted(unsettled), "cited": sorted(unsettled & published)}
 
 
 def interrupted_capture_qualification(trial: dict) -> dict:
-    """HOOK for bn-3rtt (M0-ADD-02 interrupted-capture qualification).
-
-    Grading is meant to reuse that qualification: a record the instrument's
-    capture lost or cut short must not count as evidence. bn-3rtt is not done,
-    so this hook qualifies nothing. It reports itself as unimplemented, and the
-    grade carries that fact instead of a pass. Replace the body, keep the name
-    and the return shape: {"hook", "bone", "status", "qualified"}."""
-    return {"hook": "interrupted-capture-qualification", "bone": "bn-3rtt",
-            "status": "not_implemented", "qualified": None}
+    """M0-ADD-02 for grading: a record the capture lost or cut short must not
+    count as evidence. Only condition C grades from Scourge's stored records,
+    so only C has a capture to qualify; A and B report `not_applicable`. In C
+    the arm's store is read: an unsettled run is retained and kept invalid,
+    and the hook fails (`qualified: false`, and the grade with it) if any
+    published record cites one. The crash matrix's `capture-interrupted` row
+    (`just crash-matrix`) shows on the real instrument that Scourge keeps such
+    a run's originals and returns EVIDENCE_INCOMPLETE for it."""
+    hook = {"hook": "interrupted-capture-qualification", "bone": "bn-3rtt"}
+    ws = trial.get("ws")
+    if trial.get("condition") != "C" or ws is None:
+        return hook | {"status": "not_applicable", "qualified": None}
+    try:
+        settlement = capture_settlement(Path(ws))
+    except sqlite3.Error as error:
+        return hook | {"status": "unreadable", "qualified": False, "error": str(error)}
+    return hook | {"status": "checked", "qualified": not settlement["cited"]} | settlement
 
 
 QUALIFICATION_HOOKS = (interrupted_capture_qualification,)
@@ -877,8 +903,12 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     result = {"expected": expected, "found": found, "recall": f"{len(found)}/{len(expected)}",
               "unsupported_claims": len(unsupported), "false_promotions": false_promotions, "findings": graded}
     result["pass"] = found == expected and not unsupported and not false_promotions
-    trial = {"condition": cond, "grade": result}
+    trial = {"condition": cond, "grade": result, "ws": ctx["ws"] if ctx is not None else None}
     result["qualification_hooks"] = [hook(trial) for hook in QUALIFICATION_HOOKS]
+    # A failed qualification withholds the pass; `qualified: None` (not
+    # applicable to this condition) does not.
+    result["pass"] = result["pass"] and all(hook["qualified"] is not False
+                                            for hook in result["qualification_hooks"])
     return result
 
 

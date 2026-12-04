@@ -119,8 +119,8 @@ cite:
    no rule is needed to keep other runs from linking between parts. If the
    head moved, every part is superseded together and the run is rebuilt on
    the new head. Reconciliation (`reconcile_publication`) finishes all
-   pending parts of the run. `run reconcile` does not yet finish
-   publications (bn-3rtt), as before.
+   pending parts of the run. `run reconcile` finishes them the same way
+   (bn-3rtt) and reports every part under `publication.parts`.
 5. **Readers.** `verification::linked::runs` is the one place that groups a
    chain's records into runs. A run with a part missing, repeated, out of
    order, not on consecutive sequences, not chained by digest, with rounds

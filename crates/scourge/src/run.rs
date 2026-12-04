@@ -13,11 +13,15 @@ use scourge_core::{
     ids::{EngagementId, RequestKey, RunId, WireText},
     response::Context,
     store::{
-        JobTermination, RunCancellation, RunReconciliation, StoreError,
+        CaptureSeal, JobTermination, RunCancellation, RunReconciliation, StoreError,
         read::{RecoverySelector, RunRecovery},
     },
     teapot::Teapot,
-    wire::{ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1, RunSummary},
+    verification::{PublishedVerification, reconcile_publication},
+    wire::{
+        ActionEffect, CommitStatus, Effect, ErrorCode, PublicationIntentV1, PublicationState,
+        ResponseV1, RunSummary,
+    },
     workspace::{BoundWorkspace, WorkspaceError},
 };
 use serde_json::{Value, json};
@@ -32,7 +36,9 @@ pub enum RunCommand {
     )]
     Show(RunShowArgs),
     /// Reconcile an existing run from durable local and retained evidence.
-    #[command(after_help = "This sends no target traffic and never creates or retries a run.")]
+    #[command(
+        after_help = "If the run's verifier died while publishing, this finishes only the publication the verifier declared for the run, from Investigation's receipt for that intent. A capture that only recovery could seal keeps its originals and answers EVIDENCE_INCOMPLETE. This sends no target traffic and never creates or retries a run."
+    )]
     Reconcile {
         /// The original service-issued run ID.
         #[arg(value_name = "RUN")]
@@ -159,24 +165,64 @@ pub(crate) fn dispatch(
                 Ok(store) => store,
                 Err(error) => return writer_open_failure(&context, error, &prior),
             };
-            let reconciled = workspace
+            let authority = workspace
                 .resolve_verifier_runtime(engagement.as_str())
                 .ok()
                 .and_then(|runtime| {
                     let qualified = workspace.open_verifier_evidence(&engagement).ok()?;
                     let teapot = Teapot::from_runtime(runtime).ok()?;
-                    Some(store.reconcile_run_with_evidence(
-                        &scope,
-                        run,
-                        qualified.evidence(),
-                        &teapot,
-                    ))
-                })
-                .unwrap_or_else(|| store.reconcile_run(&scope, run));
-            match reconciled {
-                Ok(reconciled) => reconcile_response(&context, reconciled),
-                Err(error) => store_failure(&context, error, Some(&prior)),
-            }
+                    Some((qualified, teapot))
+                });
+            let reconciled = match &authority {
+                Some((qualified, teapot)) => {
+                    store.reconcile_run_with_evidence(&scope, run, qualified.evidence(), teapot)
+                }
+                None => store.reconcile_run(&scope, run),
+            };
+            let reconciled = match reconciled {
+                Ok(reconciled) => reconciled,
+                Err(error) => return store_failure(&context, error, Some(&prior)),
+            };
+            // Plan §7.5 "record stored, chain head not advanced": finish only
+            // the publication the verifier itself declared for this run, from
+            // its persisted intent and Investigation's same-key receipt. A
+            // record with no matching intent stays unlinked; nothing is sent.
+            // A linked run has one intent per part; every pending part is
+            // finished and linked together, or none is.
+            let intents = match store.publication_for_reconciliation(run) {
+                Ok(intents) => intents,
+                Err(error) => return store_failure(&context, error, Some(&prior)),
+            };
+            let pending = intents
+                .iter()
+                .any(|intent| intent.state == PublicationState::Pending);
+            let publication = match (&authority, pending) {
+                _ if intents.is_empty() => None,
+                (_, false) => Some(Ok(intents_json(&intents, false))),
+                (None, true) => Some(Err((ErrorCode::CapabilityUnavailable, intents))),
+                (Some((qualified, _)), true) => Some(
+                    match reconcile_publication(qualified.evidence(), &mut store, run) {
+                        Ok(published) => Ok(publication_json(&published, &intents)),
+                        Err(error) => {
+                            // A moved head supersedes the intents; report the
+                            // state the store now holds for each part.
+                            let live = store.publications(run).unwrap_or_default();
+                            let parts = intents
+                                .into_iter()
+                                .map(|mut intent| {
+                                    intent.state = live
+                                        .iter()
+                                        .find(|live| live.intent_id == intent.intent_id)
+                                        .map_or(PublicationState::Superseded, |live| live.state);
+                                    intent
+                                })
+                                .collect();
+                            Err((error.code(), parts))
+                        }
+                    },
+                ),
+            };
+            reconcile_response(&context, reconciled, publication, true)
         }
     }
 }
@@ -219,8 +265,77 @@ pub(crate) fn show_response(context: &Context, recovery: &RunRecovery) -> Respon
     response
 }
 
-fn reconcile_response(context: &Context, reconciled: RunReconciliation) -> ResponseV1 {
+/// The publication `run reconcile` found for a run: finished (every part
+/// linked), or the code that kept it unfinished and each part's intent.
+type PublicationOutcome = Result<Value, (ErrorCode, Vec<PublicationIntentV1>)>;
+
+/// Complete only when every part is; pending while any part is.
+fn overall_state(intents: &[PublicationIntentV1]) -> PublicationState {
+    if intents
+        .iter()
+        .all(|intent| intent.state == PublicationState::Complete)
+    {
+        PublicationState::Complete
+    } else if intents
+        .iter()
+        .any(|intent| intent.state == PublicationState::Pending)
+    {
+        PublicationState::Pending
+    } else {
+        PublicationState::Superseded
+    }
+}
+
+fn intents_json(intents: &[PublicationIntentV1], finished: bool) -> Value {
+    json!({
+        "state": overall_state(intents),
+        "finished": finished,
+        "parts": intents
+            .iter()
+            .map(|intent| json!({
+                "intent_id": intent.intent_id,
+                "record_id": intent.record_id,
+                "state": intent.state,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn publication_json(published: &PublishedVerification, intents: &[PublicationIntentV1]) -> Value {
+    let receipt = &published.publication;
+    json!({
+        "state": PublicationState::Complete,
+        "finished": true,
+        "record_id": published.stored.record.record_id,
+        "sequence": receipt.index.sequence,
+        "revision": receipt.revision,
+        "parts": intents
+            .iter()
+            .zip(&published.parts)
+            .map(|(intent, part)| json!({
+                "intent_id": intent.intent_id,
+                "record_id": part.record.record_id,
+                "state": PublicationState::Complete,
+                "artifact": part.artifact,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn reconcile_response(
+    context: &Context,
+    reconciled: RunReconciliation,
+    publication: Option<PublicationOutcome>,
+    report_capture: bool,
+) -> ResponseV1 {
     let run = &reconciled.acceptance.run;
+    // Plan §7.5 "capture interrupted": the run's capture was sealed by
+    // recovery, not by the verifier, so it holds partial originals and no
+    // oracle result. They are kept.
+    let interrupted_capture = report_capture
+        && reconciled.query.as_ref().is_some_and(|query| {
+            matches!(query.capture, CaptureSeal::Interrupted | CaptureSeal::Open)
+        });
     let mut response = if reconciled.effects == Effect::Unknown {
         context.failure(
             ErrorCode::EffectUnknown,
@@ -228,11 +343,31 @@ fn reconcile_response(context: &Context, reconciled: RunReconciliation) -> Respo
             CommitStatus::Committed,
             Effect::Unknown,
         )
+    } else if let Some(Err((code, _))) = &publication {
+        context.failure(
+            *code,
+            "The run's own pending publication could not be finished; nothing was repeated. See publication.state.",
+            CommitStatus::Committed,
+            reconciled.effects,
+        )
+    } else if interrupted_capture {
+        context.failure(
+            ErrorCode::EvidenceIncomplete,
+            "The run's capture was interrupted: its partial originals are kept and it has no oracle result. A new verification is a new run.",
+            CommitStatus::Committed,
+            reconciled.effects,
+        )
     } else {
         let mut response = context.success("reconciled");
         response.effects = reconciled.effects;
         response
     };
+    if let Some(publication) = publication {
+        response.extensions.insert(
+            "publication".into(),
+            publication.unwrap_or_else(|(_, intents)| intents_json(&intents, false)),
+        );
+    }
     response.request_key = Some(run.request_key.clone());
     response.run = Some(run_summary(run));
     response.extensions.insert(
@@ -297,7 +432,8 @@ fn cancel_response(
         response.next.push(show_action(context, &run.id));
         return response;
     };
-    let mut response = reconcile_response(context, reconciled);
+    // Cancellation reports termination; its capture is reported by show.
+    let mut response = reconcile_response(context, reconciled, None, false);
     if cancelled.termination == JobTermination::Unknown {
         if let Some(error) = response.error.as_mut() {
             error.message = text(
@@ -633,6 +769,8 @@ mod tests {
                     originals_linked: 2,
                 }),
             },
+            None,
+            true,
         );
         assert_eq!(
             response.error.as_ref().unwrap().code,
@@ -664,6 +802,155 @@ mod tests {
                 "live_jobs": [],
                 "capture": "interrupted",
                 "originals_linked": 2,
+            })
+        );
+    }
+
+    fn reconciled(effects: Effect, capture: CaptureSeal) -> RunReconciliation {
+        let prior = recovery(effects);
+        RunReconciliation {
+            acceptance: prior.acceptance,
+            capture_handle: prior.capture_handle,
+            effects,
+            committed: true,
+            revision: 10,
+            query: Some(RecoveryQuery {
+                observed_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+                units_left: Some(1997),
+                live_jobs: Some(Vec::new()),
+                capture,
+                originals_linked: 9,
+            }),
+        }
+    }
+
+    /// Plan §7.5 "capture interrupted" and M0-ADD-02: a capture recovery had
+    /// to seal keeps its originals and yields no oracle result, even when every
+    /// step's effect is known.
+    #[test]
+    fn a_capture_sealed_by_recovery_reconciles_to_evidence_incomplete() {
+        let context = Context::for_command("run reconcile");
+        let response = reconcile_response(
+            &context,
+            reconciled(Effect::Observed, CaptureSeal::Interrupted),
+            None,
+            true,
+        );
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::EvidenceIncomplete);
+        assert_eq!(error.commit_status, CommitStatus::Committed);
+        assert_eq!(response.effects, Effect::Observed);
+        assert_eq!(
+            response.extensions["reconciliation"]["query"]["capture"],
+            "interrupted"
+        );
+        // The verifier's own seal is not an interrupted capture.
+        let sealed = reconcile_response(
+            &context,
+            reconciled(Effect::Observed, CaptureSeal::Finalized),
+            None,
+            true,
+        );
+        assert!(sealed.ok);
+        assert_eq!(sealed.result.as_ref().unwrap().as_str(), "reconciled");
+    }
+
+    /// Plan §7.5 "record stored, chain head not advanced": a pending
+    /// publication reconcile could not finish stays pending and is named.
+    #[test]
+    fn a_pending_publication_reconcile_cannot_finish_is_named_and_fails() {
+        let intent = PublicationIntentV1 {
+            schema: scourge_core::wire::PublicationIntentV1Tag::PublicationIntentV1,
+            intent_id: "P-pending".parse().unwrap(),
+            engagement: "local".parse().unwrap(),
+            run_id: "R-recovery".parse().unwrap(),
+            record_id: "V-pending".parse().unwrap(),
+            record_digest: Sha256Digest::of(b"record"),
+            expected_head: scourge_core::wire::Checkpoint {
+                engagement: "local".parse().unwrap(),
+                sequence: 0,
+                record_digest: None,
+            },
+            state: PublicationState::Pending,
+            artifact_id: None,
+        };
+        let response = reconcile_response(
+            &Context::for_command("run reconcile"),
+            reconciled(Effect::Observed, CaptureSeal::Finalized),
+            Some(Err((ErrorCode::CapabilityUnavailable, vec![intent]))),
+            true,
+        );
+        assert_eq!(
+            response.error.as_ref().unwrap().code,
+            ErrorCode::CapabilityUnavailable
+        );
+        assert_eq!(
+            response.extensions["publication"],
+            json!({
+                "state": "pending",
+                "finished": false,
+                "parts": [{
+                    "intent_id": "P-pending",
+                    "record_id": "V-pending",
+                    "state": "pending",
+                }],
+            })
+        );
+    }
+
+    fn intent(id: &str, sequence: u64, state: PublicationState) -> PublicationIntentV1 {
+        PublicationIntentV1 {
+            schema: scourge_core::wire::PublicationIntentV1Tag::PublicationIntentV1,
+            intent_id: format!("P-{id}").parse().unwrap(),
+            engagement: "local".parse().unwrap(),
+            run_id: "R-recovery".parse().unwrap(),
+            record_id: format!("V-{id}").parse().unwrap(),
+            record_digest: Sha256Digest::of(id.as_bytes()),
+            expected_head: scourge_core::wire::Checkpoint {
+                engagement: "local".parse().unwrap(),
+                sequence,
+                record_digest: None,
+            },
+            state,
+            artifact_id: None,
+        }
+    }
+
+    /// A linked run has one intent per part. Reconcile reports every part
+    /// in part order, and the run's publication is complete only when every
+    /// part is: one linked part and one pending part is still pending.
+    #[test]
+    fn a_linked_run_reconcile_reports_every_part_and_no_partial_completion() {
+        use PublicationState::{Complete, Pending, Superseded};
+        let parts = vec![intent("part1", 0, Complete), intent("part2", 1, Pending)];
+        assert_eq!(overall_state(&parts), Pending);
+        assert_eq!(
+            overall_state(&[intent("a", 0, Complete), intent("b", 1, Complete)]),
+            Complete
+        );
+        assert_eq!(
+            overall_state(&[intent("a", 0, Superseded), intent("b", 1, Superseded)]),
+            Superseded
+        );
+        let response = reconcile_response(
+            &Context::for_command("run reconcile"),
+            reconciled(Effect::Observed, CaptureSeal::Finalized),
+            Some(Err((ErrorCode::EvidenceIncomplete, parts))),
+            true,
+        );
+        assert_eq!(
+            response.error.as_ref().unwrap().code,
+            ErrorCode::EvidenceIncomplete
+        );
+        assert_eq!(
+            response.extensions["publication"],
+            json!({
+                "state": "pending",
+                "finished": false,
+                "parts": [
+                    {"intent_id": "P-part1", "record_id": "V-part1", "state": "complete"},
+                    {"intent_id": "P-part2", "record_id": "V-part2", "state": "pending"},
+                ],
             })
         );
     }

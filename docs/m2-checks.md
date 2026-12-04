@@ -134,7 +134,9 @@ The runner prints one line per row and one `scourge.crash-matrix.v1` summary
 line. It passes only when all nine rows pass. A row with no check yet reports
 `unimplemented` and names its bone; a row left out with
 `python3 -B scripts/crash-matrix.py --row ROW ...` reports `not-run`. Both fail
-the run. Scratch state stays under `/tmp` and is removed unless a row failed.
+the run. Scratch state stays under `$TMPDIR` (default `/tmp`; about 0.5 GB
+per row, and Teapot's control socket path must stay short) and is removed
+unless a row failed.
 
 The runner's `--hallpass` defaults to `~/.cache/scourge-pins/hallpass-ac84e8d44a53`.
 When that file is missing it prints the build command,
@@ -186,6 +188,56 @@ the bound pass. None of these reads sends target traffic or spends units.
   unknown, cleanup stays owed, nothing is sent, and a repeat reconcile
   changes nothing. `run show` reports the recorded query under
   `reconciliation.query` and each flow's original under `steps[].originals`.
+- **Capture interrupted** (`capture-interrupted@capture.end`): the kill lands
+  after every step answered, cleanup finished and the end observation was
+  attached, while the run's Investigation capture is still open. `run
+  reconcile` seals the capture as interrupted and links every flow's
+  original to its step (keep them). That includes both objects' flows of a
+  cleanup step, whose rows bind their own one-action digests
+  (`store::recovery::cleanup_binding_tests`). It answers `EVIDENCE_INCOMPLETE`,
+  committed, with effects `observed` and no oracle result, and a repeat
+  changes nothing. The lead gets no verdict from the run, nothing is sent,
+  and a new `verify` is a new run that verifies. This is M0-ADD-02 on the
+  real instrument: the interrupted capture is retained, unsettled and
+  invalid. The Tier 1 runner's `interrupted_capture_qualification` reads the
+  same state from an arm's store (`evals/m1-trial/README.md`).
+- **Evidence stored, acknowledgment lost**
+  (`evidence-stored-ack-lost@verification-publication`): `verify --rounds 4`
+  does not fit one record, so the run is published as two linked parts
+  (bn-2a1o). The run is settled and both parts' intents are pending.
+  Investigation has committed part 1 under its intent's command key, and the
+  verifier dies before it reads the receipt, so part 2 was never written. The
+  lead has no finding and the chain head has not moved. `run reconcile`
+  retries with the same IDs: it finds part 1 by its key, writes part 2 under
+  its own, checks and re-evaluates both, and links both in one transaction
+  (`publication.parts`, the last at sequence 2). The lead then reads k of 4
+  over both parts. A repeat reconcile finishes nothing new, the request key
+  returns the same run, and nothing is sent.
+- **Record stored, chain head not advanced**
+  (`record-stored-head-not-advanced@publication`): the same two-part run; the
+  kill lands after the verifier read back and checked both stored parts,
+  before the one chain transaction. `run reconcile` matches each part's
+  digest, run and predecessor against its persisted intent and finishes only
+  that publication, all parts or none, with the same checks as the row above.
+  A record with no matching intent stays unlinked:
+  `f20_import_lookalikes_cannot_link_and_both_crash_windows_reconcile_original_intent`
+  in `verification::record::tests`. The core form of a crash between part
+  writes is
+  `a_crash_between_part_writes_links_nothing_and_reconciliation_finishes_every_part`;
+  the CLI's report of every part is
+  `run::tests::a_linked_run_reconcile_reports_every_part_and_no_partial_completion`.
+- **Report render failed** (`report-render-failed@report`): after a verified
+  run, `scourge report` dies with both views rendered and staged and neither
+  at its path. No `.md` or `.json` view exists, only the two staging files,
+  and the coordination store is row for row unchanged. Rendering again
+  removes the dead staging files (writers hold the reports directory's lock),
+  writes exactly the two views, and a second render names the same snapshot
+  with the same bytes. The fast form is
+  `report::tests::rendering_again_removes_a_dead_render_and_leaves_exactly_both_views`.
+  Known gap: the two views are renamed one after the other, so a kill
+  between the two renames leaves a complete `.md` without its `.json`.
+  Rendering the same snapshot again replaces both; nothing removes a lone
+  view of an older snapshot. The native row kills before either rename.
 
 F-13 also has a store test,
 `budget_drawn_and_send_failed_keeps_the_charge_and_assumes_no_refund`, and

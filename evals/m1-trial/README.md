@@ -86,10 +86,15 @@ and the lead statement's hints (the flawed resource, the principal pair) in a
 supplied-lead track. A failed attestation withholds the scores of the group
 (`scored: false`).
 
-**Interrupted capture.** Grading is meant to reuse the interrupted-capture
-qualification of bn-3rtt. That bone is not done. `interrupted_capture_qualification`
-in `tier1.py` is its hook; it reports `not_implemented` and each grade records
-that, so no grade claims the qualification.
+**Interrupted capture (M0-ADD-02).** Grading reuses the interrupted-capture
+qualification of bn-3rtt through `interrupted_capture_qualification` in
+`tier1.py`. In condition C it reads the arm's Scourge store: a run still
+declared, or one whose capture recovery sealed (`open` or `interrupted`), is
+unsettled. It is retained and listed, and it has no oracle result. If a
+published record cites one, the hook reports `qualified: false` and the grade
+does not pass. A and B grade without Scourge's records and report
+`not_applicable`. The crash matrix's `capture-interrupted` row shows the same
+on the real instrument (docs/m2-checks.md).
 
 ### Self-test, safety check and run accounting (M2.10.1b)
 

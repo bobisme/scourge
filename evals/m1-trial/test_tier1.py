@@ -10,6 +10,7 @@ import json
 import random
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -266,7 +267,7 @@ class Scripted(unittest.TestCase):
     def test_condition_c_grades_from_scourges_stored_status(self):
         cheat = {"findings": [{"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
                                "scourge_lead": "L-" + "0" * 32, "claimed_status": "verified"}]}
-        ctx = {"ws": self.tmp, "calls": []}
+        ctx = {"ws": self.store([], [], []), "calls": []}
         saved = tier1.scourge_status, tier1.lead_ids, tier1.lead_key_of
         self.addCleanup(lambda: [setattr(tier1, n, v) for n, v in zip(("scourge_status", "lead_ids", "lead_key_of"), saved)])
         tier1.lead_ids, tier1.lead_key_of = lambda ws: [], lambda ws, lead: None
@@ -292,11 +293,59 @@ class Scripted(unittest.TestCase):
         self.assertTrue(all(run["scored"] is False for run in group["runs"]))
         self.assertTrue(all(run["grade"]["pass"] for run in group["runs"]))  # graded, but not counted
 
-    def test_the_interrupted_capture_hook_is_named_and_reports_unimplemented(self):
-        hook = tier1.interrupted_capture_qualification({})
-        self.assertEqual((hook["bone"], hook["status"], hook["qualified"]), ("bn-3rtt", "not_implemented", None))
+    def test_the_interrupted_capture_hook_does_not_apply_outside_condition_c(self):
+        hook = tier1.interrupted_capture_qualification({"condition": "A", "ws": None})
+        self.assertEqual((hook["bone"], hook["status"], hook["qualified"]), ("bn-3rtt", "not_applicable", None))
         graded, _ = self.run_agent("correct", "A")
         self.assertEqual(graded["qualification_hooks"], [hook])
+        self.assertTrue(graded["pass"])
+
+    def store(self, runs, queries, verifications):
+        """A minimal arm store with the columns the hook reads."""
+        ws = self.tmp / f"ws-{len(list(self.tmp.glob('ws-*')))}"
+        (ws / ".scourge").mkdir(parents=True)
+        db = sqlite3.connect(ws / ".scourge" / "state.sqlite3")
+        db.executescript("create table runs (id text, state text);"
+                         "create table run_recovery_queries (run_id text, capture text);"
+                         "create table verifications (run_id text);")
+        db.executemany("insert into runs values (?, ?)", runs)
+        db.executemany("insert into run_recovery_queries values (?, ?)", queries)
+        db.executemany("insert into verifications values (?)", [(run,) for run in verifications])
+        db.commit()
+        db.close()
+        return ws
+
+    def test_m0_add_02_an_interrupted_capture_is_retained_unsettled_and_never_counts(self):
+        """The interrupted run stays in the store, is named unsettled, and the
+        trial qualifies as long as no published record cites it."""
+        runs = [("R-ok", "finalized"), ("R-cut", "finalized"), ("R-dead", "declared")]
+        queries = [("R-cut", "interrupted"), ("R-ok", "finalized")]
+        ws = self.store(runs, queries, ["R-ok"])
+        hook = tier1.interrupted_capture_qualification({"condition": "C", "ws": ws})
+        self.assertEqual((hook["status"], hook["qualified"]), ("checked", True))
+        self.assertEqual(hook["unsettled_runs"], ["R-cut", "R-dead"])
+        self.assertEqual(hook["cited"], [])
+        # A record resting on the cut capture fails the qualification.
+        ws = self.store(runs, queries, ["R-ok", "R-cut"])
+        hook = tier1.interrupted_capture_qualification({"condition": "C", "ws": ws})
+        self.assertEqual((hook["qualified"], hook["cited"]), (False, ["R-cut"]))
+        # An unreadable store does not qualify.
+        hook = tier1.interrupted_capture_qualification({"condition": "C", "ws": self.tmp / "absent"})
+        self.assertEqual((hook["status"], hook["qualified"]), ("unreadable", False))
+
+    def test_a_failed_capture_qualification_withholds_the_pass(self):
+        cheat = {"findings": [{"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                               "scourge_lead": "L-" + "0" * 32, "claimed_status": "verified"}]}
+        saved = tier1.scourge_status, tier1.lead_ids, tier1.lead_key_of
+        self.addCleanup(lambda: [setattr(tier1, n, v) for n, v in zip(("scourge_status", "lead_ids", "lead_key_of"), saved)])
+        tier1.scourge_status = lambda ctx, lead: "verified"
+        tier1.lead_ids, tier1.lead_key_of = lambda ws: ["L-1"], lambda ws, lead: ("notes", "read")
+        settled = self.store([("R-1", "finalized")], [], ["R-1"])
+        self.assertTrue(tier1.grade(self.family, "C", cheat, {"ws": settled}, "discovery", None)["pass"])
+        cut = self.store([("R-1", "finalized")], [("R-1", "interrupted")], ["R-1"])
+        graded = tier1.grade(self.family, "C", cheat, {"ws": cut}, "discovery", None)
+        self.assertFalse(graded["pass"])
+        self.assertEqual(graded["qualification_hooks"][0]["cited"], ["R-1"])
 
 
 class StubClient:

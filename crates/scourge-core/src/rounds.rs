@@ -2210,6 +2210,10 @@ fn finish_capture(
     dispatch_authorization: PendingDispatchAuthorization<'_>,
 ) -> Result<CaptureEnd, RoundError> {
     let end_digest = attach_gate_observation(io, END_OBSERVATION, finished_at, end);
+    // §7.5 "capture interrupted": every step's outcome and original and the
+    // end observation are attached, and the capture is still open.
+    #[cfg(feature = "fault-injection")]
+    crate::fault::reach(crate::fault::CAPTURE_INTERRUPTED, "capture.end");
     let accounting_keys = accounting
         .iter()
         .enumerate()

@@ -1551,6 +1551,11 @@ fn recover_cleanup_original(
     Ok(true)
 }
 
+/// The cleanup row and the `C` step it names agree on the step, the floor
+/// and this object's flows. The row's request digest is not the step's: each
+/// object binds its own one-action request, and the step binds the batch
+/// (`rounds.rs`), so a live two-object step never has equal digests. Linking
+/// after execution (`cleanup_bound_to_step`) binds them the same way.
 fn cleanup_matches_step(cleanup: &RunCleanup, step: &RunStep) -> bool {
     let prefix = match cleanup.object {
         CleanupObjectRole::Primary => "C.primary.",
@@ -1563,7 +1568,7 @@ fn cleanup_matches_step(cleanup: &RunCleanup, step: &RunStep) -> bool {
         .cloned()
         .collect::<Vec<_>>();
     cleanup.cleanup_step == Some(step.number)
-        && cleanup.cleanup_request_digest.as_ref() == Some(&step.request_digest)
+        && cleanup.cleanup_request_digest.is_some()
         && cleanup.flow_id_floor == step.flow_id_floor
         && original_enrichment(&cleanup.flows, &step_flows)
 }
@@ -1586,5 +1591,80 @@ fn attach_original(flows: &mut [Flow], flow: &Flow, artifact: &Artifact) -> Resu
             existing.original = Some(artifact.clone());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_binding_tests {
+    use super::*;
+    use crate::domain::{CleanupObjectOutcome, CleanupOwnership};
+    use crate::wire::Completeness;
+
+    fn flow(step: &str, id: u64) -> Flow {
+        Flow {
+            step: step.parse().unwrap(),
+            flow_id: Some(id),
+            original: None,
+            completeness: Completeness::Complete,
+            decoder: None,
+        }
+    }
+
+    /// A live `C` step removes the primary and the control object. Each
+    /// cleanup row binds its own one-action digest, never the batch digest
+    /// of the step, and recovery must still link both originals (plan §7.5
+    /// "capture interrupted": keep them).
+    #[test]
+    fn a_two_object_cleanup_step_binds_each_object_by_its_own_flows() {
+        let step = RunStep {
+            number: 12,
+            step: "round.1.C".parse().unwrap(),
+            request_digest: Sha256Digest::of(b"batch of two deletes"),
+            flow_id_floor: Some(11),
+            instrument_reference: Some("flow:12".parse().unwrap()),
+            effects: Some(Effect::Observed),
+            flows: vec![flow("C.primary.request", 12), flow("C.control.request", 13)],
+        };
+        let cleanup = |object, digest: &[u8], id| RunCleanup {
+            round: 1,
+            object,
+            plant_step: 3,
+            plant_request_digest: Sha256Digest::of(b"plant"),
+            object_id: Some("object".parse().unwrap()),
+            ownership: CleanupOwnership::Established,
+            cleanup_step: Some(12),
+            cleanup_request_digest: Some(Sha256Digest::of(digest)),
+            flow_id_floor: Some(11),
+            instrument_reference: Some(format!("flow:{id}").parse().unwrap()),
+            effects: Some(Effect::Observed),
+            response_status: Some(204),
+            flows: vec![flow(
+                match object {
+                    CleanupObjectRole::Primary => "C.primary.request",
+                    CleanupObjectRole::Control => "C.control.request",
+                },
+                id,
+            )],
+            outcome: CleanupObjectOutcome::Complete,
+        };
+        let primary = cleanup(CleanupObjectRole::Primary, b"delete primary", 12);
+        let control = cleanup(CleanupObjectRole::Control, b"delete control", 13);
+        assert!(cleanup_matches_step(&primary, &step));
+        assert!(cleanup_matches_step(&control, &step));
+
+        // Another step, another floor, a foreign flow or no cleanup intent
+        // still never binds.
+        let mut other = primary.clone();
+        other.cleanup_step = Some(24);
+        assert!(!cleanup_matches_step(&other, &step));
+        let mut other = primary.clone();
+        other.flow_id_floor = Some(10);
+        assert!(!cleanup_matches_step(&other, &step));
+        let mut other = primary.clone();
+        other.flows = vec![flow("C.primary.request", 13)];
+        assert!(!cleanup_matches_step(&other, &step));
+        let mut other = primary;
+        other.cleanup_request_digest = None;
+        assert!(!cleanup_matches_step(&other, &step));
     }
 }

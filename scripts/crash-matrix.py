@@ -25,6 +25,7 @@ import platform
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -555,6 +556,197 @@ def verifier_killed_mid_run(ctx: Context) -> str:
             f"originals=2 owed={len(names)} idempotent")
 
 
+def lead_status(ctx: Context, lead: str) -> tuple[str | None, str | None]:
+    """The lead's finding status and deciding record, as `show` computes them."""
+    finding = ctx.ok(ctx.cli("show", lead, "--depth", "full"))["finding"]
+    return (None, None) if finding is None else (finding["status"], finding["deciding_record"])
+
+
+def store_rows(ctx: Context) -> list[tuple]:
+    """Every row of the coordination store, read-only: what "no change to the
+    store" is checked against."""
+    path = ctx.workspace / ".scourge" / "state.sqlite3"
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        tables = [row[0] for row in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")]
+        return [(table, sorted(map(repr, db.execute(f'SELECT * FROM "{table}"'))))
+                for table in tables]
+    finally:
+        db.close()
+
+
+def reconcile_twice(ctx: Context, run: str) -> tuple[dict, dict]:
+    _, first = ctx.call(ctx.cli("run", "reconcile", run))
+    _, again = ctx.call(ctx.cli("run", "reconcile", run))
+    for reply in (first, again):
+        detail = reply["reconciliation"]
+        require(detail["target_requests"] == 0 and detail["new_runs"] == 0, f"reconcile {detail}")
+    require(again["reconciliation"]["committed"] is False, "a second reconcile committed")
+    return first, again
+
+
+def capture_interrupted(ctx: Context) -> str:
+    """§7.5: partial originals; keep them; the oracle returns
+    EVIDENCE_INCOMPLETE. M0-ADD-02: the interrupted capture is retained,
+    unsettled and invalid, with no inferred claim. The verifier dies after
+    every step answered and the end observation was attached, while the
+    capture is still open: only recovery can seal it."""
+    point = "capture-interrupted@capture.end"
+    verify = prepare_verify(ctx)
+    lead = verify[7]
+    kill(ctx, verify, point)
+    run, shown = only_run(ctx, "declared")
+    steps = shown["steps"]
+    require(steps and all(step["effects"] == "observed" and step["flow_ids"] for step in steps),
+            f"steps {step_summary(steps)}")
+    require(all(original is None for step in steps for original in step["originals"]),
+            "an original was linked before recovery")
+    require(not [item for item in shown["cleanup"] if item["unresolved"]],
+            f"cleanup owed {shown['cleanup']}")
+    require(lead_status(ctx, lead) == (None, None), "a verdict exists before recovery")
+    sent = instruments(ctx)
+
+    first, again = reconcile_twice(ctx, run)
+    for reply in (first, again):
+        require(reply["error"]["code"] == "EVIDENCE_INCOMPLETE", f"reconcile {reply.get('error')}")
+        require(reply["error"]["commit_status"] == "committed", "reconcile commit status")
+        require(reply["run"]["state"] == "finalized" and reply["run"]["oracle_result"] is None,
+                f"reconciled run {reply['run']}")
+        require(reply["reconciliation"]["effects"] == "observed", "reconcile lost the effects")
+    require(first["reconciliation"]["committed"] is True, "the first reconcile committed nothing")
+    query = first["reconciliation"]["query"]
+    require(query is not None and query["capture"] == "interrupted", f"query {query}")
+    require(again["reconciliation"]["query"] == query, "a later reconcile replaced the query")
+    flows = sum(len(step["flow_ids"]) for step in steps)
+    require(query["originals_linked"] == flows, f"linked {query['originals_linked']} of {flows}")
+
+    # Keep them: every flow's original is retained and linked to its step.
+    after = ctx.ok(ctx.cli("run", "show", run))
+    require(step_summary(after["steps"]) == step_summary(steps), "recovery changed the steps")
+    require(all(original for step in after["steps"] for original in step["originals"]),
+            "an original was not kept")
+    require(after["reconciliation"]["query"]["capture"] == "interrupted", "run show lost the seal")
+    # Unsettled and invalid: no verdict, nothing sent, and a deliberate new
+    # verification is a new run.
+    require(lead_status(ctx, lead) == (None, None), "the interrupted capture produced a verdict")
+    require(instruments(ctx) == sent, "recovery sent or spent")
+    fresh = ctx.ok(verify)
+    require(fresh["run"]["id"] != run and fresh["result"] == "verified", f"new run {fresh.get('result')}")
+    require(lead_status(ctx, lead)[1] == fresh["verification"]["record_id"],
+            "the verdict rests on another run")
+    return (f"killed at {point}; reconcile=EVIDENCE_INCOMPLETE effects=observed capture=interrupted "
+            f"originals kept {flows}/{flows}; no verdict; idempotent; a new run verified")
+
+
+def lead_finding(ctx: Context, lead: str) -> dict | None:
+    return ctx.ok(ctx.cli("show", lead, "--depth", "full"))["finding"]
+
+
+def publication_row(ctx: Context, point: str) -> str:
+    """The run is settled and the verifier-owned publication intents of all
+    its parts are pending when the verifier dies. Four rounds do not fit one
+    record, so the run is published as two linked parts (bn-2a1o), every
+    intent staged before the first write and every part linked in one
+    transaction. `run reconcile` finishes every pending part from its intent
+    and Investigation's same-key receipt, links all of them or none, and
+    sends nothing."""
+    verify = prepare_verify(ctx)
+    lead = verify[7]
+    rounds = verify.index("--rounds")
+    verify = [*verify[:rounds + 1], "4", *verify[rounds + 2:]]
+    kill(ctx, verify, point)
+    run, shown = only_run(ctx, "finalized")
+    require(shown["run_effects"] == "observed", f"run effects {shown['run_effects']}")
+    require(lead_finding(ctx, lead) is None, "the chain head advanced before recovery")
+    sent = instruments(ctx)
+
+    first, again = reconcile_twice(ctx, run)
+    require(first["ok"] and first["result"] == "reconciled", f"reconcile {first.get('error')}")
+    published = first["publication"]
+    parts = published["parts"]
+    require(published["state"] == "complete" and published["finished"] is True
+            and len(parts) == 2 and all(part["state"] == "complete" for part in parts),
+            f"publication {published}")
+    require(published["sequence"] == 2, f"the last part is at sequence {published['sequence']}")
+    require(again["ok"] and again["publication"]["finished"] is False
+            and again["publication"]["state"] == "complete"
+            and [part["intent_id"] for part in again["publication"]["parts"]]
+            == [part["intent_id"] for part in parts],
+            f"second reconcile {again.get('publication')}")
+    finding = lead_finding(ctx, lead)
+    require(finding is not None and finding["status"] == "verified"
+            and finding["status_record"] == published["record_id"] == parts[-1]["record_id"],
+            f"lead {finding}")
+    records = ctx.ok(ctx.cli("show", run))["records"]
+    require([(item["part_index"], item["part_of"], item["sequence"], item["record_id"])
+             for item in records]
+            == [(1, 2, 1, parts[0]["record_id"]), (2, 2, 2, parts[1]["record_id"])],
+            f"run records {records}")
+    # The report reads the linked run as one record: k of n over every
+    # part's rounds, with both parts' artifacts.
+    [entry] = [record for section in ctx.ok(ctx.cli("report"))["report"]["sections"]
+               for item in section["findings"] for record in item["records"]]
+    observed = entry["observed"]
+    require(observed["rounds"] == 4 and 1 <= observed["true_rounds"] <= 4
+            and len(entry["evidence"]["parts"]) == 2,
+            f"the lead does not read k of 4 over both parts: {observed}")
+    require(instruments(ctx) == sent, "recovery sent or spent")
+    # Nothing to repeat: the same request key returns the finished run.
+    keyed = ctx.ok([*verify, "--request-key", shown["request_key"]])
+    require(keyed["run"]["id"] == run, "the request key started another run")
+    require(len(ctx.ok(ctx.cli("list", "runs"))["runs"]) == 1, "recovery started a run")
+    require(instruments(ctx) == sent, "the keyed replay sent or spent")
+    return (f"killed at {point}; reconcile linked both parts of a 4-round run "
+            f"(last at sequence 2), lead {observed['true_rounds']} of 4; idempotent; nothing sent")
+
+
+def evidence_stored_ack_lost(ctx: Context) -> str:
+    """§7.5: the artifact may exist; retry with the same ID. Investigation
+    committed part 1 under its intent's command key and the verifier died
+    before reading the receipt, so part 2 was never written."""
+    return publication_row(ctx, "evidence-stored-ack-lost@verification-publication")
+
+
+def record_stored_head_not_advanced(ctx: Context) -> str:
+    """§7.5: the artifact may belong to an interrupted publication; reconcile
+    matches each part against its persisted intent and finishes only that
+    publication. The verifier died after it read and checked both stored
+    parts, before the one chain transaction."""
+    return publication_row(ctx, "record-stored-head-not-advanced@publication")
+
+
+def report_render_failed(ctx: Context) -> str:
+    """§7.5: evidence intact; render again. The report dies after both views
+    are rendered and staged and before either is at its path."""
+    point = "report-render-failed@report"
+    verify = prepare_verify(ctx)
+    require(ctx.ok(verify)["result"] == "verified", "the fixture did not verify")
+    reports = ctx.workspace / ".scourge" / "generated" / "reports"
+    store, sent = store_rows(ctx), instruments(ctx)
+    argv = ctx.cli("report")
+    kill(ctx, argv, point)
+    left = sorted(path.name for path in reports.iterdir())
+    require(not [name for name in left if name.endswith((".md", ".json"))], f"a view was published: {left}")
+    require(len([name for name in left if name.startswith(".partial-")]) == 2, f"staging {left}")
+    require(store_rows(ctx) == store, "the killed render changed the store")
+
+    rendered = ctx.ok(argv)
+    snapshot = rendered["report"]["snapshot"]["id"]
+    views = {kind: Path(path) for kind, path in rendered["report_files"].items()}
+    require(sorted(path.name for path in reports.iterdir())
+            == [".lock", f"{snapshot}.json", f"{snapshot}.md"],
+            f"reports after rendering again {sorted(reports.iterdir())}")
+    first = {kind: path.read_bytes() for kind, path in views.items()}
+    again = ctx.ok(argv)
+    require(again["report"]["snapshot"]["id"] == snapshot, "rendering again named another snapshot")
+    require({kind: path.read_bytes() for kind, path in views.items()} == first,
+            "rendering again changed the views")
+    require(store_rows(ctx) == store and instruments(ctx) == sent, "rendering changed the stores")
+    return (f"killed at {point}; no view published, store unchanged; rendered again as "
+            f"snapshot {snapshot[:12]}, the same twice; dead staging removed")
+
+
 ROWS: tuple[Row, ...] = (
     Row("before-run-row", "Before the run row", "bn-2kqf", ALL_INSTRUMENTS, before_run_row),
     Row("run-declared-no-intent", "Run declared, no step intent persisted", "bn-2kqf",
@@ -565,12 +757,14 @@ ROWS: tuple[Row, ...] = (
         "bn-2kqf", ALL_INSTRUMENTS, intent_persisted_response_unavailable),
     Row("verifier-killed-mid-run", "Verifier killed mid-run", "bn-2kqf", ALL_INSTRUMENTS,
         verifier_killed_mid_run),
-    Row("capture-interrupted", "Capture interrupted", "bn-3rtt", ALL_INSTRUMENTS),
+    Row("capture-interrupted", "Capture interrupted", "bn-3rtt", ALL_INSTRUMENTS,
+        capture_interrupted),
     Row("evidence-stored-ack-lost", "Evidence stored, acknowledgment lost", "bn-3rtt",
-        ALL_INSTRUMENTS),
+        ALL_INSTRUMENTS, evidence_stored_ack_lost),
     Row("record-stored-head-not-advanced", "Record stored, chain head not advanced", "bn-3rtt",
-        ALL_INSTRUMENTS),
-    Row("report-render-failed", "Report render failed", "bn-3rtt", ALL_INSTRUMENTS),
+        ALL_INSTRUMENTS, record_stored_head_not_advanced),
+    Row("report-render-failed", "Report render failed", "bn-3rtt", ALL_INSTRUMENTS,
+        report_render_failed),
 )
 
 

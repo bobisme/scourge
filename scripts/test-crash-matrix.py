@@ -2,6 +2,7 @@
 """Offline checks of the crash-matrix runner's rows, accounting and inertness."""
 
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import re
@@ -49,10 +50,10 @@ class Rows(unittest.TestCase):
         self.assertEqual([name for name, _ in cancel.CASES],
                          ["cancelled-at-step-boundary", "killed-cli"])
 
-    def test_each_unimplemented_row_names_its_sibling(self):
+    def test_every_row_has_a_check_and_names_its_bone(self):
         for row in matrix.ROWS:
             self.assertIn(row.owner, ("bn-1bxq", "bn-2kqf", "bn-3rtt"))
-            self.assertEqual(row.check is not None, row.owner != "bn-3rtt", row.id)
+            self.assertIsNotNone(row.check, row.id)
 
     def test_selection_rejects_unknown_rows(self):
         self.assertEqual(matrix.select(None), list(matrix.ROWS))
@@ -80,8 +81,11 @@ class Accounting(unittest.TestCase):
 
     def test_rows_without_checks_and_unselected_rows_never_pass(self):
         ran = []
-        selected = matrix.select(["verifier-killed-mid-run", "capture-interrupted"])
-        outcome = matrix.run_rows(selected, lambda row: ran.append(row.id) or "ok")
+        unchecked = dataclasses.replace(matrix.ROWS[5], check=None)
+        rows = [*matrix.ROWS[:5], unchecked, *matrix.ROWS[6:]]
+        selected = [matrix.ROWS[4], unchecked]
+        with mock.patch.object(matrix, "ROWS", tuple(rows)):
+            outcome = matrix.run_rows(selected, lambda row: ran.append(row.id) or "ok")
         self.assertEqual(ran, ["verifier-killed-mid-run"])
         summary = matrix.account(outcome)
         self.assertEqual((summary["passed"], summary["unimplemented"], summary["not_run"]), (1, 1, 7))

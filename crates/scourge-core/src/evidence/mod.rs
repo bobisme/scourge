@@ -833,6 +833,11 @@ impl Evidence {
             wire["validate_as"] = json!("strict_json");
         }
         let receipt = self.backend.ingest(&wire, request.bytes)?;
+        // §7.5 "evidence stored, acknowledgment lost": Investigation has
+        // committed the record under `key`, and its receipt dies unread. The
+        // site is the namespace, so the runner selects the publication write.
+        #[cfg(feature = "fault-injection")]
+        crate::fault::reach(crate::fault::EVIDENCE_STORED_ACK_LOST, namespace);
         matches_field(&receipt, "command_id", &key)?;
         let [item]: [Value; 1] = field(&receipt, "items")?;
         matches_field(&item, "outcome", "derived")?;

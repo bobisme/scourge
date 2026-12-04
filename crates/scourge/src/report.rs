@@ -209,10 +209,32 @@ fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
     crate::read::ReadFailure::from(error).name(fail(context, code, message))
 }
 
-/// Write both views beside each other, each through a fresh file renamed
-/// into place, in directories this process creates owner-only. A symlink on
-/// the path is refused, never followed.
+/// Write both views beside each other in directories this process creates
+/// owner-only. A symlink on the path is refused, never followed.
+///
+/// Both views are written and synced to staging files before either is
+/// renamed into place, so a render that fails or dies before publishing
+/// (plan §7.5 "report render failed") leaves no file at a report path. Every
+/// writer holds the directory's lock while it stages and renames, so a staging
+/// file found under the lock belongs to a render that died; it is removed and
+/// rendering again leaves exactly the two views. The stores are only read.
 fn write_views(root: &Path, report: &ReportV1) -> io::Result<(PathBuf, PathBuf)> {
+    let json = report::render_json(report).map_err(io::Error::other)?;
+    let markdown = report::render_markdown(report);
+    publish_views(
+        root,
+        report.snapshot.id.as_str(),
+        markdown.as_bytes(),
+        &json,
+    )
+}
+
+fn publish_views(
+    root: &Path,
+    stem: &str,
+    markdown: &[u8],
+    json: &[u8],
+) -> io::Result<(PathBuf, PathBuf)> {
     let mut directory = root.to_path_buf();
     for part in REPORTS_DIR.split('/') {
         directory.push(part);
@@ -225,19 +247,60 @@ fn write_views(root: &Path, report: &ReportV1) -> io::Result<(PathBuf, PathBuf)>
             Err(error) => return Err(error),
         }
     }
-    let stem = report.snapshot.id.as_str();
-    let json = report::render_json(report).map_err(io::Error::other)?;
-    let markdown = report::render_markdown(report);
     let markdown_path = directory.join(format!("{stem}.md"));
     let json_path = directory.join(format!("{stem}.json"));
-    replace(&directory, &markdown_path, markdown.as_bytes())?;
-    replace(&directory, &json_path, &json)?;
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(LOCK))?;
+    lock.lock()?;
+    remove_dead_staging(&directory)?;
+    let markdown_staged = stage(&directory, markdown)?;
+    let json_staged = stage(&directory, json).inspect_err(|_| {
+        let _ = fs::remove_file(&markdown_staged);
+    })?;
+    // §7.5 "report render failed": both views are rendered and staged, and
+    // neither is at its report path.
+    #[cfg(feature = "fault-injection")]
+    scourge_core::fault::reach(scourge_core::fault::REPORT_RENDER_FAILED, "report");
+    let renamed = fs::rename(&markdown_staged, &markdown_path)
+        .and_then(|()| fs::rename(&json_staged, &json_path));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&markdown_staged);
+        let _ = fs::remove_file(&json_staged);
+    }
+    renamed?;
     fs::File::open(&directory)?.sync_all()?;
+    drop(lock);
     Ok((markdown_path, json_path))
 }
 
-fn replace(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staging = directory.join(format!(".partial-{}", uuid::Uuid::new_v4()));
+const LOCK: &str = ".lock";
+const STAGING_PREFIX: &str = ".partial-";
+
+/// Remove the staging files of renders that died. The caller holds the lock,
+/// so no live render owns one.
+fn remove_dead_staging(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn stage(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let staging = directory.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -245,13 +308,15 @@ fn replace(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
             .mode(0o600)
             .open(&staging)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&staging, path)
+        file.sync_all()
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
+    match result {
+        Ok(()) => Ok(staging),
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            Err(error)
+        }
     }
-    result
 }
 
 fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {
@@ -303,4 +368,58 @@ pub(crate) fn write_human(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Plan §7.5 "report render failed": a render that died after staging
+    /// left files no reader names; rendering again removes them and leaves
+    /// exactly the two views, with the bytes of this render.
+    #[test]
+    fn rendering_again_removes_a_dead_render_and_leaves_exactly_both_views() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = root.path().join(REPORTS_DIR);
+        fs::create_dir_all(&reports).unwrap();
+        let dead = reports.join(format!("{STAGING_PREFIX}dead"));
+        fs::write(&dead, b"{\"half").unwrap();
+        fs::create_dir(reports.join(format!("{STAGING_PREFIX}not-a-file"))).unwrap();
+
+        let (markdown, json) = publish_views(root.path(), "snap_1", b"# Report\n", b"{}").unwrap();
+        assert_eq!(fs::read(&markdown).unwrap(), b"# Report\n");
+        assert_eq!(fs::read(&json).unwrap(), b"{}");
+        assert_eq!(
+            names(&reports),
+            [".lock", ".partial-not-a-file", "snap_1.json", "snap_1.md"]
+        );
+
+        // The same snapshot again replaces both views and stages nothing new.
+        publish_views(root.path(), "snap_1", b"# Report\n", b"{}").unwrap();
+        assert_eq!(
+            names(&reports),
+            [".lock", ".partial-not-a-file", "snap_1.json", "snap_1.md"]
+        );
+    }
+
+    #[test]
+    fn a_symlinked_lock_is_refused_and_nothing_is_published() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = root.path().join(REPORTS_DIR);
+        fs::create_dir_all(&reports).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        fs::write(&elsewhere, b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, reports.join(LOCK)).unwrap();
+        assert!(publish_views(root.path(), "snap_1", b"#", b"{}").is_err());
+        assert_eq!(names(&reports), [".lock"]);
+    }
 }

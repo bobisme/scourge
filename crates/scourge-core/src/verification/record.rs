@@ -1431,6 +1431,10 @@ fn finish_staged_publication(
     for intent in intents {
         checked.push(check_staged_publication(evidence, store, intent)?);
     }
+    // §7.5 "record stored, chain head not advanced": every part is retained
+    // and checked, and every intent is still pending.
+    #[cfg(feature = "fault-injection")]
+    crate::fault::reach(crate::fault::RECORD_STORED_HEAD_NOT_ADVANCED, "publication");
     let receipts = store.complete_publications(&checked)?;
     let mut parts = Vec::with_capacity(checked.len());
     for publication in checked {
