@@ -2808,6 +2808,12 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         }
 
         let mut object: Option<String> = None;
+        // As for a read claim, a retest round on the build under test does
+        // not stop where a verify must: an owner who cannot create the object
+        // is the functional regression signal of the retest (plan 6.8 item 1,
+        // F-16), so the round keeps its twelve steps and sends nothing it has
+        // no object for. A paired baseline keeps a verify's rule.
+        let tolerant = spec.phase == RoundPhase::RetestCandidate;
         let acquisition: Result<(), RoundError> = (|| {
             let plant = PlantCreate::new(operations, origin, mint)?;
             plant.record(&mut acquired, RoundFlow::P);
@@ -2825,8 +2831,9 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             )?;
             object = id;
             acquired.flows.extend(flows);
-            let id = object.as_deref().ok_or_else(|| plant_failure(status))?;
-            let url = item_url(origin, &operations.read_path, id)?;
+            if object.is_none() && !tolerant {
+                return Err(plant_failure(status));
+            }
             // The owner's control write goes to the owner's route, and each
             // treatment to the route of the principal it speaks for.
             let route = |owner: bool| {
@@ -2836,8 +2843,16 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                     .as_ref()
                     .map_or(operations.read_path.as_str(), |write| write.route(owner))
             };
-            let owner_write_url = item_url(origin, route(true), id)?;
-            let treatment_write_url = item_url(origin, route(false), id)?;
+            let urls = object
+                .as_deref()
+                .map(|id| {
+                    Ok::<_, RoundError>((
+                        item_url(origin, &operations.read_path, id)?,
+                        item_url(origin, route(true), id)?,
+                        item_url(origin, route(false), id)?,
+                    ))
+                })
+                .transpose()?;
             for (contract, session) in [
                 (RoundFlow::W2, &operations.owner_session),
                 (RoundFlow::R2, &operations.owner_session),
@@ -2846,32 +2861,30 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 (RoundFlow::W3, &operations.anonymous_session),
                 (RoundFlow::R3, &operations.owner_session),
             ] {
-                let action = match writes.get(&contract) {
-                    Some(values) => write_action(
-                        &operations.fields,
-                        &operations.shape,
-                        if session == &operations.owner_session {
-                            owner_write_url.clone()
-                        } else {
-                            treatment_write_url.clone()
-                        },
-                        session.clone(),
-                        values,
-                    )?,
-                    None => RequestAction::send(Method::Get, url.clone(), session.clone()),
+                // No object, no write and no read: the step is recorded and
+                // not sent.
+                let actions = match &urls {
+                    None => Vec::new(),
+                    Some((url, owner_write_url, treatment_write_url)) => {
+                        vec![match writes.get(&contract) {
+                            Some(values) => write_action(
+                                &operations.fields,
+                                &operations.shape,
+                                if session == &operations.owner_session {
+                                    owner_write_url.clone()
+                                } else {
+                                    treatment_write_url.clone()
+                                },
+                                session.clone(),
+                                values,
+                            )?,
+                            None => RequestAction::send(Method::Get, url.clone(), session.clone()),
+                        }]
+                    }
                 };
                 acquired.flows.extend(
-                    execute_step(
-                        store,
-                        run,
-                        operations,
-                        round,
-                        contract,
-                        vec![action],
-                        io,
-                        state,
-                    )?
-                    .flows,
+                    execute_step(store, run, operations, round, contract, actions, io, state)?
+                        .flows,
                 );
             }
             for (contract, session) in [
@@ -2914,6 +2927,21 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             state,
         )?;
         acquired.flows.extend(cleanup.flows);
+        if tolerant && object.is_none() && acquisition.is_ok() {
+            // Cleanup sends no DELETE without an established object. The
+            // step is still recorded, empty, so the round keeps its steps;
+            // the plant's own cleanup record says what is owed.
+            execute_step(
+                store,
+                run,
+                operations,
+                round,
+                RoundFlow::C,
+                Vec::new(),
+                io,
+                state,
+            )?;
+        }
         acquired.cleanup = store
             .recover_cleanup(run)?
             .into_iter()
@@ -7752,6 +7780,16 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         assert_eq!(status, 204, "{issue} {mode}");
     }
 
+    /// A state-change retest's rounds as recorded, and per round whether it
+    /// showed the owner's path failing, the origin every one of its flows
+    /// went to, and the cleanup records it accounted.
+    type ChangeRetest = (
+        Vec<crate::wire::Round>,
+        Vec<bool>,
+        Vec<BTreeSet<String>>,
+        Vec<Vec<RunCleanup>>,
+    );
+
     /// Run a paired retest of the fixture's state-change claim, as a live
     /// retest plans it: `paired_rounds` on the vulnerable build, then
     /// `per_route` on the build under test for each read route. Returns each round as recorded,
@@ -7763,6 +7801,35 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         per_route: u64,
         paired_rounds: u64,
     ) -> (Vec<crate::wire::Round>, Vec<bool>, Vec<BTreeSet<String>>) {
+        let (rounds, failed, origins, cleanups) =
+            state_change_retest_rounds(build, Some((vulnerable, paired_rounds)), per_route, &|| {})
+                .unwrap();
+        // Every round planted, wrote, read back and removed its own object:
+        // the run owes no cleanup on either build.
+        for (round, cleanup) in rounds.iter().zip(&cleanups) {
+            assert!(
+                cleanup
+                    .iter()
+                    .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Complete),
+                "round {}: {cleanup:?}",
+                round.number,
+            );
+        }
+        (rounds, failed, origins)
+    }
+
+    /// Run a retest of the fixture's state-change claim as a live retest
+    /// plans it: sequential, or paired with that many rounds on the given
+    /// vulnerable build first, then `per_route` rounds on the build under
+    /// test for each read route. `signed_in` runs once every session is
+    /// signed in and before anything is sent.
+    fn state_change_retest_rounds(
+        build: &TargetOrigin,
+        paired: Option<(&TargetOrigin, u64)>,
+        per_route: u64,
+        signed_in: &dyn Fn(),
+    ) -> Result<ChangeRetest, RoundError> {
+        let vulnerable = paired.map(|(origin, _)| origin);
         let engagement = std::str::from_utf8(ENGAGEMENT).unwrap().replace(
             r#"allow_effects = ["observe", "plant"]"#,
             r#"allow_effects = ["observe", "plant", "mutate"]"#,
@@ -7773,14 +7840,18 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         assert_eq!(operations.recipe, Recipe::StateChange);
         let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
         let retest = RetestRun {
-            mode: RetestMode::Paired,
+            mode: if paired.is_some() {
+                RetestMode::Paired
+            } else {
+                RetestMode::Sequential
+            },
             baseline_record: crate::ids::VerificationId::generate(),
             baseline_digest: Sha256Digest::of(b"baseline"),
             rounds_per_route: per_route,
             required_rounds: per_route,
-            paired: Some(PairedRun {
-                origin: vulnerable.clone(),
-                rounds: paired_rounds,
+            paired: paired.map(|(origin, rounds)| PairedRun {
+                origin: origin.clone(),
+                rounds,
             }),
             profile: crate::wire::Profile::RuntimeControlledV1,
             intermittent: None,
@@ -7789,24 +7860,30 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             .total_rounds(operations.alternates.len() as u64)
             .unwrap();
         let (specs, executed) =
-            round_specs(&operations, build, total, Some(&retest), Some(vulnerable)).unwrap();
+            round_specs(&operations, build, total, Some(&retest), vulnerable).unwrap();
         let executed = executed.unwrap();
         assert_eq!(
             executed.paired_target.as_ref().map(|target| &target.origin),
-            Some(&vulnerable.0)
+            vulnerable.map(|origin| &origin.0)
         );
         let mut mint = CanaryMint::new(CounterEntropy { next: 0x9000 });
         let mut io = FixtureIo {
             cookies: fixture_sessions(build),
-            origin_cookies: BTreeMap::from([(
-                vulnerable.0.as_str().trim_end_matches('/').to_owned(),
-                fixture_sessions(vulnerable),
-            )]),
+            origin_cookies: vulnerable
+                .map(|origin| {
+                    (
+                        origin.0.as_str().trim_end_matches('/').to_owned(),
+                        fixture_sessions(origin),
+                    )
+                })
+                .into_iter()
+                .collect(),
             sent: BTreeMap::new(),
             highest: 0,
             reads: BTreeMap::new(),
             attached: Vec::new(),
         };
+        signed_in();
         let mut state = AcquisitionState::default();
         let mut rounds = acquire_planned_rounds(
             &mut ExecutionStore::fixture(&mut store),
@@ -7816,8 +7893,7 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             &mut mint,
             &mut io,
             &mut state,
-        )
-        .unwrap();
+        )?;
         let finalized = io.finalize(Completion::Complete).unwrap();
         link_originals(
             &mut ExecutionStore::fixture(&mut store),
@@ -7828,19 +7904,10 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         )
         .unwrap();
         refresh_round_originals(&mut rounds, &state).unwrap();
-        // Every round planted, wrote, read back and removed its own object:
-        // the run owes no cleanup on either build.
-        for round in &rounds {
-            assert!(
-                round
-                    .cleanup
-                    .iter()
-                    .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Complete),
-                "round {}: {:?}",
-                round.number,
-                round.cleanup
-            );
-        }
+        let cleanups = rounds
+            .iter()
+            .map(|round| round.cleanup.clone())
+            .collect::<Vec<_>>();
         let mut origins = Vec::new();
         let (recorded, failed) = rounds
             .iter()
@@ -7875,7 +7942,7 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
                 (recorded, failed)
             })
             .unzip();
-        (recorded, failed, origins)
+        Ok((recorded, failed, origins, cleanups))
     }
 
     /// Plan 6.8, paired mode, for the second oracle: a state-change claim's
@@ -7958,6 +8025,133 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             (results.property, results.functional),
             (P::Inconclusive, F::PreservedWithinTestedScope)
         );
+    }
+
+    /// Plan 6.8 item 1 for the second oracle (bn-2o75): under a fix that
+    /// breaks the legitimate path (`broken_login`), the owner cannot plant.
+    /// A retest round on the build under test records that as the functional
+    /// regression signal, as a read claim's does, instead of ending the run:
+    /// the round keeps its steps, sends no write, read or DELETE it has no
+    /// object for, and accounts the plant's cleanup exactly. Sequential and
+    /// paired give `inconclusive` and `regression_observed`; a paired
+    /// baseline that cannot plant still ends the run, as a verify does.
+    #[test]
+    fn a_state_change_retest_records_a_regression_when_the_owner_cannot_plant() {
+        use crate::verification::retest::{Basis, decide};
+        use crate::wire::{FunctionalResult as F, PropertyResult as P};
+        let build = DevelopmentTarget::start();
+        let vulnerable = DevelopmentTarget::start();
+        // The sessions are signed in first; broken_login then refuses them.
+        let break_login = |origin: &TargetOrigin| {
+            set_fixture_mode(origin, "cross_user_order_patch", "broken_login")
+        };
+
+        // The owner's plant was answered and created nothing this run can
+        // name: its cleanup stays owed, as for a read claim, and no DELETE
+        // was planned or sent.
+        let refused = |cleanup: &[RunCleanup]| {
+            assert_eq!(cleanup.len(), 1, "{cleanup:?}");
+            let plant = &cleanup[0];
+            assert_eq!(plant.object, CleanupObjectRole::Primary);
+            assert_eq!(plant.ownership, CleanupOwnership::Unknown, "{plant:?}");
+            assert_eq!(plant.outcome, CleanupObjectOutcome::Owed, "{plant:?}");
+            assert!(plant.object_id.is_none() && plant.cleanup_step.is_none());
+        };
+        // Only the identity probes and the plant were sent: each later step
+        // is recorded and empty.
+        let sent = |round: &crate::wire::Round| {
+            round
+                .flows
+                .iter()
+                .map(|flow| flow.step.as_str().split('.').next().unwrap().to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let probes_and_plant = BTreeSet::from(["I1", "I2", "I3", "I4", "P"].map(str::to_owned));
+
+        let (rounds, failed, _, cleanups) =
+            state_change_retest_rounds(&build.origin, None, 1, &|| break_login(&build.origin))
+                .unwrap();
+        assert_eq!(rounds.len(), 2);
+        for ((round, cleanup), failed) in rounds.iter().zip(&cleanups).zip(&failed) {
+            assert_eq!(round.phase, RoundPhase::RetestCandidate);
+            assert_eq!(
+                round.result,
+                OracleResult::Invalid,
+                "{:?}",
+                round.reason_codes
+            );
+            assert!(failed, "round {}: the owner's path failed", round.number);
+            assert_eq!(sent(round), probes_and_plant, "round {}", round.number);
+            refused(cleanup);
+        }
+        let results = decide(
+            &rounds,
+            &failed,
+            Basis {
+                required_rounds: 2,
+                paired: false,
+            },
+        );
+        assert_eq!(
+            (results.property, results.functional),
+            (P::Inconclusive, F::RegressionObserved)
+        );
+
+        // Paired: the vulnerable build reproduces with its own plant and
+        // cleanup; the build under test shows the regression.
+        set_fixture_mode(&build.origin, "cross_user_order_patch", "real");
+        let (rounds, failed, _, cleanups) =
+            state_change_retest_rounds(&build.origin, Some((&vulnerable.origin, 1)), 1, &|| {
+                break_login(&build.origin)
+            })
+            .unwrap();
+        assert_eq!(
+            rounds
+                .iter()
+                .map(|round| (round.phase, round.result))
+                .collect::<Vec<_>>(),
+            [
+                (RoundPhase::PairedBaseline, OracleResult::True),
+                (RoundPhase::RetestCandidate, OracleResult::Invalid),
+                (RoundPhase::RetestCandidate, OracleResult::Invalid),
+            ]
+        );
+        assert_eq!(failed, [false, true, true]);
+        assert!(
+            cleanups[0]
+                .iter()
+                .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Complete),
+            "{:?}",
+            cleanups[0]
+        );
+        for cleanup in &cleanups[1..] {
+            refused(cleanup);
+        }
+        let results = decide(
+            &rounds,
+            &failed,
+            Basis {
+                required_rounds: 2,
+                paired: true,
+            },
+        );
+        assert_eq!(results.paired_reproduced, Some(true));
+        assert_eq!(
+            (results.property, results.functional),
+            (P::Inconclusive, F::RegressionObserved)
+        );
+
+        // The baseline keeps a verify's rule: a vulnerable build whose owner
+        // cannot plant gives no baseline round at all.
+        set_fixture_mode(&build.origin, "cross_user_order_patch", "real");
+        let Err(error) =
+            state_change_retest_rounds(&build.origin, Some((&vulnerable.origin, 1)), 1, &|| {
+                break_login(&vulnerable.origin)
+            })
+        else {
+            panic!("a baseline that cannot plant ends the run");
+        };
+        assert!(matches!(error, RoundError::PlantRefused(401)), "{error:?}");
     }
 
     /// F-15 to F-18 and F-47 against the development fixture, in process. Each

@@ -24,9 +24,11 @@ use crate::{
 use crate::canonical::Sha256Digest;
 use crate::teapot::decode_retained_flow;
 use crate::verification::{
-    CleanupDetail, DecodeLimits, OracleRef, PlantedCanary as ObservationCanary,
+    CleanupDetail, DecodeLimits, FlowId, IncompleteCause, OracleRef,
+    PlantedCanary as ObservationCanary,
     state_change::{
-        ChangeEvaluation, ChangeFlowId, ChangeObservations, SavedChangeFlow, WriteDetail, registry,
+        ChangeCause, ChangeEvaluation, ChangeFlowId, ChangeObservations, SavedChangeFlow,
+        WriteDetail, registry,
     },
 };
 
@@ -328,7 +330,37 @@ pub(super) fn observations_from_record(
     observations(&record.run_id, round.number, limits, flows)
 }
 
-/// The record keeps the verdict, never the evidence detail behind it.
+/// The owner-path faults of a state-change round, in the first oracle's
+/// terms, so `retest::owner_path_failed` reads both oracles alike (plan 6.8
+/// item 1): the owner could not create the object, or the owner's identity
+/// probe named no subject or not the registered shape. Any other fault leaves
+/// the legitimate path unshown and is not carried.
+fn owner_path_causes(causes: &[ChangeCause]) -> Vec<IncompleteCause> {
+    let owner_probe = |flow: ChangeFlowId| match flow {
+        ChangeFlowId::I1 => Some(FlowId::I1),
+        ChangeFlowId::I3 => Some(FlowId::I3),
+        _ => None,
+    };
+    causes
+        .iter()
+        .filter_map(|cause| match cause {
+            ChangeCause::PlantOwnershipUnestablished => {
+                Some(IncompleteCause::PlantOwnershipUnestablished { flow: FlowId::P })
+            }
+            ChangeCause::SubjectMissing { flow } => {
+                owner_probe(*flow).map(|flow| IncompleteCause::SubjectMissing { flow })
+            }
+            ChangeCause::FlowShapeMismatch { flow } => {
+                owner_probe(*flow).map(|flow| IncompleteCause::FlowShapeMismatch { flow })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The record keeps the verdict, never the evidence detail behind it; only
+/// whether the owner's own path failed survives, which a retest's functional
+/// result reads the same way from the live round and from its originals.
 pub(super) fn without_detail(evaluation: ChangeEvaluation) -> super::Evaluation {
     super::Evaluation {
         result: evaluation.result,
@@ -336,7 +368,7 @@ pub(super) fn without_detail(evaluation: ChangeEvaluation) -> super::Evaluation 
         after_owner_read: evaluation.after_owner_read,
         fields_crossed: evaluation.fields_crossed,
         reason_codes: evaluation.reason_codes,
-        evidence: Vec::new(),
+        evidence: owner_path_causes(&evaluation.evidence),
         cleanup: evaluation.cleanup,
         decoders: evaluation.decoders,
         fault: evaluation.fault,

@@ -34,7 +34,10 @@ It then does the same for a `web-authz/state-change` lead (bn-3kz3) on a
 fresh pair of instances: paired retests with `cross_user_order_patch` real,
 still vulnerable, and repaired on both builds give the specified pair, and
 the vulnerable build sees the recipe's whole round (plant, writes, owner
-readbacks, cleanup). After each scenario `scourge status` must print `bound`
+readbacks, cleanup). With `broken_login` on the build under test, paired
+and sequential retests record each round there as invalid and give
+`inconclusive` and `regression_observed` with applicability `unestablished`
+instead of ending the run (bn-2o75). After each scenario `scourge status` must print `bound`
 with no integrity blocker and count every linked record. Exits nonzero on the
 first mismatch.
 
@@ -378,7 +381,7 @@ def intermittent_run(args, scourge_bin, fixture_bin):
             shutil.rmtree(root, ignore_errors=True)
 
 
-def state_change_paired_run(args, scourge_bin, fixture_bin):
+def state_change_paired_run(args, scourge_bin, fixture_bin, sequential_broken_login=False):
     """Paired retest of a state-change claim (bn-3kz3, plan 6.8). Two fixture
     instances again, the second behind the cookie proxy as the vulnerable
     build. A `web-authz/state-change` lead on `orders` is verified, and the
@@ -386,7 +389,12 @@ def state_change_paired_run(args, scourge_bin, fixture_bin):
     each build. Every paired round runs the recipe's own plant, writes, owner
     readbacks and cleanup on the vulnerable build (the proxy sees each kind
     of request), and the stored pair follows the vulnerable build's fresh
-    true exactly as for a read claim."""
+    true exactly as for a read claim.
+
+    The last scenario is broken_login (bn-2o75): its refused plant leaves the
+    run's cleanup owed, which blocks every later run on the same objects, so
+    the paired broken_login retest ends this lane and the sequential one runs
+    alone on a fresh pair (`sequential_broken_login`)."""
     hallpass = args.hallpass.resolve()
     root = make_scratch("scg-sc-", keep=bool(os.environ.get("RETEST_CHECK_KEEP")))
     operator, workspace = root / "operator", root / "workspace"
@@ -470,7 +478,8 @@ def state_change_paired_run(args, scourge_bin, fixture_bin):
                 store.close()
             return [(r["phase"], r["result"]) for row in rows for r in json.loads(row[0])["rounds"]]
 
-        def paired(label, baseline_result, candidate_result, property_result, reproduced):
+        def paired(label, baseline_result, candidate_result, property_result, reproduced,
+                   functional_result="preserved_within_tested_scope"):
             proxy.seen.clear()
             _, response = base.scourge(scourge_bin, *ws, "retest", finding, "--mode", "paired",
                                        expect_ok=False)
@@ -479,7 +488,7 @@ def state_change_paired_run(args, scourge_bin, fixture_bin):
                      f"{json.dumps(response.get('advice'))}")
             observed = response["retest"]
             got = (observed["property_result"], observed["functional_result"])
-            if got != (property_result, "preserved_within_tested_scope"):
+            if got != (property_result, functional_result):
                 fail(f"{label}: stored {got}: {json.dumps(observed)[:800]}")
             if observed["mode"] != "paired" or "(paired)" not in response["result"] \
                     or observed["paired_baseline_reproduced"] is not reproduced \
@@ -506,6 +515,36 @@ def state_change_paired_run(args, scourge_bin, fixture_bin):
                   f"applicability={response['finding']['applicability']}")
             return response
 
+        def broken_login_settled(response, label):
+            """A retest of a build whose owner cannot sign in neither passes
+            nor fixes the finding: its applicability is unestablished."""
+            if response["retest"]["passes"] \
+                    or response["finding"]["applicability"] != "unestablished":
+                fail(f"{label}: passes={response['retest']['passes']} applicability="
+                     f"{response['finding']['applicability']}")
+
+        if sequential_broken_login:
+            post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "broken_login"})
+            _, response = base.scourge(scourge_bin, *ws, "retest", finding, "--mode",
+                                       "sequential", expect_ok=False)
+            if not response.get("ok"):
+                fail(f"state change sequential broken_login refused: "
+                     f"{json.dumps(response.get('error'))} {json.dumps(response.get('advice'))}")
+            observed = response["retest"]
+            got = (observed["property_result"], observed["functional_result"])
+            rounds = rounds_of(response)
+            if got != ("inconclusive", "regression_observed") \
+                    or "(sequential; baseline historical)" not in response["result"] \
+                    or not rounds or set(rounds) != {("retest_candidate", "invalid")}:
+                fail(f"state change sequential broken_login: stored {got}, rounds {rounds}: "
+                     f"{json.dumps(observed)[:800]}")
+            broken_login_settled(response, "state change sequential broken_login")
+            print(f"state change sequential broken_login: property_result={got[0]} "
+                  f"functional_result={got[1]}; {len(rounds)} retest_candidate invalid; "
+                  f"applicability={response['finding']['applicability']}")
+            check_status(scourge_bin, ws, workspace, "after the sequential broken_login retest")
+            return lead_id
+
         post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "real"})
         response = paired("state change paired real", "true", "false",
                           "no_violation_within_tested_scope", True)
@@ -522,6 +561,18 @@ def state_change_paired_run(args, scourge_bin, fixture_bin):
         if response["retest"]["passes"] \
                 or response["finding"]["applicability"] == "fixed_within_tested_scope":
             fail("a paired state-change retest passed without a reproducing vulnerable build")
+
+        # broken_login (bn-2o75, plan 6.8 item 1): the owner of the build
+        # under test cannot sign in, so cannot plant. Each round on it is
+        # recorded, invalid, as the functional regression signal; the run is
+        # not aborted. The paired baseline still plants, writes, reads back
+        # and cleans up on the vulnerable build. Last, as for the read claim:
+        # the refused plant leaves its cleanup owed.
+        post_fix(b_origin, b_secret, "cross_user_order_patch", {"mode": "vulnerable"})
+        post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "broken_login"})
+        response = paired("state change paired broken_login", "true", "invalid", "inconclusive",
+                          True, functional_result="regression_observed")
+        broken_login_settled(response, "state change paired broken_login")
         check_status(scourge_bin, ws, workspace, "after the state-change retests")
         return lead_id
     finally:
@@ -849,7 +900,9 @@ def main():
         if not os.environ.get("RETEST_CHECK_KEEP"):
             shutil.rmtree(root, ignore_errors=True)
     changed = state_change_paired_run(args, scourge_bin, fixture_bin)
-    print(f"retest-fixture-check: OK: {lead_id}; state change {changed}")
+    broken = state_change_paired_run(args, scourge_bin, fixture_bin, sequential_broken_login=True)
+    print(f"retest-fixture-check: OK: {lead_id}; state change {changed}; "
+          f"state change sequential broken_login {broken}")
 
 
 if __name__ == "__main__":
