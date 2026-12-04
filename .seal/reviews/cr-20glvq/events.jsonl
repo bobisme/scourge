@@ -1,0 +1,3 @@
+{"ts":"2026-12-04T23:35:57.594324937Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-20glvq","jj_change_id":"detached:88b6999df677571625b826b8d72a17ce96d2f275","scm_kind":"git","scm_anchor":"detached:88b6999df677571625b826b8d72a17ce96d2f275","initial_commit":"88b6999df677571625b826b8d72a17ce96d2f275","base_commit":"1a564729aa1b2f962379ea020dfa18caec168deb","title":"bn-23o9"}}
+{"ts":"2026-12-04T23:35:57.745433080Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-20glvq","target_commit":"88b6999df677571625b826b8d72a17ce96d2f275"}}
+{"ts":"2026-12-04T23:35:59.581259447Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-20glvq","final_commit":"88b6999df677571625b826b8d72a17ce96d2f275"}}

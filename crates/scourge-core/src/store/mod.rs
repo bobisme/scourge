@@ -2387,9 +2387,20 @@ impl Store {
                 .map_err(|_| StoreError::Integrity)?;
             records.push(record);
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Two reconcilers of one run both reach this lock, and the loser finds
+        // the winner's link and returns it unchanged. One SQLite busy timeout
+        // is short next to a loaded machine's commit stalls, so wait for the
+        // lock up to `ACCEPT_WAIT` before the typed conflict (bn-23o9).
+        let deadline = Instant::now() + ACCEPT_WAIT;
+        let tx = loop {
+            match Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate) {
+                Ok(tx) => break tx,
+                Err(error) => match StoreError::from(error) {
+                    StoreError::Busy if Instant::now() < deadline => {}
+                    error => return Err(error),
+                },
+            }
+        };
         let of = u64::try_from(parts.len()).map_err(|_| StoreError::Integrity)?;
         let mut publications = Vec::with_capacity(parts.len());
         for (position, ((intent, artifact, record_bytes, inputs, evidence_case_id), record)) in
