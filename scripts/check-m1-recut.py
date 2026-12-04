@@ -379,8 +379,11 @@ def main() -> None:
 
     readme = (ROOT / "README.md").read_text()
     # M1 closed on the M1.9 trial (bn-360); the README may say so, but must not
-    # claim a release and must point at the trial evidence.
-    assert "M1 walking skeleton complete; M2 in progress. Not a release." in readme
+    # claim a release and must point at the trial evidence. Since M2.12
+    # (bn-38z) the status names the HTTP-scoped preview and its open gate.
+    status = readme.split("> **Status:", 1)[1].split("\n", 1)[0]
+    assert "Not a release." in status
+    assert "The Tier 1 evaluation (M2.10) has not run" in status
     assert "docs/adr/m1-9-trial-rescope.md" in readme
 
     print(

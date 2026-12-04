@@ -156,7 +156,7 @@ pub enum Command {
         after_help = "Example:\n  scourge retest \"finding:$lead_id\" --plan\n\nPlanning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. Without --plan the retest runs those rounds on the bound build and stores property_result and functional_result apart, never merged. --mode paired also re-runs the vulnerable build, which the operator binds as paired_baseline_origin in the runtime file. A retest of an intermittent baseline runs under that baseline's profile and stores the miss probability of its rounds. A run longer than one record can cite is published as linked records that share its run ID."
     )]
     Retest(retest::RetestArgs),
-    /// Write the review report for one named snapshot. Sends no traffic.
+    /// Write the review, reproduction or summary report for one named snapshot. Sends no traffic.
     #[command(after_help = report::AFTER_HELP)]
     Report(report::ReportArgs),
     /// Serve the broker socket for an isolated worker.
@@ -362,6 +362,41 @@ pub fn cli_action_discovery_seeds() -> Vec<Vec<String>> {
     ]);
     catalog_subcommands(&command, &[], &mut seeds);
     seeds.into_iter().collect()
+}
+
+/// Every visible command path of the shipped CLI by its canonical name, in
+/// declaration order, starting with the root (`[]`). The generated command
+/// reference (docs/cli-reference.md) renders `scourge help PATH` for each.
+#[doc(hidden)]
+pub fn cli_command_paths() -> Vec<Vec<String>> {
+    fn walk(command: &clap::Command, prefix: &[String], paths: &mut Vec<Vec<String>>) {
+        for subcommand in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            if prefix.is_empty() && subcommand.get_name() == "help" {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(subcommand.get_name().to_owned());
+            paths.push(path.clone());
+            walk(subcommand, &path, paths);
+        }
+    }
+    let mut paths = vec![Vec::new()];
+    walk(&Args::command(), &[], &mut paths);
+    paths
+}
+
+/// Whether the shipped CLI parses `argv` (without its program name) into a
+/// command. Parsing runs no handler and opens nothing, so the documentation
+/// check uses it to refuse an example that names an unbuilt command or flag
+/// (INV-34).
+#[doc(hidden)]
+pub fn cli_argv_parses(argv: &[&str]) -> bool {
+    let argv = std::iter::once("scourge").chain(argv.iter().copied());
+    match Args::command().try_get_matches_from(argv) {
+        Ok(mut matches) => Args::from_arg_matches_mut(&mut matches)
+            .is_ok_and(|args| args.command.is_some() || args.help),
+        Err(error) => error.kind() == ErrorKind::DisplayVersion,
+    }
 }
 
 fn catalog_subcommands(

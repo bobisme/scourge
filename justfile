@@ -121,12 +121,20 @@ fixture-package-check:
     python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/write-side-fixture --run-dir "$run"
     echo "receipt: $run/receipt.json"
 
-# Exercise the guide's shell workflow with strict command and reply fixtures.
-# Run the same workflow on the native binaries with `just demo-check`.
+# Exercise each oracle guide's shell workflow with strict command and reply
+# fixtures. Run the same workflows on the native binaries with `just demo-check`.
 oracle-guide-example-check:
-    bash scripts/check-oracle-guide-example.sh fixtures/target/example/private-object-read-workflow.sh
+    bash scripts/check-oracle-guide-example.sh fixtures/target/example/private-object-read-workflow.sh "bob reads alice's order" web-authz/private-object-read docs/oracles/web.private-object-read.v1.md 7
+    bash scripts/check-oracle-guide-example.sh fixtures/target/example/forbidden-state-change-workflow.sh "bob changes alice's order" web-authz/state-change docs/oracles/web.forbidden-state-change.v1.md 4
 
-# Run the native CLI tutorial and README walkthrough with the frozen binaries.
+# Regenerate docs/cli-reference.md (every command's help and the exit and
+# error code table) from the shipped CLI. `just test` fails while the file
+# differs from the build.
+docs-reference:
+    SCOURGE_WRITE_CLI_REFERENCE=1 cargo test --locked -p scourge --test documentation_process -- --exact generated_command_reference_matches_the_shipped_cli
+
+# Run the native CLI tutorial and README walkthrough with the frozen binaries,
+# and every README and docs/ example marked `doc-check: demo` on a fresh demo.
 demo-check teapot investigation: (_demo-process-check teapot investigation) _demo-orphan-check
 
 [positional-arguments]

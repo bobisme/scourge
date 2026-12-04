@@ -14,6 +14,7 @@ names them.
 
 ## Commands
 
+<!-- doc-check: just fixture-package-check -->
 ```sh
 python3 -B fixtures/packages/fixture_package.py validate PACKAGE [--scourge BIN]
 python3 -B fixtures/packages/fixture_package.py prepare  PACKAGE --run-dir NEW_DIR [--scourge BIN]

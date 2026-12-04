@@ -18,7 +18,7 @@ use scourge_core::{
         passive::{PassiveError, PassiveTeapot},
     },
     template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates},
-    verification::{CompiledOracle, registry::ORACLE_GUIDE_PATH},
+    verification::CompiledOracle,
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Custody, Effect, ErrorCode,
         ResponseV1, Timestamp,
@@ -1056,8 +1056,8 @@ fn operator_bound_refusal<'a>(
     Some(response)
 }
 
-/// Name the class's compiled oracle and its published known misses. Only
-/// the first oracle has a published guide so far.
+/// Name the class's compiled oracle, its published guide and its known
+/// misses.
 fn project_oracle_guide(
     experiment: &mut Value,
     template: &scourge_core::template::CompiledTemplate,
@@ -1068,8 +1068,8 @@ fn project_oracle_guide(
         "version": oracle.version,
     });
     let compiled = CompiledOracle::of(oracle.id.as_str(), oracle.version.as_str(), &oracle.digest);
-    if compiled == Some(CompiledOracle::ObjectRead) {
-        experiment["oracle_guide"] = json!(ORACLE_GUIDE_PATH);
+    if let Some(compiled) = compiled {
+        experiment["oracle_guide"] = json!(compiled.guide());
     }
     experiment["known_misses"] = json!(compiled.map(CompiledOracle::known_misses));
 }

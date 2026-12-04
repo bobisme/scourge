@@ -50,6 +50,7 @@ verified ledger. Review its output: its exit status alone does not establish
 success. Use a disposable isolated machine or network when exposing the fixture
 on a non-loopback interface; its development credentials are public.
 
+<!-- doc-check: host -->
 ```sh
 python3 scripts/enforced-topology.py --teapot "$TEAPOT" --hallpass "$HALLPASS" \
   --playpen "$PLAYPEN" --fixture "$PWD/target/debug/scourge-fixture" --address "$LOCAL_IPV4"

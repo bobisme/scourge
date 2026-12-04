@@ -15,6 +15,7 @@ checker/scourge           the checker
 
 ## 1. Run the checker
 
+<!-- doc-check: just recipient-check -->
 ```sh
 ./checker/scourge --version
 ./checker/scourge bundle check bundle

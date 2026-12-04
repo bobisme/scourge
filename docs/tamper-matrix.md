@@ -188,6 +188,7 @@ From this workspace, with rootless Podman, cached image
 `docker.io/library/python:3.12-alpine`, and local Teapot/Hallpass binaries
 matching the pins:
 
+<!-- doc-check: just tamper-matrix -->
 ```sh
 python3 scripts/tamper-matrix.py \
   --teapot /absolute/path/to/pinned/teapot \
@@ -205,6 +206,7 @@ the command exit nonzero.
 
 Validate the committed observation and the deterministic parts of the harness:
 
+<!-- doc-check: just tamper-matrix-check -->
 ```sh
 python3 -B scripts/test-tamper-matrix.py
 ```

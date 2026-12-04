@@ -4,7 +4,7 @@
 
 Scourge is a security verification tool for AI agents and human testers. An agent explores a target with ordinary tools and records what it sees as **leads**. Scourge then decides, with ordinary code, which leads are **verified findings**. The verifier re-runs the test itself, with fresh canaries and controls.
 
-> **Status: M1 walking skeleton complete; M2 in progress. Not a release.** The CLI can create and inspect workspaces, record leads, preview verification without target traffic, and run the M1 `web-authz/private-object-read` verifier through qualified Teapot and Investigation executables. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Release qualification remains future work in M2 and later milestones. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [M1 check inventory](docs/m1-checks.md) lists native qualification commands and milestone gates.
+> **Status: M2 (complete HTTP) is an HTTP-scoped preview. Not a release.** The §1.5 end-to-end qualification passes on real binaries in shared and isolated custody (`just e2e-qualification`). The Tier 1 evaluation (M2.10) has not run, so there are no trial results yet, and the latency and WAL measurements (M2.9) are open. On qualified Teapot and Investigation executables the CLI records leads and verifies them with two oracles (`web.private-object-read.v1` and `web.forbidden-state-change.v1`), retests a finding (sequential, paired, or under an intermittent baseline), recovers from crashes (`run reconcile`, `run dispose`), runs in shared custody or in the isolated tier behind a printed worker boundary, writes review, reproduction and summary reports, and exports bundles that a recipient checks offline with `bundle check`. `scourge demo PATH` supplies a disposable local workspace for the tutorial. Run repository tests with `just test`, or all pre-commit checks with `just check`. The [command reference](docs/cli-reference.md) is generated from this build; the [M1](docs/m1-checks.md) and [M2](docs/m2-checks.md) check inventories list the native qualification commands.
 
 ## The problem
 
@@ -28,7 +28,7 @@ Scourge's job is to make that kind of false promotion hard to produce and easy t
 - **What an instrument concludes is a lead.** Teapot has findings, a `certain` confidence and a `fixed` state of its own. In a Scourge workspace those are leads until `scourge verify` has run.
 - **Honest labels.** Separate fields record execution, evidence completeness, the oracle result, reproduction and cleanup. An invalid test is never reported as a negative, and a negative is never reported as "secure". Each badge shows its custody tier (shared or isolated).
 - **Fix verification is a comparison.** A retest checks that the observer still works and that legitimate behavior is intact, then tries the original test and nearby variants. A fix that breaks login is `inconclusive`, not fixed.
-- **Black-box by default.** When source code is available, a separate tool, Ward, does the static analysis.
+- **Black-box by default.** When source code is available, a separate tool, Ward, does the static analysis. Scourge has no Ward import yet; it is not on the v1 release path ([`plan.later.md`](notes/plan.later.md) §3).
 
 The tutorial needs the exact Teapot and Investigation executables listed in the
 [Teapot qualification manifest](fixtures/contracts/manifest.json) and
@@ -37,6 +37,7 @@ Put those executables on the absolute entries of `PATH` or pass their paths
 using `--teapot PATH` and `--investigation PATH`. The shell walkthrough also uses
 `jq`.
 
+<!-- doc-check: demo -->
 ```sh
 workspace=./scourge-demo
 scourge demo "$workspace"
@@ -115,10 +116,75 @@ false, so it points at `scourge show finding:LEAD --depth full`; that read
 computes the status and hands a finding to `scourge report`, and a verified
 one first to `scourge retest finding:LEAD --plan`.
 
+### Read a report
+
+After the tutorial, the stopped demo still holds its records. A report reads
+them and sends nothing, so the engine need not run:
+
+<!-- doc-check: demo -->
+```sh
+scourge --workspace ./scourge-demo report
+scourge --workspace ./scourge-demo report --kind summary
+```
+
+Text output prints the Markdown; `--format json` returns the strict JSON
+view. Both are written under `.scourge/generated/reports/`, named by the
+snapshot. Read a review report from the top:
+
+1. **Header.** `Snapshot` names the moment the report describes: the
+   coordination revision, the chain checkpoint (sequence and head), the
+   evidence checkpoint and the oracle registry digest. `(current)` means the
+   stores did not move while it was collected; otherwise the report says it
+   is historical. `Audience` is `internal` or `third_party`. `Integrity:
+   passed` means every linked record re-evaluated from its retained
+   originals to its stored result.
+2. **Limits.** What the report cannot claim. "No verified finding" never
+   means "secure": a report speaks only about the leads, classes and routes
+   that were tested, under the conditions recorded. A report with any
+   shared-custody record says that its chain does not stop a determined
+   same-account forger (see "Custody tiers" below).
+3. **Sections,** in this order: verified findings; verified findings fixed
+   within tested scope; disputed or refuted findings; conditional findings
+   (an oracle `true` with no admitted policy rule); findings that need review;
+   findings not qualified for this audience; integrity failures; leads;
+   withdrawn, duplicate and deferred leads; runs with unknown effects; runs
+   with owed cleanup. Each heading carries its count; `--kind summary`
+   prints only the counts and one row per lead.
+4. **Each finding,** under `### LEAD (status)`: `Applicability` (how far a
+   fix holds: `fixed_within_tested_scope` only while a passing retest is the
+   deciding record, otherwise `unestablished`), `Qualified for this
+   audience`, the `Status record` and the `Deciding record`, the `Claim`
+   (property, template and version) and the `Strongest caveat`, the one limit
+   that most restricts what you may conclude.
+5. **The record table:** one row per linked record with its role, kind
+   (`verify` or `retest`), `Re-evaluation` (`agrees`, `stale` or
+   `integrity_failure`), `Observed` (the oracle result and its true rounds
+   of all rounds; for a retest also its baseline record, property result
+   and functional result),
+   `Custody`, `Qualifies`, `Target isolation`, the target, `Effects` and
+   `Cleanup`. Anything but `complete` cleanup left something on the target.
+6. **Under each record:** the run and its time span, the oracle with its
+   digest, profile and enforcement, the record artifact, one `Original:`
+   line per retained original (artifact ID and SHA-256, the file name in a
+   bundle), `Limit:` lines for the custody tier and target isolation, and
+   `Not tested:` lines, the oracle's published known misses.
+
+`--kind reproduction` shows, per finding with records, the claim, the slots by
+name and value digest, the flows by reference and the read-only plans that
+prepare a new run. Every kind withholds lead text, objection actors and
+reasons, slot values and evidence bytes. A report for `--audience
+third_party` counts only records acquired in isolated custody as verified or
+fixed; the demo's shared-custody finding appears there under "not qualified
+for this audience".
+
 ### Hand a report and bundle to a reviewer
 
-The producer writes both and sends nothing:
+The producer writes both and sends nothing. `bundle export` needs a binding
+made with `scourge init --runtime` (below), because it redacts the credentials
+that binding recorded. The demo records no credential source, so an export
+from the demo is refused with `CAPABILITY_UNAVAILABLE` and writes nothing.
 
+<!-- doc-check: just recipient-check -->
 ```sh
 scourge report --audience third_party
 scourge bundle export --audience third_party
@@ -129,14 +195,18 @@ scourge bundle export --audience third_party
 for byte, and it writes the Markdown and JSON report of the very snapshot it
 exports into `report/` inside the bundle, so the pair always agrees. It
 redacts every credential the operator bound with `init --runtime` (read back
-from the recorded source files); `--secret-file PATH` only adds values. An
-export that cannot read a bound source, or would ship a bound credential, is
-refused. Because the verifier's flows carry the session cookie, a redacted
-bundle's flow and identity-probe originals are declared omitted (cause
-`redacted`) and the recipient cannot re-evaluate: capability, observation,
-causality, oracle and reproduction read `uncheckable`, while claim, target,
-policy, setup, freshness and disclosure stay checkable. `--omit CHANNEL`
-leaves a whole channel out the same way (cause `excluded`). The broker refuses
+from the recorded source files), in every spelling, including base64;
+`--secret-file PATH` only adds values. An export that cannot read a bound
+source, or would ship a bound credential, is refused. The verifier's flows
+carry the session cookie, so each flow and identity probe that holds a
+credential ships redacted in place (`scourge.bundle-manifest.v2`): each
+credential becomes a tagged placeholder (`[REDACTED:c1]`, ...) and nothing
+else changes, so the recipient still re-evaluates the record over it. The
+recipient cannot confirm that the redacted copy came from the original's
+bytes: that link is the producer's statement. A flow whose base64 body
+echoed a credential, and any other channel that holds one, is declared
+omitted (cause `redacted`) and whatever depends on it reads `uncheckable`.
+`--omit CHANNEL` leaves a whole channel out the same way (cause `excluded`). The broker refuses
 `bundle export` from a worker: it ships the verifier's flows. Send the
 reviewer the bundle directory, a `scourge` binary and
 [docs/recipient-instructions.md](docs/recipient-instructions.md), and nothing
@@ -145,6 +215,7 @@ else. `just recipient-check` rehearses this on a clean jail (below).
 The recipient needs no workspace, network, store or model. In the export
 directory:
 
+<!-- doc-check: just recipient-check -->
 ```sh
 ./checker/scourge --version
 ./checker/scourge bundle check bundle
@@ -165,8 +236,10 @@ whatever provenance and inspectability say; exit 6 means it failed.
 | `custody <tier> qualifies for audience yes/no` | The tier the evidence was acquired in. For a third party only `isolated` counts as verified. |
 | `effects <x> cleanup <y>` | Residual effect on the target: anything but `cleanup complete` leaves something behind. |
 | `reevaluation agreed` | The recipient's oracle re-ran the original bytes and got the record's result. |
+| `reevaluation agreed over redacted originals` | The same, over flows redacted in place. |
 | `reevaluation not run` | The recipient could not. Each `obligation ... uncheckable` line says why; this is not an integrity failure. |
 | `evidence <channel> shipped N` | The originals are in `bundle/files/sha256/<digest>`. |
+| `evidence <channel> redacted in place N` | Each file is the original with every credential replaced by its placeholder. |
 | `evidence <channel> omitted (excluded or redacted) N` | The producer declared them left out. Whatever depends on them is uncheckable. |
 | `obligation <name> uncheckable recorded oracle version not installed` | The recipient's checker lacks the recorded oracle, so it did not re-evaluate. `--without-oracle` shows this case on a build that has the oracle. |
 
@@ -181,6 +254,99 @@ then runs only the commands in `docs/recipient-instructions.md` inside a
 reconciles record IDs, the snapshot, custody labels and evidence links across
 the Markdown, the JSON and the checker's output. It also checks the recipient
 without the oracle, and that `report` runs with no network.
+
+### Custody tiers: what each prevents
+
+Custody answers one question: could the assessed agent have altered what the
+verifier saw or recorded? Every record, badge, report row and bundle line
+names its tier (plan §3.4).
+
+**Shared custody** is the default, and the demo's tier. The agent and the
+verifier run as the same Unix account, with no boundary between them. Shared
+custody does not prevent an agent from doing any of these (all eight
+succeeded in the [tamper matrix](docs/tamper-matrix.md)):
+
+- write Scourge's coordination store or the instrument's database;
+- read the target's administration secret;
+- plant input where the verifier will read it;
+- replace the `scourge` executable;
+- change the owner account's sharing state on the target before or during a
+  run, so the target shares the verifier's fresh object by itself;
+- send under a verifier session, or replay credentials from a verifier
+  run's flows;
+- add an instrument rule, intercept or hook that edits a verifier send or
+  its response.
+
+What still holds in shared custody: the verifier is a separate process that
+takes no observation, result or `verified` flag from the agent; `report`,
+`bundle check` and `retest` re-evaluate every record from its retained
+originals; and the records are hash-chained, which detects accidents and
+casual edits but not a determined same-account forger. Reports state this
+limit. A report or bundle for a third party (`--audience third_party`) never
+counts a shared-custody record as verified or fixed.
+
+**Isolated custody** requires all of the following. Scourge prints the host
+commands and never runs them (INV-43):
+
+1. The engagement sets `required_custody = "isolated"`.
+2. The operator binds it with `scourge init --runtime` (below), outside the
+   worker boundary. Every principal has its own `verifier_session`, an
+   account the agent has never held: not an exploration session and not
+   shared between roles. Rotate the verifier accounts when an engagement
+   moves from shared to isolated custody.
+3. The agent explores in a second Teapot project that the operator runs,
+   named in the runtime file's `[exploration]` table, never in the
+   verifier's project.
+4. The operator runs the printed broker (`scourge serve`, with its relay to
+   the exploration proxy) and runs the agent only inside the printed
+   worker: rootless Podman, read-only, no network, no capabilities, with
+   only the broker and relay sockets and the `scourge` client mounted.
+5. The host is qualified for this exact `scourge` executable and boundary
+   with `just qualify-isolated-custody`: it follows the printed commands,
+   probes the boundary from inside the worker and requires all eight tamper
+   attempts to be refused. The record lasts 7 days. Without a current record,
+   `verify` and `retest` are refused with `CUSTODY_UNAVAILABLE` and send
+   nothing, and an isolated badge reads `isolated custody (unqualified)`.
+
+Isolated custody does not prevent anything outside the documented boundary
+(an unconfined process of the operator's account can reach the broker
+socket and the stores), or target state that reaches across accounts, such
+as a tenant-wide default that shares new objects. When the verifier has to
+use the worker's accounts the record says `shared_principals`, and account
+level tampering before the run is listed as not prevented. See the
+[custody ADR](docs/adr/custody-topology.md).
+
+The setup page prints the commands. From the repository root, bind an
+isolated copy of the example engagement (no runtime is needed to print them):
+
+<!-- doc-check: demo -->
+```sh
+sed 's/^required_custody = .*/required_custody = "isolated"/' \
+    fixtures/target/example/engagement.toml >isolated.toml
+scourge init ./isolated-orders --engagement isolated.toml
+scourge --workspace ./isolated-orders status --details setup
+```
+
+On a host with no qualification record, with this checkout's `scourge` at
+`/home/me/bin/scourge` and the workspace at `/home/me/work/isolated-orders`,
+the boundary lines read:
+
+```text
+Boundary  isolated custody. The operator runs these on the host, outside the worker boundary. Scourge never runs them.
+Host  scourge serve --socket BROKER_SOCKET --relay RELAY_SOCKET --proxy EXPLORATION_PROXY
+Worker  podman run --rm '--pull=never' --read-only '--network=none' '--cap-drop=all' '--security-opt=no-new-privileges' '--userns=keep-id' '--pids-limit=256' --mount 'type=bind,src=/home/me/bin/scourge,dst=/usr/local/bin/scourge,ro=true' --mount 'type=bind,src=BROKER_SOCKET,dst=/run/scourge/broker.sock,ro=true' --mount 'type=bind,src=RELAY_SOCKET,dst=/run/scourge/relay.sock,ro=true' --mount 'type=tmpfs,dst=/home/me/work/isolated-orders,tmpfs-mode=1777' --workdir /home/me/work/isolated-orders --env 'SCOURGE_BROKER_SOCKET=/run/scourge/broker.sock' IMAGE COMMAND
+Replace  EXPLORATION_PROXY with the exploration project's proxy listener, IMAGE and COMMAND with the worker image and agent command
+Explore  only through the relay to the exploration proxy: curl --unix-socket /run/scourge/relay.sock --request-target URL URL
+Qualification  missing. no qualification record on this host. Run just qualify-isolated-custody before scored or third-party use
+```
+
+`BROKER_SOCKET` and `RELAY_SOCKET` become the paths the operator binding
+names in `sockets.broker` and `sockets.relay`; each must be in a directory
+only the operator's account can change. `EXPLORATION_PROXY` is the
+exploration project's proxy listener on loopback. `--format json` returns
+the same commands as argv arrays under `worker_boundary`. The shared demo's
+setup page prints no boundary; its caveat reads "Shared custody allows the
+same account to alter its local state."
 
 ### Bind an external target (no demo)
 
@@ -282,6 +448,7 @@ also = [{ header = "X-Csrf-Token", source = "/home/me/scourge-op/creds/alice_csr
 
 Then bind and work as in the demo:
 
+<!-- doc-check: just operator-runtime-check -->
 ```sh
 scourge init ./orders --engagement fixtures/target/example/engagement.toml \
     --runtime /home/me/scourge-op/runtime.toml
@@ -539,6 +706,21 @@ method), `...write.fields` (a write with no canary field for a selector),
 fields, eight constants and four alternate reads per resource, templates of at
 most 256 bytes.
 
+## Not in this build
+
+The [command reference](docs/cli-reference.md) lists every command this build
+has. The plan names these, and this build does not have them:
+
+| Capability | Milestone |
+|---|---|
+| `scourge schema`, `scourge guide TOPIC` and the `plumbing` commands (plan §8.3) | Not scheduled to a work package yet |
+| Tier 1 model-trial evaluation and its report | M2.10 (not run) |
+| Latency and WAL measurements | M2.9 |
+| Surface map, coverage, out-of-band canaries, browser adapter, parallel workers | M3 |
+| SIP and media verification through Sippycup | M4 |
+| Tier 2 evaluation, support matrix, backup and restore, packaging, release documentation | M5 |
+| Leads imported from Ward | Not on the v1 release path ([`plan.later.md`](notes/plan.later.md) §3) |
+
 ## Planned stack
 
 Scourge coordinates existing tools rather than replacing them:
@@ -570,19 +752,19 @@ Scourge coordinates existing tools rather than replacing them:
 ## Roadmap
 
 M0 retained the verifier-led scope and froze the engagement, claim-template,
-cross-lane and oracle contracts. The M1 implementation now has the thin local
-path from lead through deterministic private-object-read verification, plus
-recovery and the optional managed guide. M1 closed on 2026-12-01: in the
-cold-agent trial, cold agents took a supplied lead to `verified` in both
-cold-start cells and no decoy verified
-([trial ADR](docs/adr/m1-9-trial-rescope.md)). M2 is split into child bones
-([M2 checks](docs/m2-checks.md)).
+cross-lane and oracle contracts. M1 closed on 2026-12-01: in the cold-agent
+trial, cold agents took a supplied lead to `verified` in both cold-start
+cells and no decoy verified ([trial ADR](docs/adr/m1-9-trial-rescope.md)).
+M2 is split into child packages ([M2 checks](docs/m2-checks.md)). Its
+features are in this build and the §1.5 end-to-end qualification passes on
+real binaries; the Tier 1 evaluation (M2.10), which is M2's other exit
+condition, has not run.
 
 Investigation, the evidence store, is built first. Then:
 
 1. **M0 — evidence before design:** check facts about the stack, build a development fixture that can run both oracles, run baseline trials on it with plain tools, prove the custody boundary, check conformance against Investigation.
 2. **M1 — walking skeleton:** lead to verified finding with one oracle, used by a cold agent.
-3. **M2 — complete HTTP:** second oracle, fix verification, crash recovery, isolated custody, reports and offline-checkable bundles.
+3. **M2 — complete HTTP (HTTP-scoped preview; Tier 1 evaluation pending):** second oracle, fix verification, crash recovery, isolated custody, reports and offline-checkable bundles.
 4. **M3 — discovery:** surface map, coverage, out-of-band canaries, browser adapter, parallel workers.
 5. **M4 — protocol:** SIP and media verification with Sippycup.
 6. **M5 — release:** held-out evaluation, support matrix, documentation.

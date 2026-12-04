@@ -154,6 +154,7 @@ The [tutorial prerequisites](../../README.md) also apply to the runnable
 [`private-object-read-workflow.sh`](../../fixtures/target/example/private-object-read-workflow.sh)
 witness.
 
+<!-- doc-check: demo -->
 ```sh
 scourge demo ./scourge-demo
 fixtures/target/example/private-object-read-workflow.sh ./scourge-demo demo

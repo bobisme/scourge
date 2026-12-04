@@ -58,6 +58,9 @@ pub enum CompiledOracle {
 }
 
 impl CompiledOracle {
+    /// Every oracle this build compiles.
+    pub const ALL: [Self; 2] = [Self::ObjectRead, Self::StateChange];
+
     /// The compiled oracle with exactly this identity, version and digest.
     pub fn of(id: &str, version: &str, digest: &crate::canonical::Sha256Digest) -> Option<Self> {
         if id == registry::ORACLE_ID
@@ -80,6 +83,24 @@ impl CompiledOracle {
         match self {
             Self::ObjectRead => &registry::KNOWN_MISSES,
             Self::StateChange => &state_change::registry::KNOWN_MISSES,
+        }
+    }
+
+    /// The repository-relative guide published for this oracle version
+    /// (plan §6.7): its flows, what each rules out, the predicate, the invalid
+    /// reasons and the known misses.
+    pub fn guide(self) -> &'static str {
+        match self {
+            Self::ObjectRead => registry::ORACLE_GUIDE_PATH,
+            Self::StateChange => state_change::registry::ORACLE_GUIDE_PATH,
+        }
+    }
+
+    /// The oracle's contract key, which is also its guide's file stem.
+    pub fn contract_key(self) -> &'static str {
+        match self {
+            Self::ObjectRead => registry::ORACLE_CONTRACT_KEY,
+            Self::StateChange => state_change::registry::ORACLE_CONTRACT_KEY,
         }
     }
 }

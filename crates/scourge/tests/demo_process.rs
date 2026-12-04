@@ -17,7 +17,8 @@ use std::{
 
 use serde_json::Value;
 
-const README: &str = include_str!("../../../README.md");
+#[path = "support/doc_examples.rs"]
+mod doc_examples;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -876,36 +877,67 @@ fn committed_config_loss_stops_fixture_and_uses_private_fallback_control() {
     assert_eq!(stopped["workspace"], workspace);
 }
 
+/// Every README and docs/ shell example marked `doc-check: demo` (M2.12,
+/// bn-38z): each file's examples run in order in one shell, in a fresh
+/// directory with a fresh state root, the qualified executables on PATH and
+/// the repository's fixtures/ beside them. The README's first example is the
+/// tutorial, which starts and stops the demo.
 #[test]
 #[ignore = "requires the exact qualified native executables, jq and disposable loopback sockets"]
-fn readme_tutorial_runs_in_a_fresh_directory() {
-    let fixture = Fixture::new();
-    let bin = fixture.root.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    for (name, source) in [
-        ("scourge", PathBuf::from(env!("CARGO_BIN_EXE_scourge"))),
-        ("teapot", qualified_path("SCOURGE_TEAPOT_BIN")),
-        ("investigation", qualified_path("SCOURGE_INVESTIGATION_BIN")),
-    ] {
-        std::os::unix::fs::symlink(source, bin.join(name)).unwrap();
+fn documented_demo_examples_run_on_a_fresh_demo() {
+    let root = doc_examples::repo_root();
+    let mut ran = Vec::new();
+    for path in doc_examples::markdown_files() {
+        let text = fs::read_to_string(&path).unwrap();
+        let script: Vec<String> = doc_examples::fences(&text)
+            .into_iter()
+            .filter(|fence| fence.is_shell() && fence.marker.as_deref() == Some("demo"))
+            .map(|fence| fence.body)
+            .collect();
+        if script.is_empty() {
+            continue;
+        }
+        let name = path.strip_prefix(&root).unwrap().display().to_string();
+        let fixture = Fixture::new();
+        let bin = fixture.root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, source) in [
+            ("scourge", PathBuf::from(env!("CARGO_BIN_EXE_scourge"))),
+            ("teapot", qualified_path("SCOURGE_TEAPOT_BIN")),
+            ("investigation", qualified_path("SCOURGE_INVESTIGATION_BIN")),
+        ] {
+            std::os::unix::fs::symlink(source, bin.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("fixtures"), fixture.root.path().join("fixtures"))
+            .unwrap();
+        let output = Command::new("/bin/bash")
+            .env_clear()
+            .env("XDG_STATE_HOME", &fixture.state)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .current_dir(fixture.root.path())
+            .args(["-euo", "pipefail", "-c", &script.join("\n")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if name == "README.md" {
+            assert!(stdout.contains("demo  demo-stopped"), "{stdout}");
+            assert!(stdout.contains("# Scourge summary report"), "{stdout}");
+            assert!(stdout.contains("Worker  podman run"), "{stdout}");
+        }
+        println!("{name}: {} demo examples ran", script.len());
+        ran.push(name);
     }
-    let script = README
-        .split_once("```sh\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let output = Command::new("/bin/bash")
-        .env_clear()
-        .env("XDG_STATE_HOME", &fixture.state)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .current_dir(fixture.root.path())
-        .args(["-euo", "pipefail", "-c", script])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("demo  demo-stopped"));
+    for expected in [
+        "README.md",
+        "docs/oracles/web.forbidden-state-change.v1.md",
+        "docs/oracles/web.private-object-read.v1.md",
+    ] {
+        assert!(
+            ran.iter().any(|name| name == expected),
+            "{expected}: {ran:?}"
+        );
+    }
 }
 
 /// Restores a hidden engine control directory, even when an assertion fails,

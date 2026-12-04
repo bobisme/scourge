@@ -523,8 +523,11 @@ fn state_change_leads_are_registered_and_plan_the_mutate_effect() {
         experiment["known_misses"],
         serde_json::json!(scourge_core::verification::state_change::registry::KNOWN_MISSES)
     );
-    // The second oracle's guide is not published yet, so none is named.
-    assert!(experiment.get("oracle_guide").is_none(), "{planned:#}");
+    // The second oracle's published guide is named (bn-38z).
+    assert_eq!(
+        experiment["oracle_guide"],
+        scourge_core::verification::state_change::registry::ORACLE_GUIDE_PATH
+    );
 }
 
 #[test]

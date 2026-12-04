@@ -16,6 +16,7 @@ checkouts and executables are recorded as unknown and null respectively.
 From the project root, build the three instruments into the ignored local target
 and regenerate the snapshot:
 
+<!-- doc-check: host -->
 ```sh
 scripts/build-stack.sh
 python3 scripts/stack-inventory.py --output docs/inventory.json

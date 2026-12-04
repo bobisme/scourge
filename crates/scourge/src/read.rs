@@ -637,12 +637,7 @@ fn show(
                 if let Some(limitations) = record.limitations {
                     details["known_misses"] = json!(limitations);
                 }
-                // The state-change oracle guide is not published yet, so only
-                // the first oracle's record names one.
-                if oracle == scourge_core::verification::CompiledOracle::ObjectRead {
-                    details["oracle_guide"] =
-                        json!(scourge_core::verification::registry::ORACLE_GUIDE_PATH);
-                }
+                details["oracle_guide"] = json!(oracle.guide());
             }
             if let Some(codes) = record.reason_codes.filter(|codes| !codes.is_empty()) {
                 details["reason_codes"] = json!(codes);

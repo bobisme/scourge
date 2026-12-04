@@ -28,6 +28,9 @@ pub const ORACLE_VERSION: &str = "1";
 /// The key of this oracle in the frozen contract registry.
 pub const ORACLE_CONTRACT_KEY: &str = "web.forbidden-state-change.v1";
 
+/// Repository-relative operator guide for this exact oracle version.
+pub const ORACLE_GUIDE_PATH: &str = "docs/oracles/web.forbidden-state-change.v1.md";
+
 /// The saved-observation document this oracle reads.
 pub const OBSERVATION_SCHEMA: &str = "scourge.state-change-observations.v1";
 

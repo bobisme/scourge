@@ -16,6 +16,7 @@ The binaries were built offline from `git archive` snapshots, Cargo `--locked`, 
 
 Prepare the three source archives at the commits above and build offline into a private `CARGO_TARGET_DIR`, using `cargo build --offline --locked --manifest-path <archive>/Cargo.toml --bin hallpass`, the same for Playpen with `--bin playpen`, and for Teapot `-p teapot --bin teapot`. These require the dependencies and Playpen Git pin already cached; no network access is needed. Then run:
 
+<!-- doc-check: host -->
 ```sh
 python3 scripts/check-hallpass-copies.py --hallpass /absolute/path/hallpass --playpen /absolute/path/playpen --teapot /absolute/path/teapot
 ```

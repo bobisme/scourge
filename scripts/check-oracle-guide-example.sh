@@ -2,7 +2,13 @@
 # Check the guide workflow's argv and reply parsing without a native toolchain.
 set -euo pipefail
 
+# usage: check-oracle-guide-example.sh WITNESS [LEAD_TEXT CLASS GUIDE KNOWN_MISSES]
+# The optional values default to the first oracle's private-object-read guide.
 witness=$1
+export witness_text=${2:-"bob reads alice's order"}
+export witness_class=${3:-web-authz/private-object-read}
+export witness_guide=${4:-docs/oracles/web.private-object-read.v1.md}
+export witness_misses=${5:-7}
 bash -n "$witness"
 export witness_trace
 witness_trace=$(mktemp)
@@ -14,7 +20,7 @@ witness_cli() {
     local expected common=(--format json --workspace 'workspace with spaces' --engagement demo)
     case ${7-} in
         lead)
-            expected=(lead add "bob reads alice's order" --class web-authz/private-object-read
+            expected=(lead add "$witness_text" --class "$witness_class"
                 --property orders --slot other=bob)
             step=lead
             reply='{"lead":{"id":"L-guide-witness"}}'
@@ -24,7 +30,7 @@ witness_cli() {
             if [[ ${9-} == --plan ]]; then
                 expected+=(--plan)
                 step=plan
-                reply='{"experiment":{"target_traffic":false,"oracle_guide":"docs/oracles/web.private-object-read.v1.md","known_misses":[1,2,3,4,5,6,7]}}'
+                reply='{"experiment":{"target_traffic":false,"oracle_guide":"'"$witness_guide"'","known_misses":['"$(seq -s, "$witness_misses")"']}}'
             else
                 step=verify
                 reply='{"verification":{"record_id":"V-guide-witness"}}'
@@ -33,7 +39,7 @@ witness_cli() {
         show)
             expected=(show V-guide-witness --depth full)
             step=show
-            reply='{"record":{"oracle_guide":"docs/oracles/web.private-object-read.v1.md","known_misses":[1]}}'
+            reply='{"record":{"oracle_guide":"'"$witness_guide"'","known_misses":[1]}}'
             ;;
         *)
             echo "oracle guide example: unexpected command $actual" >&2
@@ -55,9 +61,9 @@ witness_jq() {
     filter=${2//[[:space:]]/}
     case "$1 $filter $reply" in
         '-er .lead.id {"lead":{"id":"L-guide-witness"}}') echo L-guide-witness ;;
-        '-e .experiment.target_traffic==falseand.experiment.oracle_guide=="docs/oracles/web.private-object-read.v1.md"and(.experiment.known_misses|length==7) {"experiment":'*) ;;
+        "-e .experiment.target_traffic==falseand.experiment.oracle_guide==\"$witness_guide\"and(.experiment.known_misses|length==$witness_misses) {\"experiment\":"*) ;;
         '-er .verification.record_id {"verification":{"record_id":"V-guide-witness"}}') echo V-guide-witness ;;
-        '-e .record.oracle_guide=="docs/oracles/web.private-object-read.v1.md"and(.record.known_misses|length>0) {"record":'*) ;;
+        "-e .record.oracle_guide==\"$witness_guide\"and(.record.known_misses|length>0) {\"record\":"*) ;;
         *)
             echo "oracle guide example: unexpected assertion $1 $2" >&2
             return 1

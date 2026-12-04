@@ -114,3 +114,35 @@ next template on this observer, which compares three fresh objects.
 | asynchronous effects past the observation window |
 | fields that cannot hold a canary string, including enumerations, booleans, and numbers |
 | destructive actions and fixed state transitions such as delete, cancel, and approve |
+
+## Development-fixture example
+
+The development fixture's owner-private `orders` property declares a write
+operation and `writers = "owner"` (INV-34). The demo's engagement allows only
+the `observe` and `plant` effects, so a state-change verify on it is refused
+with `SCOPE_REFUSED`. The operator grants `mutate` in a second engagement that
+shares the demo's runtime. The [tutorial prerequisites](../../README.md) also
+apply to the runnable
+[`forbidden-state-change-workflow.sh`](../../fixtures/target/example/forbidden-state-change-workflow.sh)
+witness. Run from the repository root:
+
+<!-- doc-check: demo -->
+```sh
+scourge demo ./scourge-demo
+sed 's/^allow_effects = .*/allow_effects = ["observe", "plant", "mutate"]/' \
+    fixtures/target/example/engagement.toml >writes.toml
+scourge --workspace ./scourge-demo engagement add writes.toml --name writes
+fixtures/target/example/forbidden-state-change-workflow.sh ./scourge-demo writes
+scourge demo --stop ./scourge-demo
+```
+
+`engagement add` binds `writes` to the demo's runtime because it names the
+same instrument project, pass, target version and verifier sessions. The
+witness records the lead with `--class web-authz/state-change --property
+orders --slot other=bob`, checks that `verify --plan` sends nothing and names
+this guide and its four known misses, runs the live `verify`, and passes the
+record ID to `show --depth full`, which names this guide again. The result
+depends on the fixture's state and the admitted `writers` rule; the
+owner-only example policy is a test setup, not a claim about a real service.
+`just oracle-guide-example-check` replays the witness against strict command
+and reply fixtures, with no native binaries.

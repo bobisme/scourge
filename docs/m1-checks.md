@@ -26,6 +26,7 @@ Run on Linux with local TCP loopback, Unix sockets, cached locked Cargo
 dependencies, Bash and `jq` in `/usr/bin:/bin`. Use a short `TMPDIR` such as
 `/tmp` for instrument socket paths.
 
+<!-- doc-check: just m1-qualification-check -->
 ```sh
 just m1-qualification-check /path/to/oracle-teapot /path/to/request-reference-teapot /path/to/investigation
 ```

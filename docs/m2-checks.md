@@ -359,6 +359,36 @@ pass and records its answer. Playpen refuses the loopback destination (plan
 the engagement requires enforcement `none`, and every record says
 `unenforced`.
 
+## Preview documentation (M2.12, bn-38z, INV-34, INV-43)
+
+`crates/scourge/tests/documentation_process.rs` runs in `just test`:
+
+- `generated_command_reference_matches_the_shipped_cli`:
+  [cli-reference.md](cli-reference.md) is `scourge help` for every command
+  path of the Clap tree and the exit and error code table from the frozen
+  registry. Any help change fails it until `just docs-reference` regenerates
+  the page.
+- `every_documented_shell_example_is_marked_parsed_and_checked`: every shell
+  example in README.md and docs/ carries a `<!-- doc-check: ... -->` marker
+  (`demo`, `just RECIPE` with a recipe that exists, or `host` for a command
+  that invokes no `scourge`), passes `bash -n`, and every `scourge`
+  invocation in it parses with this build.
+- `inline_scourge_commands_in_readme_and_docs_name_shipped_commands`: every
+  inline `scourge ...` span names a command of this build, except the
+  README's "Not in this build" table, whose entries must stay unbuilt.
+- `oracle_guides_cover_every_registered_oracle_in_the_published_form`: one
+  guide per compiled oracle, in the §6.5 form, with an example that runs on
+  the demo; `verify --plan` and `show --depth full` name it.
+- `readme_isolated_setup_commands_are_the_ones_this_build_prints`: runs the
+  README's isolated setup example and requires every printed line the README
+  shows.
+
+`just demo-check TEAPOT INVESTIGATION` runs
+`documented_demo_examples_run_on_a_fresh_demo` on the native pins: each
+file's `demo` examples in order, in a fresh directory and state root. A
+`just RECIPE` example needs an operator runtime, a recipient jail or host
+pins, and that recipe runs it.
+
 ## Storage faults (M2.9.1, INV-26, plan §9.1)
 
 `just storage-fault-check` (host lane, outside `just check`; needs `strace`)

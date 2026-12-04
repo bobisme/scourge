@@ -12,6 +12,7 @@ Both engines use `--no-enforce`: loopback is not enforced by Playpen. The observ
 
 Use Linux with rootless Podman, a working user namespace, cached `docker.io/library/python:3.12-alpine`, Cargo dependencies, and the pinned offline-built Teapot and Hallpass binaries. The trial does not install software or run privileged setup. See [rootless prerequisites](../evals/README.md#rootless-worker-read-qualification). The pinned binary hashes are checked by the harness. From this workspace:
 
+<!-- doc-check: host -->
 ```sh
 python3 scripts/candidate-topology.py \
   --teapot /absolute/path/to/pinned/teapot \
