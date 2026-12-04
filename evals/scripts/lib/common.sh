@@ -4,7 +4,7 @@
 EVAL_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 EVAL_SCRIPTS_DIR=$(dirname "$EVAL_LIB_DIR")
 EVAL_REPO_DIR=$(cd "$EVAL_SCRIPTS_DIR/../.." && pwd)
-EVAL_BASE=${EVAL_BASE:-/tmp/scourge-evals}
+EVAL_BASE=${EVAL_BASE:-${TMPDIR:-/tmp}/scourge-evals}
 
 die() {
   reason=$1

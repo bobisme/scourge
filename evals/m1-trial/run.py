@@ -11,6 +11,7 @@ boundary is detected after the fact, not enforced (isolated custody is M2.4).
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import gzip
 import hashlib
@@ -161,7 +162,7 @@ def referee_env(root: Path) -> dict:
 def session_root() -> Path:
     """Agent-visible tree: a fresh directory with no sibling sessions or
     referee material beside it."""
-    return Path(tempfile.mkdtemp(prefix="cold-", dir="/tmp"))
+    return Path(tempfile.mkdtemp(prefix="cold-"))
 
 
 def start_demo(tools: Tools, root: Path, ref: Path) -> Path:
@@ -178,6 +179,8 @@ def start_demo(tools: Tools, root: Path, ref: Path) -> Path:
 def stop_demo(tools: Tools, root: Path) -> None:
     run([str(tools.scourge), "demo", "--stop", str(root / "ws")], cwd=root,
         env=referee_env(root), timeout=120, check=False)
+    if not os.environ.get("SCOURGE_KEEP_SCRATCH"):  # the session root is host scratch (TMPDIR)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def scourge_json(tools: Tools, ws: Path, root: Path, *args, timeout=300) -> dict:
@@ -644,7 +647,9 @@ def main() -> int:
     out.mkdir(parents=True)
     # Pinned copies live outside the output: the sandbox must mount them.
     tools = Tools(args.scourge, args.teapot, args.investigation,
-                  Path(tempfile.mkdtemp(prefix="cold-tools-", dir="/tmp")))
+                  Path(tempfile.mkdtemp(prefix="cold-tools-")))
+    if not os.environ.get("SCOURGE_KEEP_SCRATCH"):
+        atexit.register(shutil.rmtree, tools.bin.parent, True)
     git = run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip()
     record = {"schema": "scourge.m1-trial.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "model": args.model,
               "scourge_commit": git, "pins": tools.pins(), "tools_dir": str(tools.bin.parent), "budget_seconds": args.budget,

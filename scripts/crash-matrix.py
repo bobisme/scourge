@@ -28,10 +28,12 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -636,14 +638,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hallpass", type=Path)
     parser.add_argument("--investigation", type=Path)
     parser.add_argument("--row", action="append", help="run only this row; the matrix still fails")
+    add_keep_argument(parser)
     args = parser.parse_args(argv)
     try:
         selected = select(args.row)
     except ValueError as error:
         parser.error(str(error))
     paths = {"teapot": args.teapot, "hallpass": args.hallpass, "investigation": args.investigation}
-    # Teapot's Unix control socket path is short; keep scratch under /tmp.
-    root = Path(tempfile.mkdtemp(prefix="sg-crash-", dir="/tmp"))
+    # Scratch honours TMPDIR (keep it short: Teapot's Unix socket path limit).
+    root = make_scratch("sg-crash-", keep=args.keep)
     try:
         admitted = preflight(selected, paths, root)
         scourge = build()
@@ -662,10 +665,7 @@ def main(argv: list[str] | None = None) -> int:
             return row.check(ctx)
 
     summary = report(run_rows(selected, run_one))
-    if summary["failed"]:
-        print(f"scratch kept at {root}", file=sys.stderr)
-    else:
-        shutil.rmtree(root, ignore_errors=True)
+    release(root, args.keep)
     return 0 if summary["complete"] else 1
 
 

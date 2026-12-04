@@ -32,7 +32,7 @@ const ENGAGEMENT: &str = "orders";
 fn socket_directory() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("scourge-broker-test-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .unwrap()
 }
 

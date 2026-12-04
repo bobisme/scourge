@@ -89,13 +89,15 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT = ROOT / "fixtures/target/example/engagement.toml"
@@ -981,7 +983,7 @@ def main():
         fail("the Hallpass executable does not match the recorded pin")
 
     # A short base keeps Teapot's control socket path within the Unix limit.
-    base = Path(tempfile.mkdtemp(prefix="scg-op-", dir="/tmp"))
+    base = make_scratch("scg-op-")
     operator, workspace = base / "operator", base / "workspace"
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)

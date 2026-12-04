@@ -26,6 +26,7 @@ import gzip
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 import random
 import re
@@ -1898,7 +1899,7 @@ def cmd_verify(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default=os.environ.get("EVAL_BASE", "/tmp/scourge-evals"))
+    parser.add_argument("--base", default=os.environ.get("EVAL_BASE", os.path.join(tempfile.gettempdir(), "scourge-evals")))
     parser.add_argument("--evidence", default=str(BASELINE_DIR))
     sub = parser.add_subparsers(dest="command", required=True)
 

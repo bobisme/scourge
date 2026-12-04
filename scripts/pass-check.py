@@ -38,9 +38,11 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -260,9 +262,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--teapot", type=Path, required=True)
     parser.add_argument("--hallpass", type=Path)
     parser.add_argument("--investigation", type=Path, required=True)
+    add_keep_argument(parser)
     args = parser.parse_args(argv)
-    # Teapot's Unix control socket path is short; keep scratch under /tmp.
-    root = Path(tempfile.mkdtemp(prefix="sg-pass-", dir="/tmp"))
+    # Scratch honours TMPDIR (keep it short: Teapot's Unix socket path limit).
+    root = make_scratch("sg-pass-", keep=args.keep)
     try:
         hallpass = args.hallpass or matrix.default_hallpass()
         admitted = {role: matrix.admit(role, path, root / "pins" / role)
@@ -295,10 +298,6 @@ def main(argv: list[str] | None = None) -> int:
     summary = {"schema": SCHEMA, "cases": len(CASES), "passed": passed,
                "complete": passed == len(CASES)}
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")), flush=True)
-    if summary["complete"]:
-        shutil.rmtree(root, ignore_errors=True)
-    else:
-        print(f"scratch kept at {root}", file=sys.stderr)
     return 0 if summary["complete"] else 1
 
 

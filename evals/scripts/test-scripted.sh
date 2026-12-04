@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-test_dir=$(mktemp -d /tmp/scourge-scripted-selftest-XXXXXX)
+test_dir=$(mktemp -d -t scourge-scripted-selftest-XXXXXX)
 export EVAL_BASE=$test_dir/trials
 printf 'SELFTEST_DIR=%s\n' "$test_dir"
 

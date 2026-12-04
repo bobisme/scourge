@@ -19,8 +19,10 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("crash_matrix", HERE / "crash-matrix.py")
@@ -135,9 +137,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--teapot", type=Path)
     parser.add_argument("--hallpass", type=Path)
     parser.add_argument("--investigation", type=Path)
+    add_keep_argument(parser)
     args = parser.parse_args(argv)
     paths = {"teapot": args.teapot, "hallpass": args.hallpass, "investigation": args.investigation}
-    root = Path(tempfile.mkdtemp(prefix="sg-prior-", dir="/tmp"))
+    root = make_scratch("sg-prior-", keep=args.keep)
     try:
         row = cm.ROWS[0]
         admitted = cm.preflight([row], paths, root)
@@ -156,11 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         except cm.RowFailure as error:
             failed = True
             print(f"prior-object {name}: FAILED ({error})", flush=True)
-    if failed:
-        print(f"scratch kept at {root}", file=sys.stderr)
-        return 1
-    shutil.rmtree(root, ignore_errors=True)
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

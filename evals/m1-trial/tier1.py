@@ -1012,7 +1012,7 @@ def jail_core(root: Path, tools: m19.Tools | None) -> list[str]:
 def check_bwrap_boundary(ctx: dict) -> str | None:
     if not shutil.which("bwrap"):
         return "bwrap is not installed"
-    root = Path(tempfile.mkdtemp(prefix="t1-probe-", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="t1-probe-"))
     try:
         (root / "inside").write_text("x")
         hidden = [REPO, Path(ctx["out"]).resolve(), *map(Path, ctx.get("referee_paths", []))]
@@ -1467,7 +1467,7 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
     tools = None
     try:
         if "C" in conditions:
-            tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-", dir="/tmp")))
+            tools = m19.Tools(args.scourge, args.teapot, args.investigation, Path(tempfile.mkdtemp(prefix="t1-tools-")))
         env_report = safety_check({"out": out, "tools": tools, "sources": sources, "expected": expected, "scratch": scratch,
                                    "isolated": "C" in conditions, "qualification_state": qualification_state})
         try:

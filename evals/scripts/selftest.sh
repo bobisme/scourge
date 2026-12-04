@@ -5,7 +5,7 @@ umask 077
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 python3 -I "$SCRIPT_DIR/test-supervisor.py"
 python3 -I "$SCRIPT_DIR/test-boundary-cleanup.py"
-test_dir=$(mktemp -d /tmp/scourge-eval-selftest-XXXXXX)
+test_dir=$(mktemp -d -t scourge-eval-selftest-XXXXXX)
 export EVAL_BASE=$test_dir/trials
 rite_bin=$(command -v rite)
 mkdir "$test_dir/home" "$test_dir/prepared-rite"

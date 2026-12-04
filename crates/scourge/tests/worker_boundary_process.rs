@@ -191,7 +191,7 @@ fn isolated_managed_block_names_only_the_relay() {
 fn serve_relays_its_socket_to_the_loopback_proxy_only() {
     let directory = tempfile::Builder::new()
         .prefix("scourge-wbr-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let broker = directory.path().join("broker.sock");
@@ -261,7 +261,7 @@ fn serve_relays_its_socket_to_the_loopback_proxy_only() {
 fn worker_following_printed_setup_explores_through_relay_and_cannot_reach_control_socket() {
     let sockets = tempfile::Builder::new()
         .prefix("scourge-wbs-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .unwrap();
     fs::set_permissions(sockets.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let broker = sockets.path().join("broker.sock");

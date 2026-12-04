@@ -31,9 +31,11 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("crash_matrix", ROOT / "scripts/crash-matrix.py")
@@ -195,9 +197,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--teapot", type=Path, required=True)
     parser.add_argument("--investigation", type=Path, required=True)
+    add_keep_argument(parser)
     args = parser.parse_args(argv)
-    # Teapot's Unix control socket path is short; keep scratch under /tmp.
-    root = Path(tempfile.mkdtemp(prefix="sg-cancel-", dir="/tmp"))
+    # Scratch honours TMPDIR (keep it short: Teapot's Unix socket path limit).
+    root = make_scratch("sg-cancel-", keep=args.keep)
     try:
         admitted = {role: matrix.admit(role, path, root / "pins" / role)
                     for role, path in (("teapot", args.teapot),
@@ -225,10 +228,6 @@ def main(argv: list[str] | None = None) -> int:
     summary = {"schema": SCHEMA, "cases": len(CASES), "passed": passed,
                "complete": passed == len(CASES)}
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")), flush=True)
-    if summary["complete"]:
-        shutil.rmtree(root, ignore_errors=True)
-    else:
-        print(f"scratch kept at {root}", file=sys.stderr)
     return 0 if summary["complete"] else 1
 
 

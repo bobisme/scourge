@@ -435,6 +435,7 @@ check:
     just investigation-conformance-check
     python3 -B scripts/test-m1-gates.py
     python3 -B scripts/test-crash-matrix.py
+    python3 -B scripts/test-scratch-base.py
     python3 -B scripts/test-storage-fault.py
     just tamper-check
     just tamper-matrix-check

@@ -32,8 +32,10 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAYPEN_PIN = "4bf7ade4fa677e15319b825d2bdd2c79ee247586adda1abd40f3b9880654548b"
@@ -137,7 +139,7 @@ def main():
 
     # The CLI and the engine it starts inherit TEAPOT_PLAYPEN: real Playpen.
     env = dict(os.environ, TEAPOT_PLAYPEN=str(playpen))
-    base = Path(tempfile.mkdtemp(prefix="scg-enf-", dir="/tmp"))
+    base = make_scratch("scg-enf-")
     fixture, stops = None, []
     try:
         (base / "fixture").mkdir(mode=0o700)

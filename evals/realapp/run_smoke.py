@@ -28,6 +28,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -39,7 +40,7 @@ TARGET_LOCK = json.loads((REALAPP / "target.lock.json").read_text())
 MATERIALS_LOCK = json.loads((REALAPP / "materials.lock.json").read_text())
 FROZEN_ASSIGNMENT = REALAPP / "frozen-assignment.json"
 MATERIALS = REALAPP / "materials"
-SCRATCH_BASE = Path(os.environ.get("REALAPP_SCRATCH", "/tmp/scourge-realapp/sessions"))
+SCRATCH_BASE = Path(os.environ.get("REALAPP_SCRATCH") or Path(tempfile.gettempdir()) / "scourge-realapp" / "sessions")
 
 IMAGE_TAG = str(TARGET_LOCK["container"]["built_reference"])
 MODEL_ROW = {"provider": "orcacyber", "model": "orca/orcacyber-flash-1.0", "thinking": "low"}

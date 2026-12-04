@@ -42,10 +42,12 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUND_TRUTH = ROOT / "fixtures/target/referee/ground-truth.json"
@@ -157,7 +159,7 @@ def main():
         fail("the Hallpass executable does not match the recorded pin")
     truth = json.loads(GROUND_TRUTH.read_text())["fix_modes"]["modes"]
 
-    root = Path(tempfile.mkdtemp(prefix="scg-rt-", dir="/tmp"))
+    root = make_scratch("scg-rt-", keep=bool(os.environ.get("RETEST_CHECK_KEEP")))
     operator, workspace = root / "operator", root / "workspace"
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)

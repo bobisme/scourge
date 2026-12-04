@@ -261,7 +261,7 @@ impl World {
 
         let sockets = tempfile::Builder::new()
             .prefix("scourge-refusal-")
-            .tempdir_in("/tmp")
+            .tempdir_in(std::env::temp_dir())
             .unwrap();
         let socket = sockets.path().join("b.sock");
         let mut broker = Command::new(transport::direct())

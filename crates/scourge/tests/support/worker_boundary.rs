@@ -51,7 +51,7 @@ impl Operator {
         // A short private directory: Unix socket paths are limited.
         let temporary = tempfile::Builder::new()
             .prefix("scourge-wb-")
-            .tempdir_in("/tmp")
+            .tempdir_in(std::env::temp_dir())
             .unwrap();
         let base = temporary.path();
         fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();

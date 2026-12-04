@@ -211,7 +211,7 @@ impl Runner<'_> {
 fn isolated_operator() -> (tempfile::TempDir, Operator) {
     let sockets = tempfile::Builder::new()
         .prefix("scourge-qs-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .unwrap();
     fs::set_permissions(sockets.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let operator = Operator::new(

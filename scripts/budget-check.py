@@ -52,9 +52,11 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -513,11 +515,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hallpass", type=Path)
     parser.add_argument("--investigation", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
-    parser.add_argument("--scratch", type=Path, default=Path("/tmp"),
-                        help="parent of the scratch directory; keep it short, for Teapot's sockets")
+    parser.add_argument("--scratch", type=Path, default=None,
+                        help="parent of the scratch directory (default: TMPDIR); keep it short, for Teapot's sockets")
     parser.add_argument("--only", action="append", choices=[name for name, _ in CASES])
+    add_keep_argument(parser)
     args = parser.parse_args(argv)
-    root = Path(tempfile.mkdtemp(prefix="sgb-", dir=args.scratch))
+    root = make_scratch("sgb-", args.scratch, keep=args.keep)
     try:
         hallpass = args.hallpass or matrix.default_hallpass()
         admitted = {role: matrix.admit(role, path, root / "pins" / role)
@@ -555,10 +558,6 @@ def main(argv: list[str] | None = None) -> int:
     summary = {"schema": SCHEMA, "cases": len(cases), "passed": passed,
                "complete": passed == len(cases)}
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")), flush=True)
-    if summary["complete"]:
-        shutil.rmtree(root, ignore_errors=True)
-    else:
-        print(f"scratch kept at {root}", file=sys.stderr)
     return 0 if summary["complete"] else 1
 
 

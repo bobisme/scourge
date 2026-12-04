@@ -11,8 +11,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scratch import add_keep_argument, make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS = ROOT / "fixtures/contracts"
@@ -309,19 +311,19 @@ def main():
     parser.add_argument("oracle_teapot", type=Path)
     parser.add_argument("investigation", type=Path)
     parser.add_argument("--recovery-teapot", type=Path)
+    add_keep_argument(parser)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="sg-m1-", dir="/tmp") as directory:
-        root = Path(directory)
-        try:
-            root.chmod(0o700)
-            admitted = preflight(args.oracle_teapot, args.investigation, args.recovery_teapot, root)
-        except (OSError, ValueError) as error:
-            print(f"M1 qualification unavailable; no lane was run\n{error}", file=sys.stderr)
-            return 1
-        print("M1 preflight passed for " + ", ".join(admitted), flush=True)
-        if args.recovery_teapot is None:
-            print("M1 scope: instrument contracts; full fixture qualification uses m1-qualification-check")
-        return 0 if qualify(admitted, root) else 1
+    root = make_scratch("sg-m1-", keep=args.keep)
+    try:
+        root.chmod(0o700)
+        admitted = preflight(args.oracle_teapot, args.investigation, args.recovery_teapot, root)
+    except (OSError, ValueError) as error:
+        print(f"M1 qualification unavailable; no lane was run\n{error}", file=sys.stderr)
+        return 1
+    print("M1 preflight passed for " + ", ".join(admitted), flush=True)
+    if args.recovery_teapot is None:
+        print("M1 scope: instrument contracts; full fixture qualification uses m1-qualification-check")
+    return 0 if qualify(admitted, root) else 1
 
 
 if __name__ == "__main__":

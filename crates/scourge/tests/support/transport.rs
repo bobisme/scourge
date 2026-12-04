@@ -57,7 +57,7 @@ fn quoted(path: &Path) -> String {
 fn broker_wrapper() -> PathBuf {
     let directory = tempfile::Builder::new()
         .prefix("scourge-broker-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .unwrap()
         .keep();
     let script = directory.join("scourge");
