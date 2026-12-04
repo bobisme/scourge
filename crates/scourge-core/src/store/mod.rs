@@ -10,8 +10,8 @@ mod recovery;
 mod repair;
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
-    CaptureSeal, DisposalRefusal, JobTermination, RecoveryQuery, RunCancellation, RunDisposal,
-    RunDisposition, RunReconciliation,
+    CaptureSeal, DisposalRefusal, JobTermination, RecoveryQuery, RunAcquisitionFailure,
+    RunCancellation, RunDisposal, RunDisposition, RunReconciliation,
 };
 pub use repair::{ChainFault, IndexRebuild, IndexedRecord, OriginalError, RebuildError};
 
@@ -72,6 +72,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("020_linked_records.sql"),
     include_str!("021_run_dispositions.sql"),
     include_str!("022_lead_event_index.sql"),
+    include_str!("023_run_acquisition_failures.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 

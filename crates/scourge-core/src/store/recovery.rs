@@ -29,6 +29,25 @@ pub(super) const RUN_DISPOSE: &str = "run.dispose";
 /// The schema that added `run_dispositions` (migration 21).
 pub(super) const DISPOSITION_SCHEMA_VERSION: usize = 21;
 
+/// The audit operation that records why a run's acquisition failed (bn-1hxx).
+pub(super) const RUN_ACQUISITION_FAILURE: &str = "run.acquisition.failure";
+/// The schema that added `run_acquisition_failures` (migration 23).
+pub(super) const ACQUISITION_FAILURE_SCHEMA_VERSION: usize = 23;
+
+/// Why a run's acquisition failed after the run was accepted (bn-1hxx): the
+/// error's variant path and the error code its response carried. The cause
+/// holds identifiers only, never a payload value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAcquisitionFailure {
+    pub run_id: RunId,
+    /// The variant path, such as `Evidence.BackendTimeout`.
+    pub cause: String,
+    pub code: crate::wire::ErrorCode,
+    pub recorded_at: Timestamp,
+    /// The store revision that recorded the failure.
+    pub revision: u64,
+}
+
 /// What `run cancel` observed about a run's work after requesting its
 /// cancellation. Only an observation yields `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -686,6 +705,54 @@ impl Store {
         })
     }
 
+    /// Record why the run's acquisition failed (bn-1hxx). The first failure
+    /// recorded for a run is kept: a repeat writes nothing and returns the
+    /// stored row. The cause must be a variant path (identifiers joined by
+    /// dots), which the schema also enforces.
+    pub fn record_acquisition_failure(
+        &mut self,
+        run: &RunId,
+        cause: &str,
+        code: crate::wire::ErrorCode,
+    ) -> Result<RunAcquisitionFailure> {
+        if cause.is_empty()
+            || cause.len() > 256
+            || !cause.starts_with(|c: char| c.is_ascii_uppercase())
+            || !cause
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return Err(StoreError::Conflict);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(stored) = run_acquisition_failure(&tx, run)? {
+            return Ok(stored);
+        }
+        let revision = super::advance(&tx, RUN_ACQUISITION_FAILURE, run.as_str())?;
+        let failure = RunAcquisitionFailure {
+            run_id: run.clone(),
+            cause: cause.to_owned(),
+            code,
+            recorded_at: Timestamp::now_utc(),
+            revision,
+        };
+        one(tx.execute(
+            "INSERT INTO run_acquisition_failures (run_id, cause, code, recorded_at, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                run.as_str(),
+                failure.cause,
+                failure.code.as_str(),
+                failure.recorded_at.as_str(),
+                i64::try_from(revision).map_err(|_| StoreError::CounterRange)?,
+            ],
+        )?)?;
+        tx.commit()?;
+        Ok(failure)
+    }
+
     /// Durably flag the run for cancellation. A finalized run has nothing
     /// left to start and keeps its flags.
     pub(super) fn request_cancel(&mut self, scope: &RequestScope, run: &RunId) -> Result<bool> {
@@ -947,6 +1014,33 @@ pub(super) fn run_disposition(
             actor: actor.parse().map_err(|_| StoreError::Decode)?,
             reason: reason.parse().map_err(|_| StoreError::Decode)?,
             disposed_at: disposed_at.parse().map_err(|_| StoreError::Decode)?,
+            revision: u64::try_from(revision).map_err(|_| StoreError::Decode)?,
+        })
+    })
+    .transpose()
+}
+
+/// Why the run's acquisition failed, if recorded. The caller checks the
+/// schema has `run_acquisition_failures`
+/// ([`ACQUISITION_FAILURE_SCHEMA_VERSION`]).
+pub(super) fn run_acquisition_failure(
+    db: &rusqlite::Connection,
+    run: &RunId,
+) -> Result<Option<RunAcquisitionFailure>> {
+    let row: Option<(String, String, String, i64)> = db
+        .query_row(
+            "SELECT cause, code, recorded_at, revision FROM run_acquisition_failures
+             WHERE run_id=?1",
+            [run.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(cause, code, recorded_at, revision)| {
+        Ok(RunAcquisitionFailure {
+            run_id: run.clone(),
+            cause,
+            code: code.try_into().map_err(|_| StoreError::Decode)?,
+            recorded_at: recorded_at.parse().map_err(|_| StoreError::Decode)?,
             revision: u64::try_from(revision).map_err(|_| StoreError::Decode)?,
         })
     })

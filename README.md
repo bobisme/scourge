@@ -517,6 +517,12 @@ configuration changed during the run. Do not change verifier sessions while
 a verify runs. For `session_behavior`, send the token under a name Teapot
 does not track, or leave it to the target's cookie.
 
+Any other failure after a verify or retest run was accepted names its cause
+as the error's variant path, such as `Evidence.BackendTimeout`: at the end of
+`error.message`, in `acquisition_cause`, and in the run record, which
+`scourge show RUN` and `scourge run show RUN` print as `acquisition_failure`.
+The cause holds identifiers only, never a status, message or request body.
+
 #### Declare the target's routes
 
 The compiled registry resolves the engagement's references (`resource.orders`,

@@ -675,6 +675,22 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
             .as_ref()
             .map_or(Value::Null, disposition_read),
     );
+    // Why the run's acquisition failed, if a verifier recorded it (bn-1hxx):
+    // the error's variant path and code, never a payload value.
+    response.extensions.insert(
+        "acquisition_failure".into(),
+        recovery
+            .acquisition_failure
+            .as_ref()
+            .map_or(Value::Null, |failure| {
+                json!({
+                    "cause": failure.cause,
+                    "code": failure.code,
+                    "recorded_at": failure.recorded_at,
+                    "revision": failure.revision,
+                })
+            }),
+    );
     // Every object the run may own, named as engagement close accepts it.
     response.extensions.insert(
         "cleanup".into(),
@@ -858,6 +874,7 @@ mod tests {
             recovery_query: None,
             records: Vec::new(),
             disposition: None,
+            acquisition_failure: None,
             audit: vec![RunAuditEvent {
                 revision: 3,
                 operation: "request.accept".parse().unwrap(),
@@ -883,7 +900,26 @@ mod tests {
         );
         assert_eq!(response.extensions["reconciliation"]["target_requests"], 0);
         assert_eq!(response.extensions["reconciliation"]["new_runs"], 0);
+        assert_eq!(response.extensions["acquisition_failure"], Value::Null);
         assert!(response.next.is_empty(), "show does not encourage a retry");
+        // bn-1hxx: a recorded acquisition failure is shown by its cause.
+        let mut failed = recovery(Effect::Unknown);
+        failed.acquisition_failure = Some(scourge_core::store::RunAcquisitionFailure {
+            run_id: "R-recovery".parse().unwrap(),
+            cause: "Evidence.BackendTimeout".into(),
+            code: ErrorCode::DependencyUnavailable,
+            recorded_at: Timestamp::now_utc(),
+            revision: 12,
+        });
+        let shown = show_response(&context, &failed);
+        assert_eq!(
+            shown.extensions["acquisition_failure"]["cause"],
+            "Evidence.BackendTimeout"
+        );
+        assert_eq!(
+            shown.extensions["acquisition_failure"]["code"],
+            "DEPENDENCY_UNAVAILABLE"
+        );
         let bytes = scourge_core::wire::to_vec(&response).unwrap();
         let decoded: ResponseV1 = scourge_core::wire::from_slice(&bytes).unwrap();
         assert_eq!(decoded.request_key.unwrap().as_str(), "rk_recovery");

@@ -1008,11 +1008,19 @@ fn execution_failure(
             .extensions
             .insert("gate_reason".into(), json!(reason));
     }
+    // Every acquisition failure names its cause as a variant path, the same
+    // value `run show` reads from the run record (bn-1hxx). It carries no
+    // payload value, so it is safe in any response.
+    let cause = failure.error.cause();
+    response
+        .extensions
+        .insert("acquisition_cause".into(), json!(cause));
     match &*failure.error {
         // The target's create answer is the cause an operator must fix.
-        cause @ scourge_core::rounds::RoundError::PlantRefused(_) => {
-            crate::name_cause(response, cause)
+        error @ scourge_core::rounds::RoundError::PlantRefused(_) => {
+            crate::name_cause(response, error)
         }
+        _ if reason.is_none() => crate::name_cause(response, cause),
         _ => response,
     }
 }
@@ -1355,6 +1363,46 @@ mod tests {
         assert!(replayed.error.is_none());
         assert_eq!(replayed.effects, Effect::None);
         assert_eq!(replayed.run.as_ref().unwrap().state, RunState::Finalized);
+    }
+
+    /// bn-1hxx: an acquisition failure that is not a gate refusal names its
+    /// cause, the error's variant path, in the message and as
+    /// `acquisition_cause`. The capture finalize that timed out in the
+    /// 80-round retest answered only "Verification acquisition failed".
+    #[test]
+    fn acquisition_failures_name_their_cause_without_payload_values() {
+        use scourge_core::evidence::{BackendDiagnostic, BackendFault, EvidenceError};
+        let acceptance = accepted();
+        let context = context(&acceptance);
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("state.sqlite3")).unwrap();
+        let mut timed_out = failure(&acceptance, Effect::Observed, None);
+        timed_out.error = Box::new(RoundError::Evidence(EvidenceError::BackendTimeout {
+            diagnostic: BackendDiagnostic {
+                status: None,
+                fault: BackendFault::Timeout,
+                stderr_bytes: 22,
+                stderr_digest: Sha256Digest::of(b"Authorization: hunter2"),
+                stderr_excerpt: "Authorization: hunter2".into(),
+            },
+        }));
+        let response = execution_failure(&context, &store, &acceptance, timed_out);
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::DependencyUnavailable);
+        assert!(
+            error
+                .message
+                .as_str()
+                .ends_with("Cause: Evidence.BackendTimeout."),
+            "{}",
+            error.message.as_str()
+        );
+        assert_eq!(
+            response.extensions["acquisition_cause"],
+            json!("Evidence.BackendTimeout")
+        );
+        let text = serde_json::to_string(&response).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

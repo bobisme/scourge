@@ -645,7 +645,19 @@ impl From<RegistryError> for RoundError {
     }
 }
 
+/// Longest [`RoundError::cause`] path, in identifier segments.
+const MAX_CAUSE_SEGMENTS: usize = 4;
+
 impl RoundError {
+    /// The variant path that names this failure's cause, such as
+    /// `Evidence.BackendTimeout` or `Store.Busy`: the enum variants from the
+    /// outermost error inward, and nothing else. It never carries a payload
+    /// value (a status code, a message, stderr, a request), so it is safe to
+    /// store in the run record and to print in a response (bn-1hxx).
+    pub fn cause(&self) -> String {
+        cause_path(&format!("{self:?}"))
+    }
+
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::InvalidOrigin | Self::InvalidRounds => ErrorCode::UsageError,
@@ -674,6 +686,30 @@ impl RoundError {
             }
         }
     }
+}
+
+/// Read the variant path from an error's derived `Debug` text. A segment is
+/// an identifier that starts with an uppercase ASCII letter; the walk enters
+/// a tuple variant's first field and stops at anything else (a struct body,
+/// a number, a quoted string), so no field value is ever copied.
+fn cause_path(debug: &str) -> String {
+    let mut segments = Vec::new();
+    let mut rest = debug;
+    while segments.len() < MAX_CAUSE_SEGMENTS {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let segment = &rest[..end];
+        if !segment.starts_with(|c: char| c.is_ascii_uppercase()) {
+            break;
+        }
+        segments.push(segment);
+        match rest[end..].strip_prefix('(') {
+            Some(inner) => rest = inner,
+            None => break,
+        }
+    }
+    segments.join(".")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1849,13 +1885,27 @@ fn with_execution_recovery<T>(
     execute: impl FnOnce(&mut Store, &mut Option<CaptureHandle>) -> Result<T, RoundError>,
 ) -> Result<T, ExecutionFailure> {
     let mut capture_handle = None;
-    execute(store, &mut capture_handle).map_err(|error| ExecutionFailure {
-        effects: store
-            .recover_run(&recovery.run_id)
-            .map_or(Effect::Unknown, |run| run.known_effects()),
-        error: Box::new(error),
-        recovery,
-        capture_handle,
+    execute(store, &mut capture_handle).map_err(|error| {
+        let stored = store.recover_run(&recovery.run_id);
+        let started = stored.as_ref().is_ok_and(|run| !run.steps.is_empty());
+        let failure = ExecutionFailure {
+            effects: stored.map_or(Effect::Unknown, |run| run.known_effects()),
+            error: Box::new(error),
+            recovery,
+            capture_handle,
+        };
+        // Name the cause in the run record once the run has a step (bn-1hxx).
+        // A refusal before the first step intent writes nothing, as before.
+        // The failure itself is the answer; a store that cannot take this row
+        // changes nothing about it, and `run show` then shows no cause.
+        if started {
+            let _ = store.record_acquisition_failure(
+                &failure.recovery.run_id,
+                &failure.error.cause(),
+                failure.code(),
+            );
+        }
+        failure
     })
 }
 
@@ -5517,6 +5567,108 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Owed)
         );
         assert_eq!(finalized.original_artifacts.len(), 11);
+    }
+
+    /// bn-1hxx: a cause is the variant path only. Payload values (a status
+    /// code, stderr text, a message) never appear in it.
+    #[test]
+    fn round_error_cause_is_the_variant_path_without_payload_values() {
+        use crate::evidence::{BackendDiagnostic, BackendFault};
+        let secret_stderr = BackendDiagnostic {
+            status: None,
+            fault: BackendFault::Timeout,
+            stderr_bytes: 21,
+            stderr_digest: crate::canonical::Sha256Digest::of(b"Authorization: hunter2"),
+            stderr_excerpt: "Authorization: hunter2".into(),
+        };
+        for (error, cause) in [
+            (
+                RoundError::Evidence(EvidenceError::BackendTimeout {
+                    diagnostic: secret_stderr,
+                }),
+                "Evidence.BackendTimeout",
+            ),
+            (RoundError::PlantRefused(409), "PlantRefused"),
+            (
+                RoundError::InstrumentEdit(GateRefusalReason::SessionBehavior),
+                "InstrumentEdit.SessionBehavior",
+            ),
+            (RoundError::Store(StoreError::Busy), "Store.Busy"),
+            (
+                RoundError::Evidence(EvidenceError::Io(std::io::ErrorKind::NotFound)),
+                "Evidence.Io.NotFound",
+            ),
+            (RoundError::CaptureMismatch, "CaptureMismatch"),
+        ] {
+            assert_eq!(error.cause(), cause, "{error:?}");
+        }
+    }
+
+    /// bn-1hxx: an acquisition that fails after the run was accepted names
+    /// its cause in the run record, and keeps the first cause recorded.
+    #[test]
+    fn an_acquisition_failure_names_its_cause_in_the_run_record() {
+        use crate::evidence::{BackendDiagnostic, BackendFault};
+        let (manifest, experiment) = fixture();
+        let (_dir, path, mut store, run) = open_run(&manifest, &experiment);
+        let recovery = RunRecovery {
+            run_id: run.id.clone(),
+            request_key: run.request_key.clone(),
+        };
+        // A refusal before the first step intent writes nothing.
+        let revision = store.revision().unwrap();
+        with_execution_recovery(&mut store, recovery.clone(), |_, _| {
+            Err::<(), _>(RoundError::AdmissionMismatch)
+        })
+        .unwrap_err();
+        assert_eq!(store.revision().unwrap(), revision);
+        let failure = with_execution_recovery(&mut store, recovery.clone(), |store, _| {
+            store
+                .record_step(
+                    &run.id,
+                    &crate::domain::RunStep {
+                        number: 1,
+                        step: "round.1.I1".parse().unwrap(),
+                        request_digest: crate::canonical::Sha256Digest::of(b"step intent"),
+                        flow_id_floor: None,
+                        instrument_reference: None,
+                        effects: None,
+                        flows: Vec::new(),
+                    },
+                )
+                .unwrap();
+            Err::<(), _>(RoundError::Evidence(EvidenceError::BackendTimeout {
+                diagnostic: BackendDiagnostic {
+                    status: None,
+                    fault: BackendFault::Timeout,
+                    stderr_bytes: 0,
+                    stderr_digest: crate::canonical::Sha256Digest::of(b""),
+                    stderr_excerpt: String::new(),
+                },
+            }))
+        })
+        .unwrap_err();
+        let stored = |path: &std::path::Path| -> (String, String) {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT cause, code FROM run_acquisition_failures WHERE run_id=?1",
+                    [run.id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let expected = (
+            "Evidence.BackendTimeout".to_owned(),
+            failure.code().as_str().to_owned(),
+        );
+        assert_eq!(stored(&path), expected);
+        let again = with_execution_recovery(&mut store, recovery, |_, _| {
+            Err::<(), _>(RoundError::Random)
+        })
+        .unwrap_err();
+        assert_eq!(again.error.cause(), "Random");
+        assert_eq!(stored(&path), expected, "the first cause is kept");
     }
 
     #[test]

@@ -2799,6 +2799,10 @@ fn exact_table_and_column_whitelist() {
             "key engagement_id binding command input input_digest run_id receipt_revision lead_id lead_revision engagement_revision",
         ),
         (
+            "run_acquisition_failures",
+            "run_id cause code recorded_at revision",
+        ),
+        (
             "run_check_cleanup",
             "run_id property object_id ownership outcome",
         ),

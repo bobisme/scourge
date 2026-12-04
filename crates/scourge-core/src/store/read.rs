@@ -807,6 +807,9 @@ pub struct RunRecovery {
     /// The operator's disposition of this run (plan §7.5), if recorded. It
     /// changes no derived effect: a disposed run's effects stay unknown.
     pub disposition: Option<super::RunDisposition>,
+    /// Why the run's acquisition failed after it was accepted, if a verifier
+    /// recorded it (bn-1hxx).
+    pub acquisition_failure: Option<super::RunAcquisitionFailure>,
 }
 
 impl RunRecovery {
@@ -956,6 +959,12 @@ impl<'a> Snapshot<'a> {
                 .any(|event| event.operation.as_str() == super::RUN_PREFLIGHT_REFUSAL);
         let records = run_records_in(self.db, self.schema_version, &scope.engagement, run_id)?;
         let disposition = disposition_in(self.db, self.schema_version, run_id)?;
+        let acquisition_failure =
+            if self.schema_version < super::recovery::ACQUISITION_FAILURE_SCHEMA_VERSION {
+                None
+            } else {
+                super::recovery::run_acquisition_failure(self.db, run_id)?
+            };
         Ok(RunRecovery {
             acceptance,
             input,
@@ -970,6 +979,7 @@ impl<'a> Snapshot<'a> {
             recovery_query,
             records,
             disposition,
+            acquisition_failure,
         })
     }
 

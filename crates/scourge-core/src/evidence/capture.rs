@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -12,6 +14,22 @@ use crate::{
 };
 
 const PROTOCOL: &str = "inv.capture.v1";
+
+/// Time `capture finalize` may take for each attached item, on top of the
+/// ordinary command allowance. Investigation imports every staged item into
+/// the case when it commits the manifest, about three fsyncs per item, so the
+/// call's cost grows with the inventory while its CPU time stays near zero.
+/// Measured on the pinned build (bn-1hxx): an 80-round retest's 977 items
+/// took 31.3 s of wall time and 0.35 s of CPU, past the flat 30-second
+/// command deadline, which killed the child before it committed. The
+/// allowance is three times that measured per-item cost.
+const FINALIZE_ITEM_ALLOWANCE: Duration = Duration::from_millis(100);
+
+/// The deadline budget of one `capture finalize` over `items` attachments.
+fn finalize_allowance(items: usize) -> Duration {
+    let items = u32::try_from(items).unwrap_or(u32::MAX);
+    super::transport::COMMAND_TIMEOUT.saturating_add(FINALIZE_ITEM_ALLOWANCE.saturating_mul(items))
+}
 
 text_type!(
     CaptureHandle,
@@ -204,9 +222,11 @@ impl Evidence {
             "execution": {"state": "unknown"}, "declared_artifacts": item_keys,
             "metadata": {"scourge_investigation": self.investigation()},
         });
-        let receipt = self
-            .backend
-            .call(&["capture", "finalize", "--input", "-"], Some(&request))?;
+        let receipt = self.backend.call_until(
+            &["capture", "finalize", "--input", "-"],
+            Some(&request),
+            Instant::now() + finalize_allowance(item_keys.len()),
+        )?;
         matches_field(&receipt["commit"], "command_id", &key)?;
         let state = self.recover(&capture.handle)?;
         let finalized = state.finalized.ok_or(EvidenceError::Integrity)?;
@@ -458,5 +478,60 @@ mod tests {
             Err(EvidenceError::Protocol)
         ));
         assert_eq!(effects.snapshot(), Default::default());
+    }
+
+    /// bn-1hxx: finalizing an 80-round retest's capture must not hit the
+    /// call deadline. The fake models the pinned Investigation's measured
+    /// cost (977 items committed in 31.3 s, I/O bound) and, like the real
+    /// bridge, times out when the deadline it is given is shorter. The flat
+    /// 30-second command deadline failed exactly this call in the native
+    /// intermittent lane, after every step had run.
+    #[test]
+    fn finalize_deadline_covers_an_eighty_round_inventory() {
+        const MEASURED_ITEMS: usize = 977;
+        const MEASURED: Duration = Duration::from_millis(31_300);
+        let investigation = probe(ExecutionEffects::default()).investigation().clone();
+        let backend =
+            super::super::transport::Investigation::fake_fixture(move |args, payload, deadline| {
+                assert_eq!(args, ["capture", "finalize", "--input", "-"]);
+                let declared = payload.unwrap()["declared_artifacts"]
+                    .as_array()
+                    .unwrap()
+                    .len();
+                let cost = MEASURED * u32::try_from(declared).unwrap()
+                    / u32::try_from(MEASURED_ITEMS).unwrap();
+                if deadline < Instant::now() + cost {
+                    return Err(EvidenceError::timeout());
+                }
+                // Past the deadline check the fake has no receipt to give.
+                Err(EvidenceError::Protocol)
+            });
+        let evidence = Evidence {
+            backend,
+            case_id: "case_finalize_deadline".into(),
+            execution_effects: None,
+            probe_artifact: None,
+            retained_capture: None,
+            retained_reads: Vec::new(),
+        };
+        let capture = Capture {
+            handle: "handle_12345678-1234-4234-8234-123456789abc"
+                .parse()
+                .unwrap(),
+            investigation_run_id: "run_12345678-1234-4234-8234-123456789abc".into(),
+            investigation,
+        };
+        let keys: Vec<String> = (1..=MEASURED_ITEMS).map(|n| format!("r-s{n}")).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let finalized = evidence.finalize(
+            &capture,
+            Some(u64::try_from(MEASURED_ITEMS).unwrap()),
+            Completion::Complete,
+            &keys,
+        );
+        assert!(
+            matches!(finalized, Err(EvidenceError::Protocol)),
+            "the finalize call was given too short a deadline: {finalized:?}"
+        );
     }
 }
