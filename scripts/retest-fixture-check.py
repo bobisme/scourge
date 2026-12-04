@@ -492,6 +492,30 @@ def main():
         def section(view, name):
             return next(s for s in view["sections"] if s["name"] == name)["findings"]
 
+        def other_kind(kind, review, *extra):
+            """Run `scourge report --kind KIND`; check it names the review's
+            snapshot in both views, beside the review's files (bn-2y81)."""
+            _, response = base.scourge(scourge_bin, *ws, "report", "--kind", kind, *extra)
+            view = response["report"]
+            snapshot = review["snapshot"]["id"]
+            if view["snapshot"]["id"] != snapshot or view["snapshot"]["kind"] != kind \
+                    or view["schema"] != f"scourge.report.{kind}.v1":
+                fail(f"--kind {kind} names another snapshot: {json.dumps(view['snapshot'])}")
+            files = response["report_files"]
+            for key, suffix in (("markdown", "md"), ("json", "json")):
+                if Path(files[key]).name != f"{snapshot}.{kind}.{suffix}":
+                    fail(f"--kind {kind} wrote {files[key]}")
+            markdown = Path(files["markdown"]).read_text()
+            if json.loads(Path(files["json"]).read_text()) != view:
+                fail(f"--kind {kind}: the written JSON view differs from the response's report")
+            if f"Snapshot `{snapshot}`" not in markdown:
+                fail(f"--kind {kind}: the Markdown view does not name the snapshot")
+            for token in tokens_seen:
+                for name, text in (("markdown", markdown), ("response", json.dumps(response))):
+                    if token in text:
+                        fail(f"a session token appears in the {kind} report {name}")
+            return view, markdown
+
         # Sequential retests of the fixture's fix switches, in the order the
         # ground truth lists them.
         # broken_login goes last: its owner cannot sign in, so what the plant
@@ -535,6 +559,32 @@ def main():
             print(f"report: {lead_id} verified on {finding_view['status_record']}, "
                   f"fixed_within_tested_scope by {finding_view['deciding_record']}, "
                   f"snapshot {view['snapshot']['id'][:16]}")
+            # bn-2y81: reproduction and summary name the same snapshot.
+            reproduction, markdown = other_kind("reproduction", view, "--audience", "internal")
+            [entry] = [f for f in reproduction["findings"] if f["lead_id"] == lead_id]
+            record = entry["reproduced_from"]
+            flows = [flow for round_ in record["rounds"] for flow in round_["flows"]]
+            if record["record_id"] != finding_view["status_record"] \
+                    or record["reevaluation"] != "agrees" or not record["slots"] or not flows \
+                    or any(set(slot) != {"name", "source", "digest"} for slot in record["slots"]) \
+                    or f"scourge verify {lead_id} --plan" not in markdown:
+                fail(f"reproduction view: {json.dumps(entry)[:800]}")
+            summary, _ = other_kind("summary", view, "--audience", "internal")
+            rows = [(r["lead_id"], r["section"]) for r in summary["findings"]]
+            if (lead_id, "verified_fixed_within_tested_scope") not in rows:
+                fail(f"summary view: {rows}")
+            print(f"report --kind reproduction/summary: snapshot {view['snapshot']['id'][:16]}; "
+                  f"{len(record['slots'])} slots by digest, {len(flows)} flows by reference; "
+                  f"{len(rows)} summary rows")
+            # bn-2y81: the full read that can tell a finding from a lead
+            # hands it to retest --plan and report.
+            _, shown = base.scourge(scourge_bin, *ws, "show", finding, "--depth", "full")
+            argvs = [action["argv"] for action in shown["next"]]
+            if len(argvs) < 2 or argvs[-2][-3:] != ["retest", finding, "--plan"] \
+                    or argvs[-1][-1] != "report" \
+                    or any(action["effects"] != "none" for action in shown["next"]):
+                fail(f"show {finding} --depth full next: {json.dumps(shown['next'])}")
+            print(f"show {finding} --depth full: next hands it to retest --plan and report")
             # F-50: shared custody does not make it verified for a third party.
             third = report("--audience", "third_party")
             if [f["lead_id"] for f in section(third, "not_qualified_for_audience")] != [lead_id] \

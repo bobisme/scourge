@@ -364,8 +364,13 @@ fn inspect(
         };
         match finding {
             Ok(finding) => {
+                let status = finding.as_ref().map(|view| view.computed.status);
                 if !finding.is_some_and(|view| attach_finding(&mut response, view)) {
                     finding_unavailable(&mut response);
+                } else if response.finding.is_some()
+                    && let Some(status) = status
+                {
+                    hand_off(&context, &lead, status, &mut response);
                 }
             }
             Err(failure) => return finding_failure(&context, &failure),
@@ -769,6 +774,22 @@ fn lead_state(state: LeadState) -> &'static str {
 }
 
 /// The read-only plan for a lead, scoped like the response that suggests it.
+/// `next` cannot tell a finding from a lead whose last answer was false
+/// (§8.3); this read can. A current finding is handed to `report`, and a
+/// verified one first to `retest FINDING --plan`. Both send nothing.
+fn hand_off(context: &Context, lead: &LeadId, status: Status, response: &mut ResponseV1) {
+    if status == Status::Verified {
+        let finding = format!("finding:{}", lead.as_str());
+        response.next.push(context.action(
+            ActionEffect::None,
+            [text("retest"), text(&finding), text("--plan")],
+        ));
+    }
+    response
+        .next
+        .push(context.action(ActionEffect::None, [text("report")]));
+}
+
 fn plan_action(context: &Context, lead: &LeadId) -> scourge_core::wire::Action {
     context.action(
         ActionEffect::None,

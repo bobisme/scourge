@@ -58,7 +58,7 @@ fn json(out: Output, code: i32) -> ResponseV1 {
 
 #[test]
 fn optional_guide_preserves_owned_and_user_bytes_across_retries() {
-    const DIGEST: &str = "f2cdcf26a8c92aa720e2a20f62ad1cc716432573fb0f883ccbcde86c3dda6edd";
+    const DIGEST: &str = "38942b2d2fc934381f3c7633c7d236e35143da0dc6644812e5edc8d746bc1710";
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
     let declaration = t.path().join("orders-api.toml");
@@ -367,7 +367,8 @@ fn generated_help_examples_run_against_passive_local_rows() {
             if matches!(
                 example,
                 "report"
-                    | "report --audience third_party --format json"
+                    | "report --kind summary"
+                    | "report --kind reproduction --audience third_party --format json"
                     | "bundle export --audience third_party"
                     | "bundle export --omit flow --secret-file ~/creds/alice"
             ) {
@@ -437,7 +438,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
     }
     assert_eq!(seen.len(), 20);
     assert_eq!(demo_examples.len(), 2);
-    assert_eq!(report_examples.len(), 4);
+    assert_eq!(report_examples.len(), 5);
 }
 #[test]
 fn init_add_select_and_invalid_binding_are_process_visible() {

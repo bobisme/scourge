@@ -53,10 +53,10 @@ const LEAD_MISSING: &str =
     "Template slots are missing. The plan names each one; lead set supplies it.";
 /// A finding's status needs its qualified evidence, which `next` does not
 /// open, so `next` cannot tell a verified finding (retest) from one whose
-/// last answer was false. The full-depth read computes it. `retest --plan`
-/// refuses a finding with no current evidence read, so it is not suggested
-/// blind; `report` does not ship yet. This is the seam for both.
-pub(crate) const FINDING: &str = "Verification records are linked. The full read computes the status that decides retest FINDING --plan or a report.";
+/// last answer was false. The full-depth read computes it and hands a
+/// current finding on: `retest FINDING --plan` for a verified one, then
+/// `report`. Neither is suggested blind from here.
+pub(crate) const FINDING: &str = "Verification records are linked. The full read computes the status and hands a finding to retest FINDING --plan or report.";
 /// An objection that is not withdrawn: the finding reads disputed until a
 /// run published after it decides the finding (§5.5).
 pub(crate) const DISPUTED: &str = "An objection is recorded and not withdrawn. The full read shows whether a later run decided it; otherwise a new run or a withdrawal resolves it.";

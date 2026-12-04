@@ -78,8 +78,8 @@ live `scourge retest FINDING` runs it and stores `property_result` and
 vulnerable build, bound by the operator as `paired_baseline_origin` in the
 runtime file.
 
-`scourge report` writes the review report for one named snapshot as Markdown
-and strict JSON under `.scourge/generated/reports/` and sends nothing. It
+`scourge report` writes a report for one named snapshot as Markdown and
+strict JSON under `.scourge/generated/reports/` and sends nothing. It
 reads every lead at one snapshot of the coordination store, the evidence store
 and the oracle registry, computes each finding's status with the function
 `status` and `show` use, and re-evaluates every linked record from its
@@ -87,8 +87,19 @@ retained originals; a record that does not re-evaluate, or whose original is
 missing, is an integrity failure (exit 6) and is shown without its stored
 oracle result. `--audience third_party` counts only records acquired in isolated
 custody as verified or fixed and shows the others beside them with their
-tier. Only `--kind review` is implemented; `reproduction` and `summary` are
-planned for M2.
+tier. `--kind review` (the default) lists findings by section with their
+records, caveats and limits; `--kind reproduction` shows each finding's
+claim, its slots by name and value digest, its flows by reference and the
+read-only plans that prepare a new run; `--kind summary` is one status row per
+lead with the count of each section. Every kind names the same snapshot for
+the same stores and audience and withholds the same text. A report that fails
+integrity writes nothing and its response is a bounded brief: the snapshot,
+the section counts and at most 16 failed findings.
+
+`scourge next` cannot tell a verified finding from one whose last answer was
+false, so it points at `scourge show finding:LEAD --depth full`; that read
+computes the status and hands a finding to `scourge report`, and a verified
+one first to `scourge retest finding:LEAD --plan`.
 
 ### Hand a report and bundle to a reviewer
 

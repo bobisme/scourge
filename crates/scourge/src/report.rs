@@ -1,5 +1,8 @@
-//! `report [--kind review] [--audience internal|third_party]`: the review
-//! report at one named snapshot, as Markdown and strict JSON (plan §10.3).
+//! `report [--kind review|reproduction|summary] [--audience
+//! internal|third_party]`: a report at one named snapshot, as Markdown and
+//! strict JSON (plan §8.3, §10.1, §10.3). Every kind is built from the same
+//! review of the same coherent selection, so every kind names the same
+//! snapshot and withholds the same text (INV-23).
 //!
 //! The report reads every lead of the engagement for one audience through the
 //! shared coherent read and status function, re-evaluating each linked record
@@ -19,28 +22,28 @@ use scourge_core::{
     engagement::{EngagementDraft, ReportAudience},
     evidence::EvidenceError,
     ids::EngagementId,
-    report::{self, Integrity, Kind, ReportV1},
+    report::{self, Integrity, Kind, View},
     response::Context,
     verification::{
         coherent_read::{self, ReadError},
         status::Audience,
     },
-    wire::{ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1},
+    wire::{CommitStatus, Effect, ErrorCode, ResponseV1},
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError},
 };
 use serde_json::json;
 
 use crate::Format;
 
-pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge report\n  scourge report --audience third_party --format json\n\nReads every lead of the engagement at one named snapshot of the coordination store, the evidence store and the oracle registry, computes each finding's status for the audience with the same function status and show use, and re-evaluates every linked record from its retained originals. Opens no instrument and sends no traffic. Writes the Markdown and strict JSON views to .scourge/generated/reports/ and returns the JSON view; text output prints the Markdown.\n\nThe audience defaults to the engagement's declared audience. For third_party only records acquired in isolated custody make a finding verified or fixed; others are shown beside it with their tier. A record whose re-evaluation fails or whose original is missing is an integrity failure (exit 6), shown without its stored oracle result. If the stores move while the report collects, it presents the last complete named snapshot as historical, or says no coherent report could be assembled. Only --kind review is implemented in this build.";
+pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge report\n  scourge report --kind summary\n  scourge report --kind reproduction --audience third_party --format json\n\nReads every lead of the engagement at one named snapshot of the coordination store, the evidence store and the oracle registry, computes each finding's status for the audience with the same function status and show use, and re-evaluates every linked record from its retained originals. Opens no instrument and sends no traffic. Writes the Markdown and strict JSON views to .scourge/generated/reports/ and returns the JSON view; text output prints the Markdown.\n\nThe audience defaults to the engagement's declared audience. For third_party only records acquired in isolated custody make a finding verified or fixed; others are shown beside it with their tier. A record whose re-evaluation fails or whose original is missing is an integrity failure (exit 6), shown without its stored oracle result. If the stores move while the report collects, it presents the last complete named snapshot as historical, or says no coherent report could be assembled.\n\nreview lists findings by section with their records, caveats and limits. reproduction shows, for each finding with linked records, the claim, the slots by name and value digest, the flows by reference and the read-only plans that prepare a new run. summary is one status row per lead and the count of each section. Every kind names the same snapshot for the same stores, registry and audience, withholds lead text, objection actors and reasons, slot values and evidence bytes, and writes <snapshot>.md and .json (review) or <snapshot>.<kind>.md and .json. A report that fails integrity writes nothing and returns a bounded brief: the snapshot, the section counts and the failed findings.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum ReportKind {
     /// Findings by section with their records, caveats and limits.
     Review,
-    #[value(hide = true)]
+    /// Each finding's claim, slots, flows by reference and how to prepare a new run.
     Reproduction,
-    #[value(hide = true)]
+    /// One status row per lead and the count of each section.
     Summary,
 }
 
@@ -61,17 +64,6 @@ pub struct ReportArgs {
     /// The audience the report is written for. Defaults to the engagement's.
     #[arg(long, value_enum)]
     pub(crate) audience: Option<ReportAudienceArg>,
-}
-
-pub(crate) const KIND_UNIMPLEMENTED: &str =
-    "Only --kind review is implemented in this build; reproduction and summary reports are not.";
-
-impl ReportArgs {
-    /// Whether this build renders the requested kind. Other kinds are refused
-    /// as usage before any workspace is read.
-    pub(crate) fn kind_implemented(&self) -> bool {
-        self.kind == ReportKind::Review
-    }
 }
 
 /// The audience asked for, or the engagement's declared one.
@@ -105,9 +97,8 @@ pub(crate) fn execute(
     context.engagement = Some(engagement.clone());
     let kind = match args.kind {
         ReportKind::Review => Kind::Review,
-        ReportKind::Reproduction | ReportKind::Summary => {
-            return usage(&context, KIND_UNIMPLEMENTED);
-        }
+        ReportKind::Reproduction => Kind::Reproduction,
+        ReportKind::Summary => Kind::Summary,
     };
     let audience = match audience(args.audience, declaration) {
         Ok(audience) => audience,
@@ -155,8 +146,9 @@ pub(crate) fn execute(
         Err(error) => return read_failure(&context, error),
     };
     drop(evidence);
-    let report = match report::build(kind, audience, &selection) {
-        Ok(report) => report,
+    // Every kind is a view of the review: same snapshot, same withholding.
+    let review = match report::build(Kind::Review, audience, &selection) {
+        Ok(review) => review,
         Err(_) => {
             return fail(
                 &context,
@@ -165,19 +157,26 @@ pub(crate) fn execute(
             );
         }
     };
-    let value = serde_json::to_value(&report).expect("the report serializes");
-    if report.integrity == Integrity::Failed {
-        // Nothing is exported. The response still names the snapshot and the
-        // findings and records that failed, without their stored oracle results.
+    if review.integrity == Integrity::Failed {
+        // Nothing is exported. The response names the snapshot, the section
+        // counts and the findings and records that failed, bounded whatever
+        // the engagement's size, without their stored oracle results.
+        let brief = report::failure_brief(kind, &review);
         let mut response = context.failure(
             ErrorCode::IntegrityFailure,
-            "A record or an original it cites failed re-evaluation at this snapshot. See report.sections, integrity_failure and each record's reevaluation.",
+            "A record or an original it cites failed re-evaluation at this snapshot. See report_failure.integrity_failures.",
             CommitStatus::NotCommitted,
             Effect::None,
         );
-        response.extensions.insert("report".into(), value);
+        response.extensions.insert(
+            "report_failure".into(),
+            serde_json::to_value(&brief).expect("the brief serializes"),
+        );
         return response;
     }
+    let report = View::of(kind, review, &selection);
+    drop(selection);
+    let value = serde_json::to_value(&report).expect("the report serializes");
     let files = match write_views(&workspace.root, &report) {
         Ok(files) => files,
         Err(error) => {
@@ -229,15 +228,18 @@ pub(crate) fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
 /// writer holds the directory's lock while it stages and renames, so a staging
 /// file found under the lock belongs to a render that died; it is removed and
 /// rendering again leaves exactly the two views. The stores are only read.
-fn write_views(root: &Path, report: &ReportV1) -> io::Result<(PathBuf, PathBuf)> {
-    let json = report::render_json(report).map_err(io::Error::other)?;
-    let markdown = report::render_markdown(report);
-    publish_views(
-        root,
-        report.snapshot.id.as_str(),
-        markdown.as_bytes(),
-        &json,
-    )
+fn write_views(root: &Path, report: &View) -> io::Result<(PathBuf, PathBuf)> {
+    let json = report.render_json().map_err(io::Error::other)?;
+    let markdown = report.render_markdown();
+    let snapshot = report.snapshot();
+    // The review keeps the bare snapshot name; other kinds of the same
+    // snapshot sit beside it under their kind.
+    let stem = match snapshot.kind {
+        Kind::Review => snapshot.id.as_str().to_owned(),
+        Kind::Reproduction => format!("{}.reproduction", snapshot.id.as_str()),
+        Kind::Summary => format!("{}.summary", snapshot.id.as_str()),
+    };
+    publish_views(root, &stem, markdown.as_bytes(), &json)
 }
 
 fn publish_views(
@@ -334,15 +336,6 @@ fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1
     context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
 }
 
-fn usage(context: &Context, message: &'static str) -> ResponseV1 {
-    let mut response = fail(context, ErrorCode::UsageError, message);
-    response.next.push(context.action(
-        ActionEffect::None,
-        ["report", "--help"].map(|word| word.parse().expect("argv word")),
-    ));
-    response
-}
-
 /// Human output: the Markdown view, rendered from the response's JSON view.
 /// An integrity failure's error line goes to stderr.
 pub(crate) fn write_human(
@@ -354,10 +347,10 @@ pub(crate) fn write_human(
     let Some(value) = response.extensions.get("report") else {
         return Ok(false);
     };
-    let Ok(report) = serde_json::from_value::<ReportV1>(value.clone()) else {
+    let Some(report) = View::from_value(value.clone()) else {
         return Ok(false);
     };
-    stdout.write_all(report::render_markdown(&report).as_bytes())?;
+    stdout.write_all(report.render_markdown().as_bytes())?;
     if let Some(files) = response.extensions.get("report_files") {
         for key in ["markdown", "json"] {
             if let Some(path) = files[key].as_str() {

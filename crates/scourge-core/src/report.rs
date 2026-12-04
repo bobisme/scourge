@@ -17,6 +17,14 @@
 
 use std::fmt::Write as _;
 
+mod kinds;
+
+pub use kinds::{
+    BRIEF_FINDINGS, BRIEF_RECORDS, BriefFailure, FailureBrief, REPRODUCTION_SCHEMA,
+    ReproductionFinding, ReproductionV1, SUMMARY_SCHEMA, SummaryRow, SummaryV1, View,
+    failure_brief, reproduction, summary,
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,12 +48,15 @@ use crate::{
 /// Schema name of the strict JSON view.
 pub const SCHEMA: &str = "scourge.report.v1";
 
-/// The report kinds this build renders. `reproduction` and `summary` are
-/// named by the plan (§8.3) and refused by the command until they exist.
+/// The report kinds (§8.3). Every kind is a view of the same named snapshot:
+/// `review` is the full report, `reproduction` the §10.1 reproduction view of
+/// each finding with linked records, and `summary` a short status table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Review,
+    Reproduction,
+    Summary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +74,10 @@ pub enum Integrity {
 }
 
 /// The snapshot a report names (§10.3). `id` is the SHA-256 of the canonical
-/// JSON of every field except `id` and `freshness`: the same stores, registry,
-/// audience, kind and selection always name the same snapshot.
+/// JSON of every field except `id`, `kind` and `freshness`: the same stores,
+/// registry, audience and selection always name the same snapshot, and every
+/// kind of report read from them names it alike. `kind` says which view of
+/// the snapshot this is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportSnapshot {
@@ -410,19 +423,8 @@ fn snapshot(
         Audience::Internal => manifest::Audience::Internal,
         Audience::ThirdParty => manifest::Audience::ThirdParty,
     };
-    let named = serde_json::json!({
-        "kind": kind,
-        "engagement": name.chain.engagement,
-        "engagement_revision": selection.engagement_revision,
-        "selection": Selection::AllLeads,
-        "audience": audience,
-        "coordination_revision": name.coordination_revision,
-        "chain": name.chain,
-        "evidence": name.evidence,
-        "registry_version": name.registry_version,
-    });
-    Ok(ReportSnapshot {
-        id: Sha256Digest::of(&canonical::encode(&named, None)?),
+    let mut snapshot = ReportSnapshot {
+        id: Sha256Digest::of(b""),
         kind,
         engagement: name.chain.engagement.clone(),
         engagement_revision: selection.engagement_revision,
@@ -436,7 +438,28 @@ fn snapshot(
             Freshness::Current => manifest::Freshness::Current,
             Freshness::Historical => manifest::Freshness::Historical,
         },
-    })
+    };
+    snapshot.id = snapshot.named_id()?;
+    Ok(snapshot)
+}
+
+impl ReportSnapshot {
+    /// The ID these fields name: the SHA-256 of the canonical JSON of every
+    /// field except `id`, `kind` and `freshness`. A reader recomputes it from
+    /// any kind of report.
+    pub fn named_id(&self) -> Result<Sha256Digest, JsonError> {
+        let named = serde_json::json!({
+            "engagement": self.engagement,
+            "engagement_revision": self.engagement_revision,
+            "selection": self.selection,
+            "audience": self.audience,
+            "coordination_revision": self.coordination_revision,
+            "chain": self.chain,
+            "evidence": self.evidence,
+            "registry_version": self.registry_version,
+        });
+        Ok(Sha256Digest::of(&canonical::encode(&named, None)?))
+    }
 }
 
 /// The §10.3 section a computed finding belongs in.
@@ -733,7 +756,37 @@ fn artifact(artifact: &Artifact) -> String {
 /// The Markdown view, rendered from the same value as the JSON view.
 pub fn render_markdown(report: &ReportV1) -> String {
     let mut out = String::new();
-    let snapshot = &report.snapshot;
+    write_header(&mut out, &report.snapshot, &report.schema, report.integrity);
+    write_limits(&mut out, &report.limits);
+
+    for section in &report.sections {
+        let _ = writeln!(out, "## {} ({})\n", section.name.title(), section.count);
+        if section.findings.is_empty() {
+            let _ = writeln!(out, "None.\n");
+            continue;
+        }
+        for finding in &section.findings {
+            write_finding(&mut out, finding);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "## Runs with unknown effects ({})\n",
+        report.runs.unknown_effects.len()
+    );
+    write_runs(&mut out, &report.runs.unknown_effects);
+    let _ = writeln!(
+        out,
+        "## Runs with owed cleanup ({})\n",
+        report.runs.owed_cleanup.len()
+    );
+    write_runs(&mut out, &report.runs.owed_cleanup);
+    out
+}
+
+/// The snapshot block every kind opens with.
+fn write_header(out: &mut String, snapshot: &ReportSnapshot, schema: &str, integrity: Integrity) {
     let _ = writeln!(out, "# Scourge {} report\n", label(&snapshot.kind));
     let _ = writeln!(
         out,
@@ -741,7 +794,7 @@ pub fn render_markdown(report: &ReportV1) -> String {
         code(snapshot.id.as_str()),
         label(&snapshot.freshness)
     );
-    let _ = writeln!(out, "- Schema: {}", code(&report.schema));
+    let _ = writeln!(out, "- Schema: {}", code(schema));
     let _ = writeln!(
         out,
         "- Engagement: {}, revision {}",
@@ -781,38 +834,15 @@ pub fn render_markdown(report: &ReportV1) -> String {
         "- Oracle registry: {}",
         code(snapshot.registry_version.as_str())
     );
-    let _ = writeln!(out, "- Integrity: {}\n", label(&report.integrity));
+    let _ = writeln!(out, "- Integrity: {}\n", label(&integrity));
+}
 
+fn write_limits(out: &mut String, limits: &[String]) {
     let _ = writeln!(out, "## Limits\n");
-    for limit in &report.limits {
+    for limit in limits {
         let _ = writeln!(out, "- {limit}");
     }
     out.push('\n');
-
-    for section in &report.sections {
-        let _ = writeln!(out, "## {} ({})\n", section.name.title(), section.count);
-        if section.findings.is_empty() {
-            let _ = writeln!(out, "None.\n");
-            continue;
-        }
-        for finding in &section.findings {
-            write_finding(&mut out, finding);
-        }
-    }
-
-    let _ = writeln!(
-        out,
-        "## Runs with unknown effects ({})\n",
-        report.runs.unknown_effects.len()
-    );
-    write_runs(&mut out, &report.runs.unknown_effects);
-    let _ = writeln!(
-        out,
-        "## Runs with owed cleanup ({})\n",
-        report.runs.owed_cleanup.len()
-    );
-    write_runs(&mut out, &report.runs.owed_cleanup);
-    out
 }
 
 fn write_runs(out: &mut String, runs: &[RunId]) {

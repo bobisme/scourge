@@ -11,7 +11,9 @@ verifies through it.
 Teapot's own findings and leads are leads here. `teapot findings repro
 --verify` and a `fixed` state verify and close nothing here. This build
 supports `scourge verify LEAD --plan` and live `scourge verify LEAD` for the
-M1 private-object-read class. `scourge retest` is planned for M2.
+M1 private-object-read class. `scourge retest FINDING --plan` plans a fix
+comparison and sends nothing; `scourge retest FINDING` runs it. `scourge
+report` writes the review, reproduction or summary report and sends nothing.
 
 Never repeat a state-changing action because you did not see its result.
 Run `scourge` and follow the run it lists.

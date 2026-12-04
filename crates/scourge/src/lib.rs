@@ -585,9 +585,6 @@ fn parse_and_dispatch(
         Command::Repair { action: None } => usage_error("Choose a repair command."),
         Command::Bundle { action: None } => usage_error("Choose a bundle command."),
         Command::Show { id: None, .. } => usage_error("Show requires an explicit ID."),
-        Command::Report(args) if !args.kind_implemented() => {
-            usage_error(report::KIND_UNIMPLEMENTED)
-        }
         Command::List(args) if !args.valid_status() => {
             usage_error("The status filter is invalid for this noun.")
         }

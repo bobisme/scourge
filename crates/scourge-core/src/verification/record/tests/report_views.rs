@@ -9,7 +9,10 @@ use super::status_properties::{History, Rule, RunKind, record_id};
 use super::*;
 use crate::{
     domain::{LeadEvent, LeadEventKind},
-    report::{self, Integrity, Kind, Reevaluation, ReportFinding, ReportV1, SectionName},
+    report::{
+        self, BRIEF_FINDINGS, BRIEF_RECORDS, Integrity, Kind, Reevaluation, ReportFinding,
+        ReportSnapshot, ReportV1, SectionName, View,
+    },
     verification::{
         coherent_read::{CoherentSelection, Freshness, Leads, collect},
         status::Audience,
@@ -558,7 +561,7 @@ fn inv23_a_seeded_secret_appears_in_neither_view() {
                 .flat_map(|selected| &selected.read.events)
                 .any(|event| event.reason.as_str().contains(SECRET))
         );
-        let (_, markdown, json) = render(&selection, audience);
+        let (review, markdown, json) = render(&selection, audience);
         assert!(!markdown.contains(SECRET));
         assert!(
             !json
@@ -566,7 +569,191 @@ fn inv23_a_seeded_secret_appears_in_neither_view() {
                 .any(|window| window == SECRET.as_bytes())
         );
         assert!(!markdown.contains("Qm7v20Xc"));
+        // bn-2y81: every other kind withholds the same text.
+        for (kind, view) in kinds(&review, &selection) {
+            let markdown = view.render_markdown();
+            let json = view.render_json().unwrap();
+            assert!(!markdown.contains("Qm7v20Xc"), "{kind:?}: {markdown}");
+            assert!(
+                !json.windows(8).any(|window| window == b"Qm7v20Xc"),
+                "{kind:?}"
+            );
+        }
     }
+}
+
+/// Every non-review kind built from one review of a selection.
+fn kinds(review: &ReportV1, selection: &CoherentSelection) -> Vec<(Kind, View)> {
+    [Kind::Reproduction, Kind::Summary]
+        .into_iter()
+        .map(|kind| (kind, View::of(kind, review.clone(), selection)))
+        .collect()
+}
+
+/// bn-2y81: the reproduction and summary kinds render Markdown and strict
+/// JSON from the same selection as the review and name the same snapshot.
+/// The reproduction view names the claim, the slots by name and digest, the
+/// flows by reference and the read-only plans for a new run; the summary is
+/// one row per lead with the section counts.
+#[test]
+fn reproduction_and_summary_name_the_review_snapshot_in_both_views() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let mut plain = history.lead.clone();
+    plain.lead_id = "L-plain".parse().unwrap();
+    plain.revision = 1;
+    history
+        .store
+        .append_lead_revision(&history.engagement, &plain)
+        .unwrap();
+    for audience in [Audience::Internal, Audience::ThirdParty] {
+        let selection = select(&history, audience);
+        let (review, _, _) = render(&selection, audience);
+        let id = review.snapshot.id.clone();
+        for (kind, view) in kinds(&review, &selection) {
+            let snapshot = view.snapshot();
+            assert_eq!(snapshot.id, id, "{kind:?} names another snapshot");
+            // A reader recomputes the same ID from this kind's own fields.
+            assert_eq!(snapshot.named_id().unwrap(), id, "{kind:?}");
+            assert_eq!(snapshot.kind, kind);
+            assert_eq!(
+                ReportSnapshot {
+                    kind: Kind::Review,
+                    ..snapshot.clone()
+                },
+                review.snapshot
+            );
+            assert_eq!(view.integrity(), Integrity::Passed);
+            let markdown = view.render_markdown();
+            let json = view.render_json().unwrap();
+            assert!(markdown.contains(&format!("Snapshot `{}`", id.as_str())));
+            // The JSON view is strict and closed: it decodes back by schema.
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(value["snapshot"]["id"], id.as_str());
+            assert_eq!(View::from_value(value).as_ref(), Some(&view));
+            match &view {
+                View::Reproduction(report) => {
+                    assert_eq!(report.leads_without_records, 1);
+                    assert_eq!(report.findings.len(), 1);
+                    let finding = &report.findings[0];
+                    let record = &finding.reproduced_from;
+                    assert_eq!(finding.lead_id, history.lead.lead_id);
+                    assert_eq!(record.record_id, record_id("positive"));
+                    assert_eq!(record.reevaluation, Reevaluation::Agrees);
+                    assert!(record.observed.is_some());
+                    let linked = &history.record("positive").1;
+                    assert_eq!(record.slots.len(), linked.slots.len());
+                    assert!(!record.slots.is_empty());
+                    for (shown, slot) in record.slots.iter().zip(&linked.slots) {
+                        assert_eq!(shown.name, slot.name);
+                        assert_eq!(shown.digest, slot.digest);
+                        assert!(markdown.contains(&format!(
+                            "| `{}` | {} | `{}` |",
+                            slot.name.as_str(),
+                            serde_json::to_value(slot.source).unwrap().as_str().unwrap(),
+                            slot.digest.as_str()
+                        )));
+                    }
+                    let flows = linked.rounds.iter().flat_map(|round| &round.flows).count();
+                    assert_eq!(
+                        record.rounds.iter().flat_map(|round| &round.flows).count(),
+                        flows
+                    );
+                    assert!(flows > 0);
+                    let lead = finding.lead_id.as_str();
+                    let finding_ref = format!("finding:{lead}");
+                    // Verified for both audiences: the record is isolated.
+                    assert_eq!(
+                        finding.prepare,
+                        [
+                            vec!["scourge", "verify", lead, "--plan"],
+                            vec!["scourge", "retest", finding_ref.as_str(), "--plan"],
+                        ]
+                    );
+                    assert!(markdown.contains(&format!("- `scourge verify {lead} --plan`")));
+                    assert!(markdown.contains("Flows by reference:"));
+                    assert!(markdown.contains(&format!(
+                        "- Reproduced from record `{}` (agrees)",
+                        record_id("positive").as_str()
+                    )));
+                }
+                View::Summary(report) => {
+                    assert_eq!(report.findings.len(), 2);
+                    assert_eq!(
+                        report.counts.iter().map(|count| count.count).sum::<usize>(),
+                        2
+                    );
+                    for row in &report.findings {
+                        assert!(markdown.contains(&format!("| `{}` | ", row.lead_id.as_str())));
+                    }
+                    assert!(markdown.contains("| Leads | 1 |"));
+                }
+                View::Review(_) => unreachable!(),
+            }
+        }
+    }
+}
+
+/// bn-2y81: a failed report's response is a brief bounded by the finding and
+/// record limits whatever the engagement's size, and carries no stored
+/// oracle result.
+#[test]
+fn a_failed_reports_brief_is_bounded_and_withholds_stored_verdicts() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish(
+        "conflict",
+        RunKind::ConflictingVerdict,
+        Custody::Isolated,
+        0,
+        1,
+    );
+    let selection = select(&history, Audience::Internal);
+    let (mut review, _, _) = render(&selection, Audience::Internal);
+    assert_eq!(review.integrity, Integrity::Failed);
+    let brief = |review: &ReportV1| {
+        let brief = report::failure_brief(Kind::Summary, review);
+        let bytes = serde_json::to_vec(&brief).unwrap();
+        (brief, bytes)
+    };
+    let (small, small_bytes) = brief(&review);
+    assert_eq!(small.snapshot.id, review.snapshot.id);
+    assert_eq!(small.snapshot.kind, Kind::Summary);
+    assert_eq!(small.integrity_failures.len(), 1);
+    assert_eq!(small.integrity_failures[0].records, [record_id("conflict")]);
+    assert_eq!(small.integrity_failures_omitted, 0);
+    assert!(!String::from_utf8_lossy(&small_bytes).contains("\"result\""));
+
+    // Many failed findings, each with many failed records.
+    let section = review
+        .sections
+        .iter_mut()
+        .find(|section| section.name == SectionName::IntegrityFailure)
+        .unwrap();
+    let mut finding = section.findings[0].clone();
+    let record = finding.records[0].clone();
+    finding.records = (0..50)
+        .map(|index| report::ReportRecord {
+            record_id: format!("V-many-{index}").parse().unwrap(),
+            ..record.clone()
+        })
+        .collect();
+    section.findings = (0..500)
+        .map(|index| ReportFinding {
+            lead_id: format!("L-many-{index}").parse().unwrap(),
+            ..finding.clone()
+        })
+        .collect();
+    section.count = section.findings.len();
+    let full = serde_json::to_vec(&review).unwrap();
+    let (large, large_bytes) = brief(&review);
+    assert_eq!(large.integrity_failures.len(), BRIEF_FINDINGS);
+    assert_eq!(large.integrity_failures_omitted, 500 - BRIEF_FINDINGS);
+    for failure in &large.integrity_failures {
+        assert_eq!(failure.records.len(), BRIEF_RECORDS);
+        assert_eq!(failure.records_omitted, 50 - BRIEF_RECORDS);
+    }
+    assert!(large_bytes.len() < 16 * 1024, "{}", large_bytes.len());
+    assert!(full.len() > 40 * large_bytes.len());
 }
 
 /// bn-2a1o: a run published as linked records is one run in the report. S
