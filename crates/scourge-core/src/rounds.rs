@@ -25,7 +25,7 @@ use crate::{
     store::{ExecutionStore, RunRecovery, Store, StoreError},
     teapot::{
         BodyWindow, DispatchEvidence, EnforcementStatus, FlowReference, FlowRole, GateRefusal,
-        InstrumentObservation, InvocationError, SendOptions, StepFlow, Teapot,
+        GateRefusalReason, InstrumentObservation, InvocationError, SendOptions, StepFlow, Teapot,
         accounting::{AccountingFailure, AccountingObservation},
         passive::PassiveError,
     },
@@ -581,6 +581,10 @@ pub enum RoundError {
     EffectsUnknown,
     #[error(transparent)]
     EndGate(Box<GateRefusal>),
+    /// The run's own sends, or its start and end observations, show an edit
+    /// the gate refuses that only appears during the run (bn-22su).
+    #[error("the instrument edited the run ({0:?})")]
+    InstrumentEdit(GateRefusalReason),
     #[error("the operating system could not mint a canary")]
     Random,
     #[error(transparent)]
@@ -632,6 +636,7 @@ impl RoundError {
             Self::CustodyUnavailable => ErrorCode::CustodyUnavailable,
             Self::EffectsUnknown => ErrorCode::EffectUnknown,
             Self::EndGate(error) => error.code(),
+            Self::InstrumentEdit(_) => ErrorCode::InstrumentEditsActive,
             Self::Accounting(error) => error.error().code(),
             Self::PlantRefused(_)
             | Self::Passive(_)
@@ -914,6 +919,8 @@ pub(crate) struct DispatchReceipt {
     pub(crate) dispatch: DispatchEvidence,
     pub(crate) flows: Vec<StepFlow>,
     pub(crate) status: Option<u16>,
+    /// Teapot's session CSRF tracking edited this send (bn-22su).
+    pub(crate) csrf_edited: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1705,6 +1712,7 @@ pub(crate) fn teapot_dispatch(
         None => teapot.send(action.method(), &url, &session, options)?,
     };
     Ok(DispatchReceipt {
+        csrf_edited: observation.value.csrf_edited,
         dispatch: observation.value.dispatch(),
         flows: observation.value.flows(),
         status: observation.value.status,
@@ -1939,10 +1947,16 @@ fn execute_live_inner(
     let accounting = prepared.admission.accounting.finish();
     let end = teapot.verifier_preflight(&sessions, requirement);
     let finished_at = Timestamp::now_utc();
-    let end_check = end
-        .as_ref()
-        .map_err(|_| ())
-        .and_then(|end| same_instrument_binding(&start, end).then_some(()).ok_or(()));
+    let end_check = end.as_ref().map_err(|_| None).and_then(|end| {
+        if !same_instrument_binding(&start, end) {
+            return Err(None);
+        }
+        // Cookies and CSRF tokens the target set in answer to the run's own
+        // sends are not an edit; a session replaced or re-captured, or a
+        // configuration rewritten, between the bookends is (bn-22su).
+        end.changed_outside_run(&start)
+            .map_or(Ok(()), |reason| Err(Some(reason)))
+    });
     let retained = finish_capture(
         &mut io,
         accounting.as_ref().map_or_else(
@@ -1973,7 +1987,9 @@ fn execute_live_inner(
     });
     let mut rounds = execution?;
     let end = end.map_err(|error| RoundError::EndGate(Box::new(error)))?;
-    end_check.map_err(|()| RoundError::InstrumentChanged)?;
+    end_check.map_err(|reason| {
+        reason.map_or(RoundError::InstrumentChanged, RoundError::InstrumentEdit)
+    })?;
     let mut accounting = accounting.map_err(RoundError::Accounting)?;
     let retained = linked?;
     let capture = retained.capture;
@@ -3480,6 +3496,15 @@ fn execute_step<I: RoundIo>(
             )?;
         }
         action_executions.push(action_execution);
+        // Teapot's session CSRF tracking replaced a token value this send
+        // carried, or fetched a page first: an instrument edit of the
+        // verifier's send, refused once its flows are kept (bn-22su).
+        if receipt.csrf_edited {
+            fail_step!(
+                RoundError::InstrumentEdit(GateRefusalReason::SessionBehavior),
+                object
+            );
+        }
     }
     step.instrument_reference = primary_reference;
     step.effects = Some(effect);
@@ -4505,6 +4530,8 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         partial_delete: Option<usize>,
         drop_delete: Option<usize>,
         deletes: usize,
+        /// Teapot's CSRF tracking edits every send of this method (bn-22su).
+        csrf_edit_on: Option<Method>,
     }
 
     impl FakeIo {
@@ -4575,6 +4602,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 if let Some(reason) = self.delete_not_sent {
                     self.requests.push(action.clone());
                     return Ok(DispatchReceipt {
+                        csrf_edited: false,
                         dispatch: DispatchEvidence::NotSent { reason },
                         flows: Vec::new(),
                         status: None,
@@ -4587,6 +4615,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             if action.method == Method::Post && self.drop_plant == Some(self.next_object) {
                 self.requests.push(action.clone());
                 return Ok(DispatchReceipt {
+                    csrf_edited: false,
                     dispatch: DispatchEvidence::NoFlow {
                         outcome: crate::teapot::SendOutcome::Unknown,
                     },
@@ -4646,6 +4675,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             );
             self.requests.push(action.clone());
             Ok(DispatchReceipt {
+                csrf_edited: self.csrf_edit_on == Some(action.method),
                 dispatch: DispatchEvidence::Flow { flow: id },
                 flows: vec![StepFlow {
                     step: 1,
@@ -5669,6 +5699,64 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         }
     }
 
+    /// bn-22su: a send Teapot's session CSRF tracking edited is refused as
+    /// `session_behavior` once its flow is kept; it is never accepted as the
+    /// verifier's request.
+    #[test]
+    fn a_send_edited_by_session_csrf_tracking_is_refused_with_its_flow_kept() {
+        let (manifest, experiment) = fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 75 });
+        let mut state = AcquisitionState::default();
+        let mut io = FakeIo {
+            csrf_edit_on: Some(Method::Get),
+            ..FakeIo::default()
+        };
+        let result = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut mint,
+            &mut io,
+            &mut state,
+        );
+        assert!(matches!(
+            result,
+            Err(RoundError::InstrumentEdit(
+                GateRefusalReason::SessionBehavior
+            ))
+        ));
+        assert_eq!(
+            RoundError::InstrumentEdit(GateRefusalReason::SessionBehavior).code(),
+            ErrorCode::InstrumentEditsActive
+        );
+        let edited = io
+            .requests
+            .iter()
+            .position(|request| request.method == Method::Get)
+            .expect("a GET was sent");
+        assert_eq!(
+            io.requests.len(),
+            edited + 1,
+            "nothing is sent after the edit"
+        );
+        let recovered = store.recover_run(&run.id).unwrap();
+        assert!(
+            recovered
+                .steps
+                .last()
+                .unwrap()
+                .flows
+                .iter()
+                .any(|flow| flow.flow_id.is_some()),
+            "the edited send's flow is kept"
+        );
+    }
+
     #[test]
     fn ambiguous_or_status_contradictory_plant_response_never_grants_authority() {
         let (manifest, experiment) = fixture();
@@ -6139,6 +6227,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 );
             }
             Ok(DispatchReceipt {
+                csrf_edited: false,
                 dispatch: DispatchEvidence::Flow { flow: 10 },
                 flows: vec![
                     StepFlow {
@@ -6351,6 +6440,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             self.dispatches += 1;
             if self.dispatches == 1 {
                 return Ok(DispatchReceipt {
+                    csrf_edited: false,
                     dispatch: DispatchEvidence::NotSent {
                         reason: crate::teapot::NotSentReason::Refused,
                     },
@@ -6417,6 +6507,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 reference: FlowReference::Missing,
             });
             Ok(DispatchReceipt {
+                csrf_edited: false,
                 dispatch: self.evidence,
                 flows: flows.into_iter().collect(),
                 status: None,
@@ -6511,6 +6602,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
 
         fn dispatch(&mut self, _: &RequestAction) -> Result<DispatchReceipt, RoundError> {
             Ok(DispatchReceipt {
+                csrf_edited: false,
                 dispatch: DispatchEvidence::Flow { flow: 10 },
                 flows: vec![StepFlow {
                     step: 1,
@@ -7220,6 +7312,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 },
             );
             Ok(DispatchReceipt {
+                csrf_edited: false,
                 dispatch: DispatchEvidence::Flow { flow: id },
                 flows: vec![StepFlow {
                     step: 1,

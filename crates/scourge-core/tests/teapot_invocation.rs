@@ -1339,6 +1339,53 @@ fn replay_output(step_one: &Value, step_two: &Value) -> Value {
     })
 }
 
+/// bn-22su: a token learned from the answer (a target `Set-Cookie: _csrf`)
+/// is the target's behaviour; a replaced token, a source fetch or a token
+/// that could not be refreshed is Teapot editing the verifier's send.
+#[test]
+fn send_reports_a_csrf_edit_but_not_a_learned_token() {
+    let root = tempfile::tempdir().unwrap();
+    let wrapper = bound_wrapper(
+        root.path(),
+        r#"case "$4" in
+version) exec /bin/cat "$HOME/version.json" ;;
+requests) exec /bin/cat "$HOME/send.json" ;;
+*) exit 20 ;;
+esac"#,
+    );
+    write_output(root.path(), "version.json", &bound_version(root.path()));
+    let session = "alice".parse().unwrap();
+    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    for (csrf, edited) in [
+        (Value::Null, false),
+        (
+            json!({"refreshed": [], "fetched": null, "note": null, "learned": 1}),
+            false,
+        ),
+        (
+            json!({"refreshed": [{"name": "_csrf", "location": "header"}], "fetched": null,
+                   "note": null, "learned": 1}),
+            true,
+        ),
+        (
+            json!({"refreshed": [], "fetched": 2, "note": null, "learned": 0}),
+            true,
+        ),
+        (
+            json!({"refreshed": [], "fetched": null, "note": "unknown-source", "learned": 0}),
+            true,
+        ),
+    ] {
+        let mut output = captured_send();
+        output["sent"]["csrf"] = csrf.clone();
+        write_output(root.path(), "send.json", &output);
+        let sent = wrapper
+            .send(Method::Get, &url, &session, SendOptions::default())
+            .unwrap();
+        assert_eq!(sent.value.csrf_edited, edited, "{csrf}");
+    }
+}
+
 #[test]
 fn send_binds_the_named_session_and_the_only_per_send_reference() {
     let root = tempfile::tempdir().unwrap();

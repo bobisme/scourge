@@ -211,6 +211,21 @@ response's `host_steps` holds the command that stops the engine. Run it when
 the engagement ends. A restarted engine is a new instance, and verify refuses
 it. Bind a new workspace after a restart.
 
+A target that sets cookies on its answers, such as a CSRF cookie
+(`Set-Cookie: _csrf=...`), is fine: Teapot keeps the cookie and tracks the
+token in the verifier session, and verify accepts that as the target's own
+behaviour. Verify refuses with `INSTRUMENT_EDITS_ACTIVE` and names the reason
+in `error.message` and in `gate_reason` when the instrument, not the target,
+changed the run: `session_behavior` when Teapot replaced a token value a
+verifier request carried (a header or field whose name contains `csrf` or
+`xsrf`, such as an `also` header named `X-Csrf-Token`, matched to a cookie
+the target set) or fetched a page first; `session_replaced` when a verifier
+session was re-captured, removed and created again, or had its headers or
+secrets changed during the run; `configuration_changed` when the Teapot
+configuration changed during the run. Do not change verifier sessions while
+a verify runs. For `session_behavior`, send the token under a name Teapot
+does not track, or leave it to the target's cookie.
+
 #### Declare the target's routes
 
 The compiled registry resolves the engagement's references (`resource.orders`,

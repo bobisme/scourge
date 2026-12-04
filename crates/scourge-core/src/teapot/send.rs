@@ -364,6 +364,12 @@ pub struct SentRequest {
     pub session: SessionUsed,
     pub relogin: Option<ReloginUsed>,
     pub withheld: Option<WithheldHeaders>,
+    /// Teapot's session CSRF tracking changed or preceded this send: it
+    /// replaced a token value the request carried, fetched a source page
+    /// first, or could not refresh a token the request carried. A token
+    /// merely learned from the answer is the target's behaviour and leaves
+    /// this false (bn-22su).
+    pub csrf_edited: bool,
 }
 
 impl SentRequest {
@@ -1158,6 +1164,7 @@ pub(super) fn sent_request(
         Value::Null => None,
         value => Some(withheld(value)?),
     };
+    let csrf_edited = csrf_edited(&sent["csrf"])?;
     Some(SentRequest {
         flow,
         destination: nonempty(sent["destination"].as_str()?)?.to_owned(),
@@ -1168,7 +1175,23 @@ pub(super) fn sent_request(
         session: session_used,
         relogin,
         withheld,
+        csrf_edited,
     })
+}
+
+/// Whether the send's `csrf` result reports an edit of the send. Absent or
+/// null means CSRF tracking did nothing.
+fn csrf_edited(csrf: &Value) -> Option<bool> {
+    if csrf.is_null() {
+        return Some(false);
+    }
+    let refreshed = csrf["refreshed"].as_array()?;
+    let fetched = &csrf["fetched"];
+    let note = &csrf["note"];
+    if !(fetched.is_null() || fetched.is_u64()) || !(note.is_null() || note.is_string()) {
+        return None;
+    }
+    Some(!refreshed.is_empty() || !fetched.is_null() || !note.is_null())
 }
 
 fn request_lookup(

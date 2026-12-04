@@ -961,15 +961,30 @@ fn execution_failure(
             None,
         );
     }
-    let response = committed_failure(
+    // A gate refusal during or at the end of acquisition names its reason
+    // in the message and as `gate_reason` (bn-22su), as preflight does.
+    let reason = match failure.error.as_ref() {
+        scourge_core::rounds::RoundError::EndGate(refusal) => Some(refusal.reason),
+        scourge_core::rounds::RoundError::InstrumentEdit(reason) => Some(*reason),
+        _ => None,
+    };
+    let mut response = committed_failure(
         context,
         store,
         acceptance,
         failure.code(),
         failure.effects,
-        "Verification acquisition failed. Inspect the accepted run; do not start a fresh verification.",
+        reason.map_or(
+            "Verification acquisition failed. Inspect the accepted run; do not start a fresh verification.",
+            acquisition_edit_message,
+        ),
         failure.capture_handle.as_ref(),
     );
+    if let Some(reason) = reason {
+        response
+            .extensions
+            .insert("gate_reason".into(), json!(reason));
+    }
     match &*failure.error {
         // The target's create answer is the cause an operator must fix.
         cause @ scourge_core::rounds::RoundError::PlantRefused(_) => {
@@ -1428,11 +1443,74 @@ fn edit_surface_message(reason: scourge_core::teapot::GateRefusalReason) -> &'st
             "Verification preflight was refused (active_script_hook): a Teapot script hook is active. Disable the hooks in the verifier's project."
         }
         Reason::SessionBehavior => {
-            "Verification preflight was refused (session_behavior): a verifier session has relogin or CSRF behavior. Remove it from the session."
+            "Verification preflight was refused (session_behavior): a verifier session has a login macro, a logged-out rule or is paused. Remove the login and logged-out settings from the verifier session (`teapot sessions set NAME --login none --logged-out none`) or resume it. CSRF tokens the target sets are not refused."
         }
         Reason::EditableConfiguration => {
             "Verification preflight was refused (editable_configuration): the Teapot configuration is unclassified or editable. Reset it to the recognized settings."
         }
         _ => "Verification preflight was refused.",
+    }
+}
+
+/// Name the edit-surface fact behind an `INSTRUMENT_EDITS_ACTIVE` refusal
+/// during or at the end of acquisition (bn-22su).
+fn acquisition_edit_message(reason: scourge_core::teapot::GateRefusalReason) -> &'static str {
+    use scourge_core::teapot::GateRefusalReason as Reason;
+    match reason {
+        Reason::SessionBehavior => {
+            "Verification acquisition was refused (session_behavior): Teapot's session behavior edited a verifier send (a CSRF token replaced, a source page fetched, or a login or pause). The run's flows are kept; inspect the run. A registered request must not carry a token field the verifier session tracks, and the session must have no login or logged-out rule."
+        }
+        Reason::SessionReplaced => {
+            "Verification acquisition was refused (session_replaced): a verifier session was re-captured, replaced, or had its headers or secrets changed while the run was in progress. Cookies the target set are not refused. Inspect the run; do not change verifier sessions during a verify."
+        }
+        Reason::ConfigurationChanged => {
+            "Verification acquisition was refused (configuration_changed): Teapot's configuration changed while the run was in progress. Inspect the run; do not change the verifier project's configuration during a verify."
+        }
+        Reason::EditSurfaceUnestablished => {
+            "Verification acquisition was refused at the run end (edit_surface_unestablished): Teapot's edit surface or a verifier session could not be read. Inspect the run."
+        }
+        Reason::ActiveRule => {
+            "Verification acquisition was refused at the run end (active_rule): a Teapot rule was enabled during the run. Inspect the run and disable the rules in the verifier's project."
+        }
+        Reason::ActiveIntercept => {
+            "Verification acquisition was refused at the run end (active_intercept): Teapot's intercept was turned on during the run. Inspect the run and turn it off in the verifier's project."
+        }
+        Reason::ActiveScriptHook => {
+            "Verification acquisition was refused at the run end (active_script_hook): a Teapot script hook became active during the run. Inspect the run and disable the hooks in the verifier's project."
+        }
+        Reason::EditableConfiguration => {
+            "Verification acquisition was refused at the run end (editable_configuration): the Teapot configuration became unclassified or editable during the run. Inspect the run and reset it to the recognized settings."
+        }
+        _ => {
+            "Verification acquisition failed. Inspect the accepted run; do not start a fresh verification."
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_message_tests {
+    use scourge_core::teapot::GateRefusalReason as Reason;
+
+    /// bn-22su: an acquisition refusal names its gate reason code, the same
+    /// snake_case value the JSON `gate_reason` carries.
+    #[test]
+    fn acquisition_edit_messages_name_their_reason_code() {
+        for reason in [
+            Reason::EditSurfaceUnestablished,
+            Reason::ActiveRule,
+            Reason::ActiveIntercept,
+            Reason::ActiveScriptHook,
+            Reason::SessionBehavior,
+            Reason::EditableConfiguration,
+            Reason::SessionReplaced,
+            Reason::ConfigurationChanged,
+        ] {
+            let code = serde_json::to_value(reason).unwrap();
+            let code = code.as_str().unwrap();
+            assert!(
+                super::acquisition_edit_message(reason).contains(&format!("({code})")),
+                "{code}"
+            );
+        }
     }
 }

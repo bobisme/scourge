@@ -378,6 +378,85 @@ fn active_ending_snapshot_retains_unchanged_and_changed_surfaces() {
     );
 }
 
+/// bn-22su: a CSRF token and a cookie the target set in a verifier session
+/// are target behaviour. They are admitted at preflight, and an end snapshot
+/// that differs from the start only by them is not a change outside the run.
+#[test]
+fn target_set_csrf_cookie_is_admitted_and_not_a_change_outside_the_run() {
+    let fixture = Fixture::new(false, false);
+    let start = fixture.check(RequiredEnforcement::None).unwrap();
+    fixture.mutate(SESSION, |reply| {
+        reply["session"]["csrf_tokens"] = json!(1);
+        reply["session"]["last_used_at"] = json!("2026-11-23T00:09:00Z");
+        reply["session"]["cookies"] = json!([{
+            "name": "_csrf", "domain": "127.0.0.1", "host_only": true, "path": "/",
+            "expires": null, "secure": false, "http_only": true
+        }]);
+    });
+    let end = fixture.check(RequiredEnforcement::None).unwrap();
+    assert!(matches!(
+        reading(&end.edit_surface, GateOperation::SessionShow).report.as_ref(),
+        Some(EditSurfaceReport::Session(session)) if session.csrf_tokens == 1 && session.cookies == 1
+    ));
+    assert_eq!(end.changed_outside_run(&start), None);
+}
+
+/// bn-22su: a session re-captured (Teapot moves its login generation), made
+/// again, or given other headers or secrets between the run's bookends, or a
+/// configuration rewritten, was changed outside the run and is named.
+#[test]
+fn session_or_configuration_changed_between_bookends_is_named() {
+    use GateRefusalReason as Reason;
+    let fixture = Fixture::new(false, false);
+    let start = fixture.check(RequiredEnforcement::None).unwrap();
+    assert_eq!(
+        fixture
+            .check(RequiredEnforcement::None)
+            .unwrap()
+            .changed_outside_run(&start),
+        None
+    );
+    let cases = [
+        (
+            SESSION,
+            "/session/logins",
+            json!(1),
+            Reason::SessionReplaced,
+        ),
+        (
+            SESSION,
+            "/session/created_at",
+            json!("2026-11-23T01:00:00Z"),
+            Reason::SessionReplaced,
+        ),
+        (
+            SESSION,
+            "/session/secrets",
+            json!(["token"]),
+            Reason::SessionReplaced,
+        ),
+    ];
+    for (file, field, edit, reason) in cases {
+        fixture.reset();
+        fixture.mutate(file, |output| *output.pointer_mut(field).unwrap() = edit);
+        let end = fixture.check(RequiredEnforcement::None).unwrap();
+        assert_eq!(end.changed_outside_run(&start), Some(reason), "{field}");
+    }
+
+    fixture.reset();
+    fixture.mutate(CONFIG, |output| {
+        output["settings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"key": "sessions.default", "value": "alice"}));
+    });
+    let end = fixture.check(RequiredEnforcement::None).unwrap();
+    assert_eq!(
+        end.changed_outside_run(&start),
+        Some(Reason::ConfigurationChanged)
+    );
+}
+
 #[test]
 fn partial_and_enforcement_refusals_preserve_available_evidence() {
     let fixture = Fixture::new(false, false);
@@ -764,12 +843,6 @@ fn edit_surface_variations_refuse_with_no_send_or_macro_dispatch() {
             SESSION,
             "/session/logged_out",
             json!("status:401"),
-            Reason::SessionBehavior,
-        ),
-        (
-            SESSION,
-            "/session/csrf_tokens",
-            json!(1),
             Reason::SessionBehavior,
         ),
         (

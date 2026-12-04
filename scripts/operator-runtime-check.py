@@ -231,9 +231,15 @@ def upstream_path(path):
     return None
 
 
-def start_proxy(upstream_port):
-    """A loopback reverse proxy that serves the fixture under other routes."""
+def start_proxy(upstream_port, csrf_cookie=False, on_read=None):
+    """A loopback reverse proxy that serves the fixture under other routes.
+
+    With `csrf_cookie` every answer also sets a fresh `_csrf` cookie, as a real
+    application's CSRF middleware does (bn-22su). `on_read` runs once, before
+    the first object read is answered, while the verifier waits on it.
+    """
     seen = []
+    hooks = [on_read] if on_read else []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -252,6 +258,8 @@ def start_proxy(upstream_port):
             if body and self.headers.get("Content-Type", "").startswith("application/json"):
                 fields = json.loads(body)
                 body = json.dumps({BODY_FIELDS.get(k, k): v for k, v in fields.items()}).encode()
+            if hooks and self.command == "GET" and target.startswith("/app/api/orders/"):
+                hooks.pop()()
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() in ("cookie", "content-type", "accept")}
             connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
@@ -262,6 +270,9 @@ def start_proxy(upstream_port):
             for name in ("Content-Type", "Cache-Control", "ETag", "Vary", "Set-Cookie"):
                 for value in reply.headers.get_all(name) or []:
                     self.send_header(name, value)
+            if csrf_cookie:
+                self.send_header("Set-Cookie",
+                                 f"_csrf={os.urandom(12).hex()}; Path=/; HttpOnly; SameSite=Lax")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             if self.command != "HEAD":
@@ -1018,6 +1029,57 @@ def retest_alternate_route(binary, workspace, fixture_origin, secret, lead_id, s
                  f"(primary {len(primary)}, alternate {len(lookups)})")
 
 
+def teapot_json(engine_stop, *words, stdin=None):
+    """Run the bound Teapot as the operator would, from the init host step."""
+    argv = list(engine_stop[:-2]) + ["--json", *words]
+    result = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=120,
+                            check=False)
+    try:
+        return result.returncode, json.loads(result.stdout)
+    except json.JSONDecodeError:
+        fail(f"teapot {words[:2]} printed no JSON: {result.stdout!r} {result.stderr!r}")
+
+
+def check_csrf_tracked(engine_stop):
+    """The target's `_csrf` cookie reached the verifier sessions' CSRF state."""
+    for session in ("alice_verify", "bob_verify"):
+        _, shown = teapot_json(engine_stop, "sessions", "show", session)
+        info = shown.get("session") or {}
+        names = sorted(cookie.get("name") for cookie in info.get("cookies") or [])
+        if not info.get("csrf_tokens") or "_csrf" not in names:
+            fail(f"Teapot tracks no target CSRF token in {session}: csrf_tokens="
+                 f"{info.get('csrf_tokens')} cookies={names}")
+        print(f"teapot sessions show {session}: csrf_tokens={info['csrf_tokens']} "
+              f"cookies={names}")
+
+
+def replace_session(engine_stop, origin, session, source):
+    """Remove `session` and create it again with the same credential: a new
+    session life, as an operator or agent re-provisioning it would make."""
+    code, removed = teapot_json(engine_stop, "--yes", "sessions", "remove", session)
+    if code != 0:
+        fail(f"teapot sessions remove {session} failed: {json.dumps(removed)[:400]}")
+    code, created = teapot_json(engine_stop, "sessions", "create", session,
+                                "--domain", "127.0.0.1", "--origin", origin,
+                                "--cookie", "scourge_session=-",
+                                "--header", f"X-Client-Id: @{source}.client",
+                                stdin=source.read_text().strip())
+    if code != 0:
+        fail(f"teapot sessions create {session} failed: {json.dumps(created)[:400]}")
+    print(f"replaced verifier session {session} mid-run (same credential, new life)")
+
+
+def check_session_replaced(verdict):
+    """verify refuses the run naming session_replaced in message and JSON."""
+    error = verdict.get("error") or {}
+    reason = verdict.get("gate_reason") or (verdict.get("extensions") or {}).get("gate_reason")
+    if verdict.get("ok") or error.get("code") != "INSTRUMENT_EDITS_ACTIVE" \
+            or "(session_replaced)" not in error.get("message", "") \
+            or reason != "session_replaced":
+        fail(f"verify did not refuse naming session_replaced: {json.dumps(verdict)[:900]}")
+    print(f"verify refused INSTRUMENT_EDITS_ACTIVE, gate_reason={reason}: {error['message']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scourge", type=Path, required=True)
@@ -1059,8 +1121,20 @@ def main():
                         help="the --list-body target answering every create 500: verify names "
                              "the plant failure and its status, not IDENTITY_UNESTABLISHED "
                              "(bn-pf8x)")
+    parser.add_argument("--csrf-cookie", action="store_true",
+                        help="the --routed target, with every answer setting a `_csrf` cookie "
+                             "and each session also sending an `X-Client-Id` header, so Teapot "
+                             "keeps the cookie and tracks it as a CSRF token in the verifier "
+                             "sessions: verify must reach verified (bn-22su)")
+    parser.add_argument("--session-replaced", action="store_true",
+                        help="the --csrf-cookie target, with alice_verify removed and created "
+                             "again with the same credential while the run waits on its first "
+                             "object read: verify must refuse INSTRUMENT_EDITS_ACTIVE naming "
+                             "session_replaced in message and JSON (bn-22su)")
     args = parser.parse_args()
-    if args.retest_alt:
+    if args.session_replaced:
+        args.csrf_cookie = True
+    if args.retest_alt or args.csrf_cookie:
         args.routed = True
     if args.plant_fail:
         args.list_body = True
@@ -1090,8 +1164,12 @@ def main():
                   ["other=bob"])]
         pinned_resources = None
         registry_file = None
+        # Filled once the binding exists; the proxy hook reads it mid-run.
+        swap = {}
+        on_read = (lambda: replace_session(swap["engine_stop"], swap["origin"], "alice_verify",
+                                           swap["source"])) if args.session_replaced else None
         if variant == "routed":
-            proxy, seen = start_proxy(fixture_port)
+            proxy, seen = start_proxy(fixture_port, args.csrf_cookie, on_read)
             port = proxy.server_address[1]
             origin = f"http://127.0.0.1:{port}"
             print(f"proxy: serving the fixture under /edge/v2 at {origin}")
@@ -1259,6 +1337,13 @@ def main():
             else:
                 lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
                           f'source = "{source}"']
+                if args.csrf_cookie:
+                    # A header gives the session an origin: Teapot learns CSRF
+                    # tokens only from answers to a session's origins.
+                    client = Path(f"{source}.client")
+                    client.write_text(f"client-{session}\n")
+                    client.chmod(0o600)
+                    lines.append(f'also = [{{ header = "X-Client-Id", source = "{client}" }}]')
         if registry_file is not None:
             lines += ["", "[registry]", f'file = "{registry_file}"']
         runtime.write_text("\n".join(lines) + "\n")
@@ -1267,6 +1352,8 @@ def main():
         _, bound = scourge(scourge_bin, "init", workspace, "--engagement", engagement,
                            "--runtime", runtime)
         engine_stop = bound["host_steps"][0]["argv"]
+        swap.update(engine_stop=engine_stop, origin=origin,
+                    source=credentials.get("alice_verify"))
         if f'sha256:{bound["verifier_runtime"]["pass_sha256"]}' != pass_digest:
             fail("scourge bound a pass digest other than the one Hallpass checked")
         show("scourge init --runtime", bound)
@@ -1315,6 +1402,12 @@ def main():
             code, verdict = scourge(scourge_bin, "--workspace", workspace, "verify", lead_id,
                                     expect_ok=False)
             show("verify", verdict)
+            if args.session_replaced:
+                check_session_replaced(verdict)
+                scan_for_secrets(secrets, [workspace, base / "state"])
+                print("operator-runtime-check: OK (session-replaced): a verifier session "
+                      "replaced mid-run is refused as session_replaced")
+                return
             if args.same_subject:
                 check_invalid_reasons(scourge_bin, workspace, lead_id, verdict, "SAME_SUBJECT")
                 scan_for_secrets(secrets, [workspace, base / "state"])
@@ -1336,6 +1429,8 @@ def main():
             verified.append((lead_id, claim_class, finding, verdict))
         lead_id, _, finding, verdict = verified[0]
 
+        if args.csrf_cookie:
+            check_csrf_tracked(engine_stop)
         if args.retest_alt:
             retest_alternate_route(scourge_bin, workspace, fixture_origin,
                                    (operator / "admin-secret").read_text().strip(), lead_id, seen)

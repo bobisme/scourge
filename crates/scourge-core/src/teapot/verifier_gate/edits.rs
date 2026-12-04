@@ -230,6 +230,11 @@ struct Session {
     headers: Vec<String>,
     secrets: Vec<String>,
     csrf_tokens: u64,
+    /// Teapot's login generation. It moves on a completed login and on any
+    /// credential write from outside the engine (`sessions capture`, an
+    /// import), whatever the bytes written.
+    logins: u64,
+    created_at: String,
     #[serde(deserialize_with = "nullable")]
     paused_reason: Option<String>,
     paused_evidence: Vec<u64>,
@@ -277,6 +282,8 @@ impl Session {
             headers: self.headers.len(),
             secrets: self.secrets.len(),
             csrf_tokens: self.csrf_tokens,
+            logins: self.logins,
+            created_at: self.created_at,
             has_login: self.login.is_some(),
             has_logout_rule: self.logged_out.is_some(),
             paused,
@@ -285,9 +292,70 @@ impl Session {
 }
 
 impl SessionSurface {
+    /// Relogin, a logged-out rule or a paused session could change or block a
+    /// verifier send. Tracked CSRF tokens do not by themselves (bn-22su):
+    /// the target sets them, for instance as a `Set-Cookie: _csrf=...` on any
+    /// answer, and Teapot only replaces a token value a send already carries
+    /// under the same name, reporting every replacement and source fetch in
+    /// the send's `csrf` result. The verifier refuses such a send instead
+    /// (`teapot::send`), and so does not need to refuse the session.
     fn edits_flow(&self) -> bool {
-        self.paused || self.has_login || self.has_logout_rule || self.csrf_tokens > 0
+        self.paused || self.has_login || self.has_logout_rule
     }
+
+    /// The credential-bearing identity of the session, which only the
+    /// operator or an agent can change: its life (created, login generation)
+    /// and its header and secret names. Cookies and CSRF tokens are left out
+    /// because the target's answers to the verifier's own sends change them.
+    fn life(&self) -> SessionLife<'_> {
+        (
+            &self.session,
+            self.logins,
+            &self.created_at,
+            self.headers,
+            self.secrets,
+        )
+    }
+}
+
+/// Compare the session and configuration facts read at run start with those
+/// read at run end. The verifier's own traffic can add cookies or CSRF tokens
+/// to its sessions; it cannot replace a session, re-capture its credentials,
+/// change its headers or secrets, or rewrite Teapot's configuration. Any of
+/// those between the bookends was made outside the run.
+pub(crate) fn changed_outside_run(
+    start: &super::EditSurface,
+    end: &super::EditSurface,
+) -> Option<GateRefusalReason> {
+    if sessions(start) != sessions(end) {
+        return Some(GateRefusalReason::SessionReplaced);
+    }
+    if config(start) != config(end) {
+        return Some(GateRefusalReason::ConfigurationChanged);
+    }
+    None
+}
+
+type SessionLife<'a> = (&'a SessionName, u64, &'a str, usize, usize);
+
+fn sessions(surface: &super::EditSurface) -> Vec<SessionLife<'_>> {
+    surface
+        .readings
+        .iter()
+        .filter_map(|reading| match &reading.report {
+            Some(EditSurfaceReport::Session(session)) => Some(session.life()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn config(surface: &super::EditSurface) -> Vec<Option<&Sha256Digest>> {
+    surface
+        .readings
+        .iter()
+        .filter(|reading| reading.operation == GateOperation::ConfigList)
+        .map(|reading| reading.result_sha256.as_ref())
+        .collect()
 }
 
 fn decode<T: serde::de::DeserializeOwned>(

@@ -211,8 +211,14 @@ The gate uses the regular listener and a conservative configuration
 profile. It admits recognized scope, pass and passive session settings,
 corroborates the configured rules and intercept state, and refuses
 unclassified configuration, active edits, request or response hooks, and
-session relogin or CSRF behavior. An unavailable or inconsistent edit
-surface yields `INSTRUMENT_EDITS_ACTIVE`. An unestablished engine identity
+session relogin, logged-out rules or a paused session. Cookies and CSRF
+tokens a verifier session holds are admitted: the target sets them (bn-22su).
+A send whose `sent.csrf` reports a replaced token, a fetched source page or
+a note is refused as `session_behavior` instead. At run end the gate also
+compares each verifier session's `logins`, `created_at`, header names and
+secret names, and the `config list` digest, with the start observation; a
+difference yields `session_replaced` or `configuration_changed`. An
+unavailable or inconsistent edit surface yields `INSTRUMENT_EDITS_ACTIVE`. An unestablished engine identity
 or enforcement state, or failure to meet required egress enforcement,
 yields `ENFORCEMENT_UNAVAILABLE`. Native `pass-not-enforceable` retains
 its refusal evidence. The gate checks the live pass and policy lock across

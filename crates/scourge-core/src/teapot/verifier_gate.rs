@@ -121,6 +121,13 @@ pub enum GateRefusalReason {
     ActiveScriptHook,
     SessionBehavior,
     EditableConfiguration,
+    /// A verifier session's life, headers or secrets differ between the run's
+    /// start and end observations: re-captured, replaced or edited outside
+    /// the run (bn-22su).
+    SessionReplaced,
+    /// Teapot's configuration differs between the run's start and end
+    /// observations (bn-22su).
+    ConfigurationChanged,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -178,6 +185,8 @@ pub struct SessionSurface {
     pub headers: usize,
     pub secrets: usize,
     pub csrf_tokens: u64,
+    pub logins: u64,
+    pub created_at: String,
     pub has_login: bool,
     pub has_logout_rule: bool,
     pub paused: bool,
@@ -200,6 +209,16 @@ pub struct InstrumentObservation {
     pub calls: Vec<GateCall>,
     #[serde(skip)]
     pub(crate) pass: Option<ObservedPass>,
+}
+
+impl InstrumentObservation {
+    /// The edit-surface change between this (run end) observation and the
+    /// run's `start` that the verifier's own traffic cannot explain, if any
+    /// (bn-22su). Cookies and CSRF tokens the target set in a verifier
+    /// session are not such a change.
+    pub fn changed_outside_run(&self, start: &InstrumentObservation) -> Option<GateRefusalReason> {
+        edits::changed_outside_run(&start.edit_surface, &self.edit_surface)
+    }
 }
 
 #[cfg(test)]

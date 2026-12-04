@@ -42,6 +42,20 @@ The POST was sent once. That evidence covers the exercised commands and
 configurations. [Plan §7.2](../../notes/plan.md#72-the-instrument-contract)
 [Teapot channel observations](../teapot-channel-contracts.md)
 
+Target behaviour is not an instrument edit (bn-22su). The target's answers
+to the verifier's own sends can set cookies, and Teapot learns CSRF tokens
+from them, in the verifier session. The gate therefore does not refuse a
+session for holding cookies or tracked CSRF tokens, at run start or at run
+end. It refuses what the run cannot explain. A send whose `csrf` result
+reports a replaced token, a source fetch or a token not refreshed is refused
+as `session_behavior` after its flows are kept: Teapot edited the verifier's
+request. A session whose login generation, creation time, header names or
+secret names differ between the start and end observations is refused as
+`session_replaced`. A configuration whose digest differs is refused as
+`configuration_changed`. The passive reads omit cookie and secret values. So
+a value swapped in place without a new session life (Teapot moves the login
+generation on every capture or import) is not observed.
+
 ## Broker socket
 
 M2.4.1 (bn-2v48) builds the broker. The operator runs `scourge serve

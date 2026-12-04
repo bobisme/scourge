@@ -147,7 +147,10 @@ operator-runtime-check teapot investigation hallpass:
 # The same run with the fixture behind a loopback proxy that serves other
 # route names, bound with operator-declared registry entries (bn-cdn2): the
 # verifier reaches `verified` only through entries the operator wrote in a
-# file outside the workspace. Same executables and loopback as above.
+# file outside the workspace. Same executables and loopback as above. The
+# --csrf-cookie target sets a `_csrf` cookie on every answer and must still
+# verify; --session-replaced replaces a verifier session mid-run and must be
+# refused as session_replaced (bn-22su).
 [positional-arguments]
 operator-registry-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
@@ -158,6 +161,8 @@ operator-registry-check teapot investigation hallpass:
     python3 -B scripts/operator-runtime-check.py --round2 --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --list-body --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --plant-fail --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --csrf-cookie --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --session-replaced --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
 # A verify of more rounds than one record can cite is planned with its record
 # count, and a 10-round intermittent run publishes 4 linked records that
