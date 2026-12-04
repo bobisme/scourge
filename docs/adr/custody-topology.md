@@ -162,7 +162,9 @@ tier is the engagement's `required_custody`. For an `isolated` engagement,
 
 `BROKER` and `RELAY` come from the operator binding's `sockets.broker` and
 `sockets.relay`, else they stay placeholders. `EXPLORATION_PROXY` is always a
-placeholder: Scourge does not hold the exploration project. Each socket is
+placeholder: Scourge does not run the exploration project or hold its proxy
+listener. It may hold the project's path for passive hint reads (see
+"Exploration hints" below). Each socket is
 mounted as a file, so restart the container after restarting the broker.
 
 The relay is the smallest forwarder that works. It copies bytes between its
@@ -312,6 +314,57 @@ refuse the worker's verify. With a current record, the verify publishes an
 isolated, `separate_principals` record, and the third-party report lists the
 finding as verified. After the fixture's real fix, the worker's retest reads
 fixed within tested scope on isolated records.
+
+### Exploration hints
+
+bn-2wdm lets the worker turn what it found in the exploration project into
+leads. In the shared tier `lead add --flow N` and `lead add --from
+teapot:finding:N|teapot:lead:N` read the bound project, where the agent
+explores. In the isolated tier the agent explores in the second project, so
+the bound (verifier's) project has none of its flows or findings, and reading
+it would be wrong in both directions: the hint would not be found, and a flow
+number that matched would be a verifier flow.
+
+The operator names the exploration project in the runtime file's
+`[exploration]` table (`project`, `home`, optional `runtime_dir`) and binds
+it with `scourge init --runtime`. The table is refused for a shared
+engagement. The project must be an initialized Teapot project, outside the
+inspected tree and not inside or around the runtime `home`, where Scourge
+provisions the verifier's project. The binding records it as the runtime's
+`exploration` project, with the same staged, pinned Teapot executable as the
+verifier's. A stored binding holds it only with isolated custody and never at
+the verifier's project path. Scourge never starts, stops or sends through it.
+
+`lead add` picks its hint source by the engagement's `required_custody`:
+shared reads the bound project as before, isolated reads only the exploration
+project. An isolated binding with no exploration project refuses `--flow` and
+`--from teapot:…` with `AUTHORITY_REQUIRED`, `commit_status =
+"not_committed"`, `effects = "none"` and the advice type
+`exploration-unbound`. It never falls back to the verifier's project. The
+read is the same passive Teapot read as in the shared tier and runs in the
+handler that the broker started (or the operator's own `scourge`), outside
+the boundary. The worker gets no path to either project and no flow content.
+The lead keeps only what `lead add` keeps for any hint: the flow's route and
+the flow ID, or a finding's title, check-derived class, endpoint, flow IDs and
+Teapot's confidence, labelled not evidence (INV-48).
+
+The broker's refusal of a flow that a verifier run recorded stays in place.
+The two projects number their flows independently, so this check can also
+refuse an exploration flow whose number a verifier run of the engagement
+recorded. Add a flow-bound lead before verifying, or import the Teapot
+finding, which carries the flow IDs as hints. Teapot attributes a flow to a
+session only when Teapot sent it as that session (`requests send --session`,
+a scan). The worker's own proxied traffic carries no session, so `--flow`
+resolves a flow of the exploration project that Teapot sent as a declared
+exploration session, for example one of its scan's flows.
+
+`just isolated-verify-check` runs this on the native pins: the worker
+explores through the relay into the exploration project, the operator side
+runs Teapot's `authz.idor` scan there, and the worker's `lead add --flow`
+(bob's flow) and `lead add --from teapot:finding:N` succeed through the
+broker. The verifier's project holds none of the worker's flows, and after
+verify the worker's `lead add --flow` on a verifier-recorded flow is still
+refused as `worker-verifier-flow`.
 
 ## Target isolation
 

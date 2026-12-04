@@ -68,6 +68,13 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::bind(false)
+    }
+
+    /// With `hints`, the binding names a stand-in Teapot for the verifier's
+    /// project (also bound as the passive project) and another for the
+    /// exploration project; each logs its calls (bn-2wdm).
+    fn bind(hints: bool) -> Self {
         // Short: the broker's socket lives here too.
         let temporary = tempfile::Builder::new()
             .prefix("scg-iv-")
@@ -85,9 +92,19 @@ impl World {
         }
         fs::write(&pass, b"pass").unwrap();
         let hallpass = stand_in(root, &pass);
-        let runtime = runtime(&pass, &scratch, hallpass);
+        let mut runtime = runtime(&pass, &scratch, hallpass);
+        let mut teapot_projects = std::collections::BTreeMap::new();
+        if hints {
+            runtime.teapot = hint_teapot(root, "verifier");
+            runtime.exploration = Some(hint_teapot(root, "exploration"));
+            teapot_projects.insert(
+                "project.teapot.development".to_owned(),
+                runtime.teapot.clone(),
+            );
+        }
         let manifest = runtime.manifest.artifact.reference.clone();
         let authority = Authority {
+            teapot_projects,
             verifier_runtime: [("demo".to_owned(), runtime)].into(),
             ..Authority::default()
         };
@@ -199,6 +216,53 @@ impl World {
     }
 }
 
+/// A stand-in Teapot for one project, `NAME-project` under `root`, that logs
+/// each call to `NAME.calls` and answers the passive reads of `lead add`:
+/// finding 4 (Teapot's authz.idor on bob's read of order 1) and flow 7, sent
+/// under bob's exploration session.
+fn hint_teapot(root: &Path, name: &str) -> TeapotProjectAuthority {
+    let project = root.join(format!("{name}-project"));
+    let home = root.join(format!("{name}-home"));
+    for directory in [&project, &home] {
+        fs::create_dir(directory).unwrap();
+    }
+    let executable = root.join(format!("{name}-teapot"));
+    let calls = root.join(format!("{name}.calls"));
+    let endpoint = r#"{"method":"GET","scheme":"http","host":"127.0.0.1","port":1,"path":"/app/api/orders/1"}"#;
+    let finding = format!(
+        r#"{{"finding":{{"title":"order read across tenants","check":"authz.idor","confidence":"firm","endpoint":{endpoint},"evidence":[{{"flow":7}}],"reproduction":{{"flow":7}}}}}}"#
+    );
+    let flow = r#"{"flows":[{"id":7,"method":"GET","scheme":"http","host":"127.0.0.1","port":1,"path":"/app/api/orders/1"}]}"#;
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
+case "$*" in
+  *'findings show 4') printf '%s\n' '{finding}' ;;
+  *'flows list session:bob '*) printf '%s\n' '{flow}' ;;
+  *'flows list '*) printf '%s\n' '{{"flows":[]}}' ;;
+  *) printf '%s\n' '{{"error":{{"reason":"no-such-object"}}}}'; exit 1 ;;
+esac
+"#,
+            calls = calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    TeapotProjectAuthority {
+        executable,
+        project,
+        home,
+        config_home: None,
+        data_home: None,
+        state_home: None,
+        cache_home: None,
+        runtime_dir: None,
+        wrapper: false,
+    }
+}
+
 /// A stand-in Hallpass that logs each call and answers that the pinned pass
 /// is active.
 fn stand_in(root: &Path, pass: &Path) -> HallpassAuthority {
@@ -300,6 +364,7 @@ fn runtime(pass: &Path, scratch: &Path, hallpass: HallpassAuthority) -> Verifier
         )]
         .into(),
         hallpass: Some(hallpass),
+        exploration: None,
     }
 }
 
@@ -507,4 +572,99 @@ fn a_worker_verify_through_the_broker_needs_the_qualified_boundary() {
     assert_eq!(world.hallpass_calls(), 1);
     assert!(reply["run"]["id"].is_string(), "{reply:#}");
     drop(serving);
+}
+
+/// Under isolated custody `lead add --from` and `--flow` read their hints
+/// from the operator-bound exploration project and never from the verifier's
+/// project, even though that one is bound as the passive project (bn-2wdm).
+#[test]
+fn isolated_lead_hints_are_read_from_the_exploration_project_only() {
+    let world = World::bind(true);
+    let calls = |name: &str| {
+        fs::read_to_string(world.temporary.path().join(format!("{name}.calls"))).unwrap_or_default()
+    };
+    let (code, imported) = world.json(&["lead", "add", "--from", "teapot:finding:4"]);
+    assert_eq!(code, 0, "{imported:#}");
+    assert_eq!(imported["lead"]["origin"], "teapot", "{imported:#}");
+    assert_eq!(imported["lead"]["source_ref"], "teapot:finding:4");
+    assert_eq!(imported["lead"]["producer_confidence"], "firm");
+    let (code, flowed) = world.json(&[
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--flow",
+        "7",
+        "--class",
+        "web-authz/private-object-read",
+        "--slot",
+        "other=bob",
+    ]);
+    assert_eq!(code, 0, "{flowed:#}");
+    let lead = flowed["lead"]["id"].as_str().unwrap();
+    let exploration = calls("exploration");
+    let project = world.temporary.path().join("exploration-project");
+    assert!(
+        exploration.contains("findings show 4")
+            && exploration.contains("flows list session:bob")
+            && exploration
+                .lines()
+                .all(|line| line.starts_with(&format!("--project {} --json", project.display()))),
+        "{exploration}"
+    );
+    assert_eq!(calls("verifier"), "", "the verifier's project was read");
+
+    // The lead is bound to the exploration flow: its endpoint, the property
+    // the endpoint selects, and the flow ID as a hint.
+    let (_, plan) = world.json(&["verify", lead, "--plan"]);
+    let experiment = &plan["experiment"];
+    assert_eq!(experiment["flow_ids"], serde_json::json!([7]), "{plan:#}");
+    assert_eq!(experiment["property"], "orders", "{plan:#}");
+    assert_eq!(
+        experiment["endpoint"], "GET http://127.0.0.1:1/app/api/orders/1",
+        "{plan:#}"
+    );
+}
+
+/// An isolated binding with no exploration project refuses both hints by
+/// name; it never falls back to the verifier's project (bn-2wdm).
+#[test]
+fn an_isolated_binding_without_an_exploration_project_refuses_hints() {
+    let world = World::new();
+    for args in [
+        &["lead", "add", "--from", "teapot:finding:4"][..],
+        &[
+            "lead",
+            "add",
+            "x",
+            "--flow",
+            "7",
+            "--class",
+            "web-authz/private-object-read",
+            "--slot",
+            "other=bob",
+        ][..],
+    ] {
+        let (code, refused) = world.json(args);
+        assert_eq!(
+            code,
+            i32::from(ErrorCode::AuthorityRequired.exit_code()),
+            "{refused:#}"
+        );
+        assert_eq!(
+            refused["error"]["code"], "AUTHORITY_REQUIRED",
+            "{refused:#}"
+        );
+        assert_eq!(refused["error"]["commit_status"], "not_committed");
+        assert_eq!(refused["effects"], "none");
+        assert!(
+            refused["advice"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|advice| advice["type"] == "exploration-unbound"),
+            "{refused:#}"
+        );
+    }
+    let (_, leads) = world.json(&["list", "leads"]);
+    assert_eq!(leads["leads"], serde_json::json!([]), "{leads:#}");
 }

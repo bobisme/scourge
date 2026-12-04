@@ -246,6 +246,7 @@ fn runtime(
         )]
         .into(),
         hallpass,
+        exploration: None,
     }
 }
 

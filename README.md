@@ -303,6 +303,31 @@ response's `host_steps` holds the command that stops the engine. Run it when
 the engagement ends. A restarted engine is a new instance, and verify refuses
 it. Bind a new workspace after a restart.
 
+An engagement with `required_custody = "isolated"` runs the agent in the
+printed worker boundary, and the agent explores in a second Teapot project
+that the operator runs, never the verifier's (see
+[custody topology](docs/adr/custody-topology.md)). Name that project in an
+`[exploration]` table so that `lead add --flow N` and `lead add --from
+teapot:finding:N` (or `teapot:lead:N`) can read their hints from it:
+
+```toml
+[exploration]                        # isolated custody only
+project = "/home/me/scourge-op/explore/project"   # an initialized Teapot project
+home = "/home/me/scourge-op/explore"              # the HOME its engine runs with
+runtime_dir = "/home/me/scourge-op/explore/run"   # optional: its XDG_RUNTIME_DIR
+```
+
+Scourge starts nothing there. It reads the same metadata it reads in the
+shared tier (a flow's route and session, a finding's title, check, endpoint,
+flow IDs and confidence), with the pinned Teapot, outside the worker
+boundary. `init --runtime` refuses the table for a shared engagement, and a
+project that is missing, not initialized, inside the workspace, or inside or
+around the runtime `home`, naming the field. Under isolated custody with no
+`[exploration]` table, `lead add --flow` and `--from teapot:…` are refused
+with `AUTHORITY_REQUIRED` and the advice type `exploration-unbound`; they
+never read the verifier's project instead. A lead with text, `--class`,
+`--property` and `--slot` still works.
+
 A target that sets cookies on its answers, such as a CSRF cookie
 (`Set-Cookie: _csrf=...`), is fine: Teapot keeps the cookie and tracks the
 token in the verifier session, and verify accepts that as the target's own

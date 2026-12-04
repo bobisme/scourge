@@ -1015,6 +1015,7 @@ pub(crate) fn bound_runtime(
             .into_iter()
             .collect(),
         hallpass: None,
+        exploration: None,
     }
 }
 
@@ -1182,6 +1183,7 @@ mod tests {
             registry: None,
             principal_slots: Default::default(),
             hallpass: None,
+            exploration: None,
         };
         let authority = Authority {
             verifier_runtime: [(ENGAGEMENT.to_owned(), runtime)].into(),

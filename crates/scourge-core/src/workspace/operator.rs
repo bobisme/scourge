@@ -27,7 +27,7 @@ use crate::{
     ids::SessionName,
     operator_registry::{self as registry, OperatorRegistry},
     rounds::TargetOrigin,
-    wire::{EnvironmentKind, ErrorCode},
+    wire::{Custody, EnvironmentKind, ErrorCode},
 };
 
 pub const RUNTIME_SCHEMA: &str = "scourge.operator-runtime.v1";
@@ -51,6 +51,24 @@ struct RawRuntime {
     credentials: BTreeMap<String, RawCredential>,
     #[serde(default)]
     registry: Option<RawRegistry>,
+    #[serde(default)]
+    exploration: Option<RawExploration>,
+}
+
+/// The agent's exploration project for an isolated engagement: a Teapot
+/// project the operator runs for the worker's relay, never the verifier's
+/// (custody ADR). Scourge reads hints from it passively and starts nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExploration {
+    /// The exploration project directory (it holds `.teapot`).
+    project: PathBuf,
+    /// The `HOME` its engine runs with.
+    home: PathBuf,
+    /// The `XDG_RUNTIME_DIR` its engine runs with, where Teapot keeps the
+    /// engine's control socket. Absent: Teapot's own default.
+    #[serde(default)]
+    runtime_dir: Option<PathBuf>,
 }
 
 /// Operator entries that extend the compiled operation registry (plan 6.2).
@@ -218,6 +236,17 @@ pub struct OperatorRuntime {
     pub verifier_sessions: Vec<SessionName>,
     /// Validated operator registry entries, pinned with their digest.
     pub registry: Option<OperatorRegistry>,
+    /// The exploration project of an isolated engagement, when bound.
+    pub exploration: Option<ExplorationProject>,
+}
+
+/// A checked exploration project: canonical paths outside the inspected tree
+/// and outside the verifier's runtime home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorationProject {
+    pub project: PathBuf,
+    pub home: PathBuf,
+    pub runtime_dir: Option<PathBuf>,
 }
 
 /// A refused runtime binding: the error code and the field that caused it.
@@ -257,6 +286,9 @@ const FIELDS: &[&str] = &[
     "source",
     "also",
     "registry",
+    "exploration",
+    "project",
+    "runtime_dir",
     "file",
     "identity",
     "path",
@@ -659,6 +691,11 @@ pub fn load_runtime(
         )
     })?;
     let home = check_home(&raw.home, root)?;
+    let exploration = raw
+        .exploration
+        .as_ref()
+        .map(|exploration| check_exploration(exploration, root, &home, draft))
+        .transpose()?;
 
     let owner = match raw.owner {
         None => None,
@@ -837,6 +874,56 @@ pub fn load_runtime(
         credentials,
         verifier_sessions,
         registry,
+        exploration,
+    })
+}
+
+/// The exploration table binds an isolated engagement's exploration project:
+/// an initialized Teapot project outside the inspected tree and outside the
+/// verifier's home, where Scourge provisions the verifier's own project.
+/// Shared custody explores in the bound project, so the table is refused.
+fn check_exploration(
+    raw: &RawExploration,
+    root: &Path,
+    verifier_home: &Path,
+    draft: &EngagementDraft,
+) -> Result<ExplorationProject, RuntimeRefusal> {
+    if draft.settings().required_custody != Custody::Isolated {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            "exploration",
+            "binds the exploration project of an isolated engagement only; shared custody explores in the bound project",
+        ));
+    }
+    let checked = |path: &Path, field: &str| -> Result<PathBuf, RuntimeRefusal> {
+        let path = existing(path, root, field, ErrorCode::DependencyUnavailable)?;
+        if inside(&path, verifier_home) {
+            return Err(refuse(
+                ErrorCode::AuthorityRequired,
+                field,
+                "is inside or contains the verifier's runtime home; the exploration project is another Teapot project",
+            ));
+        }
+        Ok(path)
+    };
+    let project = checked(&raw.project, "exploration.project")?;
+    if !project.join(".teapot").is_dir() {
+        return Err(refuse(
+            ErrorCode::DependencyUnavailable,
+            "exploration.project",
+            "is not an initialized Teapot project",
+        ));
+    }
+    let home = checked(&raw.home, "exploration.home")?;
+    let runtime_dir = raw
+        .runtime_dir
+        .as_deref()
+        .map(|path| checked(path, "exploration.runtime_dir"))
+        .transpose()?;
+    Ok(ExplorationProject {
+        project,
+        home,
+        runtime_dir,
     })
 }
 

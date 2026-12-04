@@ -218,6 +218,12 @@ pub struct VerifierRuntimeAuthority {
     /// operator runtime file, never from the inspected tree (INV-21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::operator_registry::OperatorRegistry>,
+    /// The agent's exploration project for an isolated engagement: another
+    /// Teapot project, never the verifier's. `lead add --flow` and `--from`
+    /// read their hints from it passively, on the trusted side (INV-48,
+    /// INV-49). Shared custody explores in the bound project, so it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploration: Option<TeapotProjectAuthority>,
 }
 
 /// An operator-admitted Hallpass executable and the digest it must keep.
@@ -385,6 +391,7 @@ fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
         .chain(binding.teapot.cache_home.iter())
         .chain(binding.teapot.runtime_dir.iter())
         .chain(binding.hallpass.iter().map(|hallpass| &hallpass.executable))
+        .chain(binding.exploration.iter().flat_map(project_paths))
         .all(|path| {
             path.is_absolute()
                 && !path
@@ -419,6 +426,13 @@ fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
                 crate::wire::TargetIsolation::SeparatePrincipals
             )
         )
+        // Only an isolated binding names an exploration project, and it is
+        // another project than the verifier's (custody ADR, bn-2wdm).
+        && binding.exploration.as_ref().is_none_or(|exploration| {
+            binding.custody == crate::wire::Custody::Isolated
+                && !exploration.project.starts_with(&binding.teapot.project)
+                && !binding.teapot.project.starts_with(&exploration.project)
+        })
         && binding.principal_slots.iter().all(|(slot, value)| {
             matches!(slot.as_str(), "owner" | "other") && !value.provenance.as_str().is_empty()
         })
@@ -430,6 +444,17 @@ fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
                 .all(|v| principals.insert(&v.principal))
         }
 }
+/// Every path of a Teapot project binding.
+fn project_paths(binding: &TeapotProjectAuthority) -> impl Iterator<Item = &PathBuf> {
+    [&binding.executable, &binding.project, &binding.home]
+        .into_iter()
+        .chain(binding.config_home.iter())
+        .chain(binding.data_home.iter())
+        .chain(binding.state_home.iter())
+        .chain(binding.cache_home.iter())
+        .chain(binding.runtime_dir.iter())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Clone)]
@@ -2328,6 +2353,7 @@ pub(crate) mod runtime_authority_tests {
             registry: None,
             principal_slots: BTreeMap::new(),
             hallpass: None,
+            exploration: None,
         }
     }
 
@@ -2451,6 +2477,59 @@ pub(crate) mod runtime_authority_tests {
             .insert("owner".parse().unwrap(), slot.clone());
         bad.principal_slots.insert("other".parse().unwrap(), slot);
         assert!(!valid_runtime(&bad));
+    }
+
+    #[test]
+    fn only_an_isolated_binding_names_an_exploration_project_other_than_the_verifiers() {
+        let shared = runtime();
+        let mut isolated = shared.clone();
+        isolated.custody = crate::wire::Custody::Isolated;
+        isolated.target_isolation = crate::wire::TargetIsolation::SeparatePrincipals;
+        assert!(
+            valid_runtime(&isolated),
+            "an isolated binding may name none"
+        );
+        let exploration = TeapotProjectAuthority {
+            project: "/operator/exploration/project".into(),
+            home: "/operator/exploration".into(),
+            runtime_dir: Some("/operator/exploration/run".into()),
+            ..shared.teapot.clone()
+        };
+        let mut bound = isolated.clone();
+        bound.exploration = Some(exploration.clone());
+        assert!(valid_runtime(&bound));
+        // Shared custody explores in the bound project.
+        let mut bad = shared.clone();
+        bad.exploration = Some(exploration.clone());
+        assert!(!valid_runtime(&bad));
+        // Never the verifier's project, or one nested in or around it.
+        for project in [
+            shared.teapot.project.clone(),
+            shared.teapot.project.join("nested"),
+            shared.teapot.project.parent().unwrap().to_owned(),
+        ] {
+            let mut bad = isolated.clone();
+            bad.exploration = Some(TeapotProjectAuthority {
+                project,
+                ..exploration.clone()
+            });
+            assert!(!valid_runtime(&bad));
+        }
+        let mut bad = isolated;
+        bad.exploration = Some(TeapotProjectAuthority {
+            runtime_dir: Some("relative/run".into()),
+            ..exploration
+        });
+        assert!(!valid_runtime(&bad));
+        // The binding round-trips, and an older binding without the field
+        // reads as one with no exploration project.
+        let json = serde_json::to_value(&bound).unwrap();
+        assert_eq!(
+            serde_json::from_value::<VerifierRuntimeAuthority>(json).unwrap(),
+            bound
+        );
+        let json = serde_json::to_value(&shared).unwrap();
+        assert!(json.get("exploration").is_none());
     }
 
     #[test]

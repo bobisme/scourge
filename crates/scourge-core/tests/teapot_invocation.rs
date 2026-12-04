@@ -4077,6 +4077,7 @@ requests = 100
         registry: None,
         principal_slots: BTreeMap::new(),
         hallpass: None,
+        exploration: None,
     };
     let services = LiveServices::new(&teapot, &evidence, &runtime).unwrap();
     let pass_absolute = path(&pass_file);

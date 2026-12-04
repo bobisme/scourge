@@ -185,7 +185,9 @@ record-cap-check teapot investigation hallpass:
 # record refuses before any run; with the current record the worker's verify
 # publishes custody isolated and target_isolation separate_principals, and a
 # third-party report lists the finding as verified. Needs rootless Podman, the
-# cached docker.io/library/debian:13-slim image and the native pins.
+# cached docker.io/library/debian:13-slim image and the native pins. The
+# worker explores in a second, operator-run exploration Teapot project, and
+# its lead add --flow / --from teapot:finding resolve there (bn-2wdm).
 [positional-arguments]
 isolated-verify-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture

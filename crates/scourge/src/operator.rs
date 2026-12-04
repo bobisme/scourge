@@ -272,6 +272,24 @@ pub(crate) fn init(
         owner,
     );
     bound.registry = runtime.registry.clone();
+    // The agent's exploration project, read only for lead hints. It runs
+    // the same qualified Teapot build as the verifier's project, staged in
+    // the operator's home; Scourge never starts or stops its engine.
+    bound.exploration =
+        runtime
+            .exploration
+            .as_ref()
+            .map(|exploration| workspace::TeapotProjectAuthority {
+                executable: instrument.paths.executable.clone(),
+                project: exploration.project.clone(),
+                home: exploration.home.clone(),
+                config_home: None,
+                data_home: None,
+                state_home: None,
+                cache_home: None,
+                runtime_dir: exploration.runtime_dir.clone(),
+                wrapper: instrument.paths.wrapper,
+            });
     // The pinned Hallpass observes the pass before each run and reads the
     // ledger Teapot's own counters cannot (INV-45, plan 7.4).
     if let Some(bytes) = &hallpass {
@@ -383,6 +401,10 @@ fn success(
                 .verifier_runtime
                 .get(name)
                 .map(|bound| bound.target_isolation),
+            "exploration_project": runtime
+                .exploration
+                .as_ref()
+                .map(|exploration| exploration.project.display().to_string()),
             "registry": runtime.registry.as_ref().map(|registry| json!({
                 "digest": registry.digest.as_str(),
                 "resources": registry.resources.keys().collect::<Vec<_>>(),

@@ -145,6 +145,7 @@ fn runtime(root: &Path, manifest: &ManifestRevision) -> VerifierRuntimeAuthority
         )]
         .into(),
         hallpass: None,
+        exploration: None,
     }
 }
 

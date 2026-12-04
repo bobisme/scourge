@@ -89,6 +89,7 @@ fn bind(
         registry: None,
         principal_slots: Default::default(),
         hallpass: None,
+        exploration: None,
     };
     let state = root.join("state");
     fs::create_dir(&state).unwrap();

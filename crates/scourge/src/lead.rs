@@ -20,10 +20,12 @@ use scourge_core::{
     template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates},
     verification::{CompiledOracle, registry::ORACLE_GUIDE_PATH},
     wire::{
-        AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode,
+        AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Custody, Effect, ErrorCode,
         ResponseV1, Timestamp,
     },
-    workspace::{BoundWorkspace, TeapotProjectAuthority, TrustedPrincipalSlot},
+    workspace::{
+        BoundWorkspace, TeapotProjectAuthority, TrustedPrincipalSlot, VerifierRuntimeAuthority,
+    },
 };
 use serde_json::{Value, json};
 
@@ -246,9 +248,9 @@ pub fn add(
     let mut producer_confidence = None;
 
     if let Some(source) = &args.source {
-        let reader = match passive_reader(workspace, &draft) {
+        let reader = match hint_reader(workspace, &engagement, &draft) {
             Ok(reader) => reader,
-            Err(code) => return fail(&context, code, "Passive Teapot metadata is unavailable."),
+            Err(refusal) => return refusal.respond(&context),
         };
         let imported = match source {
             ImportRef::Finding(id) => reader.finding(*id),
@@ -301,9 +303,9 @@ pub fn add(
                 }
             }
         }
-        let reader = match passive_reader(workspace, &draft) {
+        let reader = match hint_reader(workspace, &engagement, &draft) {
             Ok(reader) => reader,
-            Err(code) => return fail(&context, code, "Passive Teapot metadata is unavailable."),
+            Err(refusal) => return refusal.respond(&context),
         };
         // Exploration flows carry Teapot's native session name, which the
         // declared `session.*` reference names (`session.bob` is `bob`).
@@ -1605,6 +1607,81 @@ pub(crate) fn passive_reader(
     build_reader(binding)
 }
 
+/// Why `lead add` has no Teapot project to read a hint from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HintRefusal {
+    /// The bound project is missing or unusable (shared custody).
+    Unbound(ErrorCode),
+    /// An isolated engagement whose operator binding names no exploration
+    /// project: the verifier's project is never read in its place.
+    ExplorationUnbound,
+}
+
+impl HintRefusal {
+    fn respond(self, context: &Context) -> ResponseV1 {
+        match self {
+            Self::Unbound(code) => fail(context, code, "Passive Teapot metadata is unavailable."),
+            Self::ExplorationUnbound => {
+                let mut response = fail(
+                    context,
+                    ErrorCode::AuthorityRequired,
+                    "This isolated engagement binds no exploration project to read Teapot hints from.",
+                );
+                response.advice.push(Advice {
+                    level: AdviceLevel::Error,
+                    r#type: "exploration-unbound".parse().expect("valid advice type"),
+                    message: "Under isolated custody lead add reads --flow and --from hints from the agent's exploration project, never the verifier's. The operator binds it in the runtime file's [exploration] table with scourge init --runtime. Until then add the lead with text, --class, --property and --slot.".parse().expect("valid advice text"),
+                });
+                response
+            }
+        }
+    }
+}
+
+/// The Teapot project `lead add` reads flow and finding hints from, by the
+/// engagement's custody tier. Shared custody: the bound project, where the
+/// agent explores. Isolated custody: the operator-bound exploration project,
+/// or a refusal; never the verifier's project (custody ADR, INV-48, INV-49).
+fn hint_project<'a>(
+    custody: Custody,
+    bound: Option<&'a TeapotProjectAuthority>,
+    exploration: Option<&'a TeapotProjectAuthority>,
+) -> Result<&'a TeapotProjectAuthority, HintRefusal> {
+    match custody {
+        Custody::Shared => bound.ok_or(HintRefusal::Unbound(ErrorCode::AuthorityRequired)),
+        Custody::Isolated => exploration.ok_or(HintRefusal::ExplorationUnbound),
+    }
+}
+
+/// The exploration project an isolated operator binding names.
+fn bound_exploration(
+    runtime: Option<&VerifierRuntimeAuthority>,
+) -> Option<&TeapotProjectAuthority> {
+    runtime
+        .filter(|runtime| runtime.custody == Custody::Isolated)
+        .and_then(|runtime| runtime.exploration.as_ref())
+}
+
+/// A passive reader over [`hint_project`]. This process is the operator's
+/// own `scourge` or the handler the broker started, both outside the worker
+/// boundary; only what lead add records for a hint leaves it.
+pub(crate) fn hint_reader(
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    draft: &EngagementDraft,
+) -> Result<PassiveTeapot, HintRefusal> {
+    let settings = draft.settings();
+    let project = hint_project(
+        settings.required_custody,
+        workspace
+            .authority
+            .teapot_projects
+            .get(settings.instrument.project.as_str()),
+        bound_exploration(workspace.resolve_verifier_runtime(engagement.as_str()).ok()),
+    )?;
+    build_reader(project).map_err(HintRefusal::Unbound)
+}
+
 fn build_reader(binding: &TeapotProjectAuthority) -> Result<PassiveTeapot, ErrorCode> {
     let path = |value: &std::path::Path| -> Result<AbsolutePath, ErrorCode> {
         value
@@ -1755,6 +1832,56 @@ mod tests {
             flow_ids: Vec::new(),
             producer_confidence: None,
         }
+    }
+
+    fn project(path: &str) -> TeapotProjectAuthority {
+        TeapotProjectAuthority {
+            executable: "/op/teapot".into(),
+            project: path.into(),
+            home: "/op/home".into(),
+            config_home: None,
+            data_home: None,
+            state_home: None,
+            cache_home: None,
+            runtime_dir: None,
+            wrapper: false,
+        }
+    }
+
+    #[test]
+    fn hints_are_read_from_the_custody_tiers_exploration_project() {
+        let verifier = project("/op/verifier");
+        let exploration = project("/op/exploration");
+        // Shared custody: the agent explores in the bound project.
+        assert_eq!(
+            hint_project(Custody::Shared, Some(&verifier), Some(&exploration)),
+            Ok(&verifier)
+        );
+        assert_eq!(
+            hint_project(Custody::Shared, None, None),
+            Err(HintRefusal::Unbound(ErrorCode::AuthorityRequired))
+        );
+        // Isolated custody: only the exploration project, never the bound
+        // verifier project in its place.
+        assert_eq!(
+            hint_project(Custody::Isolated, Some(&verifier), Some(&exploration)),
+            Ok(&exploration)
+        );
+        assert_eq!(
+            hint_project(Custody::Isolated, Some(&verifier), None),
+            Err(HintRefusal::ExplorationUnbound)
+        );
+        let refused = HintRefusal::ExplorationUnbound.respond(&Context::for_command("lead add"));
+        let error = refused.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::AuthorityRequired);
+        assert_eq!(error.commit_status, CommitStatus::NotCommitted);
+        assert_eq!(refused.effects, Effect::None);
+        assert!(
+            refused
+                .advice
+                .iter()
+                .any(|advice| advice.r#type.as_str() == "exploration-unbound")
+        );
     }
 
     // INV-22 (bn-22ck): the retry argv for an imported lead names the import

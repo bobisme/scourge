@@ -110,6 +110,19 @@ custody, and a third-party report lists the finding as verified. After the
 fixture's real fix, the worker's retest reads no violation and the third-party
 report lists the finding fixed within tested scope on isolated records. The
 worker is still refused the verifier's flows and engagement check.
+
+The --isolated lane also binds the agent's exploration project (bn-2wdm): a
+second Teapot project with its own proxy, named in the runtime file's
+[exploration] table, never the verifier's. The relay forwards to that proxy.
+The worker logs in as alice and bob and reads alice's order through the
+relay; the operator side of the exploration project then holds those
+sessions and runs Teapot's authz.idor scan there, as the bn-9dy runner does.
+The worker's `lead add --flow N` (bob's flow in the exploration project) is
+bound to that flow, and its `lead add --from teapot:finding:N` has origin
+teapot: the broker's handler read both from the exploration project. The
+verifier's project holds none of the worker's exploration, and after verify
+the worker's `lead add --flow` on a flow the verifier run recorded is refused
+(worker-verifier-flow).
 """
 
 import argparse
@@ -173,6 +186,8 @@ def sha256(path):
 OUTPUT = []
 # Scourge's own state directory for this run (set by main).
 STATE = []
+# Stop commands for the exploration project's engine (--isolated).
+EXPLORATION_STOPS = []
 
 
 def scourge(binary, *args, expect_ok=True):
@@ -1099,6 +1114,59 @@ def isolated_engagement():
     return out
 
 
+# One HTTP request from inside the worker, through the relay's read-only
+# socket mount: the worker image has Perl and no Python (bn-9dy runner).
+WORKER_HTTP = r"""
+use IO::Socket::UNIX;
+my ($method, $url, $cookie, $body) = @ARGV;
+my ($host) = $url =~ m{^http://([^/]+)};
+my $s = IO::Socket::UNIX->new(Peer => "/run/scourge/relay.sock") or die "relay: $!\n";
+my $req = "$method $url HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n";
+$req .= "Cookie: scourge_session=$cookie\r\n" if length $cookie;
+$req .= "Content-Type: application/json\r\nContent-Length: " . length($body) . "\r\n" if length $body;
+print $s "$req\r\n$body";
+local $/;
+print <$s>;
+"""
+
+
+def teapot_cli(argv, *words, stdin=None):
+    result = subprocess.run([*argv, "--json", *map(str, words)], input=stdin,
+                            capture_output=True, text=True, timeout=300, check=False)
+    try:
+        return result.returncode, json.loads(result.stdout)
+    except json.JSONDecodeError:
+        fail(f"teapot {' '.join(map(str, words[:3]))} printed no JSON: "
+             f"{result.stdout[-400:]!r} {result.stderr[-400:]!r}")
+
+
+def start_exploration(base, teapot, passfile):
+    """The agent's exploration project: another Teapot project with its own
+    proxy listener and no verifier session, as the operator runs it for the
+    relay. Returns its argv, its runtime-file table and its proxy listener."""
+    home = base / "x"
+    home.mkdir(mode=0o700)
+    (home / "run").mkdir(mode=0o700)
+    (home / "p").mkdir(mode=0o700)
+    argv = ["env", f"HOME={home}", f"XDG_RUNTIME_DIR={home / 'run'}", str(teapot),
+            "--project", str(home / "p")]
+    for words in (("projects", "init"), ("scope", "add", "127.0.0.1"),
+                  ("proxy", "start", "--listen", "127.0.0.1:0", "--detach", "--pass",
+                   str(passfile), "--no-enforce")):
+        code, answer = teapot_cli(argv, *words)
+        if code != 0:
+            fail(f"exploration teapot {' '.join(words[:2])}: {json.dumps(answer)[:400]}")
+    EXPLORATION_STOPS.append([*argv, "proxy", "stop"])
+    _, status = teapot_cli(argv, "proxy", "status")
+    listen = ((status.get("proxy") or {}).get("engine") or {}).get("listener")
+    if not listen:
+        fail(f"the exploration proxy names no listener: {json.dumps(status)[:400]}")
+    table = ["", "[exploration]", f'project = "{home / "p"}"', f'home = "{home}"',
+             f'runtime_dir = "{home / "run"}"']
+    print(f"exploration project: {home / 'p'}, proxy {listen}")
+    return argv, table, listen
+
+
 def qualify_host(state):
     """Run the qualification runner for this build, writing its record into
     `state` (scourge's own XDG_STATE_HOME for this run)."""
@@ -1145,6 +1213,7 @@ def refused_for_custody(response, status, reason):
 
 def isolated_flow(scourge_bin, workspace, base, lead_spec):
     """The --isolated lane after `init --runtime` (see the module docstring)."""
+    explore = lead_spec["explore"]
     state = STATE[0]
     _, setup = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
     boundary = setup.get("worker_boundary") or fail("status printed no worker boundary")
@@ -1191,6 +1260,22 @@ def isolated_flow(scourge_bin, workspace, base, lead_spec):
                      f"{result.stdout[-2000:]!r} {result.stderr[-2000:]!r}")
 
         print(f"worker: {' '.join(worker_argv[:12])} ... {WORKER_IMAGE} scourge ...")
+
+        def worker_http(method, url, cookie="", body=""):
+            argv = substitute(worker_argv, {
+                "COMMAND": ["perl", "-e", WORKER_HTTP, method, url, cookie, body]})
+            result = subprocess.run(argv, capture_output=True, timeout=120, check=False,
+                                    stdin=subprocess.DEVNULL)
+            if result.returncode != 0:
+                fail(f"worker HTTP {method} {url}: {result.stderr[-400:]!r}")
+            head, _, payload = result.stdout.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            cookies = [line.split(":", 1)[1].strip() for line in lines[1:]
+                       if line.lower().startswith("set-cookie:")]
+            return int(lines[0].split()[1]), cookies, payload.decode("utf-8", "replace")
+
+        explored_lead, imported_lead = explore_through_relay(
+            scourge_bin, workspace, worker, worker_http, explore, lead_spec["origin"])
         text_, claim_class, property_name, slots = lead_spec["lead"]
         slot_args = [arg for slot in slots for arg in ("--slot", slot)]
         code, lead = worker("lead", "add", text_, "--class", claim_class,
@@ -1295,19 +1380,26 @@ def isolated_flow(scourge_bin, workspace, base, lead_spec):
         print(f"worker retest (real fix): {got}; report --audience third_party: {lead_id} in "
               f"verified_fixed_within_tested_scope on {len(fixed[0]['records'])} isolated records")
 
-        # F-49 still holds with isolated verify enabled.
+        # F-49 still holds with isolated verify enabled, and with hints read
+        # from the exploration project: a flow the verifier run recorded is
+        # refused to the worker's lead add.
         flows = find_key(verdict, "flow_ids") or []
         flow = next((f for f in flows if isinstance(f, (int, str))), 1)
         _, refused = worker("show", f"teapot:flow:{flow}")
         _, check = worker("engagement", "check")
+        _, hinted = worker("lead", "add", "bob reads alice's order", "--flow", flow,
+                           "--class", claim_class, "--property", property_name, *slot_args)
         for name, response, advice in (("show teapot:flow", refused, "worker-verifier-flow"),
+                                       ("lead add --flow (verifier flow)", hinted,
+                                        "worker-verifier-flow"),
                                        ("engagement check", check, "worker-verifier-session")):
             types = [a.get("type") for a in response.get("advice") or []]
             if (response.get("error") or {}).get("code") != "AUTHORITY_REQUIRED" \
                     or advice not in types:
                 fail(f"the broker did not refuse the worker's {name}: {json.dumps(response)}")
-        print("worker show teapot:flow and engagement check: AUTHORITY_REQUIRED")
-        return lead_id, finding, verdict
+        print(f"worker show teapot:flow:{flow}, lead add --flow {flow} (a verifier flow) and "
+              "engagement check: AUTHORITY_REQUIRED")
+        return lead_id, finding, verdict, explored_lead, imported_lead
     finally:
         serving.terminate()
         try:
@@ -1315,6 +1407,94 @@ def isolated_flow(scourge_bin, workspace, base, lead_spec):
         except subprocess.TimeoutExpired:
             serving.kill()
             serving.wait(timeout=10)
+
+
+def explore_through_relay(scourge_bin, workspace, worker, worker_http, explore, origin):
+    """The worker explores in the exploration project through the relay; its
+    lead add --flow and --from teapot:finding resolve there (bn-2wdm)."""
+    argv = explore["argv"]
+    note = f"alice private note {os.urandom(6).hex()}"
+    cookies = {}
+    for who in ("alice", "bob"):
+        status, set_cookie, _ = worker_http(
+            "POST", f"{origin}/app/login", "",
+            json.dumps({"username": who, "password": ACCOUNTS[who]}))
+        cookie = next((c.split("=", 1)[1].split(";", 1)[0] for c in set_cookie
+                       if c.startswith("scourge_session=")), None)
+        if status != 200 or not cookie:
+            fail(f"{who}'s login through the relay answered {status}")
+        cookies[who] = cookie
+        explore["secrets"].append(cookie)
+    status, _, body = worker_http("POST", f"{origin}/app/api/orders", cookies["alice"],
+                                  json.dumps({"note": note}))
+    if status != 201:
+        fail(f"alice's create through the relay answered {status}")
+    path = f"/app/api/orders/{json.loads(body)['id']}"
+    for who in ("alice", "bob"):
+        status, _, body = worker_http("GET", f"{origin}{path}", cookies[who])
+        if status != 200 or note not in body:
+            fail(f"{who}'s read of {path} through the relay answered {status}")
+    _, listed = teapot_cli(argv, "flows", "list", f"path:{path}")
+    proxied = [f["id"] for f in listed.get("flows") or [] if f.get("origin") == "proxy"]
+    if len(proxied) != 2:
+        fail(f"the exploration project did not capture the worker's two reads: {listed}")
+    _, verifier = teapot_cli(explore["verifier_argv"], "flows", "list", f"path:{path}",
+                             "--count")
+    if (verifier.get("flows") or {}).get("matched") != 0:
+        fail(f"the verifier's project holds the worker's exploration: {verifier}")
+    print(f"worker explored through the relay: alice and bob read {path}; exploration "
+          f"project flows {proxied}, verifier project 0")
+
+    # The operator side of the exploration project: Teapot's own scanner over
+    # what the worker found, with the worker's sessions (bn-9dy runner).
+    for who in ("alice", "bob"):
+        code, created = teapot_cli(argv, "sessions", "create", who, "--domain", "127.0.0.1",
+                                   "--origin", origin, "--cookie", "scourge_session=-",
+                                   stdin=cookies[who])
+        if code != 0:
+            fail(f"exploration sessions create {who}: {json.dumps(created)[:300]}")
+    _, sent = teapot_cli(argv, "requests", "send", "GET", f"{origin}{path}", "--session",
+                         "alice")
+    _, scan = teapot_cli(argv, "--yes", "scan", "start", sent["sent"]["flow"], "--checks",
+                         "authz.idor", "--session", "alice", "--sessions", "alice,bob",
+                         "--max-requests", "40", "--wait")
+    ids = ((scan.get("scan") or {}).get("findings") or {}).get("ids") or []
+    if not ids:
+        fail(f"Teapot's scanner filed no finding in the exploration project: "
+             f"{json.dumps(scan)[:600]}")
+    _, bobs = teapot_cli(argv, "flows", "list", "session:bob", f"path:{path}", "method:GET",
+                         "status:200")
+    bob_flows = sorted(f["id"] for f in bobs.get("flows") or [])
+    if not bob_flows:
+        fail(f"the exploration project holds no flow of bob's session on {path}: {bobs}")
+    print(f"exploration project: Teapot scan filed finding {ids[0]}; bob's session read "
+          f"{path} as flow {bob_flows[0]}")
+
+    code, added = worker("lead", "add", "bob reads alice's order", "--flow", bob_flows[0],
+                         "--class", "web-authz/private-object-read", "--property", "orders",
+                         "--slot", "other=bob")
+    if code != 0 or not added.get("ok"):
+        fail(f"the worker's lead add --flow {bob_flows[0]} did not resolve against the "
+             f"exploration project: {json.dumps(added)}")
+    flow_lead = added["lead"]["id"]
+    _, plan = worker("verify", flow_lead, "--plan")
+    experiment = plan.get("experiment") or {}
+    if experiment.get("flow_ids") != [bob_flows[0]] or experiment.get("origin") != "local" \
+            or not str(experiment.get("endpoint", "")).endswith(path):
+        fail(f"the worker's lead is not bound to exploration flow {bob_flows[0]}: "
+             f"{json.dumps(experiment)}")
+    print(f"worker lead add --flow {bob_flows[0]}: {flow_lead} bound to flow "
+          f"{experiment['flow_ids']} ({experiment['endpoint']})")
+
+    code, imported = worker("lead", "add", "--from", f"teapot:finding:{ids[0]}")
+    lead = imported.get("lead") or {}
+    if code != 0 or lead.get("origin") != "teapot" \
+            or lead.get("source_ref") != f"teapot:finding:{ids[0]}":
+        fail(f"the worker's lead add --from teapot:finding:{ids[0]} did not resolve against "
+             f"the exploration project: {json.dumps(imported)}")
+    print(f"worker lead add --from teapot:finding:{ids[0]}: {lead['id']} origin teapot, "
+          f"Teapot's claim {lead.get('producer_confidence')} (not evidence)")
+    return flow_lead, lead["id"]
 
 
 def show(label, response):
@@ -1699,6 +1879,13 @@ def main():
         pass_digest = checked["digest"]
         print(f"hallpass check: ok, pass {checked['pass_id']} {pass_digest}")
 
+        explore = None
+        if args.isolated:
+            explore_argv, explore_table, explore_proxy = start_exploration(
+                base, args.teapot.resolve(), passfile)
+            explore = {"argv": explore_argv, "proxy": explore_proxy, "secrets": [],
+                       "project": base / "x" / "p"}
+
         runtime = operator / "runtime.toml"
         lines = [
             'schema_version = "scourge.operator-runtime.v1"',
@@ -1734,6 +1921,8 @@ def main():
                     lines.append(f'also = [{{ header = "X-Client-Id", source = "{client}" }}]')
         if registry_file is not None:
             lines += ["", "[registry]", f'file = "{registry_file}"']
+        if explore is not None:
+            lines += explore_table
         runtime.write_text("\n".join(lines) + "\n")
         runtime.chmod(0o600)
 
@@ -1764,15 +1953,22 @@ def main():
             if bound["verifier_runtime"].get("custody") != "isolated" \
                     or bound["verifier_runtime"].get("target_isolation") != "separate_principals":
                 fail(f"init --runtime did not bind isolated custody: {bound['verifier_runtime']}")
-            lead_id, finding, verdict = isolated_flow(
+            if os.path.realpath(bound["verifier_runtime"].get("exploration_project") or "") \
+                    != os.path.realpath(explore["project"]):
+                fail(f"init --runtime did not bind the exploration project: "
+                     f"{bound['verifier_runtime']}")
+            explore["verifier_argv"] = engine_stop[:-2]
+            lead_id, finding, verdict, explored_lead, imported_lead = isolated_flow(
                 scourge_bin, workspace, base,
-                {"lead": leads[0], "proxy": f"127.0.0.1:{fixture_port}",
-                 "origin": fixture_origin,
+                {"lead": leads[0], "proxy": explore["proxy"],
+                 "origin": fixture_origin, "explore": explore,
                  "secret": (operator / "admin-secret").read_text().strip()})
-            scan_for_secrets(secrets, [workspace, base / "state"])
+            scan_for_secrets(secrets + explore["secrets"], [workspace, base / "state"])
             print(f"operator-runtime-check: OK (isolated): {lead_id} {finding.get('status')} "
                   f"through the broker in the qualified worker boundary, custody isolated, "
-                  f"target_isolation separate_principals; third-party report lists it verified")
+                  f"target_isolation separate_principals; third-party report lists it verified; "
+                  f"exploration-project hints {explored_lead} (--flow) and {imported_lead} "
+                  f"(--from teapot:finding)")
             return
 
         if args.record_cap:
@@ -1957,6 +2153,8 @@ def main():
     finally:
         if engine_stop:
             subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
+        for stop in EXPLORATION_STOPS:
+            subprocess.run(stop, capture_output=True, timeout=60, check=False)
         if proxy is not None:
             proxy.shutdown()
         if fixture is not None and fixture.poll() is None:

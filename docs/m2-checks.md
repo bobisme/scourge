@@ -65,7 +65,14 @@ publishes `custody = isolated` and `target_isolation =
 separate_principals`, the badge reads `isolated custody`, and `report
 --audience third_party` lists the finding as verified. After a real fix, the
 worker's retest lists the finding as fixed within tested scope. The worker is
-still refused verifier flows and `engagement check`. The lane needs rootless
+still refused verifier flows and `engagement check`. The lane also binds the
+agent's exploration project (bn-2wdm): the relay forwards to that second
+Teapot project's proxy, the worker explores there as alice and bob, and its
+`lead add --flow N` and `lead add --from teapot:finding:N` resolve there (a
+lead bound to the flow; origin `teapot`), while the verifier's project holds
+none of the worker's flows. The selection and the `exploration-unbound`
+refusal are process tests in the same file, and the runtime table's
+refusals are in `crates/scourge/tests/operator_runtime_process.rs`. The lane needs rootless
 Podman, the cached image and the native pins, and is outside `just check`.
 The refusals are process tests in
 `crates/scourge/tests/isolated_verify_process.rs`, which `just check` runs,

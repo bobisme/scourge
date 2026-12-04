@@ -290,6 +290,7 @@ impl Fixture {
             registry: None,
             principal_slots: BTreeMap::new(),
             hallpass: None,
+            exploration: None,
         }
     }
 

@@ -97,6 +97,7 @@ fn runtime(declaration: &[u8]) -> VerifierRuntimeAuthority {
         )]
         .into(),
         hallpass: None,
+        exploration: None,
     }
 }
 

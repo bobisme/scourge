@@ -1221,3 +1221,125 @@ fn round_two_registry_vocabulary_is_accepted_and_each_refusal_names_its_field() 
         let _ = (name, value);
     }
 }
+
+// -- The exploration project of an isolated engagement (bn-2wdm) -------------
+
+/// The example engagement requiring isolated custody, with an `[exploration]`
+/// table naming an initialized Teapot project and its home under `explore/`.
+fn isolated_with_exploration(op: &Operator, table: &str) {
+    let isolated = String::from_utf8(EXAMPLE.to_vec()).unwrap().replace(
+        "required_custody = \"shared\"",
+        "required_custody = \"isolated\"",
+    );
+    fs::write(&op.declaration, isolated).unwrap();
+    let explore = op.base.join("explore");
+    fs::create_dir_all(explore.join("project/.teapot")).unwrap();
+    fs::create_dir_all(explore.join("run")).unwrap();
+    op.write_runtime(&format!("{}{table}", op.runtime_text()));
+}
+
+fn exploration_table(project: &Path, home: &Path) -> String {
+    format!(
+        "\n[exploration]\nproject = \"{}\"\nhome = \"{}\"\n",
+        project.display(),
+        home.display()
+    )
+}
+
+#[test]
+fn an_isolated_exploration_project_is_accepted_before_any_executable_is_touched() {
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    let table = format!(
+        "{}runtime_dir = \"{}\"\n",
+        exploration_table(&explore.join("project"), &explore),
+        explore.join("run").display()
+    );
+    isolated_with_exploration(&op, &table);
+    // Accepted: the next refusal is the stand-in Teapot's pin check.
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+}
+
+#[test]
+fn exploration_project_refusals_name_the_field() {
+    // Shared custody explores in the bound project: no exploration table.
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    fs::create_dir_all(explore.join("project/.teapot")).unwrap();
+    op.write_runtime(&format!(
+        "{}{}",
+        op.runtime_text(),
+        exploration_table(&explore.join("project"), &explore)
+    ));
+    let value = op.refused(&op.runtime, 2, "SCHEMA_INVALID", "exploration");
+    assert!(
+        value["field_errors"][0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("isolated engagement only")
+    );
+
+    // Missing, and not an initialized Teapot project.
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    isolated_with_exploration(&op, &exploration_table(&explore.join("absent"), &explore));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "exploration.project",
+    );
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    isolated_with_exploration(&op, &exploration_table(&explore.join("run"), &explore));
+    let value = op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "exploration.project",
+    );
+    assert_eq!(
+        value["field_errors"][0]["problem"],
+        "is not an initialized Teapot project"
+    );
+
+    // Around the verifier's runtime home, where Scourge provisions the
+    // verifier's own project.
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    isolated_with_exploration(
+        &op,
+        &exploration_table(&explore.join("project"), &op.operator),
+    );
+    op.refused(&op.runtime, 8, "AUTHORITY_REQUIRED", "exploration.home");
+
+    // Inside the inspected tree.
+    let op = Operator::new();
+    let planted = op.workspace.join("explore");
+    fs::create_dir_all(planted.join(".teapot")).unwrap();
+    isolated_with_exploration(&op, &exploration_table(&planted, &op.base.join("explore")));
+    op.refused(&op.runtime, 8, "AUTHORITY_REQUIRED", "exploration.project");
+
+    // Relative, and an unknown key in the table.
+    let op = Operator::new();
+    isolated_with_exploration(
+        &op,
+        "\n[exploration]\nproject = \"explore/project\"\nhome = \"explore\"\n",
+    );
+    op.refused(&op.runtime, 2, "SCHEMA_INVALID", "exploration.project");
+    let op = Operator::new();
+    let explore = op.base.join("explore");
+    isolated_with_exploration(
+        &op,
+        &format!(
+            "{}control_socket = \"/x\"\n",
+            exploration_table(&explore.join("project"), &explore)
+        ),
+    );
+    op.refused(&op.runtime, 2, "SCHEMA_INVALID", "exploration.*");
+}

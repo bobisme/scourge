@@ -763,6 +763,7 @@ exit 99
                 registry: None,
                 principal_slots: Default::default(),
                 hallpass: None,
+                exploration: None,
             };
             let state = base.join("state");
             fs::create_dir(&state).unwrap();
