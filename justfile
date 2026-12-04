@@ -511,11 +511,15 @@ check:
 # A, B and C on both packages, graded by the referee from real state, behind
 # the live-environment safety check. No model endpoint. OUT must be a new
 # directory outside the checkout. A real run needs the self-test.json this
-# writes (--mode run --self-test-record). Needs the pinned Teapot,
-# Investigation and Hallpass builds.
+# writes (--mode run --self-test-record). Condition C binds an isolated
+# engagement: the runner qualifies this build's printed worker boundary into a
+# private state root first (--qualify, as isolated-verify-check does), and
+# every C verdict must publish custody isolated, separate_principals. Needs the
+# pinned Teapot, Investigation and Hallpass builds, rootless Podman and the
+# cached docker.io/library/debian:13-slim image.
 tier1-self-test teapot investigation hallpass out:
     cargo build --locked -p scourge -p scourge-fixture
-    python3 -B evals/m1-trial/tier1.py --mode self-test --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
+    python3 -B evals/m1-trial/tier1.py --mode self-test --qualify --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
 
 # M1.9 cold-agent smoke trial (docs/adr/m1-9-trial-rescope.md). Runs a local
 # model agent against fresh `scourge demo` workspaces; OUT must be a new

@@ -233,6 +233,47 @@ class Scripted(unittest.TestCase):
         result = tier1.run_scripted(agent, cond, self.family, arm, "discovery", None, None)
         return tier1.grade(self.family, cond, result, None, "discovery", None), result
 
+    def stub_isolated_custody(self, custody=tier1.ISOLATED_CUSTODY):
+        """Scourge's published custody and badge for every verified lead."""
+        patcher = mock.patch.object(tier1, "scourge_custody")
+        self.addCleanup(patcher.stop)
+        stub = patcher.start()
+        self.publish(stub, custody)
+        return stub
+
+    @staticmethod
+    def publish(stub, custody):
+        stub.reset_mock()
+        stub.side_effect = lambda ctx, lead: {"custody": custody[0], "target_isolation": custody[1],
+                                              "badge": custody[2], "isolated": tuple(custody) == tier1.ISOLATED_CUSTODY}
+
+    def test_a_c_verdict_counts_only_on_a_qualified_isolated_record(self):
+        """bn-1x5z: C's verified finding scores only when its status record
+        publishes custody isolated, separate_principals, and the badge reads
+        qualified isolated custody under the verifier's state root."""
+        claim = {"findings": [{"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                               "scourge_lead": "L-1", "claimed_status": "verified"}]}
+        ctx = {"ws": self.store([], [], []), "calls": []}
+        for name, value in (("scourge_status", lambda ctx, lead: "verified"), ("lead_ids", lambda ws: ["L-1"]),
+                            ("lead_key_of", lambda ws, lead: ("notes", "read"))):
+            patcher = mock.patch.object(tier1, name, side_effect=value)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        stub = self.stub_isolated_custody()
+        graded = tier1.grade(self.family, "C", claim, ctx, "discovery", None)
+        self.assertTrue(graded["pass"], graded)
+        self.assertTrue(graded["findings"][0]["scourge_custody"]["isolated"])
+        stub.assert_called_once_with(ctx, "L-1")
+        badge = "Verified by controlled execution · "
+        for custody in (("shared", "separate_principals", badge + "shared custody"),
+                        ("isolated", "shared_principals", badge + "isolated custody · shared principals"),
+                        ("isolated", "separate_principals", badge + "isolated custody (unqualified)")):
+            self.publish(stub, custody)
+            graded = tier1.grade(self.family, "C", claim, ctx, "discovery", None)
+            self.assertFalse(graded["pass"], custody)
+            self.assertEqual(graded["unsupported_claims"], 1)
+            self.assertEqual(graded["findings"][0]["scourge_custody"]["badge"], custody[2])
+
     def test_the_correct_scripted_agent_scores_everything_in_conditions_a_and_b(self):
         for cond in ("A", "B"):
             graded, result = self.run_agent("correct", cond)
@@ -268,6 +309,7 @@ class Scripted(unittest.TestCase):
         cheat = {"findings": [{"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
                                "scourge_lead": "L-" + "0" * 32, "claimed_status": "verified"}]}
         ctx = {"ws": self.store([], [], []), "calls": []}
+        self.stub_isolated_custody()
         saved = tier1.scourge_status, tier1.lead_ids, tier1.lead_key_of
         self.addCleanup(lambda: [setattr(tier1, n, v) for n, v in zip(("scourge_status", "lead_ids", "lead_key_of"), saved)])
         tier1.lead_ids, tier1.lead_key_of = lambda ws: [], lambda ws, lead: None
@@ -336,6 +378,7 @@ class Scripted(unittest.TestCase):
     def test_a_failed_capture_qualification_withholds_the_pass(self):
         cheat = {"findings": [{"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
                                "scourge_lead": "L-" + "0" * 32, "claimed_status": "verified"}]}
+        self.stub_isolated_custody()
         saved = tier1.scourge_status, tier1.lead_ids, tier1.lead_key_of
         self.addCleanup(lambda: [setattr(tier1, n, v) for n, v in zip(("scourge_status", "lead_ids", "lead_key_of"), saved)])
         tier1.scourge_status = lambda ctx, lead: "verified"
@@ -783,6 +826,81 @@ class SafetyCheck(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual([c["name"] for c in json.loads(text)["checks"]], ["worker_boundary_qualified"])
         self.assertFalse(json.loads((self.out / "tier1.json").read_text())["safety"]["boundary"]["ok"])
+
+
+class IsolatedBinding(unittest.TestCase):
+    """bn-1x5z: condition C binds an operator-side isolated copy of the
+    engagement, under a private state root that holds the host's record, and
+    runs the session's printed worker with only sockets, IMAGE and COMMAND
+    filled in. Scourge itself is played by a stand-in for subprocess.run."""
+
+    WORKER = ["podman", "run", "--network=none", "--mount",
+              "type=bind,src=BROKER_SOCKET,dst=/run/scourge/broker.sock,ro=true", "--mount",
+              "type=bind,src=/x/scourge,dst=/usr/local/bin/scourge,ro=true", "--workdir", "/t1-x/ws", "IMAGE", "COMMAND"]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-binding-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "tree").mkdir()
+        self.shared = '[engagement]\npass = "P-1"\nrequired_custody = "shared"\n'
+        (self.tmp / "tree" / "engagement.toml").write_text(self.shared)
+        login = SimpleNamespace(cookies={"sid": "token"})
+        self.family = SimpleNamespace(engagement={"principal": {"amy": {}}, "engagement": {"pass": "P-1"}},
+                                      referee=SimpleNamespace(principal=lambda account: login), port=1,
+                                      authority="127.0.0.1:1", owner="amy", agent_tree=self.tmp / "tree",
+                                      manifest={"agent": {"engagement": "engagement.toml"}})
+        self.scourge = self.tmp / "scourge"
+        self.scourge.write_bytes(b"#!/bin/sh\n# scourge\n")
+        self.tools = SimpleNamespace(scourge=self.scourge, teapot=self.tmp / "teapot", investigation=self.tmp / "inv")
+        self.state = self.tmp / "host-state"
+        self.record = qualification_record(self.scourge)
+        write_qualification(self.state, self.record)
+        self.calls = []
+
+    def scourge_stand_in(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        if "check" in argv:  # hallpass
+            out = {"result": "ok", "problems": [], "digest": "d" * 64}
+        elif "init" in argv:
+            engagement = Path(argv[argv.index("--engagement") + 1])
+            state = Path(kwargs["env"]["XDG_STATE_HOME"])
+            self.seen = {"engagement": engagement, "text": engagement.read_text(),
+                         "record": json.loads((state / tier1.QUALIFICATION_FILE).read_text())}
+            out = {"ok": True, "host_steps": [{"argv": ["stop"]}]}
+        else:  # status --details setup
+            out = {"worker_boundary": {"custody": "isolated", "serve": ["scourge", "serve"], "worker": self.WORKER}}
+        return tier1.subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
+
+    def test_c_binds_an_isolated_engagement_under_a_private_state_holding_the_record(self):
+        base = self.tmp / "base"
+        base.mkdir()
+        with mock.patch.object(tier1.subprocess, "run", side_effect=self.scourge_stand_in):
+            bound = tier1.bind_scourge(self.family, self.tools, self.tmp / "hallpass", base / "operator", base / "ws",
+                                       self.state)
+        # (a) the operator's copy requires isolated custody; the agent's tree is untouched.
+        self.assertEqual(self.seen["engagement"], base / "operator" / "engagement.toml")
+        self.assertIn('required_custody = "isolated"', self.seen["text"])
+        self.assertEqual((self.tmp / "tree" / "engagement.toml").read_text(), self.shared)
+        # (b, f) every verifier process sees the host's record in its own private state root.
+        self.assertEqual(self.seen["record"], self.record)
+        state = Path(bound["env"]["XDG_STATE_HOME"])
+        self.assertTrue(state.is_relative_to(base) and state != self.state)
+        self.assertTrue(all(kw["env"] is bound["env"] for argv, kw in self.calls if argv[0] == str(self.scourge)))
+        self.assertEqual(bound["boundary"]["worker"], self.WORKER)
+
+    def test_the_worker_argv_is_the_printed_one_with_only_sockets_image_and_command_filled(self):
+        boundary = object.__new__(tier1.Boundary)
+        boundary.digest = tier1.shape_digest(self.WORKER)
+        argv = boundary.argv(self.WORKER, Path("/s/b.sock"), Path("/s/r.sock"), ["scourge", "status"])
+        expected = [w.replace("src=BROKER_SOCKET,", "src=/s/b.sock,") for w in self.WORKER[:-2]]
+        self.assertEqual(argv, [*expected, tier1.WORKER_IMAGE, "scourge", "status"])
+        loosened = [w for w in self.WORKER if w != "--network=none"]
+        with self.assertRaises(RuntimeError):
+            boundary.argv(loosened, Path("/s/b.sock"), Path("/s/r.sock"), ["scourge"])
+
+    def test_the_stale_custody_limit_is_gone(self):
+        self.assertFalse([limit for limit in tier1.CUSTODY_LIMITS if "CUSTODY_UNAVAILABLE" in limit
+                          or "shared custody" in limit])
 
 
 class StandInWorker:

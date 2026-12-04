@@ -1,0 +1,3 @@
+{"ts":"2026-12-04T04:51:20.358811552Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-3877cc","jj_change_id":"detached:863e04925d8034f49f23e74da77993e9ff638fe5","scm_kind":"git","scm_anchor":"detached:863e04925d8034f49f23e74da77993e9ff638fe5","initial_commit":"863e04925d8034f49f23e74da77993e9ff638fe5","base_commit":"7bdba57d0773b0bb0515e2cb006d775fde3211ef","title":"bn-1x5z"}}
+{"ts":"2026-12-04T04:51:20.519199738Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-3877cc","target_commit":"863e04925d8034f49f23e74da77993e9ff638fe5"}}
+{"ts":"2026-12-04T04:51:21.832787286Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-3877cc","final_commit":"863e04925d8034f49f23e74da77993e9ff638fe5"}}
