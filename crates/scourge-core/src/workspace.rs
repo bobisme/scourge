@@ -198,8 +198,9 @@ pub struct VerifierRuntimeAuthority {
     pub paired_origin: Option<crate::rounds::TargetOrigin>,
     /// Operator-admitted environment classification for verification records.
     pub environment_kind: crate::wire::EnvironmentKind,
-    /// Custody actually provided by this runtime. The current in-process
-    /// adapter admits only shared custody.
+    /// The custody tier the operator bound: the engagement's
+    /// `required_custody`. An isolated binding is recorded as isolated only
+    /// for a run whose preflight found the host's qualified worker boundary.
     pub custody: crate::wire::Custody,
     /// Target-account isolation established independently of runtime identity.
     pub target_isolation: crate::wire::TargetIsolation,
@@ -401,8 +402,19 @@ fn valid_runtime(binding: &VerifierRuntimeAuthority) -> bool {
                 && m.pass_digest() == &binding.pass.digest
                 && m.target_version() == &binding.target
         })
-        && binding.custody == crate::wire::Custody::Shared
-        && binding.target_isolation == crate::wire::TargetIsolation::SeparatePrincipalsUnconfined
+        // The operator binds the engagement's required tier: shared custody
+        // admits at most unconfined separate principals, isolated custody
+        // separate principals behind the qualified boundary (plan §3.4).
+        && matches!(
+            (binding.custody, binding.target_isolation),
+            (
+                crate::wire::Custody::Shared,
+                crate::wire::TargetIsolation::SeparatePrincipalsUnconfined
+            ) | (
+                crate::wire::Custody::Isolated,
+                crate::wire::TargetIsolation::SeparatePrincipals
+            )
+        )
         && binding.principal_slots.iter().all(|(slot, value)| {
             matches!(slot.as_str(), "owner" | "other") && !value.provenance.as_str().is_empty()
         })

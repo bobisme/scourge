@@ -12,7 +12,7 @@ and "Remaining gate" in [m1-checks.md](m1-checks.md). The plan's package table
 | M2.1 Second oracle and intermittent profile | bn-lkm | bn-9ddv fixture modes · bn-hnf5 oracle · bn-2t9h mutation and properties · bn-esx7 intermittent profile · bn-hm3e guide |
 | M2.2 Retest | bn-1ar | bn-isz7 `retest --plan` · bn-akc7 `retest` · bn-3jst applicability · bn-1g9c intermittent retest |
 | M2.3 Crash matrix, cancel, cleanup | bn-299 | bn-1bxq fault harness · bn-2kqf rows to the lost response · bn-3rtt rows from capture to report · bn-20fg cancel · bn-18gy close and prior objects |
-| M2.4 Isolated tier | bn-282 | bn-2v48 `serve` · bn-3qi8 broker refusals · bn-13w6 worker boundary · bn-2ds1 `target_isolation` · bn-3pfw qualification runner and record · bn-33ix tamper attempts |
+| M2.4 Isolated tier | bn-282 | bn-2v48 `serve` · bn-3qi8 broker refusals · bn-13w6 worker boundary · bn-2ds1 `target_isolation` · bn-3pfw qualification runner and record · bn-33ix tamper attempts · bn-1xsu isolated verify and retest |
 | M2.5 Report and bundle | bn-okl | bn-1vw report · bn-bv9 export · bn-2ey `bundle check` · bn-1td clean recipient (kept as filed) |
 | M2.6 Dispositions, `next`, `handoff` | bn-1tz | bn-hy3g object · bn-2qeo refute · bn-3ftz `next` · bn-39hx `handoff` · bn-g53f retraction |
 | M2.7 Authority and accounting | bn-2sc | bn-t48j pass lifecycle and stop · bn-398i budget and attribution · bn-3hvt enforcement |
@@ -51,6 +51,26 @@ validation and its reading by `status --details setup` and the custody badge
 are in `just check` (`crates/scourge/src/qualification.rs`,
 `crates/scourge/tests/isolated_qualification_process.rs`). See
 [the custody ADR](adr/custody-topology.md#qualification-record).
+
+## Isolated verify and retest (M2.4.6)
+
+`just isolated-verify-check TEAPOT INVESTIGATION HALLPASS` (bn-1xsu) binds
+an engagement that requires isolated custody with `scourge init --runtime`.
+It qualifies this host's printed worker boundary for this build into the
+run's own state directory, never `~/.local/state`. Then it runs every lead
+command as the printed rootless Podman worker through the broker. A missing
+record and a stale record each refuse the worker's `verify` with
+`CUSTODY_UNAVAILABLE`, before any run. With a current record, the verify
+publishes `custody = isolated` and `target_isolation =
+separate_principals`, the badge reads `isolated custody`, and `report
+--audience third_party` lists the finding as verified. After a real fix, the
+worker's retest lists the finding as fixed within tested scope. The worker is
+still refused verifier flows and `engagement check`. The lane needs rootless
+Podman, the cached image and the native pins, and is outside `just check`.
+The refusals are process tests in
+`crates/scourge/tests/isolated_verify_process.rs`, which `just check` runs,
+both direct and through a broker. See
+[the custody ADR](adr/custody-topology.md#isolated-verify-and-retest).
 
 The Tier 1 runner (bn-sdz3) runs condition C's agent as this worker and
 refuses to score (exit 3, before any process) unless the record is qualified

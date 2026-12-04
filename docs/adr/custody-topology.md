@@ -227,6 +227,91 @@ qualified for the running executable. Otherwise it shows `isolated custody
 proof: it shows that this boundary configuration, on this host and image,
 passed these probes (INV-38).
 
+### Isolated verify and retest
+
+M2.4.6 (bn-1xsu) lets an engagement with `required_custody = "isolated"`
+verify. The operator binds it with `scourge init --runtime`, outside the
+worker boundary. The binding records custody `isolated` and target isolation
+`separate_principals`, and every principal still needs its own
+`verifier_session`. The binding is the operator's side of the printed worker
+boundary. It is not a claim about one run.
+
+Each `verify` and `retest` reads the host's qualification record before it
+declares a run. The check is done by the process that runs the verifier.
+That process is either the handler that the broker started or the operator's
+own `scourge`, so it is always outside the boundary. The process reads the
+record from the operator's state root (`$XDG_STATE_HOME`), never from the
+worker. It judges the record for its own executable and for the worker
+command shape that this workspace prints. If the record is `missing`,
+`failed`, `stale` or `unreadable`, the run is refused with
+`CUSTODY_UNAVAILABLE`, `commit_status = "not_committed"` and
+`effects = "none"`. The response has a `qualification` object that holds the
+status, the reason and the recipe (`just qualify-isolated-custody`). No run
+row exists, the run cap is not used, Hallpass is not asked and nothing is
+sent. `verify --plan` shows the same `qualification` and lists the blocker.
+In `scourge-core`, preflight refuses an isolated engagement when the services
+carry no `QualifiedBoundary`. This check comes before the binding check and
+before any adapter call. The live executor refuses an admission whose custody
+is not isolated. A run that is admitted records `custody = isolated`.
+`run_target_isolation` gives it `separate_principals` only when each role's
+verifier session is private: not an exploration session and not shared with
+another role. Otherwise the run records `shared_principals`.
+
+**Who may request an isolated run.** Both the worker, through the broker, and
+the operator, directly. The route of the request is not evidence of custody.
+The broker cannot tell a container from a host process: both have the
+operator's uid. A handler the broker starts and the operator's own `scourge`
+are the same process, with the same binding, stores and verifier project.
+Custody answers one question: could the worker have altered what the verifier
+saw or recorded? The answer depends on where the worker runs and what it
+holds, not on who typed `verify`. A requirement to use the broker would not
+protect anything more. It would only hide the real basis of the claim.
+
+**When a record may say `separate_principals` (INV-49).** A record says it
+only when all of these are true at run time:
+
+1. The engagement requires isolated custody, and the operator bound it as
+   isolated.
+2. The host's qualification record is current for the running `scourge`
+   executable and the printed boundary shape. That means every probe passed
+   in that boundary, including no control socket and no store access. It
+   also means all eight tamper attempts were refused under separate
+   principals, attempt 07 (use a verifier session or flow) included.
+3. Every role sends under a verifier session that is no role's exploration
+   session and is not shared between roles.
+
+The worker never holds the verifier's material for these reasons. Verifier
+sessions and flows are in the bound Teapot project, and the printed worker
+never mounts that project. The worker explores through the relay to another
+project's proxy (`EXPLORATION_PROXY`, "never the verifier's project"). The
+broker refuses `engagement check`, `show teapot:flow:N` and `lead add --flow`
+on a verifier flow. The qualification record shows that this configuration
+holds on this host.
+
+**What the label still rests on.** The operator declares two things that
+Scourge cannot observe. First, the assessed agent runs only inside the
+printed worker. Second, the agent did not get verifier credentials by another
+route, for example in its image, its `COMMAND`, or an earlier shared-tier run
+that used the same verifier accounts. When an engagement moves from shared to
+isolated custody, rotate the verifier accounts. A same-uid process on the
+host that is not confined can reach the broker socket and the stores. Such a
+process is outside the documented boundary (§3.4 "Not prevented"). The
+record does not name the qualification that the run used. The badge,
+`status --details setup` and this check read the host's current record.
+
+Readers do not change. The badge shows `isolated custody` on a host whose
+record qualifies the running executable. A third-party report counts only
+isolated records as verified or fixed (INV-47). `bundle check` states the
+limits of each tier. `just isolated-verify-check TEAPOT INVESTIGATION
+HALLPASS` runs the full path on the native pins. It qualifies the host for
+this build into the run's private state directory. It binds an isolated
+engagement and starts the printed broker and relay. Then every lead command
+runs as the printed Podman worker. A missing record and a stale record each
+refuse the worker's verify. With a current record, the verify publishes an
+isolated, `separate_principals` record, and the third-party report lists the
+finding as verified. After the fixture's real fix, the worker's retest reads
+fixed within tested scope on isolated records.
+
 ## Target isolation
 
 | Configuration | Record `target_isolation` | What supports the label |

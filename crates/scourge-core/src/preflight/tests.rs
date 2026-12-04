@@ -436,6 +436,7 @@ struct FakeServices {
     mutate_readback: AtomicBool,
     durable: Option<(PathBuf, RequestScope, RequestKey)>,
     refusal: Mutex<Option<ServiceRefusal>>,
+    boundary: Option<QualifiedBoundary>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -454,6 +455,10 @@ impl sealed::Sealed for FakeServices {}
 
 impl PreflightServices for FakeServices {
     type Admission = FakeAdmission;
+
+    fn qualified_boundary(&self) -> Option<&QualifiedBoundary> {
+        self.boundary.as_ref()
+    }
 
     fn admit(
         &self,
@@ -638,6 +643,45 @@ fn success_declares_before_adapters_and_links_exact_evidence_readback() {
             Ok(())
         })
         .unwrap();
+}
+
+fn isolated_manifest() -> ManifestRevision {
+    let source = std::str::from_utf8(ENGAGEMENT).unwrap().replace(
+        "required_custody = \"shared\"",
+        "required_custody = \"isolated\"",
+    );
+    EngagementDraft::parse_toml(source.as_bytes())
+        .unwrap()
+        .accept(PassPin {
+            reference: &pass_ref(),
+            digest: &pass_digest(),
+        })
+        .unwrap()
+}
+
+/// bn-1xsu: with the host's qualified worker boundary, an isolated
+/// engagement passes the custody check and reaches the adapters.
+#[test]
+fn required_isolated_custody_with_a_qualified_boundary_reaches_the_adapters() {
+    let fixture = Fixture::with_manifest(isolated_manifest(), &pass_digest());
+    let run = fixture.run();
+    let services = FakeServices {
+        boundary: Some(QualifiedBoundary {
+            boundary: "b".repeat(64),
+            expires_at: u64::MAX,
+        }),
+        ..fake_for(&fixture, &run)
+    };
+    let request = fixture.request(&run, PassState::Active(fixture.engagement.pass_digest()));
+    let declared = declare(&mut fixture.store.borrow_mut(), request.declaration).unwrap();
+    prepare_declared(
+        &mut fixture.store.borrow_mut(),
+        &fixture.locks,
+        declared,
+        || Ok((&services, request.pass)),
+    )
+    .unwrap();
+    assert!(services.calls.lock().unwrap().contains(&"admit"));
 }
 
 #[test]

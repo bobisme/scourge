@@ -27,7 +27,7 @@ use crate::{
     ids::SessionName,
     operator_registry::{self as registry, OperatorRegistry},
     rounds::TargetOrigin,
-    wire::{Custody, EnvironmentKind, ErrorCode},
+    wire::{EnvironmentKind, ErrorCode},
 };
 
 pub const RUNTIME_SCHEMA: &str = "scourge.operator-runtime.v1";
@@ -622,18 +622,6 @@ pub fn load_runtime(
     };
     check_declared_operations(draft, registry.as_ref())?;
 
-    let settings = draft.settings();
-    if settings.required_custody != Custody::Shared {
-        return Err(RuntimeRefusal {
-            code: ErrorCode::CustodyUnavailable,
-            refusal: FieldRefusal {
-                source: "engagement",
-                field: "engagement.required_custody".to_owned(),
-                problem: "an operator runtime binds shared custody; isolated custody needs the broker setup".to_owned(),
-            },
-        });
-    }
-
     let teapot = existing(
         &raw.executables.teapot,
         root,
@@ -690,8 +678,11 @@ pub fn load_runtime(
         }
     };
 
-    // Shared custody here records separate_principals_unconfined, so every
-    // principal needs a verifier session of its own (plan §3.4).
+    // Shared custody here records separate_principals_unconfined and
+    // isolated custody separate_principals, so every principal needs a
+    // verifier session of its own (plan §3.4). An isolated binding is the
+    // operator's side of the printed worker boundary: each run still needs
+    // the host's qualification record (INV-38).
     let mut declared = BTreeSet::new();
     let mut required = BTreeSet::new();
     for principal in draft.principals().values() {

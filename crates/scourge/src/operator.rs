@@ -369,6 +369,12 @@ fn success(
                 .map(|session| session.as_str())
                 .collect::<Vec<_>>(),
             "owner": runtime.owner.as_ref().map(|owner| owner.as_str()),
+            "custody": workspace.authority.verifier_runtime.get(name).map(|bound| bound.custody),
+            "target_isolation": workspace
+                .authority
+                .verifier_runtime
+                .get(name)
+                .map(|bound| bound.target_isolation),
             "registry": runtime.registry.as_ref().map(|registry| json!({
                 "digest": registry.digest.as_str(),
                 "resources": registry.resources.keys().collect::<Vec<_>>(),
@@ -390,6 +396,25 @@ fn success(
         response.advice.push(Advice {
             level: AdviceLevel::Info,
             r#type: "operator-host-step".parse().expect("advice type"),
+            message,
+        });
+    }
+    // An isolated binding is the operator's side of the printed worker
+    // boundary. Each run still needs the host's qualification record for
+    // this scourge and that boundary (INV-38).
+    let isolated = workspace
+        .authority
+        .verifier_runtime
+        .get(name)
+        .is_some_and(|bound| bound.custody == scourge_core::wire::Custody::Isolated);
+    let message = format!(
+        "Isolated custody: run the agent only in the worker boundary that status --details setup prints. Each verify and retest needs this host's qualification record for this scourge and that boundary: {}",
+        crate::qualification::RECIPE
+    );
+    if let (true, Ok(message)) = (isolated, message.parse()) {
+        response.advice.push(Advice {
+            level: AdviceLevel::Info,
+            r#type: "isolated-qualification".parse().expect("advice type"),
             message,
         });
     }

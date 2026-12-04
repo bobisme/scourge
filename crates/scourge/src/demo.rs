@@ -968,9 +968,11 @@ fn runtime(
     )
 }
 
-/// The verifier runtime the demo and an operator runtime both bind: shared
-/// custody with separate, unconfined verifier principals, and the owner slot
-/// bound by the operator when `owner` is given.
+/// The verifier runtime the demo and an operator runtime both bind: the
+/// engagement's required custody, with separate verifier principals
+/// (unconfined in shared custody), and the owner slot bound by the operator
+/// when `owner` is given. An isolated binding records isolated custody only
+/// for a run that finds the host's qualified worker boundary (INV-38).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bound_runtime(
     artifact: ManifestArtifactPin,
@@ -1001,8 +1003,11 @@ pub(crate) fn bound_runtime(
         origin,
         paired_origin: None,
         environment_kind,
-        custody: Custody::Shared,
-        target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+        custody: manifest.settings().required_custody,
+        target_isolation: match manifest.settings().required_custody {
+            Custody::Shared => TargetIsolation::SeparatePrincipalsUnconfined,
+            Custody::Isolated => TargetIsolation::SeparatePrincipals,
+        },
         registry: None,
         principal_slots: owner
             .map(|slot| ("owner".parse().expect("owner slot"), slot))

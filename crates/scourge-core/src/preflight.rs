@@ -353,11 +353,36 @@ pub struct PreflightAccounting<'a> {
     exact_per_run: bool,
 }
 
+/// The host's qualified worker boundary, as the verifying process found it
+/// before declaring the run (plan §3.4, INV-38, INV-49).
+///
+/// The caller outside the worker boundary reads the host's qualification
+/// record and judges it for the running `scourge` executable and the worker
+/// boundary this workspace prints. Only a current, passing record yields this
+/// value. Preflight refuses an engagement that requires isolated custody
+/// without it, and a run admitted with it records `custody = isolated`. It
+/// says that this boundary configuration passed the probes and the eight
+/// tamper attempts on this host; it does not observe where the agent ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QualifiedBoundary {
+    /// SHA-256 of the printed worker command's shape that qualified.
+    pub boundary: String,
+    /// When the record stops qualifying, in seconds since the Unix epoch.
+    pub expires_at: u64,
+}
+
 /// The checks whose implementations own the qualified Teapot and Evidence
 /// adapters. Test implementations can prove ordering without opening a process
 /// or a network path.
 pub trait PreflightServices: sealed::Sealed {
     type Admission;
+
+    /// Whether the verifier runs for a qualified worker boundary. Preflight
+    /// refuses an engagement that requires isolated custody without one,
+    /// before any binding check or adapter call.
+    fn qualified_boundary(&self) -> Option<&QualifiedBoundary> {
+        None
+    }
 
     fn check_runtime_binding(
         &self,
@@ -395,6 +420,8 @@ pub struct LiveServices<'a> {
     evidence: &'a Evidence,
     /// Operator runtime resolved for the selected engagement before opening adapters.
     runtime: &'a VerifierRuntimeAuthority,
+    /// The host's qualified worker boundary, when the caller found one.
+    boundary: Option<QualifiedBoundary>,
 }
 
 impl<'a> LiveServices<'a> {
@@ -413,7 +440,16 @@ impl<'a> LiveServices<'a> {
             teapot,
             evidence,
             runtime,
+            boundary: None,
         })
+    }
+
+    /// Run for the host's qualified worker boundary (isolated custody). The
+    /// caller judged the qualification record before declaring the run.
+    #[must_use]
+    pub fn with_qualified_boundary(mut self, boundary: QualifiedBoundary) -> Self {
+        self.boundary = Some(boundary);
+        self
     }
 
     fn check_pass_file(&self, pass_file: &AbsolutePath) -> Result<(), PreflightError> {
@@ -473,6 +509,10 @@ impl LiveAdmission<'_> {
 impl<'a> PreflightServices for LiveServices<'a> {
     type Admission = LiveAdmission<'a>;
 
+    fn qualified_boundary(&self) -> Option<&QualifiedBoundary> {
+        self.boundary.as_ref()
+    }
+
     fn check_runtime_binding(
         &self,
         manifest: &ManifestRevision,
@@ -510,6 +550,10 @@ impl<'a> PreflightServices for LiveServices<'a> {
         binding: PreflightAccounting<'_>,
     ) -> Result<Self::Admission, PreflightError> {
         self.check_pass_file(binding.pass_file)?;
+        // Isolated custody is recorded only for a qualified boundary.
+        if self.runtime.custody == Custody::Isolated && self.boundary.is_none() {
+            return Err(PreflightError::CustodyUnavailable);
+        }
         let started_at = Timestamp::now_utc();
         let instrument = self
             .teapot
@@ -943,9 +987,6 @@ fn lock_declared<'a>(
     if acceptance.run.state != RunState::Declared || !acceptance.run.steps.is_empty() {
         return Err(PreflightError::Replay);
     }
-    if request.engagement.settings().required_custody == Custody::Isolated {
-        return Err(PreflightError::CustodyUnavailable);
-    }
     if request.engagement.revision() != acceptance.engagement_revision {
         return Err(StoreError::RevisionConflict.into());
     }
@@ -1005,6 +1046,14 @@ pub fn prepare_declared<'s, 'p, S: PreflightServices + 's>(
 
     let outcome = (|| {
         let (services, pass) = open()?;
+        // Isolated custody needs the host's qualified worker boundary, found
+        // by the caller before the run was declared (INV-38). Without it the
+        // run is refused before any binding check, adapter call or send.
+        if engagement.settings().required_custody == Custody::Isolated
+            && services.qualified_boundary().is_none()
+        {
+            return Err(PreflightError::CustodyUnavailable);
+        }
         services.check_runtime_binding(
             request.engagement,
             request.manifest_artifact,

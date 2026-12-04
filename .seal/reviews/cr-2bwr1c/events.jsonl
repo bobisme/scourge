@@ -1,0 +1,3 @@
+{"ts":"2026-12-04T03:58:31.219938326Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-2bwr1c","jj_change_id":"detached:32c833180ffbac75ebb1f0578f485f0b33868a72","scm_kind":"git","scm_anchor":"detached:32c833180ffbac75ebb1f0578f485f0b33868a72","initial_commit":"32c833180ffbac75ebb1f0578f485f0b33868a72","base_commit":"976bdf73e606b259e8e1e6384fb7087817b85518","title":"bn-1xsu"}}
+{"ts":"2026-12-04T03:58:31.307477079Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-2bwr1c","target_commit":"32c833180ffbac75ebb1f0578f485f0b33868a72"}}
+{"ts":"2026-12-04T03:58:32.325868908Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-2bwr1c","final_commit":"32c833180ffbac75ebb1f0578f485f0b33868a72"}}

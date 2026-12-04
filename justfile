@@ -174,6 +174,19 @@ record-cap-check teapot investigation hallpass:
     cargo build --offline --locked -p scourge -p scourge-fixture
     python3 -B scripts/operator-runtime-check.py --record-cap --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
+# Verify under isolated custody through the broker (bn-1xsu): qualify this
+# host's printed worker boundary for this build into the run's private state
+# directory, bind an isolated engagement with `init --runtime`, and run every
+# lead command as the printed rootless Podman worker. A missing or stale
+# record refuses before any run; with the current record the worker's verify
+# publishes custody isolated and target_isolation separate_principals, and a
+# third-party report lists the finding as verified. Needs rootless Podman, the
+# cached docker.io/library/debian:13-slim image and the native pins.
+[positional-arguments]
+isolated-verify-check teapot investigation hallpass:
+    cargo build --offline --locked -p scourge -p scourge-fixture
+    python3 -B scripts/operator-runtime-check.py --isolated --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+
 # Retest the development fixture's fix modes (real fix, partial route, one
 # hidden field, broken login, removed endpoint) on the native pins, in
 # sequential and paired mode (bn-akc7). Starts the fixture twice, as the

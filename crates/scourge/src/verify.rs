@@ -11,8 +11,8 @@ use scourge_core::{
     ids::{EngagementId, LeadId, RequestKey},
     planning::verification_claim,
     preflight::{
-        LiveServices, PreflightDeclaration, PreflightError, PreflightPass, RunLocks, declare,
-        prepare_declared,
+        LiveServices, PreflightDeclaration, PreflightError, PreflightPass, QualifiedBoundary,
+        RunLocks, declare, prepare_declared,
     },
     request::{self, DEFAULT_VERIFY_ROUNDS},
     response::Context,
@@ -25,8 +25,8 @@ use scourge_core::{
     template::{SlotName, SlotValue, Templates},
     verification::{VerificationContext, VerificationRecordOptions, evaluate_and_publish},
     wire::{
-        AbsolutePath, ActionEffect, CommitStatus, Effect, ErrorCode, Profile, ResponseV1, RunState,
-        RunSummary,
+        AbsolutePath, ActionEffect, CommitStatus, Custody, Effect, ErrorCode, Profile, ResponseV1,
+        RunState, RunSummary,
     },
     workspace::{BoundWorkspace, RuntimeAuthorityError, VerifierEvidenceError},
 };
@@ -480,6 +480,16 @@ pub(crate) fn live(
             }
         }
     }
+    // INV-38: an engagement that requires isolated custody runs only for the
+    // host's qualified worker boundary. The record is read here, by the
+    // process the operator or the broker started outside the boundary, for
+    // this executable and the boundary this workspace prints. A missing,
+    // failed, stale or unreadable record refuses before the run row, so
+    // nothing is declared, counted or sent.
+    let boundary = match isolated_boundary(workspace, &manifest) {
+        Ok(boundary) => boundary,
+        Err(refusal) => return custody_unqualified(&context, &refusal),
+    };
     // INV-45: the operator's pinned Hallpass observes the pass before the
     // run row, as the run cap and an engagement stop refuse: a changed,
     // expired, revoked or not yet valid pass leaves no run and no conflict,
@@ -608,7 +618,10 @@ pub(crate) fn live(
         }
     };
     let services = match LiveServices::new(&teapot, qualified.evidence(), runtime) {
-        Ok(value) => value,
+        Ok(value) => match boundary {
+            Some(boundary) => value.with_qualified_boundary(boundary),
+            None => value,
+        },
         Err(error) => {
             refuse_unstarted(&mut store, &acceptance);
             return committed_failure(
@@ -1172,6 +1185,68 @@ mod result_label_tests {
         );
         assert_eq!(super::status_source(None), None);
     }
+}
+
+/// The host's qualified worker boundary for an engagement that requires
+/// isolated custody, or the qualification status that refuses it. A shared
+/// engagement needs none (bn-1xsu, INV-38).
+fn isolated_boundary(
+    workspace: &BoundWorkspace,
+    manifest: &scourge_core::engagement::ManifestRevision,
+) -> Result<Option<QualifiedBoundary>, crate::qualification::Status> {
+    if manifest.settings().required_custody != Custody::Isolated {
+        return Ok(None);
+    }
+    match crate::boundary::host_qualification(workspace) {
+        crate::qualification::Status::Qualified { expires_at } => Ok(Some(QualifiedBoundary {
+            boundary: crate::boundary::shape(workspace),
+            expires_at,
+        })),
+        status => Err(status),
+    }
+}
+
+/// `CUSTODY_UNAVAILABLE` before the run row: the engagement requires isolated
+/// custody and this host's qualification record does not cover this scourge
+/// and its printed worker boundary. The response names the record's status,
+/// the reason and the operator's command that writes a new record.
+fn custody_unqualified(context: &Context, status: &crate::qualification::Status) -> ResponseV1 {
+    let mut response = fail(
+        context,
+        ErrorCode::CustodyUnavailable,
+        CommitStatus::NotCommitted,
+        Effect::None,
+        match status {
+            crate::qualification::Status::Missing => {
+                "The engagement requires isolated custody and this host has no qualification record for the worker boundary; no run was created and nothing was sent."
+            }
+            crate::qualification::Status::Stale(_) => {
+                "The engagement requires isolated custody and this host's qualification record is stale for this scourge or its printed worker boundary; no run was created and nothing was sent."
+            }
+            crate::qualification::Status::Failed => {
+                "The engagement requires isolated custody and this host's qualification record failed; no run was created and nothing was sent."
+            }
+            _ => {
+                "The engagement requires isolated custody and this host's qualification record cannot be read; no run was created and nothing was sent."
+            }
+        },
+    );
+    response
+        .extensions
+        .insert("qualification".into(), crate::boundary::status_json(status));
+    if let Ok(message) = format!(
+        "The operator qualifies the printed worker boundary outside it: {}",
+        crate::qualification::RECIPE
+    )
+    .parse()
+    {
+        response.advice.push(scourge_core::wire::Advice {
+            level: scourge_core::wire::AdviceLevel::Error,
+            r#type: "isolated-qualification".parse().expect("advice type"),
+            message,
+        });
+    }
+    response
 }
 
 #[cfg(test)]

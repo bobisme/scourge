@@ -1846,7 +1846,12 @@ fn execute_live_inner(
     retest: Option<&RetestRun>,
     capture_handle: &mut Option<CaptureHandle>,
 ) -> Result<ExecutedRounds, RoundError> {
-    if manifest.settings().required_custody == Custody::Isolated {
+    // Preflight admits isolated custody only for a qualified worker boundary
+    // (INV-38); an admission that does not carry the required tier never
+    // reaches a send.
+    if manifest.settings().required_custody == Custody::Isolated
+        && prepared.admission().custody != Custody::Isolated
+    {
         return Err(RoundError::CustodyUnavailable);
     }
     if !prepared.admission().matches(teapot, evidence)

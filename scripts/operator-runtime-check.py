@@ -82,6 +82,22 @@ URL-shaped values (the entry declares /items/0/memo and a canary_prefix of
 read is expected `true`. With --plant-fail (it implies --list-body) the same
 proxy answers every create 500: verify must not report IDENTITY_UNESTABLISHED;
 it names the plant failure (DEPENDENCY_UNAVAILABLE, "HTTP 500"), sends no delete, and the proxy records exactly the failed create.
+
+With --isolated (bn-1xsu) the engagement requires isolated custody. The lane
+qualifies this host's printed worker boundary for this scourge build with
+`qualify_this_host` (`just qualify-isolated-custody`), writing the record into
+the run's own private state directory, never ~/.local/state. It starts the
+broker and its relay as `status --details setup` prints them, and every lead
+command runs as the worker: the printed rootless, read-only, offline Podman
+container, whose `scourge` is a client of the broker socket. With the record
+moved aside, and then stale for another executable, the worker's verify is
+refused with CUSTODY_UNAVAILABLE naming the record's status, before any run.
+With the current record the worker's verify publishes a record with custody
+isolated and target_isolation separate_principals, the badge reads isolated
+custody, and a third-party report lists the finding as verified. After the
+fixture's real fix, the worker's retest reads no violation and the third-party
+report lists the finding fixed within tested scope on isolated records. The
+worker is still refused the verifier's flows and engagement check.
 """
 
 import argparse
@@ -961,6 +977,236 @@ def check_record_cap(scourge_bin, workspace, leads, seen, investigation, evidenc
               f"{finding['status']}, {k} of 10")
 
 
+WORKER_IMAGE = "docker.io/library/debian:13-slim"
+
+
+def isolated_engagement():
+    """The example engagement, requiring isolated custody."""
+    text = ENGAGEMENT.read_text()
+    out = text.replace('required_custody = "shared"', 'required_custody = "isolated"')
+    if out == text:
+        fail("the example engagement no longer declares shared custody")
+    return out
+
+
+def qualify_host(state):
+    """Run the qualification runner for this build, writing its record into
+    `state` (scourge's own XDG_STATE_HOME for this run)."""
+    env = dict(os.environ, XDG_STATE_HOME=str(state))
+    result = subprocess.run(
+        ["cargo", "test", "--offline", "--locked", "-p", "scourge", "--test",
+         "isolated_qualification_process", "--", "--ignored", "--exact", "qualify_this_host",
+         "--nocapture"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800, check=False)
+    if result.returncode != 0:
+        fail(f"qualify_this_host failed:\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}")
+    for line in result.stdout.splitlines():
+        if line.startswith("trial "):
+            print(f"qualification {line}")
+    return state / "scourge-qualification" / "isolated-custody.json"
+
+
+def substitute(words, values):
+    """Replace placeholder words, or placeholder values inside mount options."""
+    out = []
+    for word in words:
+        if word in values:
+            value = values[word]
+            out.extend(value if isinstance(value, list) else [value])
+            continue
+        for name, value in values.items():
+            if isinstance(value, str) and f"src={name}," in word:
+                word = word.replace(f"src={name},", f"src={value},")
+        out.append(word)
+    return out
+
+
+def refused_for_custody(response, status, reason):
+    error = response.get("error") or {}
+    qualification = response.get("qualification") or {}
+    if error.get("code") != "CUSTODY_UNAVAILABLE" or error.get("commit_status") != "not_committed" \
+            or response.get("effects") != "none" or response.get("run") is not None:
+        fail(f"an unqualified isolated verify was not refused before the run: {json.dumps(response)}")
+    if qualification.get("status") != status or reason not in (qualification.get("reason") or ""):
+        fail(f"the refusal does not name the {status} qualification: {json.dumps(qualification)}")
+    print(f"worker verify ({status} qualification): CUSTODY_UNAVAILABLE, "
+          f"{qualification.get('reason')}; nothing declared or sent")
+
+
+def isolated_flow(scourge_bin, workspace, base, lead_spec):
+    """The --isolated lane after `init --runtime` (see the module docstring)."""
+    state = STATE[0]
+    _, setup = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
+    boundary = setup.get("worker_boundary") or fail("status printed no worker boundary")
+    record = qualify_host(state)
+    qualified = json.loads(record.read_text())
+    if qualified["result"] != "qualified" or qualified["scourge"] != sha256(scourge_bin):
+        fail("the qualification record does not qualify this scourge build")
+    print(f"qualification: {qualified['result']} for scourge {qualified['scourge'][:12]}, "
+          f"boundary {qualified['boundary'][:12]}, {len(qualified['trials'])} trials refused")
+
+    sockets = base / "s"
+    sockets.mkdir(mode=0o700)
+    broker, relay = sockets / "b.sock", sockets / "r.sock"
+    fixture_proxy = lead_spec["proxy"]
+    serve = substitute(boundary["serve"], {
+        "BROKER_SOCKET": str(broker), "RELAY_SOCKET": str(relay),
+        "EXPLORATION_PROXY": fixture_proxy})
+    if serve[0] != "scourge":
+        fail(f"unexpected printed serve command {serve}")
+    env = dict(os.environ, XDG_STATE_HOME=str(state))
+    env.pop("SCOURGE_BROKER_SOCKET", None)
+    serving = subprocess.Popen([str(scourge_bin), *serve[1:], "--format", "json"], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    try:
+        ready = json.loads(serving.stdout.readline() or "{}")
+        if ready.get("result") != "serving":
+            fail(f"the broker did not start: {ready}")
+        print(f"host: {' '.join(serve)}")
+        worker_argv = substitute(boundary["worker"], {
+            "BROKER_SOCKET": str(broker), "RELAY_SOCKET": str(relay), "IMAGE": WORKER_IMAGE})
+
+        def worker(*words):
+            argv = substitute(worker_argv, {
+                "COMMAND": ["scourge", "--format", "json", *map(str, words)]})
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=900,
+                                    check=False, stdin=subprocess.DEVNULL)
+            OUTPUT.append(result.stdout)
+            OUTPUT.append(result.stderr)
+            try:
+                return result.returncode, json.loads(result.stdout)
+            except json.JSONDecodeError:
+                fail(f"the worker's scourge {words[:2]} printed no JSON: "
+                     f"{result.stdout[-2000:]!r} {result.stderr[-2000:]!r}")
+
+        print(f"worker: {' '.join(worker_argv[:12])} ... {WORKER_IMAGE} scourge ...")
+        text_, claim_class, property_name, slots = lead_spec["lead"]
+        slot_args = [arg for slot in slots for arg in ("--slot", slot)]
+        code, lead = worker("lead", "add", text_, "--class", claim_class,
+                            "--property", property_name, *slot_args)
+        if code != 0 or not lead.get("ok"):
+            fail(f"the worker could not add a lead: {json.dumps(lead)}")
+        lead_id = lead["lead"]["id"]
+        print(f"worker lead add: {lead_id}")
+
+        # Missing, then stale: refused before any run, naming the record.
+        aside = record.with_suffix(".aside")
+        record.rename(aside)
+        _, refused = worker("verify", lead_id)
+        refused_for_custody(refused, "missing", "no qualification record")
+        stale = dict(qualified, scourge="0" * 64)
+        record.write_text(json.dumps(stale))
+        _, refused = worker("verify", lead_id)
+        refused_for_custody(refused, "stale", "scourge executable changed")
+        aside.replace(record)
+        _, runs = scourge(scourge_bin, "--workspace", workspace, "list", "runs")
+        if runs.get("runs"):
+            fail(f"a refused isolated verify left a run: {runs['runs']}")
+
+        _, plan = worker("verify", lead_id, "--plan")
+        if (plan.get("qualification") or {}).get("status") != "qualified" \
+                or "CUSTODY_UNAVAILABLE" in (plan.get("blockers") or []) \
+                or find_key(plan, "custody") != "isolated" \
+                or find_key(plan, "target_isolation") != "separate_principals":
+            fail(f"the worker's plan is not a qualified isolated plan: {json.dumps(plan)}")
+        print("worker verify --plan: qualification qualified, custody isolated, "
+              "target_isolation separate_principals")
+        code, verdict = worker("verify", lead_id)
+        show("worker verify", verdict)
+        run = verdict.get("run") or {}
+        finding = verdict.get("finding") or {}
+        if code != 0 or run.get("oracle_result") != "true" or finding.get("status") != "verified":
+            fail(f"the worker's isolated verify did not verify the known flaw: {json.dumps(verdict)}")
+
+        # The published record and the badge, as the operator reads them.
+        record_id = finding.get("status_record")
+        _, shown = scourge(scourge_bin, "--workspace", workspace, "show", lead_id,
+                           "--depth", "full")
+        shown_finding = shown.get("finding") or {}
+        tier = (shown_finding.get("custody"), shown_finding.get("target_isolation"))
+        if tier != ("isolated", "separate_principals") \
+                or shown_finding.get("status_record") != record_id:
+            fail(f"show {lead_id} does not read record {record_id} as isolated with separate "
+                 f"principals: {json.dumps(shown_finding)}")
+        text = subprocess.run(
+            [str(scourge_bin), "--workspace", str(workspace), "--format", "text", "show",
+             lead_id, "--depth", "full"], capture_output=True, text=True, timeout=600, check=False,
+            env=dict(os.environ, XDG_STATE_HOME=str(state)))
+        OUTPUT.append(text.stdout)
+        badge = next((line.split("badge", 1)[1].strip() for line in text.stdout.splitlines()
+                      if line.startswith(f"{lead_id}  badge")), None)
+        if badge != "Verified by controlled execution · isolated custody":
+            fail(f"the badge does not read qualified isolated custody: {badge!r}\n{text.stdout}")
+        print(f"show {lead_id}: status record {record_id}, custody isolated, target_isolation "
+              f"separate_principals; badge {badge!r}")
+
+        _, report = scourge(scourge_bin, "--workspace", workspace, "report", "--audience",
+                            "third_party")
+        sections = find_key(report, "sections") or []
+        placed = {section["name"]: [f["lead_id"] for f in section["findings"]]
+                  for section in sections}
+        verified_open = [f for section in sections if section["name"] == "verified_open"
+                         for f in section["findings"] if f["lead_id"] == lead_id]
+        if not verified_open or not verified_open[0]["qualified_for_audience"] \
+                or verified_open[0]["status_record"] != record_id \
+                or not all(r["qualifies_for_audience"] and r["custody"] == "isolated"
+                           and r["target_isolation"] == "separate_principals"
+                           for r in verified_open[0]["records"]):
+            fail(f"the third-party report does not list {lead_id} as verified: {placed}")
+        print(f"report --audience third_party: {lead_id} in verified_open, qualified for the "
+              f"audience on {len(verified_open[0]['records'])} isolated record(s)")
+
+        # A retest the worker asks for runs under the same custody: after a
+        # real fix the finding reads fixed for a third party, on isolated
+        # records only (plan 10, INV-47).
+        request = urllib.request.Request(
+            f"{lead_spec['origin']}/app/_fix/cross_user_order_read",
+            data=json.dumps({"mode": "real"}).encode(), method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Fixture-Admin-Secret": lead_spec["secret"]})
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            if reply.status != 204:
+                fail(f"setting the fix mode answered {reply.status}")
+        code, retest = worker("retest", f"finding:{lead_id}", "--mode", "sequential")
+        got = (retest.get("retest") or {}).get("property_result")
+        if code != 0 or got != "no_violation_within_tested_scope":
+            fail(f"the worker's isolated retest of the real fix stored {got}: {json.dumps(retest)}")
+        _, report = scourge(scourge_bin, "--workspace", workspace, "report", "--audience",
+                            "third_party")
+        fixed = [f for section in find_key(report, "sections") or []
+                 if section["name"] == "verified_fixed_within_tested_scope"
+                 for f in section["findings"] if f["lead_id"] == lead_id]
+        if not fixed or not fixed[0]["qualified_for_audience"] or len(fixed[0]["records"]) < 2 \
+                or not all(r["custody"] == "isolated" and r["qualifies_for_audience"]
+                           for r in fixed[0]["records"]):
+            fail(f"the third-party report does not read {lead_id} fixed on isolated records: "
+                 f"{json.dumps(report)[:3000]}")
+        print(f"worker retest (real fix): {got}; report --audience third_party: {lead_id} in "
+              f"verified_fixed_within_tested_scope on {len(fixed[0]['records'])} isolated records")
+
+        # F-49 still holds with isolated verify enabled.
+        flows = find_key(verdict, "flow_ids") or []
+        flow = next((f for f in flows if isinstance(f, (int, str))), 1)
+        _, refused = worker("show", f"teapot:flow:{flow}")
+        _, check = worker("engagement", "check")
+        for name, response, advice in (("show teapot:flow", refused, "worker-verifier-flow"),
+                                       ("engagement check", check, "worker-verifier-session")):
+            types = [a.get("type") for a in response.get("advice") or []]
+            if (response.get("error") or {}).get("code") != "AUTHORITY_REQUIRED" \
+                    or advice not in types:
+                fail(f"the broker did not refuse the worker's {name}: {json.dumps(response)}")
+        print("worker show teapot:flow and engagement check: AUTHORITY_REQUIRED")
+        return lead_id, finding, verdict
+    finally:
+        serving.terminate()
+        try:
+            serving.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            serving.kill()
+            serving.wait(timeout=10)
+
+
 def show(label, response):
     keep = {key: response.get(key) for key in
             ("ok", "command", "result", "effects", "error", "finding", "run", "next")}
@@ -1111,6 +1357,10 @@ def main():
                         help="a proxy that needs identity templates, slash keys, three credentials "
                              "per session, per-principal write routes and a shared create "
                              "collection (bn-1oe2)")
+    parser.add_argument("--isolated", action="store_true",
+                        help="an engagement requiring isolated custody, verified by the worker "
+                             "through the broker inside the printed, qualified worker boundary "
+                             "(bn-1xsu)")
     parser.add_argument("--record-cap", action="store_true",
                         help="the --header-api target: a verify of more rounds than one record "
                              "can cite is published as linked records (bn-4khu, bn-2a1o)")
@@ -1270,6 +1520,9 @@ def main():
             pinned_resources = ["broken", "docs", "sheets"]
             registry_file = operator / "registry.toml"
             registry_file.write_text(ROUND2_REGISTRY)
+        if args.isolated:
+            engagement = operator / "engagement.toml"
+            engagement.write_text(isolated_engagement())
         if registry_file is not None:
             registry_file.chmod(0o600)
 
@@ -1371,6 +1624,21 @@ def main():
         _, status = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
         print(f"--- status --details setup: result={status.get('result')} "
               f"blockers={json.dumps(status.get('blockers'))}")
+
+        if args.isolated:
+            if bound["verifier_runtime"].get("custody") != "isolated" \
+                    or bound["verifier_runtime"].get("target_isolation") != "separate_principals":
+                fail(f"init --runtime did not bind isolated custody: {bound['verifier_runtime']}")
+            lead_id, finding, verdict = isolated_flow(
+                scourge_bin, workspace, base,
+                {"lead": leads[0], "proxy": f"127.0.0.1:{fixture_port}",
+                 "origin": fixture_origin,
+                 "secret": (operator / "admin-secret").read_text().strip()})
+            scan_for_secrets(secrets, [workspace, base / "state"])
+            print(f"operator-runtime-check: OK (isolated): {lead_id} {finding.get('status')} "
+                  f"through the broker in the qualified worker boundary, custody isolated, "
+                  f"target_isolation separate_principals; third-party report lists it verified")
+            return
 
         if args.record_cap:
             check_record_cap(scourge_bin, workspace, leads, seen, args.investigation.resolve(),

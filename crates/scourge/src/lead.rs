@@ -787,7 +787,19 @@ pub fn plan(
             round_count,
         );
         match result {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                // An isolated engagement verifies only for the host's
+                // qualified worker boundary (INV-38): the plan names the
+                // record's status, and an unqualified one blocks.
+                let qualification = (plan.required_custody
+                    == scourge_core::wire::Custody::Isolated)
+                    .then(|| crate::boundary::host_qualification(workspace));
+                if qualification
+                    .as_ref()
+                    .is_some_and(|status| !status.is_qualified())
+                {
+                    plan.blockers.push(ErrorCode::CustodyUnavailable);
+                }
                 let ready = plan.execution.is_some() && plan.blockers.is_empty();
                 // The verify action carries the strongest effect it can have:
                 // `mutate` for a state-change experiment, `plant` otherwise.
@@ -811,6 +823,11 @@ pub fn plan(
                         })
                 });
                 let mut response = project_bound_plan(&context, &mut experiment, plan);
+                if let Some(status) = &qualification {
+                    response
+                        .extensions
+                        .insert("qualification".into(), crate::boundary::status_json(status));
+                }
                 if let Some(code) = disturbed {
                     response.advice.push(engine_advice(workspace, &code));
                 }
