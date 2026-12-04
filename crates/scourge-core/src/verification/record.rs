@@ -1885,6 +1885,21 @@ fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, Reco
     Ok(Some(ObjectKey::from(wire_text(&key)?)))
 }
 
+/// The state-change oracle's evaluation of one acquired round, as a record's
+/// publication evaluates it.
+#[cfg(test)]
+pub(crate) fn evaluate_state_change_round(
+    run: &RunId,
+    experiment: &FrozenExperiment,
+    round: &AcquiredRound,
+) -> Result<Evaluation, RecordError> {
+    Ok(state_change::without_detail(
+        crate::verification::state_change::evaluate(&state_change::observations_from_acquired(
+            run, experiment, round,
+        )?),
+    ))
+}
+
 pub(crate) fn record_round(
     acquired: &AcquiredRound,
     evaluation: Evaluation,

@@ -49,7 +49,7 @@ Commands:
   run         Inspect, reconcile, cancel or dispose of one previously accepted run
   repair      Repair derived local state from its chain. Operator only
   verify      Plan or execute verification of a lead
-  retest      Plan a retest of a finding against its status record
+  retest      Plan or run a retest of a finding against its status record
   report      Write the review, reproduction or summary report for one named snapshot. Sends no traffic
   serve       Serve the broker socket for an isolated worker
   bundle      Check a reproduction bundle offline (no workspace needed), or export one
@@ -1324,7 +1324,7 @@ Use a lead ID returned by lead add or list. Planning is read-only. Live verifica
 ### `scourge retest`
 
 ```text
-Plan a retest of a finding against its status record
+Plan or run a retest of a finding against its status record
 
 Usage: scourge retest [OPTIONS] <FINDING>
 
@@ -1365,7 +1365,7 @@ Options:
 Example:
   scourge retest "finding:$lead_id" --plan
 
-Planning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. Without --plan the retest runs those rounds on the bound build and stores property_result and functional_result apart, never merged. --mode paired also re-runs the vulnerable build, which the operator binds as paired_baseline_origin in the runtime file. A retest of an intermittent baseline runs under that baseline's profile and stores the miss probability of its rounds. A run longer than one record can cite is published as linked records that share its run ID.
+Planning is read-only and sends nothing. The baseline is the finding's status record, its latest true verify record. Sequential mode, the default, is valid only while the baseline's oracle and experiment are unchanged; otherwise use --mode paired. An intermittent baseline plans its rounds against the one-sided 95% lower bound of its rate, so an unfixed target is missed with at most the engagement's retest_miss_threshold (0.05 by default). The plan prints the round count and its cost in requests. Without --plan the retest runs those rounds on the bound build and stores property_result and functional_result apart, never merged. --mode paired also re-runs the vulnerable build, which the operator binds as paired_baseline_origin in the runtime file; for a state-change claim each paired round plants, writes, reads back and cleans up on that build. A retest of an intermittent baseline runs under that baseline's profile and stores the miss probability of its rounds. A run longer than one record can cite is published as linked records that share its run ID.
 ```
 
 ### `scourge report`

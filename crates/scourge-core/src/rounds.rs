@@ -400,18 +400,6 @@ pub struct ExecutedRetest {
     pub paired_target: Option<Target>,
 }
 
-/// Whether the registered recipe of `oracle` can run a retest in `mode`. A
-/// sequential retest runs on every recipe; a paired one needs rounds on the
-/// vulnerable build, which the state-change recipe does not run yet.
-pub fn retest_supported(oracle: &crate::wire::VersionedDigest, mode: RetestMode) -> bool {
-    match crate::operations::Recipe::for_oracle(oracle) {
-        Ok(recipe) => {
-            mode == RetestMode::Sequential || recipe != crate::operations::Recipe::StateChange
-        }
-        Err(_) => false,
-    }
-}
-
 /// How many read routes besides the primary one the registry declares for
 /// the experiment's resource.
 pub fn alternate_read_routes(
@@ -2507,30 +2495,11 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
     if operations.recipe == Recipe::StateChange {
-        // Every round of a state-change run is the same twelve steps on the
-        // bound origin: a verify's rounds, or a sequential retest's rounds on
-        // the build under test (F-46). A paired retest would need rounds on
-        // the vulnerable build and is refused before it runs
-        // ([`retest_supported`]).
-        let Some(first) = specs.first() else {
-            return Err(RoundError::AdmissionMismatch);
-        };
-        if specs
-            .iter()
-            .any(|spec| spec.phase == RoundPhase::PairedBaseline || spec.origin != first.origin)
-        {
-            return Err(RoundError::AdmissionMismatch);
-        }
-        return acquire_state_change_rounds(
-            store,
-            run,
-            operations,
-            &first.origin,
-            specs.len() as u64,
-            mint,
-            io,
-            state,
-        );
+        // Every round of a state-change run is the same twelve steps on its
+        // spec's origin: a verify's rounds, a sequential retest's rounds on
+        // the build under test (F-46), or a paired retest's rounds on the
+        // vulnerable build and then on the build under test (plan 6.8).
+        return acquire_state_change_rounds(store, run, operations, specs, mint, io, state);
     }
     let mut rounds = Vec::new();
     for spec in specs {
@@ -2775,21 +2744,27 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
 /// creates the object with V0; W2/R2 owner control; W1 other writes V1, R1
 /// owner reads; W3 anonymous writes V3, R3 owner reads; identity probes;
 /// cleanup. Every write sends fresh values minted for this round only, and
-/// no status code is inspected: the oracle reads the owner's readbacks.
-#[allow(clippy::too_many_arguments)]
+/// no status code is inspected: the oracle reads the owner's readbacks. Each
+/// round runs on its own spec's origin, so a paired retest's baseline rounds
+/// run these same steps, with their own plant and cleanup, on the vulnerable
+/// build.
 fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
     store: &mut ExecutionStore<'_>,
     run: &RunId,
     operations: &RegisteredOperations,
-    origin: &TargetOrigin,
-    round_count: u64,
+    specs: &[RoundSpec],
     mint: &mut CanaryMint<E>,
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
-    let identity = origin.join(&operations.identity_path)?;
+    if specs.is_empty() {
+        return Err(RoundError::AdmissionMismatch);
+    }
     let mut rounds = Vec::new();
-    for round in 1..=round_count {
+    for spec in specs {
+        let round = spec.number;
+        let origin = &spec.origin;
+        let identity = origin.join(&operations.identity_path)?;
         let initial = plant_canaries(&operations.fields, mint)?;
         let mut writes = BTreeMap::new();
         for flow in [RoundFlow::W2, RoundFlow::W1, RoundFlow::W3] {
@@ -4322,29 +4297,6 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         );
     }
 
-    /// F-46: a state-change claim retests sequentially, so an intermittent
-    /// write flaw can be retested; its paired retest needs rounds on the
-    /// vulnerable build and is refused before it runs.
-    #[test]
-    fn a_state_change_claim_retests_sequentially_and_not_paired() {
-        let oracle = |id: &str| crate::wire::VersionedDigest {
-            id: id.parse().unwrap(),
-            version: "1".parse().unwrap(),
-            digest: Sha256Digest::of(id.as_bytes()),
-        };
-        let change = oracle("web.forbidden-state-change");
-        let read = oracle("web.private-object-read");
-        for (oracle, mode, supported) in [
-            (&change, RetestMode::Sequential, true),
-            (&change, RetestMode::Paired, false),
-            (&read, RetestMode::Sequential, true),
-            (&read, RetestMode::Paired, true),
-            (&oracle("web.unknown"), RetestMode::Sequential, false),
-        ] {
-            assert_eq!(retest_supported(oracle, mode), supported, "{mode:?}");
-        }
-    }
-
     #[test]
     fn a_retest_is_fitted_to_the_rounds_one_record_can_cite() {
         let run = |per_route, paired: Option<u64>| RetestRun {
@@ -4458,6 +4410,13 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
     }
 
     fn fixture_from(engagement: &[u8]) -> (ManifestRevision, crate::template::FrozenExperiment) {
+        fixture_of_class(engagement, "web-authz/private-object-read")
+    }
+
+    fn fixture_of_class(
+        engagement: &[u8],
+        class: &str,
+    ) -> (ManifestRevision, crate::template::FrozenExperiment) {
         let pass: PassRef = "pass.development-fixture".parse().unwrap();
         let digest = Sha256Digest::of(b"fixture pass");
         let manifest = EngagementDraft::parse_toml(engagement)
@@ -4472,7 +4431,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             value: WireText::try_from(value.to_owned()).unwrap(),
         };
         let claim = Claim {
-            class: ClaimClass::from_str("web-authz/private-object-read").unwrap(),
+            class: ClaimClass::from_str(class).unwrap(),
             engagement: EngagementPin {
                 revision: manifest.revision(),
                 digest: manifest.digest().clone(),
@@ -7554,6 +7513,11 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
     /// cookie of the session the action names. The anonymous session has none.
     struct FixtureIo {
         cookies: BTreeMap<String, String>,
+        /// Session cookies of a second fixture instance, by its origin: each
+        /// instance mints its own tokens for the same accounts.
+        origin_cookies: BTreeMap<String, BTreeMap<String, String>>,
+        /// The URL each dispatched flow went to, by flow ID.
+        sent: BTreeMap<u64, String>,
         highest: u64,
         reads: BTreeMap<u64, Readback>,
         attached: Vec<(String, Vec<u8>)>,
@@ -7566,7 +7530,12 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
 
         fn dispatch(&mut self, action: &RequestAction) -> Result<DispatchReceipt, RoundError> {
             let mut headers = action.headers.clone();
-            if let Some(cookie) = self.cookies.get(&action.session) {
+            let cookies = self
+                .origin_cookies
+                .iter()
+                .find(|(origin, _)| action.url.as_str().starts_with(origin.as_str()))
+                .map_or(&self.cookies, |(_, cookies)| cookies);
+            if let Some(cookie) = cookies.get(&action.session) {
                 headers.push(format!("Cookie: {cookie}"));
             }
             let (status, _, body) = fixture_http(
@@ -7577,6 +7546,7 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             );
             self.highest += 1;
             let id = self.highest;
+            self.sent.insert(id, action.url.as_str().to_owned());
             self.reads.insert(
                 id,
                 Readback {
@@ -7628,6 +7598,8 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         let mut mint = CanaryMint::new(CounterEntropy { next: 0x4000 });
         let mut io = FixtureIo {
             cookies: cookies.clone(),
+            origin_cookies: BTreeMap::new(),
+            sent: BTreeMap::new(),
             highest: 0,
             reads: BTreeMap::new(),
             attached: Vec::new(),
@@ -7698,6 +7670,8 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         let mut mint = CanaryMint::new(CounterEntropy { next: 0x7000 });
         let mut io = FixtureIo {
             cookies: cookies.clone(),
+            origin_cookies: BTreeMap::new(),
+            sent: BTreeMap::new(),
             highest: 0,
             reads: BTreeMap::new(),
             attached: Vec::new(),
@@ -7743,6 +7717,247 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
                 (recorded, failed)
             })
             .unzip()
+    }
+
+    /// The development fixture's four sessions, signed in on one instance.
+    fn fixture_sessions(origin: &TargetOrigin) -> BTreeMap<String, String> {
+        let origin = origin.0.as_str().trim_end_matches('/');
+        [
+            ("alice", "alice", "alice-password"),
+            ("bob", "bob", "bob-password"),
+            ("alice_verify", "alice-verify", "rounds-alice-password"),
+            ("bob_verify", "bob-verify", "rounds-bob-password"),
+        ]
+        .into_iter()
+        .map(|(session, username, password)| {
+            (
+                session.to_owned(),
+                fixture_login(origin, username, password),
+            )
+        })
+        .collect()
+    }
+
+    fn set_fixture_mode(origin: &TargetOrigin, issue: &str, mode: &str) {
+        let origin = origin.0.as_str().trim_end_matches('/');
+        let (status, _, _) = fixture_http(
+            &format!("{origin}/app/_fix/{issue}"),
+            "POST",
+            &[
+                "X-Fixture-Admin-Secret: rounds-admin".to_owned(),
+                "Content-Type: application/json".to_owned(),
+            ],
+            Some(&format!(r#"{{"mode":"{mode}"}}"#)),
+        );
+        assert_eq!(status, 204, "{issue} {mode}");
+    }
+
+    /// Run a paired retest of the fixture's state-change claim, as a live
+    /// retest plans it: `paired_rounds` on the vulnerable build, then
+    /// `per_route` on the build under test for each read route. Returns each round as recorded,
+    /// with its phase, whether it showed the owner's path failing, and the
+    /// origin every one of its flows went to.
+    fn state_change_paired_rounds(
+        build: &TargetOrigin,
+        vulnerable: &TargetOrigin,
+        per_route: u64,
+        paired_rounds: u64,
+    ) -> (Vec<crate::wire::Round>, Vec<bool>, Vec<BTreeSet<String>>) {
+        let engagement = std::str::from_utf8(ENGAGEMENT).unwrap().replace(
+            r#"allow_effects = ["observe", "plant"]"#,
+            r#"allow_effects = ["observe", "plant", "mutate"]"#,
+        );
+        let (manifest, experiment) =
+            fixture_of_class(engagement.as_bytes(), "web-authz/state-change");
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        assert_eq!(operations.recipe, Recipe::StateChange);
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let retest = RetestRun {
+            mode: RetestMode::Paired,
+            baseline_record: crate::ids::VerificationId::generate(),
+            baseline_digest: Sha256Digest::of(b"baseline"),
+            rounds_per_route: per_route,
+            required_rounds: per_route,
+            paired: Some(PairedRun {
+                origin: vulnerable.clone(),
+                rounds: paired_rounds,
+            }),
+            profile: crate::wire::Profile::RuntimeControlledV1,
+            intermittent: None,
+        };
+        let total = retest
+            .total_rounds(operations.alternates.len() as u64)
+            .unwrap();
+        let (specs, executed) =
+            round_specs(&operations, build, total, Some(&retest), Some(vulnerable)).unwrap();
+        let executed = executed.unwrap();
+        assert_eq!(
+            executed.paired_target.as_ref().map(|target| &target.origin),
+            Some(&vulnerable.0)
+        );
+        let mut mint = CanaryMint::new(CounterEntropy { next: 0x9000 });
+        let mut io = FixtureIo {
+            cookies: fixture_sessions(build),
+            origin_cookies: BTreeMap::from([(
+                vulnerable.0.as_str().trim_end_matches('/').to_owned(),
+                fixture_sessions(vulnerable),
+            )]),
+            sent: BTreeMap::new(),
+            highest: 0,
+            reads: BTreeMap::new(),
+            attached: Vec::new(),
+        };
+        let mut state = AcquisitionState::default();
+        let mut rounds = acquire_planned_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &specs,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )
+        .unwrap();
+        let finalized = io.finalize(Completion::Complete).unwrap();
+        link_originals(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &mut state,
+            &finalized,
+            0,
+        )
+        .unwrap();
+        refresh_round_originals(&mut rounds, &state).unwrap();
+        // Every round planted, wrote, read back and removed its own object:
+        // the run owes no cleanup on either build.
+        for round in &rounds {
+            assert!(
+                round
+                    .cleanup
+                    .iter()
+                    .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Complete),
+                "round {}: {:?}",
+                round.number,
+                round.cleanup
+            );
+        }
+        let mut origins = Vec::new();
+        let (recorded, failed) = rounds
+            .iter()
+            .zip(&executed.phases)
+            .map(|(round, phase)| {
+                origins.push(
+                    round
+                        .flows
+                        .iter()
+                        .map(|flow| {
+                            let url = &io.sent[&flow.reference.flow_id.unwrap()];
+                            let (scheme, rest) = url.split_once("://").unwrap();
+                            format!("{scheme}://{}", rest.split('/').next().unwrap())
+                        })
+                        .collect::<BTreeSet<_>>(),
+                );
+                let evaluation = crate::verification::record::evaluate_state_change_round(
+                    &run.id,
+                    &experiment,
+                    round,
+                )
+                .unwrap();
+                let failed = crate::verification::retest::owner_path_failed(&evaluation);
+                let mut recorded = crate::verification::record::record_round(
+                    round,
+                    evaluation,
+                    &experiment,
+                    crate::verification::CompiledOracle::StateChange,
+                )
+                .unwrap();
+                recorded.phase = *phase;
+                (recorded, failed)
+            })
+            .unzip();
+        (recorded, failed, origins)
+    }
+
+    /// Plan 6.8, paired mode, for the second oracle: a state-change claim's
+    /// paired retest runs the recipe's own plant, writes, owner readbacks and
+    /// cleanup on the vulnerable build and then on the build under test, and
+    /// the two results follow the vulnerable build's fresh `true` exactly as
+    /// for a read claim.
+    #[test]
+    fn a_state_change_claim_retests_paired_against_both_builds() {
+        use crate::verification::retest::{Basis, decide};
+        use crate::wire::{FunctionalResult as F, PropertyResult as P};
+        let build = DevelopmentTarget::start();
+        let vulnerable = DevelopmentTarget::start();
+        let paired = Basis {
+            required_rounds: 2,
+            paired: true,
+        };
+        let host = |target: &DevelopmentTarget| {
+            BTreeSet::from([target.origin.0.as_str().trim_end_matches('/').to_owned()])
+        };
+
+        // One round per read route of the orders resource (the primary and
+        // one alternate) on the build under test, as a live retest fits the
+        // plan's two rounds, after one round on the vulnerable build.
+        // The real fix: the vulnerable build reproduces, the fixed build
+        // refuses bob's write and the owner's own writes still land.
+        set_fixture_mode(&build.origin, "cross_user_order_patch", "real");
+        let (rounds, failed, origins) =
+            state_change_paired_rounds(&build.origin, &vulnerable.origin, 1, 1);
+        assert_eq!(
+            rounds
+                .iter()
+                .map(|round| (round.number, round.phase, round.result))
+                .collect::<Vec<_>>(),
+            [
+                (1, RoundPhase::PairedBaseline, OracleResult::True),
+                (2, RoundPhase::RetestCandidate, OracleResult::False),
+                (3, RoundPhase::RetestCandidate, OracleResult::False),
+            ],
+            "{:?}",
+            rounds
+                .iter()
+                .map(|round| &round.reason_codes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            origins,
+            [host(&vulnerable), host(&build), host(&build)],
+            "each round runs on its own build"
+        );
+        let results = decide(&rounds, &failed, paired);
+        assert_eq!(results.paired_reproduced, Some(true));
+        assert_eq!(
+            (results.property, results.functional),
+            (
+                P::NoViolationWithinTestedScope,
+                F::PreservedWithinTestedScope
+            )
+        );
+
+        // Not fixed: still violated on the build under test.
+        set_fixture_mode(&build.origin, "cross_user_order_patch", "vulnerable");
+        let (rounds, failed, _) =
+            state_change_paired_rounds(&build.origin, &vulnerable.origin, 1, 1);
+        let results = decide(&rounds, &failed, paired);
+        assert_eq!(
+            (results.property, results.functional),
+            (P::StillViolated, F::PreservedWithinTestedScope)
+        );
+
+        // A vulnerable build that does not show the flaw is no baseline.
+        set_fixture_mode(&build.origin, "cross_user_order_patch", "real");
+        set_fixture_mode(&vulnerable.origin, "cross_user_order_patch", "real");
+        let (rounds, failed, _) =
+            state_change_paired_rounds(&build.origin, &vulnerable.origin, 1, 1);
+        assert_eq!(rounds[0].result, OracleResult::False);
+        let results = decide(&rounds, &failed, paired);
+        assert_eq!(results.paired_reproduced, Some(false));
+        assert_eq!(
+            (results.property, results.functional),
+            (P::Inconclusive, F::PreservedWithinTestedScope)
+        );
     }
 
     /// F-15 to F-18 and F-47 against the development fixture, in process. Each

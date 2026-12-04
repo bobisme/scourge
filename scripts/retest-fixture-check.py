@@ -28,7 +28,15 @@ show the violation is `inconclusive`. After the real fix it runs
 `scourge report` (bn-1vw): both views name one snapshot with the verified
 record and the passing retest, a third-party report does not present the
 shared-custody finding as verified, an objection shows `disputed`, and no
-session token appears in either view. Exits nonzero on the first mismatch.
+session token appears in either view.
+
+It then does the same for a `web-authz/state-change` lead (bn-3kz3) on a
+fresh pair of instances: paired retests with `cross_user_order_patch` real,
+still vulnerable, and repaired on both builds give the specified pair, and
+the vulnerable build sees the recipe's whole round (plant, writes, owner
+readbacks, cleanup). After each scenario `scourge status` must print `bound`
+with no integrity blocker and count every linked record. Exits nonzero on the
+first mismatch.
 
 With --intermittent (bn-1g9c, F-46) the target is one fixture instance whose
 `intermittent_order_patch` is seeded to accept 2 of every 10 orders (seed 0).
@@ -39,8 +47,9 @@ with 14 rounds, which is `inconclusive` with a stated miss probability of 59%
 `no_violation_within_tested_scope` with 5% (27 linked records). Both retests
 run under the baseline's profile and store the sampling they rest on. The
 whole scenario runs twice on fresh fixtures and workspaces and must give the
-same round-by-round outcomes (same seed, same result). The 80-round retest is
-long.
+same round-by-round outcomes (same seed, same result), and `scourge status`
+must then print `bound` with no integrity blocker and count all 36 linked
+records. The 80-round retest is long.
 """
 
 import argparse
@@ -135,13 +144,16 @@ F46 = {14: ("0.5918", 59, 5), 80: ("0.0499", 5, 27)}
 
 def start_cookie_proxy(upstream_port, tokens):
     """Forward to the second instance, replacing the first instance's session
-    tokens with the second instance's for the same account."""
+    tokens with the second instance's for the same account. The server's
+    `seen` list holds the method and path of every request it forwarded."""
+    seen = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def handle_any(self):
+            seen.append((self.command, self.path))
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else None
             headers = {k: v for k, v in self.headers.items()
@@ -168,6 +180,7 @@ def start_cookie_proxy(upstream_port, tokens):
         do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_HEAD = handle_any
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.seen = seen
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -180,12 +193,34 @@ def write_pass(path, ports):
     path.chmod(0o600)
 
 
+def check_status(scourge_bin, ws, workspace, label):
+    """`scourge status` after a lane's retests (bn-3kz3). Its result names
+    the workspace binding, `bound`; it judges the record chain from the
+    index, including every linked run's part set, and reports a broken one
+    as an INTEGRITY_FAILURE blocker. After intact runs it must count every
+    linked record and report no integrity blocker."""
+    _, shown = base.scourge(scourge_bin, *ws, "status")
+    store = sqlite3.connect(f"file:{workspace / '.scourge/state.sqlite3'}?mode=ro", uri=True)
+    try:
+        linked, runs, parts = store.execute(
+            "SELECT count(*), count(DISTINCT run_id), sum(part_of > 1) FROM verifications").fetchone()
+    finally:
+        store.close()
+    counts = shown.get("counts") or {}
+    if shown.get("result") != "bound" or "INTEGRITY_FAILURE" in (shown.get("blockers") or []) \
+            or counts.get("linked_records") != linked \
+            or any("record chain is broken" in caveat for caveat in shown.get("caveats") or []):
+        fail(f"status {label}: {json.dumps({k: shown.get(k) for k in ('result', 'blockers', 'counts', 'caveats')})[:1200]}")
+    print(f"status {label}: result=bound, no integrity blocker, {linked} linked records "
+          f"({parts} of them parts of linked runs) in {runs} runs")
+
+
 def intermittent_run(args, scourge_bin, fixture_bin):
     """One F-46 scenario on a fresh fixture and workspace. Returns the
     round-by-round outcomes of the baseline and of each retest."""
     hallpass = args.hallpass.resolve()
-    # Scratch goes under TMPDIR (the default tempfile location), not /tmp.
-    root = Path(tempfile.mkdtemp(prefix="scg-f46-"))
+    # Scratch goes under TMPDIR, not /tmp, and is removed at exit.
+    root = make_scratch("scg-f46-", keep=bool(os.environ.get("RETEST_CHECK_KEEP")))
     operator, workspace = root / "operator", root / "workspace"
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)
@@ -326,8 +361,7 @@ def intermittent_run(args, scourge_bin, fixture_bin):
                   f"functional_result={observed['functional_result']}, {records} linked records, "
                   f"miss probability {sampling['miss_probability']} ({percent}%) against "
                   f"threshold {sampling['miss_threshold']}")
-        _, shown = base.scourge(scourge_bin, *ws, "status")
-        print(f"status after the retests: {shown.get('result')}")
+        check_status(scourge_bin, ws, workspace, "after the intermittent retests")
         return {"baseline": baseline, **{f"retest-{n}": r for n, r in results.items()}}
     finally:
         if engine_stop:
@@ -342,6 +376,167 @@ def intermittent_run(args, scourge_bin, fixture_bin):
                     process.wait(timeout=10)
         if not os.environ.get("RETEST_CHECK_KEEP"):
             shutil.rmtree(root, ignore_errors=True)
+
+
+def state_change_paired_run(args, scourge_bin, fixture_bin):
+    """Paired retest of a state-change claim (bn-3kz3, plan 6.8). Two fixture
+    instances again, the second behind the cookie proxy as the vulnerable
+    build. A `web-authz/state-change` lead on `orders` is verified, and the
+    finding is retested in paired mode with `cross_user_order_patch` set on
+    each build. Every paired round runs the recipe's own plant, writes, owner
+    readbacks and cleanup on the vulnerable build (the proxy sees each kind
+    of request), and the stored pair follows the vulnerable build's fresh
+    true exactly as for a read claim."""
+    hallpass = args.hallpass.resolve()
+    root = make_scratch("scg-sc-", keep=bool(os.environ.get("RETEST_CHECK_KEEP")))
+    operator, workspace = root / "operator", root / "workspace"
+    operator.mkdir(mode=0o700)
+    (operator / "creds").mkdir(mode=0o700)
+    processes, engine_stop, proxy = [], None, None
+    try:
+        a_proc, a_origin, a_port, a_secret = start_instance(fixture_bin, operator / "build-under-test")
+        b_proc, b_origin, b_port, b_secret = start_instance(fixture_bin, operator / "vulnerable-build")
+        processes = [a_proc, b_proc]
+        tokens, credentials = {}, {}
+        for session, password in base.ACCOUNTS.items():
+            user = session.replace("_", "-")
+            ours = base.login(a_origin, user, password)
+            tokens[ours] = base.login(b_origin, user, password)
+            source = operator / "creds" / session
+            source.write_text(ours + "\n")
+            source.chmod(0o600)
+            credentials[session] = source
+        proxy = start_cookie_proxy(b_port, tokens)
+        paired_origin = f"http://127.0.0.1:{proxy.server_address[1]}"
+        print(f"state change: build under test {a_origin}; vulnerable build {b_origin} "
+              f"behind {paired_origin}")
+        passfile = operator / "pass.toml"
+        write_pass(passfile, [a_port, proxy.server_address[1]])
+        checked = json.loads(subprocess.run(
+            [str(hallpass), "--format", "json", "check", str(passfile)],
+            capture_output=True, text=True, check=True).stdout)
+        if checked.get("result") != "ok" or checked.get("problems"):
+            fail(f"hallpass check refused the pass: {checked.get('problems')}")
+        # The state-change oracle needs the mutate effect.
+        text = base.ENGAGEMENT.read_text()
+        allowed = text.replace('allow_effects = ["observe", "plant"]',
+                               'allow_effects = ["observe", "plant", "mutate"]')
+        if allowed == text:
+            fail("the example engagement moved: allow_effects not found")
+        engagement = operator / "engagement.toml"
+        engagement.write_text(allowed)
+        runtime = operator / "runtime.toml"
+        lines = [
+            'schema_version = "scourge.operator-runtime.v1"',
+            f'origin = "{a_origin}"',
+            f'paired_baseline_origin = "{paired_origin}"',
+            'environment = "simulated"',
+            f'home = "{operator / "home"}"',
+            f'pass = "{passfile}"',
+            'owner = "alice"',
+            "",
+            "[executables]",
+            f'teapot = "{args.teapot.resolve()}"',
+            f'investigation = "{args.investigation.resolve()}"',
+        ]
+        for session, source in credentials.items():
+            lines += ["", f"[credentials.{session}]", 'cookie = "scourge_session"',
+                      f'source = "{source}"']
+        runtime.write_text("\n".join(lines) + "\n")
+        runtime.chmod(0o600)
+        _, bound = base.scourge(scourge_bin, "init", workspace, "--engagement", engagement,
+                                "--runtime", runtime)
+        engine_stop = bound["host_steps"][0]["argv"]
+        ws = ["--workspace", workspace]
+        _, lead = base.scourge(scourge_bin, *ws, "lead", "add", "bob changes alice's order",
+                               "--class", "web-authz/state-change", "--property", "orders",
+                               "--slot", "other=bob")
+        lead_id = lead["lead"]["id"]
+        finding = f"finding:{lead_id}"
+        _, verdict = base.scourge(scourge_bin, *ws, "verify", lead_id)
+        if (verdict["run"]["oracle_result"], verdict["finding"]["status"]) != ("true", "verified"):
+            fail(f"verify did not confirm the cross-user order write: {json.dumps(verdict)[:600]}")
+        print(f"state change verify: {lead_id} verified")
+
+        def rounds_of(response):
+            """(phase, result) of every round of the run, from its records."""
+            store = sqlite3.connect(f"file:{workspace / '.scourge/state.sqlite3'}?mode=ro", uri=True)
+            try:
+                rows = store.execute(
+                    "SELECT c.record_bytes FROM verifications v JOIN publication_candidates c "
+                    "ON c.intent_id = v.intent_id WHERE v.run_id = ? ORDER BY v.sequence",
+                    (response["run"]["id"],)).fetchall()
+            finally:
+                store.close()
+            return [(r["phase"], r["result"]) for row in rows for r in json.loads(row[0])["rounds"]]
+
+        def paired(label, baseline_result, candidate_result, property_result, reproduced):
+            proxy.seen.clear()
+            _, response = base.scourge(scourge_bin, *ws, "retest", finding, "--mode", "paired",
+                                       expect_ok=False)
+            if not response.get("ok"):
+                fail(f"{label}: paired retest refused: {json.dumps(response.get('error'))} "
+                     f"{json.dumps(response.get('advice'))}")
+            observed = response["retest"]
+            got = (observed["property_result"], observed["functional_result"])
+            if got != (property_result, "preserved_within_tested_scope"):
+                fail(f"{label}: stored {got}: {json.dumps(observed)[:800]}")
+            if observed["mode"] != "paired" or "(paired)" not in response["result"] \
+                    or observed["paired_baseline_reproduced"] is not reproduced \
+                    or observed["paired_baseline_target"] != paired_origin:
+                fail(f"{label}: {json.dumps(observed)[:800]}")
+            rounds = rounds_of(response)
+            baseline = [result for phase, result in rounds if phase == "paired_baseline"]
+            candidates = [result for phase, result in rounds if phase == "retest_candidate"]
+            phases = [phase for phase, _ in rounds]
+            if not baseline or not candidates \
+                    or phases != ["paired_baseline"] * len(baseline) + ["retest_candidate"] * len(candidates) \
+                    or set(baseline) != {baseline_result} or set(candidates) != {candidate_result}:
+                fail(f"{label}: rounds {rounds}")
+            # The vulnerable build saw the recipe's whole round: identity
+            # probes, the plant, the writes, the owner's readbacks and cleanup.
+            methods = sorted({method for method, _ in proxy.seen})
+            if methods != ["DELETE", "GET", "PATCH", "POST"]:
+                fail(f"{label}: the vulnerable build saw {proxy.seen}")
+            print(f"{label}: property_result={got[0]} functional_result={got[1]} "
+                  f"paired_baseline_reproduced={reproduced}; rounds "
+                  f"{len(baseline)} paired_baseline {baseline_result}, {len(candidates)} "
+                  f"retest_candidate {candidate_result}; vulnerable build saw "
+                  f"{len(proxy.seen)} requests ({', '.join(methods)}); "
+                  f"applicability={response['finding']['applicability']}")
+            return response
+
+        post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "real"})
+        response = paired("state change paired real", "true", "false",
+                          "no_violation_within_tested_scope", True)
+        if not response["retest"]["passes"] \
+                or response["finding"]["applicability"] != "fixed_within_tested_scope":
+            fail(f"a passing paired state-change retest did not fix the finding: "
+                 f"{json.dumps(response['finding'])[:400]}")
+        post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "vulnerable"})
+        paired("state change paired vulnerable", "true", "true", "still_violated", True)
+        post_fix(b_origin, b_secret, "cross_user_order_patch", {"mode": "real"})
+        post_fix(a_origin, a_secret, "cross_user_order_patch", {"mode": "real"})
+        response = paired("state change paired real, baseline build fixed", "false", "false",
+                          "inconclusive", False)
+        if response["retest"]["passes"] \
+                or response["finding"]["applicability"] == "fixed_within_tested_scope":
+            fail("a paired state-change retest passed without a reproducing vulnerable build")
+        check_status(scourge_bin, ws, workspace, "after the state-change retests")
+        return lead_id
+    finally:
+        if engine_stop:
+            subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
+        if proxy is not None:
+            proxy.shutdown()
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
 
 
 def main():
@@ -636,9 +831,8 @@ def main():
         # The chain reads back: every retest record is re-evaluated from its
         # retained originals on read, so a read that still succeeds is a
         # record the verifier would write again.
-        _, shown = base.scourge(scourge_bin, *ws, "status")
-        print(f"status after the retests: {shown.get('result')}")
-        print(f"retest-fixture-check: OK: {lead_id}")
+        check_status(scourge_bin, ws, workspace, "after the retests")
+        print(f"retest-fixture-check: read claim OK: {lead_id}")
     finally:
         if engine_stop:
             subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
@@ -654,6 +848,8 @@ def main():
                     process.wait(timeout=10)
         if not os.environ.get("RETEST_CHECK_KEEP"):
             shutil.rmtree(root, ignore_errors=True)
+    changed = state_change_paired_run(args, scourge_bin, fixture_bin)
+    print(f"retest-fixture-check: OK: {lead_id}; state change {changed}")
 
 
 if __name__ == "__main__":

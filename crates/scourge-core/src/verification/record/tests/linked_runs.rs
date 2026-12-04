@@ -105,6 +105,15 @@ fn capture(
     capture_linked_with(&run.evidence, &chain, lead)
 }
 
+/// Whether `scourge status` reads the engagement's chain as broken.
+fn entry_broken(publication: &PublicationStore, run: &Fixture) -> bool {
+    let reader = crate::store::read::ReadStore::open(&publication.path).unwrap();
+    reader
+        .snapshot(|s| s.scope(run.engagement.clone())?.entry_status())
+        .unwrap()
+        .broken_chain
+}
+
 #[test]
 fn a_run_longer_than_one_record_is_published_as_linked_parts_and_judged_as_one_run() {
     let run = run_of(&SEVEN);
@@ -429,6 +438,8 @@ fn a_part_missing_duplicated_or_out_of_order_breaks_the_run_in_every_reader() {
     let lead = published.stored.record.lead_id.clone();
     let linked = capture(&publication, &run, &lead).unwrap();
     assert_ne!(status_of(&linked, &lead).status, Status::IntegrityFailure);
+    // `scourge status` reads an intact part set as an intact chain.
+    assert!(!entry_broken(&publication, &run));
 
     let broken = |records: Vec<(Artifact, VerificationV1)>| {
         let mut tampered = linked.clone();
@@ -482,6 +493,8 @@ fn a_part_missing_duplicated_or_out_of_order_breaks_the_run_in_every_reader() {
         capture(&publication, &run, &lead),
         Err(RecordError::InvalidRecord)
     ));
+    // `scourge status` reports the broken part set as a broken chain.
+    assert!(entry_broken(&publication, &run));
     let reader = crate::store::read::ReadStore::open(&publication.path).unwrap();
     for part in &published.parts[..2] {
         assert!(matches!(
@@ -535,6 +548,7 @@ fn the_index_refuses_a_part_out_of_order_or_out_of_its_run() {
     )
     .unwrap();
     drop(raw);
+    assert!(entry_broken(&publication, &run));
     let reader = crate::store::read::ReadStore::open(&publication.path).unwrap();
     assert!(matches!(
         reader.snapshot(|s| s.scope(run.engagement.clone())?.run_records(&run.run)),

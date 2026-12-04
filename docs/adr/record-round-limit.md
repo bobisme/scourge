@@ -135,6 +135,11 @@ cite:
    - A retest's baseline names the run's last part and that part's digest,
      which chains every part before it. bn-3jst's check is unchanged: the
      baseline must be an earlier run of the chain with that exact digest.
+   - `scourge status` reads only the index. Its result, `bound`, names the
+     workspace binding, not a finding. It judges each run's part set from
+     the part columns with the chain (bn-3kz3): a part missing, out of order
+     or off its run's count is a broken chain, so status reports the
+     `INTEGRITY_FAILURE` blocker that every finding read reports.
    - The local index checks the part columns (`Scope::run_records`): `show`
      of a part names its `part` and its `run_records`; `run show` and
      `show <run>` list a linked run's `records`.

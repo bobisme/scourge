@@ -91,7 +91,9 @@ valid, how many rounds the retest needs and what they cost in requests. The
 live `scourge retest FINDING` runs it and stores `property_result` and
 `functional_result` apart (never merged); `--mode paired` also re-runs the
 vulnerable build, bound by the operator as `paired_baseline_origin` in the
-runtime file.
+runtime file. Paired mode works for both claim classes: a state-change
+claim's paired rounds run its own plant, writes, owner readbacks and cleanup
+on the vulnerable build, then on the build under test.
 
 `scourge report` writes a report for one named snapshot as Markdown and
 strict JSON under `.scourge/generated/reports/` and sends nothing. It

@@ -223,13 +223,6 @@ fn run_against(
             &planned,
         );
     }
-    if !scourge_core::rounds::retest_supported(&current.oracle, args.mode.wire()) {
-        return fail(
-            &context,
-            ErrorCode::CapabilityUnavailable,
-            "A paired retest of this claim class is not available: its recipe does not run rounds on the vulnerable build. Retest sequentially.",
-        );
-    }
     let rounds = match round_plan(baseline, current.miss_threshold, args.rounds) {
         Ok(value) => value,
         Err(code) => {

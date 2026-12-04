@@ -162,6 +162,25 @@ pub(super) fn read(
                  OR i.expected_sequence<>v.sequence-1 OR i.expected_digest IS NOT p.record_digest
                  OR (v.sequence>1 AND p.sequence IS NULL)
              )
+         ) OR EXISTS (
+             -- A linked run's parts sit on consecutive sequences, part k
+             -- directly after part k - 1 and every part up to `part_of`
+             -- linked, so a part set with a part missing, out of order or
+             -- disagreeing on its count is a broken chain, as every finding
+             -- read judges it (docs/adr/record-round-limit.md).
+             SELECT 1 FROM verifications v
+             WHERE v.engagement_id=?1 AND (
+                 (v.part_index>1 AND NOT EXISTS (
+                     SELECT 1 FROM verifications b WHERE b.engagement_id=v.engagement_id
+                       AND b.run_id=v.run_id AND b.part_index=v.part_index-1
+                       AND b.part_of=v.part_of AND b.sequence=v.sequence-1
+                 ))
+                 OR (v.part_index<v.part_of AND NOT EXISTS (
+                     SELECT 1 FROM verifications a WHERE a.engagement_id=v.engagement_id
+                       AND a.run_id=v.run_id AND a.part_index=v.part_index+1
+                       AND a.part_of=v.part_of AND a.sequence=v.sequence+1
+                 ))
+             )
          ) FROM engagements e WHERE e.id=?1",
         (id, integer(linked_records)?),
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),

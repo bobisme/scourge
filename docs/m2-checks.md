@@ -10,7 +10,7 @@ and "Remaining gate" in [m1-checks.md](m1-checks.md). The plan's package table
 | Package | Bone | Children |
 | --- | --- | --- |
 | M2.1 Second oracle and intermittent profile | bn-lkm | bn-9ddv fixture modes · bn-hnf5 oracle · bn-2t9h mutation and properties · bn-esx7 intermittent profile · bn-hm3e guide |
-| M2.2 Retest | bn-1ar | bn-isz7 `retest --plan` · bn-akc7 `retest` · bn-3jst applicability · bn-1g9c intermittent retest |
+| M2.2 Retest | bn-1ar | bn-isz7 `retest --plan` · bn-akc7 `retest` · bn-3jst applicability · bn-1g9c intermittent retest · bn-3kz3 paired state-change retest |
 | M2.3 Crash matrix, cancel, cleanup | bn-299 | bn-1bxq fault harness · bn-2kqf rows to the lost response · bn-3rtt rows from capture to report · bn-20fg cancel · bn-18gy close and prior objects |
 | M2.4 Isolated tier | bn-282 | bn-2v48 `serve` · bn-3qi8 broker refusals · bn-13w6 worker boundary · bn-2ds1 `target_isolation` · bn-3pfw qualification runner and record · bn-33ix tamper attempts · bn-1xsu isolated verify and retest |
 | M2.5 Report and bundle | bn-okl | bn-1vw report · bn-bv9 export · bn-2ey `bundle check` · bn-1td clean recipient (kept as filed) |
@@ -1053,8 +1053,8 @@ Investigation for the rebuild, the repeat and a missing original.
 | F-12 | Native crash matrix | bn-2kqf |
 | F-13 | Failure effects (store test and the budget-draw row) | bn-2kqf |
 | F-44 | Real-backend accounting, outside spender: `just budget-check` | bn-398i |
-| F-15–F-19, F-47 | Live fix checks | bn-akc7 (`just retest-fixture-check TEAPOT INVESTIGATION HALLPASS`, plus the in-process `each_fixture_fix_mode_produces_its_specified_property_and_functional_pair`) |
-| F-46 | Intermittent retest: miss probability and profile carry-through (`verification::record::tests::an_intermittent_retest_states_the_miss_probability_of_its_rounds`, `planning::retest::tests::f46_*`); native: `just intermittent-retest-check TEAPOT INVESTIGATION HALLPASS` (2-in-10 seeded baseline, 14 and 80 round retests, run twice; the 80-round retest is long) | bn-isz7, bn-1g9c |
+| F-15–F-19, F-47 | Live fix checks | bn-akc7 (`just retest-fixture-check TEAPOT INVESTIGATION HALLPASS`, plus the in-process `each_fixture_fix_mode_produces_its_specified_property_and_functional_pair`); paired retest of a state-change claim: bn-3kz3 (the same lane's state-change scenario, plus the in-process `a_state_change_claim_retests_paired_against_both_builds`) |
+| F-46 | Intermittent retest: miss probability and profile carry-through (`verification::record::tests::an_intermittent_retest_states_the_miss_probability_of_its_rounds`, `planning::retest::tests::f46_*`); native: `just intermittent-retest-check TEAPOT INVESTIGATION HALLPASS` (2-in-10 seeded baseline, 14 and 80 round retests, run twice; the 80-round retest is long; then `status` prints `bound` with no integrity blocker and counts all 36 linked records) | bn-isz7, bn-1g9c, bn-3kz3 |
 | F-52, F-53 | Retest integrity and supersession | bn-3jst |
 | F-23, F-24, F-43 | Fix applicability, report (report views: `verification::record::tests::report_views`, `f23_*` and `f43_*`; native: `just retest-fixture-check` runs `scourge report` after the real fix) | bn-3jst, bn-1vw |
 | F-45, F-50 | Offline bundle checks, audience | bn-2ey, bn-1td, bn-1vw (native: `just recipient-check TEAPOT INVESTIGATION HALLPASS`, a clean network-less jail that follows `docs/recipient-instructions.md`) |
