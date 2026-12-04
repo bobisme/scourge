@@ -103,7 +103,11 @@ pub const VERIFY_PASS_REFUSED: &str = "verify.pass_refused";
 pub const ENGAGEMENT_CHECK_COMMAND: &str = "engagement check";
 
 /// Coordinate the short journal-mode initialization window among Scourge
-/// connections. SQLite owns transaction locking after WAL setup.
+/// connections. SQLite owns transaction locking after WAL setup. A writer
+/// holds it exclusively while it opens and sets up; a reader holds it shared
+/// only until its read transaction has begun, never while it inspects (see
+/// [`read::ReadStore::snapshot`]), except for the lock-free immutable read of
+/// a store an outside client checkpointed.
 fn initialization_lock(
     path: &Path,
     operation: rustix::fs::FlockOperation,

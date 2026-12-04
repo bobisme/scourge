@@ -138,6 +138,37 @@ impl ReadStore {
 
     /// All lookups in the callback see one deferred SQLite read transaction.
     /// The transaction ends before the response is rendered or written.
+    ///
+    /// # Readers and the initialization lock
+    ///
+    /// The shared initialization lock is held while the file family is
+    /// checked, the connection is opened and the read transaction begins:
+    /// that is the window in which a writer's setup (switch to WAL, creation
+    /// and initialization of the sidecars) or [`recover_files`] could change
+    /// what the reader opens. For a `Family::Shared` store it is released
+    /// once the transaction has its first read, before `inspect` runs, so a
+    /// reader inside a snapshot never refuses a writer. From then on SQLite
+    /// itself keeps the view and the files:
+    ///
+    /// - The read transaction holds a WAL read mark (or, when no writer has
+    ///   the `-shm` mapped and this `readonly_shm` connection reads from a
+    ///   private copy of the index, read mark 0). A commit appends frames
+    ///   past the snapshot; a checkpoint backfills only frames no reader
+    ///   still needs and cannot restart the log over them, and nothing can
+    ///   backfill at all while read mark 0 is held.
+    /// - Every open connection to a WAL-mode file, this one included, holds
+    ///   a SHARED lock on the main file until it closes. A closing
+    ///   connection checkpoints, truncates or deletes the sidecars only
+    ///   after it takes the EXCLUSIVE lock (and then ignores read marks), so
+    ///   no writer, recovery connection or outside `sqlite3` client can do
+    ///   so under this reader. That lock is a POSIX lock, which closing any
+    ///   descriptor of the main file in this process would release, so this
+    ///   process opens the main file only through [`MAIN_FILES`]
+    ///   ([`with_main_file`], [`main_file_at`]) and never closes it.
+    ///   Scourge writers also persist the WAL (`PersistWal`), and no Scourge
+    ///   path checkpoints an installed store explicitly (only
+    ///   `checkpoint_new_file`, on a staged file no reader can open).
+    /// - A switch out of WAL mode needs the EXCLUSIVE lock too.
     pub fn snapshot<T>(&self, inspect: impl FnOnce(Snapshot<'_>) -> Result<T>) -> Result<T> {
         let deadline = Instant::now() + BUSY_TIMEOUT;
         loop {
@@ -185,6 +216,14 @@ impl ReadStore {
             };
             match begin_snapshot(db) {
                 Ok((snapshot, schema_version)) => {
+                    // SQLite's own locks now hold this read transaction's view
+                    // (see "Readers and the initialization lock" above), so
+                    // writers may open, commit and close during `inspect`. The
+                    // immutable read of a checkpointed file has no SQLite lock
+                    // and keeps the initialization lock to the end.
+                    if family == Family::Shared {
+                        drop(opening);
+                    }
                     let result = inspect(Snapshot {
                         db: &snapshot,
                         schema_version,
@@ -558,6 +597,36 @@ fn with_main_file<T>(path: &Path, use_file: impl FnOnce(&File) -> Result<T>) -> 
     use_file(&files.last().expect("descriptor was just retained").1)
 }
 
+/// Open `name` in `dir` (without following a symlink) as a main store file
+/// through the descriptor this process keeps for it in [`MAIN_FILES`], and
+/// return that descriptor's status. A caller that opened and closed its own
+/// descriptor would release this process's SQLite locks on the file,
+/// including the SHARED lock that keeps a closing connection elsewhere from
+/// checkpointing under an open read transaction.
+pub(crate) fn main_file_at(dir: &File, name: &str) -> std::io::Result<rustix::fs::Stat> {
+    use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, openat, statat};
+
+    #[allow(clippy::unnecessary_cast)] // the field types vary by target
+    let key = |stat: &Stat| (stat.st_dev as u64, stat.st_ino as u64);
+    let named = key(&statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?);
+    let mut files = MAIN_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, file)) = files.iter().find(|(held, _)| *held == named) {
+        return Ok(fstat(file)?);
+    }
+    let file = File::from(openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let opened = fstat(&file)?;
+    // Keep a descriptor even when the name moved after the stat above.
+    files.push((key(&opened), file));
+    Ok(opened)
+}
+
 /// Report whether any connection holds or awaits a lock in SQLite's lock
 /// region of the main file: bytes [PENDING_BYTE, PENDING_BYTE + 512) for
 /// pending, reserved and shared locks. A connection in WAL mode keeps its
@@ -682,6 +751,13 @@ fn established_effects(provenance: Provenance<'_>, known: Effect) -> Effect {
 pub struct Snapshot<'a> {
     db: &'a Connection,
     schema_version: usize,
+}
+
+#[cfg(test)]
+impl Snapshot<'_> {
+    pub(super) fn db(&self) -> &Connection {
+        self.db
+    }
 }
 
 /// Select a durable acceptance by exact run ID or request key.

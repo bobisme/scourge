@@ -3193,6 +3193,115 @@ fn sidecars_removed_under_an_open_connection_are_refused() {
     assert_eq!(lead_count(&bound).unwrap(), 2);
 }
 
+/// A writer opens, commits, tries to checkpoint the log away and closes while
+/// a reader is inside its snapshot. The reader's view does not move, the
+/// sidecars stay, and the next snapshot sees the commit (bn-1bux).
+#[test]
+fn a_writer_commits_while_a_snapshot_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bound, path) = sidecar_workspace(&dir);
+    // In one process SQLite shares the reader's read-only mapping of the
+    // -shm with a later writer, so a writer stays attached here and the
+    // reader maps the -shm. Separate processes with no writer attached are
+    // `read_process`'s `wal::writer_beside_snapshot`.
+    let attached = bound.open_coordination_writer().unwrap();
+    let reader = bound.open_coordination().unwrap();
+    let one = "one".parse().unwrap();
+    let wal = {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-wal");
+        std::path::PathBuf::from(name)
+    };
+    reader
+        .snapshot(|snapshot| {
+            assert_eq!(snapshot.scope(one)?.leads(10, 0)?.len(), 1);
+            let revision = snapshot.checkpoint(&"one".parse().unwrap())?.0;
+
+            // Before bn-1bux this open was refused (Busy) for the whole
+            // snapshot.
+            append_local_lead(&bound, "committed during a snapshot");
+            let writer = Store::open(&path).unwrap();
+            assert_eq!(writer.revision().unwrap(), revision + 1);
+            let (busy, _, _): (i64, i64, i64) = writer
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(busy, 1, "a checkpoint completed under an open reader");
+            assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+            drop(writer);
+
+            assert_eq!(sidecars(&path), [true, true]);
+            assert_eq!(
+                snapshot.scope("one".parse().unwrap())?.leads(10, 0)?.len(),
+                1
+            );
+            assert_eq!(snapshot.checkpoint(&"one".parse().unwrap())?.0, revision);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        reader
+            .snapshot(|snapshot| Ok(snapshot.scope("one".parse().unwrap())?.leads(10, 0)?.len()))
+            .unwrap(),
+        2
+    );
+    drop(attached);
+    assert_eq!(sidecars(&path), [true, true]);
+    assert_eq!(lead_count(&bound).unwrap(), 2);
+}
+
+/// With no writer attached, a `readonly_shm` reader reads from a private copy
+/// of the WAL index under read mark 0. An outside client that does not
+/// persist its WAL rebuilds the index, commits, asks for a TRUNCATE
+/// checkpoint and closes; it cannot checkpoint or delete the sidecars under
+/// the reader, whose view does not move.
+#[test]
+fn a_closing_outside_writer_leaves_a_private_index_snapshot_whole() {
+    let sqlite3 = std::path::Path::new("/usr/bin/sqlite3");
+    if !sqlite3.is_file() {
+        eprintln!("skipping: /usr/bin/sqlite3 is absent, so no outside SQLite client can write");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (bound, path) = sidecar_workspace(&dir);
+    let reader = bound.open_coordination().unwrap();
+    let engagements = |snapshot: &read::Snapshot<'_>| -> Result<i64> {
+        Ok(snapshot
+            .db()
+            .query_row("SELECT count(*) FROM engagements", [], |row| row.get(0))?)
+    };
+    let before = reader
+        .snapshot(|snapshot| {
+            let before = engagements(&snapshot)?;
+            let output = std::process::Command::new(sqlite3)
+                .arg(&path)
+                .arg(
+                    "INSERT INTO engagements (id) VALUES ('outside'); \
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            // busy=1: the checkpoint could not finish under the reader.
+            assert!(
+                String::from_utf8_lossy(&output.stdout).starts_with("1|"),
+                "{output:?}"
+            );
+            assert_eq!(sidecars(&path), [true, true]);
+            assert_eq!(engagements(&snapshot)?, before);
+            Ok(before)
+        })
+        .unwrap();
+    assert_eq!(
+        reader.snapshot(|snapshot| engagements(&snapshot)).unwrap(),
+        before + 1
+    );
+    drop(reader);
+    assert_eq!(lead_count(&bound).unwrap(), 1);
+}
+
 #[test]
 fn foreign_database_is_refused_before_its_journal_mode_changes() {
     let dir = tempfile::tempdir().unwrap();

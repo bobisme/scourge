@@ -572,6 +572,37 @@ After the reader exited, every frame was backfilled or the log restarted
 within 0.002 to 0.78 s (pinned) and 0.006 to 3.1 s (export). `integrity_check`
 was `ok` after every run.
 
+**After the reader stops excluding writers (bn-1bux).** The rows above
+were measured before bn-1bux and are kept as the "before". The
+`concurrent-writers` run repeated the `pinned` and `export` phases twice on
+the same machine with the change (load 25 to 55):
+
+| Run, repeat | entry | show | next | mutation | concurrent writer | load |
+| --- | --- | --- | --- | --- | --- | --- |
+| cw 1 pinned | 4.9 / 5.8 / 49.6 | 4.2 / 5.1 / 50.0 | 169.6 / 183.3 / 206.0 | 33.2 / 69.5 / 454.9 | 1,022 committed, 0 refused; 24.5 / 45.1 / 440.8 | 25–39 |
+| cw 2 pinned | 6.7 / 14.3 / 21.3 | 6.4 / 15.2 / 38.4 | 265.1 / 339.0 / 410.7 | 39.5 / 83.1 / 452.8 | 889 committed, 0 refused; 28.4 / 54.7 / 811.6 | 39–55 |
+| cw 1 export | 6.4 / 25.4 / 75.8 | 6.1 / 26.2 / 55.5 | 230.9 / 347.0 / 457.5 | 35.3 / 97.4 / 395.7, 1 refused | 947 committed, 0 refused; 23.7 / 60.6 / 545.8 | 25–49 |
+| cw 2 export | 5.1 / 17.1 / 20.0 | 4.4 / 18.0 / 27.3 | 204.7 / 223.1 / 279.6 | 27.1 / 69.8 / 367.1 | 1,311 committed, 0 refused; 17.8 / 47.9 / 317.9 | 38–55 |
+
+While the pinned reader held its snapshot for 30 s, the concurrent writer
+committed 1,022 and 889 times with no refusal (before: 57 or 58 refused, 0
+committed), and the foreground mutation p95 was 69.5 and 83.1 ms (before:
+every one refused). The benchmark does not check the reader's view; the
+tests named in finding 2 do. Because writes now get in, the WAL grows
+while the snapshot pins it: SQLite cannot backfill past the reader's read
+mark, so the log high-water was 14,489 and 14,288 frames (59.7 MB; before:
+1,413 frames, 5.8 MB), about 11 frames per commit. That is bounded by the
+commits made during the hold. After the reader exited, every frame was
+backfilled within 0.12 and 0.43 s. In `export` (a 0.16 to 0.17 s snapshot)
+the log stayed under 4,500 frames, except at the start of repeat 2, which
+inherited the 14,288 frames of the pinned phase; the overlapping `next` and
+`show` readers delayed the log restart for 7.6 s (high-water 17,292
+frames, 71.2 MB), after which it stayed under 3,500 frames. The one refused
+foreground mutation (`CONFLICTING_RUN` after 524 ms) waited on the other
+writer, not on a reader. The `-wal` file keeps its high-water size (finding
+5).
+
+**Findings.**
 **Findings.**
 
 1. *Fixed: `next` took 19 to 27 s.* Each lead listing (`Scope::leads`, which
@@ -585,7 +616,7 @@ was `ok` after every run.
    `lead_scoped_event_reads_search_the_lead_event_index` in
    `crates/scourge-core/src/store/tests.rs`. It fails with the migration
    removed.
-2. *Gap: a reader that holds its snapshot stops every writer.*
+2. *Fixed (bn-1bux): a reader that held its snapshot stopped every writer.*
    `ReadStore::snapshot` holds a shared `flock` on the store directory (the
    `initialization_lock`) for the whole snapshot closure. A writer's
    `Store::open` needs the same lock exclusively and gives up after
@@ -596,8 +627,25 @@ was `ok` after every run.
    Releasing the lock once SQLite's own read transaction has begun would let
    writers proceed. That changes the store's lock protocol: a closing writer
    could checkpoint and remove the sidecars under a `readonly_shm` reader. It
-   needs its own review and fault-harness run, so it is not made here.
-3. *Gap: a reader delays writers for as long as its snapshot lasts.* For the
+   needs its own review and fault-harness run, so it was not made in bn-1ia.
+   bn-1bux made it: a reader of a store with sidecars releases the lock once
+   its read transaction has begun. The safety argument is in the
+   `ReadStore::snapshot` documentation and in
+   [cross-lane contracts](adr/cross-lane-contracts.md). A closing
+   connection checkpoints, truncates or removes the sidecars only after it
+   takes SQLite's EXCLUSIVE lock on the main file, which every open
+   connection's SHARED lock refuses. The change also fixed a defect it
+   depended on: `coordination::open` closed its own descriptor of the main
+   file, and the close released the reader's SHARED lock. A closing
+   `sqlite3` then removed both sidecars under an open snapshot. Tests:
+   `a_writer_commits_while_a_snapshot_is_open` and
+   `a_closing_outside_writer_leaves_a_private_index_snapshot_whole`
+   (`crates/scourge-core/src/store/tests.rs`), and
+   `lead_add_commits_while_another_process_holds_a_snapshot`
+   (`crates/scourge/tests/lead_process.rs`). `just storage-fault-check`
+   passes: 558 images with no failure, every mutant caught, and 550 strict
+   images with no failure.
+3. *Fixed (bn-1bux): a reader delayed writers for as long as its snapshot lasted.* For the
    same reason, a mutation waits for every reader already inside a snapshot.
    Most of `next`'s 175 ms is spent inside its snapshot, reading every lead's
    detail one query at a time; the `export` driver does the same copy in 0.13
@@ -607,6 +655,9 @@ was `ok` after every run.
    beside a second writer, 224.5 ms. That is why the mutation misses its
    budget in the reader phases. Faster `next` (one query for all lead
    details) would shorten the wait but not remove it. The cause is finding 2.
+   With bn-1bux, the mutation p95 beside the reader phases was 69.5 to
+   97.4 ms (before: 124.7 to 583.7 ms in `export`). The contention phase was
+   not run again.
 4. *Load sensitivity.* In run 1 every quiet budget was met in all three
    repeats (load 29 to 71). In run 2 (load 36 to 107, with other agents'
    builds on the same NVMe), the quiet mutation p95 was 333.6 and 422.5 ms
@@ -617,12 +668,17 @@ was `ok` after every run.
    after a checkpoint, and no `journal_size_limit` is set. The file does not
    shrink when the reader exits. It is reused from its start, so it stays
    bounded by the auto-checkpoint threshold (1,000 pages) plus the commits
-   made while a checkpoint is blocked.
+   made while a checkpoint is blocked. Since bn-1bux, writes continue under
+   a pinned reader, so a 30 s pin left a 59.7 to 71.2 MB `-wal` file on disk.
+   A `journal_size_limit` would shrink the file after a checkpoint. It is not
+   set.
 
 **Recorded results.** `cli-latency-before-index-result.json` (before the
 index, 5 rounds), `cli-latency-1-result.json` and `cli-latency-2-result.json`
-(two independent runs, three repeats each), and
-`cli-latency-contention-result.json`.
+(two independent runs, three repeats each),
+`cli-latency-contention-result.json`, and, after bn-1bux,
+`cli-latency-concurrent-writers-result.json` (`pinned` and `export`, two
+repeats).
 
 ## Engagement close and prior objects (M2.3.5)
 

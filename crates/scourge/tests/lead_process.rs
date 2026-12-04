@@ -255,6 +255,46 @@ fn flow_intake_names_a_disturbed_engine_and_its_recovery() {
     }
 }
 
+// A reader inside its snapshot no longer refuses a writer (bn-1bux): a
+// `lead add` in another process commits while this process holds a read
+// transaction, the reader's view does not move, the sidecars stay, and the
+// next snapshot sees the lead. No writer is attached, so the reader works from
+// a private copy of the WAL index and the CLI writer rebuilds the shared one.
+#[test]
+fn lead_add_commits_while_another_process_holds_a_snapshot() {
+    let world = World::local();
+    let (_, before, _) = world.json(&["lead", "add", "First observation"]);
+    assert!(before.ok);
+    let bound = workspace::select(&world.workspace, Some(&world.workspace), &world.state).unwrap();
+    let reader = bound.open_coordination().unwrap();
+    let demo = || EngagementId::from_str("demo").unwrap();
+    let store = world.workspace.join(".scourge/state.sqlite3");
+    let sidecars = || {
+        ["-wal", "-shm"].map(|suffix| {
+            let mut name = store.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name).exists()
+        })
+    };
+    reader
+        .snapshot(|snapshot| {
+            let (revision, _) = snapshot.checkpoint(&demo())?;
+            assert_eq!(snapshot.scope(demo())?.leads(10, 0)?.len(), 1);
+            let (output, response, value) = world.json(&["lead", "add", "Second observation"]);
+            assert!(response.ok, "{value}");
+            assert!(output.status.success());
+            assert_eq!(sidecars(), [true, true]);
+            assert_eq!(snapshot.scope(demo())?.leads(10, 0)?.len(), 1);
+            assert_eq!(snapshot.checkpoint(&demo())?.0, revision);
+            Ok(())
+        })
+        .unwrap();
+    let after = reader
+        .snapshot(|snapshot| Ok(snapshot.scope(demo())?.leads(10, 0)?.len()))
+        .unwrap();
+    assert_eq!(after, 2);
+}
+
 #[test]
 fn text_only_is_one_call_and_its_complete_scoped_next_argv_executes() {
     let world = World::local();

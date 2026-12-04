@@ -77,7 +77,7 @@ fn verify_demo_published(
     demo_named(root, DIRECTORY, &directory).map_err(read_error)?;
     demo_owned(&directory, workspace, manifest).map_err(read_error)?;
     let files = Files::open(root_path, root).map_err(read_error)?;
-    let identity = files.file(DATABASE).map_err(read_error)?;
+    let identity = files.database().map_err(read_error)?;
     files
         .verify_named(DATABASE, &identity)
         .map_err(read_error)?;
@@ -327,22 +327,25 @@ impl Files {
         })
     }
 
-    fn file(&self, name: &str) -> io::Result<File> {
-        let stat = rfs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    /// The coordination database, opened through the descriptor this process
+    /// keeps for it ([`crate::store::read::main_file_at`]): closing a
+    /// descriptor of our own would drop the SQLite locks of every connection
+    /// this process has open on it.
+    fn database(&self) -> io::Result<Stat> {
+        let stat = rfs::statat(&self.dir, DATABASE, AtFlags::SYMLINK_NOFOLLOW)?;
         check_regular(&stat)?;
-        let file = nofollow_file(&self.dir, name)?;
-        let opened = rfs::fstat(&file)?;
+        let opened = crate::store::read::main_file_at(&self.dir, DATABASE)?;
         check_regular(&opened)?;
         same_file(&stat, &opened)?;
-        Ok(file)
+        Ok(opened)
     }
 
-    fn verify_named(&self, name: &str, file: &File) -> io::Result<()> {
+    fn verify_named(&self, name: &str, expected: &Stat) -> io::Result<()> {
         let current = open_dir(&self.path)?;
         same_file(&rfs::fstat(&self.dir)?, &rfs::fstat(&current)?)?;
         let named = rfs::statat(&current, name, AtFlags::SYMLINK_NOFOLLOW)?;
         check_regular(&named)?;
-        same_file(&rfs::fstat(file)?, &named)
+        same_file(expected, &named)
     }
 
     fn check_sidecars(&self) -> io::Result<()> {
@@ -377,7 +380,7 @@ impl Files {
             .map_err(io::Error::from)?,
         );
         let result = (|| {
-            self.verify_named(&name, &file)?;
+            self.verify_named(&name, &rfs::fstat(&file).map_err(io::Error::from)?)?;
             let mut store = Store::open(self.path.join(&name))?;
             let names: Vec<_> = names.collect();
             store
@@ -388,7 +391,7 @@ impl Files {
             store.checkpoint_new_file()?;
             drop(store);
             file.sync_all()?;
-            self.verify_named(&name, &file)?;
+            self.verify_named(&name, &rfs::fstat(&file).map_err(io::Error::from)?)?;
             match rfs::renameat_with(
                 &self.dir,
                 name.as_str(),
@@ -448,7 +451,7 @@ fn read_error(error: io::Error) -> WorkspaceError {
 pub(super) fn open(root: &Path, workspace: &str) -> Result<ReadStore, WorkspaceError> {
     let root_dir = open_dir(root).map_err(read_error)?;
     let files = Files::open(root, &root_dir).map_err(read_error)?;
-    let identity = files.file(DATABASE).map_err(read_error)?;
+    let identity = files.database().map_err(read_error)?;
     files.check_sidecars().map_err(read_error)?;
     files
         .verify_named(DATABASE, &identity)
@@ -464,7 +467,7 @@ pub(super) fn open(root: &Path, workspace: &str) -> Result<ReadStore, WorkspaceE
 pub(super) fn open_write(root: &Path, workspace: &str) -> Result<Store, WorkspaceError> {
     let root_dir = open_dir(root).map_err(read_error)?;
     let files = Files::open(root, &root_dir).map_err(read_error)?;
-    let identity = files.file(DATABASE).map_err(read_error)?;
+    let identity = files.database().map_err(read_error)?;
     files.check_sidecars().map_err(read_error)?;
     files
         .verify_named(DATABASE, &identity)
@@ -491,7 +494,7 @@ pub(super) fn provision<'a>(
     let files = Files::open(root, root_dir).map_err(read_error)?;
     hook("coordination_parent_flush")?;
     rfs::fsync(root_dir).map_err(io::Error::from)?;
-    match files.file(DATABASE) {
+    match files.database() {
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if files.install(workspace, names.clone(), manifest)? {
@@ -502,7 +505,7 @@ pub(super) fn provision<'a>(
         }
         Err(error) => return Err(read_error(error)),
     }
-    let identity = files.file(DATABASE).map_err(read_error)?;
+    let identity = files.database().map_err(read_error)?;
     files.check_sidecars().map_err(read_error)?;
     files
         .verify_named(DATABASE, &identity)
