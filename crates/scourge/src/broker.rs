@@ -354,6 +354,9 @@ pub(crate) enum WorkerRefusal {
     /// `repair index`: a local write to the coordination store's derived
     /// state, run on the operator's side only.
     LocalRepair,
+    /// `run dispose`: the operator disposes of a run whose effects stay
+    /// unknown and releases its conflict keys (plan §7.5).
+    RunDisposition,
 }
 
 impl WorkerRefusal {
@@ -367,6 +370,7 @@ impl WorkerRefusal {
             Self::VerifierExport => "worker-verifier-export",
             Self::RecordedLead => "worker-recorded-lead",
             Self::LocalRepair => "worker-local-repair",
+            Self::RunDisposition => "worker-run-disposition",
         }
     }
 
@@ -390,6 +394,9 @@ impl WorkerRefusal {
             }
             Self::LocalRepair => {
                 "Repairing the local record index rewrites coordination state from the evidence store. Only the operator runs it, outside the worker boundary."
+            }
+            Self::RunDisposition => {
+                "Disposing of a run whose effects are unknown releases the conflicts that block later runs. Only the operator does it, outside the worker boundary; use run show for the run."
             }
             Self::RecordedLead => {
                 "This lead has verification records. Only the operator disposes of it or changes its class, property or slots; record an objection with finding object instead."
@@ -424,6 +431,9 @@ impl WorkerRefusal {
                 action: Some(EngagementCommand::Check(_)),
             } => Some(Self::VerifierSession),
             Command::Repair { .. } => Some(Self::LocalRepair),
+            Command::Run {
+                action: Some(crate::run::RunCommand::Dispose { .. }),
+            } => Some(Self::RunDisposition),
             Command::Bundle {
                 action: Some(crate::bundle::BundleCommand::Export(_)),
             } => Some(Self::VerifierExport),
@@ -1089,6 +1099,10 @@ mod tests {
             (
                 &["show", "teapot:flow:7", "--depth", "full"],
                 WorkerRefusal::VerifierFlow,
+            ),
+            (
+                &["run", "dispose", "R-1", "--reason", "checked by hand"],
+                WorkerRefusal::RunDisposition,
             ),
         ] {
             let argv = argv(words);

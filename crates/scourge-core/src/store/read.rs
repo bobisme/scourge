@@ -721,6 +721,9 @@ pub struct RunRecovery {
     /// publication, one for a run of one record, one per part for a linked
     /// run (record-round-limit.md).
     pub records: Vec<RunRecord>,
+    /// The operator's disposition of this run (plan §7.5), if recorded. It
+    /// changes no derived effect: a disposed run's effects stay unknown.
+    pub disposition: Option<super::RunDisposition>,
 }
 
 impl RunRecovery {
@@ -869,6 +872,7 @@ impl<'a> Snapshot<'a> {
                 .iter()
                 .any(|event| event.operation.as_str() == super::RUN_PREFLIGHT_REFUSAL);
         let records = run_records_in(self.db, self.schema_version, &scope.engagement, run_id)?;
+        let disposition = disposition_in(self.db, self.schema_version, run_id)?;
         Ok(RunRecovery {
             acceptance,
             input,
@@ -882,6 +886,7 @@ impl<'a> Snapshot<'a> {
             cleanup,
             recovery_query,
             records,
+            disposition,
         })
     }
 
@@ -1037,6 +1042,8 @@ pub struct LeadDetail {
 pub struct RunView {
     pub run: RunSummary,
     pub effects: Effect,
+    /// The operator's disposition of the run, if recorded (plan §7.5).
+    pub disposition: Option<super::RunDisposition>,
 }
 
 pub struct RunDetail {
@@ -1228,6 +1235,9 @@ impl Scope<'_> {
         for view in self.runs(None, u32::MAX, 0)? {
             let id = view.run.id;
             if view.effects == Effect::Unknown {
+                if view.disposition.is_some() {
+                    attention.disposed.push(id.clone());
+                }
                 attention.unknown_effects.push(id);
             } else if matches!(
                 view.run.cleanup,
@@ -1513,6 +1523,7 @@ impl Scope<'_> {
             }
         };
         view.effects = established_effects(provenance, derive_effects(view.effects, steps));
+        view.disposition = disposition_in(self.db, self.schema_version, &view.run.id)?;
         Ok(view)
     }
 
@@ -1860,7 +1871,20 @@ fn decode_run(row: RunRow) -> Result<RunView> {
             cleanup: tag_value(&row.cleanup)?,
         },
         effects: tag_value(&row.effects)?,
+        disposition: None,
     })
+}
+
+/// The run's disposition where the schema records dispositions.
+fn disposition_in(
+    db: &Connection,
+    schema_version: usize,
+    run: &RunId,
+) -> Result<Option<super::RunDisposition>> {
+    if schema_version < super::recovery::DISPOSITION_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    super::recovery::run_disposition(db, run)
 }
 
 /// The records a run was published as, in part order (see

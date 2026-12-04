@@ -83,11 +83,24 @@ pub(crate) fn suggestions(
     // Next line is the first of these whenever one is present.
     let snapshot = scope.entry_status()?;
     let mut found = Vec::new();
+    // An undisposed run with unknown effects comes before a disposed one;
+    // both stay in the category (plan §7.5: a disposition changes no effect).
+    let attention = &snapshot.run_attention;
+    let (disposed, undisposed): (Vec<_>, Vec<_>) = attention
+        .unknown_effects
+        .iter()
+        .cloned()
+        .partition(|run| attention.disposed.contains(run));
     for (category, runs, reason) in [
         (
             Category::UnknownEffects,
-            &snapshot.run_attention.unknown_effects,
+            &undisposed,
             entry::UNKNOWN_EFFECTS,
+        ),
+        (
+            Category::UnknownEffects,
+            &disposed,
+            entry::DISPOSED_UNKNOWN_EFFECTS,
         ),
         (
             Category::OwedCleanup,

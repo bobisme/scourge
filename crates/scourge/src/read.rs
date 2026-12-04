@@ -589,6 +589,12 @@ fn show(
             response
                 .extensions
                 .insert("run_effects".into(), json!(details.view.effects));
+            if let Some(disposition) = &details.view.disposition {
+                response.extensions.insert(
+                    "disposition".into(),
+                    crate::run::disposition_read(disposition),
+                );
+            }
             if matches!(depth, Depth::Full) {
                 response
                     .extensions
@@ -872,6 +878,24 @@ fn list(
             response
                 .extensions
                 .insert("run_effects".into(), effects.into());
+            // Disposed runs keep their unknown effects above; this names them.
+            let disposed: serde_json::Map<_, _> = runs
+                .iter()
+                .take(args.limit as usize)
+                .filter_map(|item| {
+                    item.disposition.as_ref().map(|disposition| {
+                        (
+                            item.run.id.as_str().to_owned(),
+                            crate::run::disposition_read(disposition),
+                        )
+                    })
+                })
+                .collect();
+            if !disposed.is_empty() {
+                response
+                    .extensions
+                    .insert("run_dispositions".into(), disposed.into());
+            }
             runs.into_iter().map(|item| json!(item.run)).collect()
         }
         Noun::Findings => {

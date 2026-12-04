@@ -167,6 +167,13 @@ pub struct SummaryRow {
 pub struct SummaryRuns {
     pub unknown_effects: usize,
     pub owed_cleanup: usize,
+    /// How many of `unknown_effects` the operator disposed of (plan §7.5).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disposed: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// The summary view: one row per lead and the count of each section.
@@ -411,6 +418,7 @@ pub fn summary(review: &ReportV1) -> SummaryV1 {
         runs: SummaryRuns {
             unknown_effects: review.runs.unknown_effects.len(),
             owed_cleanup: review.runs.owed_cleanup.len(),
+            disposed: review.runs.disposed.len(),
         },
         limits: review.limits.clone(),
     }
@@ -434,6 +442,13 @@ fn render_summary(report: &SummaryV1) -> String {
         "| Runs with unknown effects | {} |",
         report.runs.unknown_effects
     );
+    if report.runs.disposed > 0 {
+        let _ = writeln!(
+            out,
+            "| Of which disposed of by the operator (effects stay unknown) | {} |",
+            report.runs.disposed
+        );
+    }
     let _ = writeln!(
         out,
         "| Runs with owed cleanup | {} |\n",

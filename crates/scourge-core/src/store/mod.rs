@@ -10,7 +10,8 @@ mod recovery;
 mod repair;
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
-    CaptureSeal, JobTermination, RecoveryQuery, RunCancellation, RunReconciliation,
+    CaptureSeal, DisposalRefusal, JobTermination, RecoveryQuery, RunCancellation, RunDisposal,
+    RunDisposition, RunReconciliation,
 };
 pub use repair::{ChainFault, IndexRebuild, IndexedRecord, OriginalError, RebuildError};
 
@@ -69,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("018_lead_event_history.sql"),
     include_str!("019_recovery_query.sql"),
     include_str!("020_linked_records.sql"),
+    include_str!("021_run_dispositions.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -4021,8 +4023,14 @@ fn conflicts_resolved(tx: &Transaction<'_>, run: &RunId) -> Result<bool> {
     .ok_or(StoreError::Integrity)
 }
 
+/// A prior owner's claims may be reclaimed once it never started, once its
+/// outcome is resolved, or once the operator disposed of it (plan §7.5).
+/// `run dispose` releases the claims in its own transaction; the disposition
+/// is checked here too so no surviving row can outlive it.
 fn conflict_owner_reclaimable(tx: &Transaction<'_>, run: &RunId) -> Result<bool> {
-    Ok(conflict_owner_unstarted(tx, run)? || conflicts_resolved(tx, run)?)
+    Ok(conflict_owner_unstarted(tx, run)?
+        || conflicts_resolved(tx, run)?
+        || recovery::run_disposition(tx, run)?.is_some())
 }
 
 fn release_conflict_rows(tx: &Transaction<'_>, run: &RunId) -> Result<()> {

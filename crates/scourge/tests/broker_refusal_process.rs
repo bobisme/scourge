@@ -648,6 +648,48 @@ fn f49_verifier_flows_and_sessions_stay_outside_the_worker() {
     assert!(world.teapot_calls().is_some(), "the passive lookup ran");
 }
 
+/// Plan §7.5 (bn-1duk): disposing of a run whose effects are unknown
+/// releases the conflict keys that block later runs, so only the operator
+/// does it. The broker refuses it from the worker for any run, with nothing
+/// committed and nothing sent; the run's metadata stays readable.
+#[test]
+fn the_worker_cannot_dispose_of_a_run() {
+    let world = World::new();
+    let lead = world.add_lead("verified lead");
+    world.seed_verified(&lead);
+    let flow = format!("teapot:flow:{VERIFIER_FLOW}");
+    let (_, shown) = world.operator(&["show", flow.as_str()]);
+    let run = shown["flow"]["run_id"].as_str().unwrap().to_owned();
+    for args in [
+        &[
+            "run",
+            "dispose",
+            run.as_str(),
+            "--reason",
+            "checked by hand",
+        ][..],
+        &[
+            "run",
+            "dispose",
+            "R-absent",
+            "--reason",
+            "checked by hand",
+            "--actor",
+            "worker",
+        ],
+    ] {
+        assert_refused(
+            &world,
+            args,
+            ErrorCode::AuthorityRequired,
+            "worker-run-disposition",
+        );
+    }
+    assert_eq!(world.teapot_calls(), None);
+    let (output, value) = world.worker(&["show", run.as_str()]);
+    assert!(output.status.success(), "{value:#}");
+}
+
 /// INV-23 (bn-1td): an export redacts every credential the operator bound,
 /// read back from the sources the binding recorded. A binding that recorded
 /// none cannot prove a credential stays out of the bundle, so it exports

@@ -13,14 +13,15 @@ use scourge_core::{
     ids::{EngagementId, RequestKey, RunId, WireText},
     response::Context,
     store::{
-        CaptureSeal, JobTermination, RunCancellation, RunReconciliation, StoreError,
+        CaptureSeal, DisposalRefusal, JobTermination, RunCancellation, RunDisposal, RunDisposition,
+        RunReconciliation, StoreError,
         read::{RecoverySelector, RunRecovery},
     },
     teapot::Teapot,
     verification::{PublishedVerification, reconcile_publication},
     wire::{
-        ActionEffect, CommitStatus, Effect, ErrorCode, PublicationIntentV1, PublicationState,
-        ResponseV1, RunSummary,
+        ActionEffect, Advice, AdviceLevel, CommitStatus, Effect, ErrorCode, PublicationIntentV1,
+        PublicationState, ResponseV1, RunSummary,
     },
     workspace::{BoundWorkspace, WorkspaceError},
 };
@@ -57,7 +58,23 @@ pub enum RunCommand {
         #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(0..=600))]
         wait: u64,
     },
+    /// Dispose of a reconciled run whose effects stay unknown, by name.
+    /// Operator only.
+    #[command(after_help = DISPOSE_AFTER_HELP)]
+    Dispose {
+        /// The original service-issued run ID.
+        #[arg(value_name = "RUN")]
+        run: RunId,
+        /// Why the run is disposed of. Recorded with the actor and the time.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Who disposes of the run. Defaults to $AGENT, then "local".
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
+    },
 }
+
+const DISPOSE_AFTER_HELP: &str = "Example:\n  scourge run dispose \"$run_id\" --reason \"checked the target by hand\"\n\nOperator command, not on the agent's path; the broker refuses it from the worker. Plan §7.5: reconciliation may end with a run's effects still unknown, and the run then blocks every conflicting run (CONFLICTING_RUN). Disposing of it records who, when and why, and releases its conflict keys so a later verify or retest can run. The run's effects stay unknown and it stays listed everywhere: status, next, show, list, reports and engagement close, which still needs --accept RUN/effects. A run that is not finalized is refused with CONFLICTING_RUN (reconcile it first); a run whose effects are established is refused with OBJECT_NOT_FOUND. A repeat returns the recorded disposition and changes nothing. This sends no target traffic and never creates or retries a run.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct RunShowArgs {
@@ -148,6 +165,9 @@ pub(crate) fn dispatch(
                 Err(error) => store_failure(&context, error, Some(&prior)),
             }
         }
+        RunCommand::Dispose { run, reason, actor } => {
+            dispose(&context, workspace, &scope, run, reason, actor.as_deref())
+        }
         RunCommand::Reconcile { run } => {
             // Preserve the accepted identity in all post-resolution failures.
             // Qualified Investigation reads may authenticate a retained
@@ -223,6 +243,129 @@ pub(crate) fn dispatch(
                 ),
             };
             reconcile_response(&context, reconciled, publication, true)
+        }
+    }
+}
+
+/// `run dispose` (plan §7.5): the operator disposes of a reconciled run
+/// whose effects stay unknown, releasing its conflict keys.
+fn dispose(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    scope: &scourge_core::store::RequestScope,
+    run: &RunId,
+    reason: &str,
+    actor: Option<&str>,
+) -> ResponseV1 {
+    // The broker refuses this command line from the worker before it starts
+    // a handler; this repeats that refusal for any worker-side caller.
+    if crate::broker::from_worker() {
+        return crate::broker::WorkerRefusal::RunDisposition.refuse(context);
+    }
+    let (Ok(actor), Ok(reason)) = (crate::lead::actor(actor), reason.parse::<WireText>()) else {
+        return context.failure(
+            ErrorCode::UsageError,
+            "Give a non-empty --reason and --actor of printable text.",
+            CommitStatus::NotCommitted,
+            Effect::None,
+        );
+    };
+    let prior = match workspace.open_coordination().and_then(|store| {
+        store
+            .recover(scope, RecoverySelector::Run(run))
+            .map_err(WorkspaceError::from)
+    }) {
+        Ok(recovery) => recovery,
+        Err(error) => return workspace_failure(context, error),
+    };
+    let mut store = match workspace.open_coordination_writer() {
+        Ok(store) => store,
+        Err(error) => return writer_open_failure(context, error, &prior),
+    };
+    let disposal = match store.dispose_run(scope, run, &actor, &reason) {
+        Ok(disposal) => disposal,
+        Err(StoreError::Conflict) => {
+            let mut response = context.failure(
+                ErrorCode::ConflictingRun,
+                "A live verifier still holds the run; nothing was disposed of.",
+                CommitStatus::NotCommitted,
+                prior.established_effects(),
+            );
+            response.request_key = Some(prior.acceptance.run.request_key.clone());
+            response.run = Some(run_summary(&prior.acceptance.run));
+            response.next.push(show_action(context, run));
+            return response;
+        }
+        Err(error) => return store_failure(context, error, Some(&prior)),
+    };
+    match disposal {
+        RunDisposal::Disposed {
+            disposition,
+            newly_disposed,
+            released,
+            run: current,
+        } => {
+            let mut response = context.success("run-disposed");
+            response.effects = Effect::None;
+            response.request_key = Some(current.request_key.clone());
+            response.run = Some(run_summary(&current));
+            response.extensions.insert(
+                "disposition".into(),
+                json!({
+                    "run_id": disposition.run_id,
+                    "newly_disposed": newly_disposed,
+                    "actor": disposition.actor,
+                    "reason": disposition.reason,
+                    "disposed_at": disposition.disposed_at,
+                    "revision": disposition.revision,
+                    "conflict_keys_released": released,
+                    "target_requests": 0,
+                    "new_runs": 0,
+                }),
+            );
+            // A disposition changes no effect: the run's stay unknown.
+            response
+                .extensions
+                .insert("run_effects".into(), json!(Effect::Unknown));
+            response.next.push(show_action(context, &current.id));
+            response
+        }
+        RunDisposal::Refused { refusal, run } => {
+            let (code, message, advice, next) = match refusal {
+                DisposalRefusal::NotFinalized => (
+                    ErrorCode::ConflictingRun,
+                    "The run is not finalized; reconcile it first. Nothing was disposed of.",
+                    "run-not-finalized",
+                    context.action(
+                        ActionEffect::None,
+                        [text("run"), text("reconcile"), text(run.id.as_str())],
+                    ),
+                ),
+                DisposalRefusal::EffectsEstablished => (
+                    ErrorCode::ObjectNotFound,
+                    "The run's effects are established, so there is nothing unknown to dispose of. Nothing changed.",
+                    "run-effects-established",
+                    show_action(context, &run.id),
+                ),
+            };
+            let mut response = context.failure(
+                code,
+                message,
+                CommitStatus::NotCommitted,
+                prior.established_effects(),
+            );
+            response.advice.push(Advice {
+                level: AdviceLevel::Error,
+                r#type: advice.parse().expect("valid advice type"),
+                message: text(message),
+            });
+            response.request_key = Some(run.request_key.clone());
+            response.run = Some(run_summary(&run));
+            response
+                .extensions
+                .insert("disposition".into(), json!({"refused": refusal}));
+            response.next.push(next);
+            response
         }
     }
 }
@@ -523,6 +666,15 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
             "query": recovery.recovery_query,
         }),
     );
+    // The operator's disposition (§7.5). Its actor and reason text stay
+    // withheld in reads, as an objection's do; the effects stay unknown.
+    response.extensions.insert(
+        "disposition".into(),
+        recovery
+            .disposition
+            .as_ref()
+            .map_or(Value::Null, disposition_read),
+    );
     // Every object the run may own, named as engagement close accepts it.
     response.extensions.insert(
         "cleanup".into(),
@@ -569,6 +721,18 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
     );
 }
 
+/// A disposition as reads show it: when and at which revision, with the
+/// actor and reason withheld.
+pub(crate) fn disposition_read(disposition: &RunDisposition) -> Value {
+    json!({
+        "disposed": true,
+        "disposed_at": disposition.disposed_at,
+        "revision": disposition.revision,
+        "conflict_keys_released": true,
+        "text_withheld": true,
+    })
+}
+
 fn show_action(context: &Context, run: &RunId) -> scourge_core::wire::Action {
     context.action(
         ActionEffect::None,
@@ -598,7 +762,7 @@ pub(crate) fn write_human(
 ) -> io::Result<bool> {
     if !matches!(
         response.command.as_ref().map(WireText::as_str),
-        Some("run show" | "run reconcile" | "run cancel")
+        Some("run show" | "run reconcile" | "run cancel" | "run dispose")
     ) || response.error.is_some()
     {
         return Ok(false);
@@ -693,6 +857,7 @@ mod tests {
             store_revision: 9,
             recovery_query: None,
             records: Vec::new(),
+            disposition: None,
             audit: vec![RunAuditEvent {
                 revision: 3,
                 operation: "request.accept".parse().unwrap(),

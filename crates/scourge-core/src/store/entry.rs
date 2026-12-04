@@ -91,6 +91,8 @@ pub enum AttentionReason {
 pub struct Attention {
     pub reason: AttentionReason,
     pub run: Option<RunId>,
+    /// The run has unknown effects and the operator disposed of it (§7.5).
+    pub disposed: bool,
 }
 
 /// Runs that need attention before any other work, in ID order. Effects are
@@ -105,6 +107,11 @@ pub struct RunAttention {
     /// unknown cleanup summary, or a recorded cleanup obligation (verify's
     /// rounds or `engagement check`'s plants) that is unresolved.
     pub owed_cleanup: Vec<RunId>,
+    /// The runs in `unknown_effects` that the operator disposed of (plan
+    /// §7.5). They stay in `unknown_effects`: a disposition releases a run's
+    /// conflict claims and changes no effect. Every reader orders an
+    /// undisposed run ahead of them.
+    pub disposed: Vec<RunId>,
 }
 
 #[derive(Debug, Default)]
@@ -163,20 +170,30 @@ pub(super) fn read(
     // The same derivation drives the count, the chosen run, and `next`.
     let attention_runs = (attention.unknown_effects.len() + attention.owed_cleanup.len()) as u64;
     let run_attention = attention.clone();
-    let attention = if let Some(run) = attention.unknown_effects.into_iter().next() {
+    // An undisposed run with unknown effects comes before a disposed one.
+    let unknown = attention
+        .unknown_effects
+        .iter()
+        .find(|run| !attention.disposed.contains(run))
+        .or_else(|| attention.unknown_effects.first())
+        .cloned();
+    let attention = if let Some(run) = unknown {
         Some(Attention {
             reason: AttentionReason::UnknownEffects,
+            disposed: attention.disposed.contains(&run),
             run: Some(run),
         })
     } else if let Some(run) = attention.owed_cleanup.into_iter().next() {
         Some(Attention {
             reason: AttentionReason::PendingCleanup,
             run: Some(run),
+            disposed: false,
         })
     } else if broken_chain {
         Some(Attention {
             reason: AttentionReason::BrokenChain,
             run: None,
+            disposed: false,
         })
     } else {
         None

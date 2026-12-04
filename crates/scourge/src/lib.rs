@@ -136,7 +136,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<finding::FindingCommand>,
     },
-    /// Inspect or reconcile one previously accepted run.
+    /// Inspect, reconcile, cancel or dispose of one previously accepted run.
     Run {
         #[command(subcommand)]
         action: Option<run::RunCommand>,
@@ -161,7 +161,7 @@ pub enum Command {
     Report(report::ReportArgs),
     /// Serve the broker socket for an isolated worker.
     #[command(
-        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
+        after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, run dispose, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
     )]
     Serve(broker::ServeArgs),
     /// Check a reproduction bundle offline (no workspace needed), or export one.
@@ -294,6 +294,9 @@ impl Command {
             Self::Run {
                 action: Some(run::RunCommand::Cancel { .. }),
             } => "run cancel",
+            Self::Run {
+                action: Some(run::RunCommand::Dispose { .. }),
+            } => "run dispose",
             Self::Run { action: None } => "run",
             Self::Repair {
                 action: Some(repair::RepairCommand::Index),

@@ -63,6 +63,7 @@ pub(crate) const STATE_CAVEAT: &str = "Pass validity and current findings requir
 const TEAPOT_CAVEAT: &str =
     "A Teapot finding or Teapot lead is a discovery input. Verification requires Scourge evidence.";
 pub(crate) const UNKNOWN_EFFECTS: &str = "Effects are unknown. Review the run before continuing.";
+pub(crate) const DISPOSED_UNKNOWN_EFFECTS: &str = "Effects are unknown. The operator disposed of the run by name, so it no longer blocks other runs; its effects stay unknown.";
 pub(crate) const PENDING_CLEANUP: &str = "Cleanup remains owed. Review the run before continuing.";
 pub(crate) const BROKEN_CHAIN: &str =
     "The local record chain is broken. Resolve integrity before continuing.";
@@ -792,7 +793,11 @@ fn project(
             if let Some(attention) = snapshot.attention {
                 match attention.reason {
                     AttentionReason::UnknownEffects => {
-                        caveats.push(UNKNOWN_EFFECTS);
+                        caveats.push(if attention.disposed {
+                            DISPOSED_UNKNOWN_EFFECTS
+                        } else {
+                            UNKNOWN_EFFECTS
+                        });
                         response.blockers.push(ErrorCode::EffectUnknown);
                     }
                     AttentionReason::PendingCleanup => {

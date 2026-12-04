@@ -102,6 +102,7 @@ gives the reason as a type. Nothing is committed and nothing is sent.
 | `lead add --flow N` where a verifier run recorded flow N | `worker-verifier-flow` | Same flows, used as a hint. |
 | `lead withdraw`, `defer`, `block`, `duplicate` on a lead with a linked verification record | `worker-recorded-lead` | A disposition on verified records (INV-39). |
 | `lead set` that changes such a lead's class, property or slots | `worker-recorded-lead` | Equal in effect: it makes the records stale (F-22). |
+| `run dispose` | `worker-run-disposition` | Disposing of a run whose effects are unknown releases the conflict keys that block later runs (§7.5). |
 | `serve` | `worker-nested-broker` | The broker does not start a broker for a client. |
 
 The broker's admission step refuses the command-line cases before it starts

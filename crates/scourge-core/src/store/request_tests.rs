@@ -2096,6 +2096,209 @@ fn a_run_with_unknown_effects_blocks_close_until_accepted_by_name() {
     assert!(store.engagement_closed(&engagement).unwrap());
 }
 
+/// A run whose reconciled effects stay unknown, holding `resource:{label}`.
+fn unknown_effects_run(
+    store: &mut Store,
+    scope: &RequestScope,
+    seeded: &(LeadId, ManifestRevision, Artifact),
+    label: &str,
+    reconcile: bool,
+) -> Run {
+    let (lead, manifest, artifact) = seeded;
+    let (run, _, _) = accepted_recovery_run(store, scope, lead, manifest, artifact, label);
+    let mut step = recovery_step(&Sha256Digest::of(label.as_bytes()));
+    store.record_step(&run.id, &step).unwrap();
+    step.effects = Some(Effect::Unknown);
+    store.record_step(&run.id, &step).unwrap();
+    if reconcile {
+        let reconciled = store.reconcile_run(scope, &run.id).unwrap();
+        assert_eq!(reconciled.effects, Effect::Unknown);
+        assert_eq!(reconciled.acceptance.run.state, RunState::Finalized);
+    }
+    run
+}
+
+fn dispose(store: &mut Store, scope: &RequestScope, run: &RunId) -> Result<RunDisposal> {
+    store.dispose_run(
+        scope,
+        run,
+        &"operator".parse().unwrap(),
+        &"checked the target by hand".parse().unwrap(),
+    )
+}
+
+/// Plan §7.5 (bn-1duk): reconciliation ended with effects unknown, so the
+/// run keeps its conflict keys and a following verification of the same
+/// resource is refused. The operator's disposition releases them and the
+/// next claim is admitted; the run's effects stay unknown for every reader.
+#[test]
+fn disposing_of_an_unknown_effects_run_releases_its_conflicts_and_keeps_effects_unknown() {
+    let (dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let seeded = seed_recoverable_verification(&mut store, &scope);
+    let reader = ReadStore::open(&dir.path().join("state.sqlite3")).unwrap();
+    let blocker = unknown_effects_run(&mut store, &scope, &seeded, "shared", true);
+
+    let (lead, manifest, artifact) = &seeded;
+    let claim = verification_claim(lead, manifest);
+    let next = verification_run(&scope.engagement, &claim, manifest);
+    admit_verification(
+        &mut store,
+        &scope,
+        &verify_input(lead.as_str()),
+        &next,
+        &claim,
+        manifest,
+        artifact,
+    )
+    .unwrap();
+    let shared = BTreeSet::from(["resource:shared".to_owned()]);
+    assert!(
+        matches!(
+            store.claim_conflicts(&next.id, &shared),
+            Err(StoreError::Conflict)
+        ),
+        "an unknown-effects run blocks the conflicting run"
+    );
+
+    let before = audit_state(&store);
+    let RunDisposal::Disposed {
+        disposition,
+        newly_disposed: true,
+        released,
+        run,
+    } = dispose(&mut store, &scope, &blocker.id).unwrap()
+    else {
+        panic!("the run was not disposed of");
+    };
+    assert_eq!(released, ["resource:shared"]);
+    assert_eq!(disposition.run_id, blocker.id);
+    assert_eq!(disposition.actor.as_str(), "operator");
+    assert_eq!(disposition.reason.as_str(), "checked the target by hand");
+    assert_eq!(disposition.revision, before.0 + 1);
+    assert_eq!(audit_state(&store), (before.0 + 1, before.1 + 1));
+    assert_eq!(run.effects, Effect::Unknown, "never rewritten to none");
+
+    // The conflicting verification is admitted now.
+    store.claim_conflicts(&next.id, &shared).unwrap();
+
+    // A second disposition by run ID returns the first and writes nothing,
+    // whatever reason it gives.
+    let after = audit_state(&store);
+    let again = store
+        .dispose_run(
+            &scope,
+            &blocker.id,
+            &"someone-else".parse().unwrap(),
+            &"another reason".parse().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        again,
+        RunDisposal::Disposed { disposition: ref repeat, newly_disposed: false, ref released, .. }
+            if *repeat == disposition && released.is_empty()
+    ));
+    assert_eq!(audit_state(&store), after);
+
+    // Every reader keeps the run's effects unknown and names the disposition.
+    let recovered = reader
+        .recover(&scope, RecoverySelector::Run(&blocker.id))
+        .unwrap();
+    assert_eq!(recovered.established_effects(), Effect::Unknown);
+    assert!(recovered.unresolved());
+    assert_eq!(recovered.disposition, Some(disposition.clone()));
+    assert!(
+        recovered
+            .audit
+            .iter()
+            .any(|event| event.operation.as_str() == "run.dispose")
+    );
+    reader
+        .snapshot(|snapshot| {
+            let scope = snapshot.scope(scope.engagement.clone())?;
+            let view = scope.run(&blocker.id)?.view;
+            assert_eq!(view.effects, Effect::Unknown);
+            assert_eq!(view.disposition, Some(disposition.clone()));
+            let attention = scope.run_attention()?;
+            // The admitted next run is declared and unstarted, so it reads
+            // unknown too; only the blocker is disposed of.
+            assert!(attention.unknown_effects.contains(&blocker.id));
+            assert_eq!(attention.disposed, std::slice::from_ref(&blocker.id));
+            Ok(())
+        })
+        .unwrap();
+    // Closing the engagement still needs the operator's acceptance by name.
+    assert!(matches!(
+        store
+            .close_engagement(&scope.engagement, &BTreeSet::new())
+            .unwrap(),
+        EngagementClose::Refused { ref unknown_effects, .. }
+            if unknown_effects.contains(&blocker.id)
+    ));
+}
+
+/// Plan §7.5 (bn-1duk): only a finalized run with unknown effects is
+/// disposed of. A run not yet reconciled and a run whose effects are
+/// established are refused with nothing written, and keep their claims.
+#[test]
+fn a_disposition_is_refused_for_an_active_or_settled_run() {
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let seeded = seed_recoverable_verification(&mut store, &scope);
+
+    let active = unknown_effects_run(&mut store, &scope, &seeded, "active", false);
+    let before = audit_state(&store);
+    assert!(matches!(
+        dispose(&mut store, &scope, &active.id).unwrap(),
+        RunDisposal::Refused { refusal: DisposalRefusal::NotFinalized, ref run }
+            if run.state != RunState::Finalized
+    ));
+    assert_eq!(audit_state(&store), before);
+
+    let (lead, manifest, artifact) = &seeded;
+    let (mut settled, receipt, _) =
+        accepted_recovery_run(&mut store, &scope, lead, manifest, artifact, "settled");
+    let intent = recovery_step(&Sha256Digest::of(b"settled"));
+    store.record_step(&settled.id, &intent).unwrap();
+    let mut observed = intent.clone();
+    observed.effects = Some(Effect::Observed);
+    observed.instrument_reference = Some("flow:41".parse().unwrap());
+    observed.flows.push(Flow {
+        step: intent.step.clone(),
+        flow_id: Some(41),
+        original: None,
+        completeness: Completeness::Complete,
+        decoder: None,
+    });
+    store.record_step(&settled.id, &observed).unwrap();
+    settled.effects = Effect::Observed;
+    settled.state = RunState::Finalized;
+    settled.steps.push(observed);
+    store.record_run(&settled, Some(receipt)).unwrap();
+    let before = audit_state(&store);
+    assert!(matches!(
+        dispose(&mut store, &scope, &settled.id).unwrap(),
+        RunDisposal::Refused {
+            refusal: DisposalRefusal::EffectsEstablished,
+            ..
+        }
+    ));
+    assert_eq!(audit_state(&store), before);
+
+    // An unknown run ID, or one in another scope, is not found.
+    assert!(matches!(
+        dispose(&mut store, &scope, &"R-absent".parse().unwrap()),
+        Err(StoreError::SelectorNotFound)
+    ));
+    let foreign =
+        super::RequestScope::new(scope.engagement.clone(), "workspace:other".parse().unwrap());
+    assert!(matches!(
+        dispose(&mut store, &foreign, &active.id),
+        Err(StoreError::SelectorNotFound)
+    ));
+    assert_eq!(audit_state(&store), before);
+}
+
 #[test]
 fn read_store_recovery_keeps_intents_and_effects_bound_to_their_runs() {
     let (dir, mut store) = open();

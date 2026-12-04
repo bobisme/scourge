@@ -70,6 +70,20 @@ nothing. `next` reads only local coordination metadata, and when a run or
 the record chain needs attention its first action is the `Next` line of
 `scourge status`.
 
+A run whose reconciliation ends with its effects still unknown keeps its
+conflict keys, so every later `verify` or `retest` of the same pass, session
+or resource is refused with `CONFLICTING_RUN`. After checking the target, the
+operator disposes of the run by name (plan §7.5):
+`scourge run dispose RUN --reason TEXT [--actor NAME]`. The store records who,
+when and why, and releases the run's conflict keys. Nothing else changes: the
+run's effects stay unknown, its cleanup stays owed, and `status`, `next`,
+`show`, `list runs` and every report still list it, marked as disposed of;
+`engagement close` still needs `--accept RUN/effects`. A run that is not
+finalized is refused with `CONFLICTING_RUN` (run `scourge run reconcile RUN`
+first), and a run whose effects are established with `OBJECT_NOT_FOUND`. A
+repeat returns the recorded disposition. The broker refuses the command from
+the worker.
+
 `scourge retest FINDING --plan` plans a fix comparison against the finding's
 status record and sends nothing: it says whether a sequential comparison is
 valid, how many rounds the retest needs and what they cost in requests. The

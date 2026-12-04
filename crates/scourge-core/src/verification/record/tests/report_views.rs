@@ -855,3 +855,49 @@ fn a_linked_run_is_one_run_and_a_missing_part_is_an_integrity_failure() {
     assert_eq!(report.integrity, Integrity::Failed);
     only(&report, SectionName::IntegrityFailure);
 }
+
+/// Plan §7.5 (bn-1duk): a run the operator disposed of stays among the runs
+/// with unknown effects in every view. The review marks it disposed of and
+/// the summary counts it in both its unknown-effects row and its own row.
+#[test]
+fn a_disposed_run_stays_among_unknown_effects_in_every_report_view() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let mut selection = select(&history, Audience::Internal);
+    let disposed: crate::ids::RunId = "R-disposed".parse().unwrap();
+    let open: crate::ids::RunId = "R-open".parse().unwrap();
+    selection.attention.unknown_effects = vec![disposed.clone(), open.clone()];
+    selection.attention.disposed = vec![disposed.clone()];
+    let (review, markdown, _) = render(&selection, Audience::Internal);
+    assert_eq!(review.runs.unknown_effects, [disposed.clone(), open]);
+    assert_eq!(review.runs.disposed, [disposed]);
+    assert!(
+        markdown.contains("## Runs with unknown effects (2)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("- `R-disposed` (disposed of by the operator; effects stay unknown)\n"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("- `R-open`\n"), "{markdown}");
+    let mut summaries = 0;
+    for (_, view) in kinds(&review, &selection) {
+        if let View::Summary(summary) = &view {
+            summaries += 1;
+            assert_eq!(summary.runs.unknown_effects, 2);
+            assert_eq!(summary.runs.disposed, 1);
+            let markdown = view.render_markdown();
+            assert!(
+                markdown.contains("| Runs with unknown effects | 2 |"),
+                "{markdown}"
+            );
+            assert!(
+                markdown.contains(
+                    "| Of which disposed of by the operator (effects stay unknown) | 1 |"
+                ),
+                "{markdown}"
+            );
+        }
+    }
+    assert_eq!(summaries, 1);
+}

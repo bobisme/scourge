@@ -502,8 +502,48 @@ def intent_persisted_response_unavailable(ctx: Context) -> str:
     later = ctx.ok(ctx.cli("run", "show", run))
     require(step_summary(later["steps"]) == steps, "recovery changed the steps")
     require(owed_cleanup(later) == names, "recovery resolved a cleanup obligation")
+    result = dispose_then_verify(ctx, verify, run, names)
     return (f"killed at {point}; plant flow above floor {floor} kept unknown; "
-            f"reconcile=unknown,idempotent owed={','.join(name.split('/')[1] for name in names)}")
+            f"reconcile=unknown,idempotent owed={','.join(name.split('/')[1] for name in names)}; "
+            f"{result}")
+
+
+def dispose_then_verify(ctx: Context, verify: list[str], run: str, names: list[str]) -> str:
+    """§7.5: "the operator then disposes of the run by name" (bn-1duk). The
+    disposition releases the run's conflict keys and changes nothing else:
+    effects stay unknown, cleanup stays owed, the run stays listed. A new
+    verification of the same lead then reaches a result. A repeat is
+    idempotent, and a run whose effects are established is refused."""
+    reason = "crash matrix: the operator checked the target by hand"
+    disposed = ctx.ok(ctx.cli("run", "dispose", run, "--reason", reason, "--actor", "operator"))
+    detail = disposed["disposition"]
+    require(disposed["result"] == "run-disposed" and detail["newly_disposed"] is True,
+            f"dispose {disposed.get('result')} {detail}")
+    require(detail["conflict_keys_released"], f"no conflict key released: {detail}")
+    require(detail["target_requests"] == 0 and detail["new_runs"] == 0, f"dispose {detail}")
+    require(disposed["run_effects"] == "unknown", f"dispose effects {disposed['run_effects']}")
+    again = ctx.ok(ctx.cli("run", "dispose", run, "--reason", "again"))
+    require(again["disposition"]["newly_disposed"] is False
+            and again["disposition"]["revision"] == detail["revision"]
+            and again["disposition"]["reason"] == reason, f"repeat {again['disposition']}")
+    shown = ctx.ok(ctx.cli("run", "show", run))
+    require(shown["run_effects"] == "unknown", f"disposed effects {shown['run_effects']}")
+    require(shown["disposition"]["disposed"] is True, f"show disposition {shown['disposition']}")
+    require("EFFECT_UNKNOWN" in shown["blockers"], f"blockers {shown['blockers']}")
+    require(owed_cleanup(shown) == names, "the disposition resolved a cleanup obligation")
+    listed = ctx.ok(ctx.cli("list", "runs"))
+    require(listed["run_effects"].get(run) == "unknown", f"listed {listed['run_effects']}")
+    require(run in listed.get("run_dispositions", {}), "list runs does not name the disposition")
+
+    done = ctx.ok(verify)
+    require(done["run"]["id"] != run and done["run"]["state"] == "finalized",
+            f"verify after dispose {done.get('run')}")
+    code, refused = ctx.call(ctx.cli("run", "dispose", done["run"]["id"], "--reason", reason))
+    require(code != 0 and refused["error"]["code"] == "OBJECT_NOT_FOUND"
+            and refused["disposition"]["refused"] == "effects_established",
+            f"dispose of a settled run {refused.get('error')}")
+    return (f"disposed {run}: released {len(detail['conflict_keys_released'])} keys, "
+            f"effects unknown, repeat idempotent; verify after dispose={done['result']}")
 
 
 def verifier_killed_mid_run(ctx: Context) -> str:

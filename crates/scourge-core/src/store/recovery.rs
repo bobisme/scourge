@@ -24,6 +24,10 @@ use std::{
 };
 
 const RUN_CANCEL: &str = "run.cancel";
+/// The audit operation of an operator's run disposition (plan §7.5).
+pub(super) const RUN_DISPOSE: &str = "run.dispose";
+/// The schema that added `run_dispositions` (migration 21).
+pub(super) const DISPOSITION_SCHEMA_VERSION: usize = 21;
 
 /// What `run cancel` observed about a run's work after requesting its
 /// cancellation. Only an observation yields `Stopped`.
@@ -55,6 +59,48 @@ pub struct RunCancellation {
     pub reconciliation: Option<RunReconciliation>,
     /// The run as stored when this call returned.
     pub run: crate::domain::Run,
+}
+
+/// The operator's durable disposition of a run whose effects stayed unknown
+/// (plan §7.5). It rewrites nothing about the run: effects stay unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDisposition {
+    pub run_id: RunId,
+    pub actor: WireText,
+    pub reason: WireText,
+    pub disposed_at: Timestamp,
+    /// The store revision that recorded the disposition.
+    pub revision: u64,
+}
+
+/// Why `run dispose` refused a run. Nothing is written for a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisposalRefusal {
+    /// The run is declared or running: reconcile it first. A live verifier
+    /// holding the run is reported as a store conflict instead.
+    NotFinalized,
+    /// Every reader establishes the run's effects; there is nothing unknown
+    /// to dispose of.
+    EffectsEstablished,
+}
+
+/// The outcome of one `run dispose`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunDisposal {
+    Disposed {
+        disposition: RunDisposition,
+        /// This call wrote the disposition; false when it already existed.
+        newly_disposed: bool,
+        /// The conflict keys this call released, in key order. Empty on a
+        /// repeat call.
+        released: Vec<String>,
+        run: crate::domain::Run,
+    },
+    Refused {
+        refusal: DisposalRefusal,
+        run: crate::domain::Run,
+    },
 }
 
 /// Result of reconciling one service-issued recovery identity. `committed`
@@ -561,6 +607,85 @@ impl Store {
         })
     }
 
+    /// Record the operator's disposition of a finalized run whose effects are
+    /// still unknown, and release its conflict claims (plan §7.5). This
+    /// sends no target traffic, never rewrites the run's effects, steps or
+    /// cleanup, and is idempotent by run: a repeat returns the stored
+    /// disposition and writes nothing. A run that is not finalized, or whose
+    /// effects are established, is refused with nothing written; a live
+    /// verifier holding the run is a conflict.
+    pub fn dispose_run(
+        &mut self,
+        scope: &RequestScope,
+        run: &RunId,
+        actor: &WireText,
+        reason: &WireText,
+    ) -> Result<RunDisposal> {
+        let _turn = self.await_reconcile_turn(run)?;
+        let _lease = self
+            .await_execution_lease(run, BUSY_TIMEOUT)?
+            .ok_or(StoreError::Conflict)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = exact_recovery_acceptance(&tx, Some(scope), run)?
+            .acceptance
+            .run;
+        if let Some(disposition) = run_disposition(&tx, run)? {
+            return Ok(RunDisposal::Disposed {
+                disposition,
+                newly_disposed: false,
+                released: Vec::new(),
+                run: current,
+            });
+        }
+        if current.state != RunState::Finalized {
+            return Ok(RunDisposal::Refused {
+                refusal: DisposalRefusal::NotFinalized,
+                run: current,
+            });
+        }
+        // The derivation every reader applies (list, show, status, next,
+        // engagement close), not the stored column alone.
+        if !super::read::run_attention(&tx, &scope.engagement)?
+            .unknown_effects
+            .contains(run)
+        {
+            return Ok(RunDisposal::Refused {
+                refusal: DisposalRefusal::EffectsEstablished,
+                run: current,
+            });
+        }
+        let released = super::conflict_keys(&tx, run)?.into_iter().collect();
+        super::release_conflict_rows(&tx, run)?;
+        let revision = super::advance(&tx, RUN_DISPOSE, run.as_str())?;
+        let disposition = RunDisposition {
+            run_id: run.clone(),
+            actor: actor.clone(),
+            reason: reason.clone(),
+            disposed_at: Timestamp::now_utc(),
+            revision,
+        };
+        one(tx.execute(
+            "INSERT INTO run_dispositions (run_id, actor, reason, disposed_at, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                run.as_str(),
+                disposition.actor.as_str(),
+                disposition.reason.as_str(),
+                disposition.disposed_at.as_str(),
+                i64::try_from(revision).map_err(|_| StoreError::CounterRange)?,
+            ],
+        )?)?;
+        tx.commit()?;
+        Ok(RunDisposal::Disposed {
+            disposition,
+            newly_disposed: true,
+            released,
+            run: current,
+        })
+    }
+
     /// Durably flag the run for cancellation. A finalized run has nothing
     /// left to start and keeps its flags.
     pub(super) fn request_cancel(&mut self, scope: &RequestScope, run: &RunId) -> Result<bool> {
@@ -803,6 +928,31 @@ fn insert_recovery_query(
 
 /// The recovery query recorded for a run, if any. A store opened before
 /// migration 19 has none.
+/// The operator's disposition of the run, if one is recorded. The caller
+/// checks the schema has `run_dispositions` ([`DISPOSITION_SCHEMA_VERSION`]).
+pub(super) fn run_disposition(
+    db: &rusqlite::Connection,
+    run: &RunId,
+) -> Result<Option<RunDisposition>> {
+    let row: Option<(String, String, String, i64)> = db
+        .query_row(
+            "SELECT actor, reason, disposed_at, revision FROM run_dispositions WHERE run_id=?1",
+            [run.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(actor, reason, disposed_at, revision)| {
+        Ok(RunDisposition {
+            run_id: run.clone(),
+            actor: actor.parse().map_err(|_| StoreError::Decode)?,
+            reason: reason.parse().map_err(|_| StoreError::Decode)?,
+            disposed_at: disposed_at.parse().map_err(|_| StoreError::Decode)?,
+            revision: u64::try_from(revision).map_err(|_| StoreError::Decode)?,
+        })
+    })
+    .transpose()
+}
+
 pub(super) fn recorded_query(
     db: &rusqlite::Connection,
     run: &RunId,

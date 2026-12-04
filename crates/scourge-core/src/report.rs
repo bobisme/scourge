@@ -289,6 +289,10 @@ pub struct ReportFinding {
 pub struct ReportRuns {
     pub unknown_effects: Vec<RunId>,
     pub owed_cleanup: Vec<RunId>,
+    /// The runs in `unknown_effects` the operator disposed of (plan §7.5).
+    /// They stay listed there: a disposition changes no effect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disposed: Vec<RunId>,
 }
 
 /// The strict JSON view. The Markdown view is rendered from this value.
@@ -408,6 +412,7 @@ pub fn build(
         runs: ReportRuns {
             unknown_effects: selection.attention.unknown_effects.clone(),
             owed_cleanup: selection.attention.owed_cleanup.clone(),
+            disposed: selection.attention.disposed.clone(),
         },
         limits,
     })
@@ -775,7 +780,11 @@ pub fn render_markdown(report: &ReportV1) -> String {
         "## Runs with unknown effects ({})\n",
         report.runs.unknown_effects.len()
     );
-    write_runs(&mut out, &report.runs.unknown_effects);
+    write_unknown_runs(
+        &mut out,
+        &report.runs.unknown_effects,
+        &report.runs.disposed,
+    );
     let _ = writeln!(
         out,
         "## Runs with owed cleanup ({})\n",
@@ -841,6 +850,26 @@ fn write_limits(out: &mut String, limits: &[String]) {
     let _ = writeln!(out, "## Limits\n");
     for limit in limits {
         let _ = writeln!(out, "- {limit}");
+    }
+    out.push('\n');
+}
+
+/// Unknown-effects runs, each disposed one marked: its effects stay unknown.
+fn write_unknown_runs(out: &mut String, runs: &[RunId], disposed: &[RunId]) {
+    if runs.is_empty() {
+        let _ = writeln!(out, "None.\n");
+        return;
+    }
+    for run in runs {
+        if disposed.contains(run) {
+            let _ = writeln!(
+                out,
+                "- {} (disposed of by the operator; effects stay unknown)",
+                code(run.as_str())
+            );
+        } else {
+            let _ = writeln!(out, "- {}", code(run.as_str()));
+        }
     }
     out.push('\n');
 }

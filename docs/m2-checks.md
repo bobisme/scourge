@@ -207,7 +207,18 @@ the bound pass. None of these reads sends target traffic or spends units.
   the plant's send exits and before its reply is read. Teapot keeps a flow
   above the step's floor, but the step stays without an outcome and effects
   stay unknown (INV-41). The retry is refused, the keyed request sends
-  nothing, and reconcile keeps the cleanup obligation owed by name.
+  nothing, and reconcile keeps the cleanup obligation owed by name. The
+  operator then disposes of the run by name (bn-1duk): `run dispose`
+  releases its conflict keys, a repeat is idempotent, `run show` and
+  `list runs` keep its effects unknown and its cleanup owed, a new `verify`
+  of the same lead reaches a result, and disposing of that settled run is
+  `OBJECT_NOT_FOUND`. Fast tests:
+  `store::request_tests::disposing_of_an_unknown_effects_run_releases_its_conflicts_and_keeps_effects_unknown`,
+  `store::request_tests::a_disposition_is_refused_for_an_active_or_settled_run`,
+  `a_disposed_run_stays_among_unknown_effects_in_every_report_view`,
+  `a_disposed_run_keeps_unknown_effects_in_status_next_show_and_list`
+  (`entry_process.rs`) and `the_worker_cannot_dispose_of_a_run`
+  (`broker_refusal_process.rs`).
 - **Verifier killed mid-run** (`verifier-killed-mid-run@round.1.P`): the
   kill lands right after Teapot answers the first plant and before any of
   the reply is persisted. `run reconcile` queries the job and finalizes with

@@ -1464,6 +1464,108 @@ fn next_with_nothing_to_do_suggests_nothing_and_says_so() {
     );
 }
 
+/// Plan §7.5 (bn-1duk): a run the operator disposed of keeps its unknown
+/// effects in every read. `next` and status order an undisposed run first and
+/// name the disposed one with its own reason; `show` and `list runs` carry the
+/// disposition with the actor and reason withheld.
+#[test]
+fn a_disposed_run_keeps_unknown_effects_in_status_next_show_and_list() {
+    let fixture = next_fixture("unknown_effects");
+    // A second unknown-effects run, after R-effects in ID order.
+    let mut later = Run::declare(fixture.id.clone(), Sha256Digest::of(b"later"));
+    later.id = "R-later".parse().unwrap();
+    later.steps.push(scourge_core::domain::RunStep {
+        number: 1,
+        step: "round.1.P".parse().unwrap(),
+        request_digest: Sha256Digest::of(b"plant"),
+        flow_id_floor: Some(40),
+        instrument_reference: None,
+        effects: None,
+        flows: Vec::new(),
+    });
+    historical_run::seed(&fixture.database(), &later);
+    let raw = Connection::open(fixture.database()).unwrap();
+    raw.execute("UPDATE runs SET state='finalized' WHERE id='R-effects'", [])
+        .unwrap();
+    raw.execute(
+        "INSERT INTO run_dispositions (run_id, actor, reason, disposed_at, revision)
+         VALUES ('R-effects', 'actor-text-Zq81', 'reason-text-Zq81', ?1, 1)",
+        [OBSERVED],
+    )
+    .unwrap();
+    drop(raw);
+
+    let next = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    let suggestions = next.extensions["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions[0]["subject"], "R-later", "{suggestions:?}");
+    assert_eq!(
+        suggestions[0]["reason"],
+        "Effects are unknown. Review the run before continuing."
+    );
+    assert_eq!(suggestions[1]["subject"], "R-effects", "{suggestions:?}");
+    assert_eq!(suggestions[1]["category"], "unknown_effects");
+    assert!(
+        suggestions[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("The operator disposed of the run by name"),
+        "{suggestions:?}"
+    );
+    let status = machine(fixture.call(&["--json", "--engagement", "orders", "status"]));
+    assert_eq!(status.next[0], next.next[0], "status and next disagree");
+    assert_eq!(status.extensions["counts"]["attention_runs"], 3);
+
+    let shown = machine(fixture.call(&["--json", "--engagement", "orders", "show", "R-effects"]));
+    assert_eq!(shown.extensions["run_effects"], "unknown");
+    assert_eq!(shown.extensions["disposition"]["disposed"], true);
+    assert_eq!(shown.extensions["disposition"]["text_withheld"], true);
+    let listed = machine(fixture.call(&["--json", "--engagement", "orders", "list", "runs"]));
+    assert_eq!(listed.extensions["run_effects"]["R-effects"], "unknown");
+    assert_eq!(
+        listed.extensions["run_dispositions"]["R-effects"]["disposed"],
+        true
+    );
+    assert!(
+        listed.extensions["run_dispositions"]
+            .get("R-later")
+            .is_none()
+    );
+    for response in [&next, &status, &shown, &listed] {
+        let text = serde_json::to_string(response).unwrap();
+        assert!(!text.contains("Zq81"), "{text}");
+    }
+
+    // With only the disposed run left, it still takes status's Next line,
+    // with its own caveat: its effects stay unknown.
+    let raw = Connection::open(fixture.database()).unwrap();
+    raw.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )
+    .unwrap();
+    raw.execute("DELETE FROM run_steps WHERE run_id='R-later'", [])
+        .unwrap();
+    raw.execute(
+        "UPDATE runs SET state='finalized', effects='none' WHERE id='R-later'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let status = machine(fixture.call(&["--json", "--engagement", "orders", "status"]));
+    assert!(words(&status.next[0]).ends_with(&["show", "R-effects"]));
+    assert!(
+        status.extensions["caveats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|caveat| caveat
+                .as_str()
+                .unwrap()
+                .contains("disposed of the run by name")),
+        "{status:?}"
+    );
+}
+
 #[test]
 fn next_names_a_disputed_finding_until_its_objection_is_withdrawn() {
     let fixture = next_fixture("finding_awaiting_retest_or_report");
