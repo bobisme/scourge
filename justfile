@@ -277,6 +277,19 @@ m1-qualification-check oracle_teapot recovery_teapot investigation:
 crash-matrix teapot hallpass investigation:
     python3 -B scripts/crash-matrix.py --teapot "$1" --hallpass "$2" --investigation "$3"
 
+# Run the plan §1.5 end-to-end scenario (M2.11, bn-9dy) on real binaries:
+# build scourge and the fixture from a `git archive` of HEAD, then play every
+# row of the §1.5 table in shared custody and again in isolated custody with
+# separate principals (every agent command as the printed Podman worker).
+# Writes a JSON run record with the commit, every binary's version and digest
+# and each row's commands and outcome to OUT. A failed, blocked or skipped row
+# fails the run. Needs rootless Podman, the cached worker image, bwrap and
+# loopback. Not part of `check`; `scripts/test-e2e-qualification.py` is. See
+# docs/m2-checks.md.
+[positional-arguments]
+e2e-qualification teapot investigation hallpass playpen out="target/e2e-qualification/run-record.json":
+    python3 -B scripts/e2e-qualification.py --teapot "$1" --investigation "$2" --hallpass "$3" --playpen "$4" --out "$5"
+
 # Storage-loss results for the coordination store and the operator binding
 # (plan §9.1, INV-26, M2.9.1). Records a fixed scenario through the real
 # `scourge` CLI and a long-lived writer under `strace`, replays it through a
@@ -479,6 +492,7 @@ check:
     just investigation-conformance-check
     python3 -B scripts/test-m1-gates.py
     python3 -B scripts/test-crash-matrix.py
+    python3 -B scripts/test-e2e-qualification.py
     python3 -B scripts/test-scratch-base.py
     python3 -B scripts/test-storage-fault.py
     just tamper-check

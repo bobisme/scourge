@@ -292,6 +292,73 @@ F-13 also has a store test,
 not-started evidence keeps the charge in
 `not_started_evidence_settles_the_effect_but_not_the_charge`.
 
+## §1.5 end to end on real binaries (M2.11, bn-9dy)
+
+Recorded qualification: `evals/e2e/qualification/m2-11-run-7374b67.json` — 20 of 20 rows passed in both custody tiers on a clean tree at runner commit 7374b67 (product at 1228388), with every binary's version and digest. Teapot ran `--no-enforce` because Playpen refuses loopback destinations (plan §2.2); records say `unenforced`.
+
+
+`just e2e-qualification TEAPOT INVESTIGATION HALLPASS PLAYPEN [OUT]` runs
+`scripts/e2e-qualification.py`. It is a named qualification runner, outside
+`just check` (plan evaluation §13); `scripts/test-e2e-qualification.py`, its
+accounting and assertion self-test, is in `check`.
+
+The runner extracts a `git archive` of HEAD into a scratch directory and
+builds `scourge` and `scourge-fixture` there, into
+`target/e2e-qualification` (`--target-dir`). It compiles the qualification
+test in the same step, so the executables it records are the ones it runs.
+`scourge-verify` is a library linked into `scourge`; the record gives its
+crate version and a digest of its source tree. The run record (`OUT`, JSON,
+schema `scourge.e2e-qualification.v1`) names the commit, its tree, whether the
+working tree was clean, and the version, SHA-256 and pin of every executable:
+scourge, the fixture, Teapot, Investigation, Hallpass, Playpen, Podman and
+bwrap.
+
+Then it plays the §1.5 table twice, each tier on its own fixture process,
+workspace and state root. The bound origin is a loopback forwarder in front
+of the fixture. It logs every request and can drop one response.
+
+- **Shared custody.** The agent's commands run on the host. It explores with
+  the bound Teapot that `status --details setup` prints.
+- **Isolated custody, separate principals.** The engagement requires
+  isolated custody. The runner qualifies this host for the built `scourge`
+  into the tier's state root (`qualify_this_host`). It starts a separate
+  exploration Teapot project with its own proxy listener, never the
+  verifier's project, and binds it with the runtime's `[exploration]` table
+  (bn-2wdm). Then it starts the printed broker and relay toward that proxy. Every agent command, `scourge` and the HTTP exploration alike, runs
+  as the printed rootless Podman worker. The operator's reads, `bundle export`
+  and the fix and oracle-mode switches run on the host.
+
+| Row | What the runner does | What it asserts |
+| --- | --- | --- |
+| Orient | The agent runs bare `scourge`. | `status`, effects `none`, coordination store rows unchanged, no request at the target. |
+| Explore | alice creates an order and reads it, and bob reads it, through Teapot. Teapot's scanner (`scan start --checks authz.idor --sessions alice,bob`) files a finding. | Teapot's own store holds bob's `GET` of alice's order, 200, carrying alice's note. |
+| Record | `lead add "bob reads alice's order" --flow N ... --slot other=bob`. `owner` is bound by the operator runtime. In isolated custody N is bob's session read in the exploration project (`flows list session:bob path:...`): Teapot attaches a session only to a flow it sent. | A local lead whose planned endpoint is bob's read. |
+| Import | `lead add --from teapot:finding:N` | Origin `teapot`, the source reference, Teapot's confidence as `producer_confidence` with `producer_confidence_is_evidence: false`, no finding status. |
+| Preview | `verify L --plan` | Effects `none`, no run, no request, no new Teapot flow. Lists the lead's flow, the flows per round, the effects, the missing slots and the highest status. |
+| Verify | `verify L` | Oracle `true`, `verified`, a finalized run. Every round ran I1 to C, and every step is observed with a retained original. The record exists. Every plant carried canaries that no other plant and no explored request carried. The verifier's own objects were established and removed. The custody pair is the tier's. |
+| Decoys | Three leads: `login_reports` while the referee sets `/app/_oracle-mode` to `login_page`, `invoices` against `carol`, a principal label whose sessions sign in to alice's accounts, and `catalog`. | Login page `invalid` [`OBSERVER_INVALID`], same user `invalid` [`SAME_SUBJECT`], catalog oracle `true` and `refuted` by the engagement policy, exposure `unauthenticated`. None verified. |
+| Interrupt | A lead on `invoices`. The forwarder lets the first plant reach the fixture and closes the connection before any response byte. | Verify fails, and `run show` gives effects `unknown` and `EFFECT_UNKNOWN`. Bare `scourge` blocks on `EFFECT_UNKNOWN` and names the run. The plant was sent once, and no write followed it. A second verify gets `CONFLICTING_RUN` with no request. `run reconcile` keeps effects `unknown` and sends nothing. The worker's `run dispose` is refused `AUTHORITY_REQUIRED` (isolated). The operator's `run dispose RUN --reason TEXT` (plan §7.5, bn-1duk) is recorded in `run show` and `list runs` and releases conflict keys. Effects stay `unknown`, `EFFECT_UNKNOWN` stays, and nothing is sent. |
+| Report | The agent runs `report` (internal in shared, `third_party` in isolated). The operator runs `bundle export`. The recipient half of `scripts/recipient-check.py` runs the four `docs/recipient-instructions.md` commands in a network-less bwrap jail. | L is `verified_open`. No bound credential appears in the export. Every recipient command exits 0, with integrity passed. The snapshot, audience and findings match the bundle's report. L's records re-evaluate `agreed`. The checker's version is the producer's. |
+| Retest | The fix switch `real`, then `broken_login`. `retest finding:L --mode sequential` after each. | Property and functional results are stored apart: real gives `no_violation_within_tested_scope`/`preserved_within_tested_scope` and is fixed. Broken login gives `inconclusive`/`regression_observed`, does not pass, and is not fixed. |
+
+A row whose check fails is `failed`. A row whose inputs did not pass is
+`blocked`. A row or tier left out with `--row` or `--tier` is `not-run`. Each
+of these fails the run (exit 1), and only 20 passes complete it. The record
+keeps every command each row ran, labelled agent, worker, operator or Teapot.
+
+If Record fails, the runner still adds the lead without `--flow`, and
+Preview, Verify, Report and Retest run on that lead and say so. Record stays
+failed, so the run does not complete.
+
+The isolated tier's scan first resends alice's read as her stored session.
+Teapot's `authz.idor` skips a proxied flow (`authz-no-owner`).
+
+Stated limit: Playpen is not used. The runner asks Playpen to plan the run's
+pass and records its answer. Playpen refuses the loopback destination (plan
+§2.2), and the fixture listens on loopback. So Teapot runs `--no-enforce`,
+the engagement requires enforcement `none`, and every record says
+`unenforced`.
+
 ## Storage faults (M2.9.1, INV-26, plan §9.1)
 
 `just storage-fault-check` (host lane, outside `just check`; needs `strace`)

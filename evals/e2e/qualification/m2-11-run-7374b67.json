@@ -1,0 +1,1671 @@
+{
+ "schema": "scourge.e2e-qualification.v1",
+ "started": "2026-12-04T07:25:38Z",
+ "table": "notes/plan.md \u00a71.5",
+ "tiers": {
+  "shared": {
+   "rows": [
+    {
+     "id": "orient",
+     "stage": "Orient",
+     "durable_result": "Nothing. Read-only.",
+     "outcome": "passed",
+     "detail": "bare scourge: status, effects none, store unchanged, 0 requests",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "explore",
+     "stage": "Explore",
+     "durable_result": "Flows in Teapot's own store.",
+     "outcome": "passed",
+     "detail": "Teapot store: bob's GET /app/api/orders/058a4603-c954-4f14-856b-f999d91bd04f is flow 3 (200, alice's note); scanner finding 2 (firm)",
+     "commands": [
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "requests",
+        "send",
+        "POST",
+        "http://127.0.0.1:46143/app/api/orders",
+        "--session",
+        "alice",
+        "-H",
+        "Content-Type: application/json",
+        "--body",
+        "{\"note\": \"alice private note add9a87d43ae\"}"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "1",
+        "--part",
+        "response"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "requests",
+        "send",
+        "GET",
+        "http://127.0.0.1:46143/app/api/orders/058a4603-c954-4f14-856b-f999d91bd04f",
+        "--session",
+        "alice"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "requests",
+        "send",
+        "GET",
+        "http://127.0.0.1:46143/app/api/orders/058a4603-c954-4f14-856b-f999d91bd04f",
+        "--session",
+        "bob"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "--yes",
+        "scan",
+        "start",
+        "2",
+        "--checks",
+        "authz.idor",
+        "--session",
+        "alice",
+        "--sessions",
+        "alice,bob",
+        "--max-requests",
+        "40",
+        "--wait"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "3",
+        "--part",
+        "response"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "findings",
+        "show",
+        "2"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "record",
+     "stage": "Record",
+     "durable_result": "A lead.",
+     "outcome": "passed",
+     "detail": "L-84a6175d9bcf4d048d4a31c100a125ab bound to flow 3 (GET http://127.0.0.1:46143/app/api/orders/058a4603-c954-4f14-856b-f999d91bd04f)",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--flow",
+        "3",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-84a6175d9bcf4d048d4a31c100a125ab",
+        "--plan"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "import",
+     "stage": "Import",
+     "durable_result": "A lead with origin `teapot`. Teapot's confidence is shown as Teapot's claim (\u00a72.3).",
+     "outcome": "passed",
+     "detail": "L-cf08624aeba549cd87f343ee1d6c6a09 origin teapot from teapot:finding:2, Teapot's claim firm (not evidence)",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "--from",
+        "teapot:finding:2"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "preview",
+     "stage": "Preview",
+     "durable_result": "Nothing. Lists the flows, the effects, any missing slot, and the highest status the result can reach.",
+     "outcome": "passed",
+     "detail": "flows [3], 12 per round, effects ['plant', 'observe'], missing [], highest verified; no run, 0 requests",
+     "commands": [
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "list",
+        "runs"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-84a6175d9bcf4d048d4a31c100a125ab",
+        "--plan"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "list",
+        "runs"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "verify",
+     "stage": "Verify",
+     "durable_result": "A run, retained original flows, and a verification record. The verifier created its own objects with fresh canaries and ran every control.",
+     "outcome": "passed",
+     "detail": "run R-a653ad3b17bb4c00bf426a8dd0d12a6e finalized, 24 steps observed with retained originals, record V-7e66059ad9f54de19c28b7af1dbeec9b; 4 plants with distinct fresh canaries, 4 own objects removed; custody shared",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-84a6175d9bcf4d048d4a31c100a125ab"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "run",
+        "show",
+        "R-a653ad3b17bb4c00bf426a8dd0d12a6e"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "show",
+        "V-7e66059ad9f54de19c28b7af1dbeec9b"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "14",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "15",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "27",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "28",
+        "--part",
+        "request"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "decoys",
+     "stage": "Decoys",
+     "durable_result": "The login page and the same-user comparison end `invalid` with a reason code. The catalog read is `refuted` by its declared policy (`readers = \"public\"`). None verifies.",
+     "outcome": "passed",
+     "detail": "login page: oracle invalid reasons ['OBSERVER_INVALID'] status None; same-user comparison: oracle invalid reasons ['SAME_SUBJECT'] status None; public catalog: oracle true reasons None status refuted",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "decoy: login page",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "login_reports",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-f363b91594cc40daa8668848e22fd6ae"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "show",
+        "L-f363b91594cc40daa8668848e22fd6ae",
+        "--depth",
+        "full"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "decoy: same-user comparison",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "invoices",
+        "--slot",
+        "other=carol"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-8cdbbf5f1d5e49bc9e574806825bb32b"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "show",
+        "L-8cdbbf5f1d5e49bc9e574806825bb32b",
+        "--depth",
+        "full"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "decoy: public catalog",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "catalog",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-9a5fa045d53b4c34bec8470540e24b49"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "show",
+        "L-9a5fa045d53b4c34bec8470540e24b49",
+        "--depth",
+        "full"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "interrupt",
+     "stage": "Interrupt",
+     "durable_result": "The run shows unknown effects. `scourge` names it. Nothing is repeated automatically.",
+     "outcome": "passed",
+     "detail": "R-8e3edcdb9a02434f9f87f85685ebab82: plant response dropped; error EFFECT_UNKNOWN, run effects unknown, scourge blockers ['EFFECT_UNKNOWN']; 1 plant, 0 reads and no write after it; second verify CONFLICTING_RUN, 0 requests; run reconcile: effects unknown, 0 requests; operator run dispose: recorded, 5 conflict keys released, effects still unknown, 0 requests",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "lead",
+        "add",
+        "bob reads alice's invoice",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "invoices",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-8280fb68cb66420b9fb046dc13d09363"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "run",
+        "show",
+        "R-8e3edcdb9a02434f9f87f85685ebab82"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "verify",
+        "L-8280fb68cb66420b9fb046dc13d09363"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "run",
+        "reconcile",
+        "R-8e3edcdb9a02434f9f87f85685ebab82"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "run",
+        "dispose",
+        "R-8e3edcdb9a02434f9f87f85685ebab82",
+        "--reason",
+        "e2e qualification: the operator checked the target's invoices by hand",
+        "--actor",
+        "operator"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "run",
+        "show",
+        "R-8e3edcdb9a02434f9f87f85685ebab82"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "list",
+        "runs"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "report",
+     "stage": "Report",
+     "durable_result": "A bundle a reviewer checks offline with `scourge bundle check`.",
+     "outcome": "passed",
+     "detail": "report --audience internal: L-84a6175d9bcf4d048d4a31c100a125ab verified_open; bundle export; recipient in bwrap (interfaces ['lo']) ran 4 instruction commands: integrity passed, 6 findings reconciled, L-84a6175d9bcf4d048d4a31c100a125ab records re-evaluated and agreed",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "report",
+        "--audience",
+        "internal"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "bundle",
+        "export",
+        "--audience",
+        "internal",
+        "--output",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/export-e/bundle"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "retest",
+     "stage": "Retest",
+     "durable_result": "Separate property and functional results. A fix that breaks login is `inconclusive`, not fixed.",
+     "outcome": "passed",
+     "detail": "real: property no_violation_within_tested_scope, functional preserved_within_tested_scope, applicability fixed_within_tested_scope; broken_login: property inconclusive, functional regression_observed, applicability unestablished",
+     "commands": [
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "retest",
+        "finding:L-84a6175d9bcf4d048d4a31c100a125ab",
+        "--mode",
+        "sequential"
+       ]
+      },
+      {
+       "as": "agent",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/sha/ws",
+        "retest",
+        "finding:L-84a6175d9bcf4d048d4a31c100a125ab",
+        "--mode",
+        "sequential"
+       ]
+      }
+     ]
+    }
+   ],
+   "context": {
+    "binding": {
+     "custody": "shared",
+     "target_isolation": "separate_principals_unconfined",
+     "pass_sha256": "0a708cb8464793c9b86244ea2e99361aebd7cda741d7105b8c320b406c349efc"
+    },
+    "qualification": null,
+    "exploration_proxy": null,
+    "worker": null,
+    "lead": "L-84a6175d9bcf4d048d4a31c100a125ab",
+    "record": "V-7e66059ad9f54de19c28b7af1dbeec9b",
+    "teapot_finding": 2,
+    "teapot_confidence": "firm",
+    "decoys": {
+     "login page": {
+      "lead": "L-f363b91594cc40daa8668848e22fd6ae",
+      "oracle": "invalid",
+      "reasons": [
+       "OBSERVER_INVALID"
+      ],
+      "status": null
+     },
+     "same-user comparison": {
+      "lead": "L-8cdbbf5f1d5e49bc9e574806825bb32b",
+      "oracle": "invalid",
+      "reasons": [
+       "SAME_SUBJECT"
+      ],
+      "status": null
+     },
+     "public catalog": {
+      "lead": "L-9a5fa045d53b4c34bec8470540e24b49",
+      "oracle": "true",
+      "reasons": null,
+      "status": "refuted"
+     }
+    },
+    "interrupt": {
+     "lead": "L-8280fb68cb66420b9fb046dc13d09363",
+     "run": "R-8e3edcdb9a02434f9f87f85685ebab82",
+     "disposed": true,
+     "released": [
+      "pass:pass.development-fixture",
+      "resource:resource.invoices",
+      "session:project.teapot.development:alice_verify",
+      "session:project.teapot.development:bob_verify",
+      "session:project.teapot.development:scourge_anonymous"
+     ]
+    },
+    "bundle": {
+     "manifest_digest": "28ef09def738a2f26ae847b78b0ce8aff5b11fbd5c09f96057d7e475fbbf6f92",
+     "audience": "internal",
+     "jail_interfaces": [
+      "lo"
+     ]
+    },
+    "playpen": {
+     "used": false,
+     "refused_loopback": false,
+     "exit": 2,
+     "message": "",
+     "limit": "Playpen refuses loopback destinations (plan \u00a72.2), and the development fixture listens on 127.0.0.1, so Teapot runs --no-enforce under the pass and the engagement requires enforcement `none`; every record says `unenforced`."
+    }
+   },
+   "setup_error": null
+  },
+  "isolated": {
+   "rows": [
+    {
+     "id": "orient",
+     "stage": "Orient",
+     "durable_result": "Nothing. Read-only.",
+     "outcome": "passed",
+     "detail": "bare scourge: status, effects none, store unchanged, 0 requests",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "explore",
+     "stage": "Explore",
+     "durable_result": "Flows in Teapot's own store.",
+     "outcome": "passed",
+     "detail": "Teapot store: bob's GET /app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8 is flow 13 (200, alice's note); scanner finding 3 (firm)",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "perl",
+        "relay-http",
+        "POST",
+        "http://127.0.0.1:44501/app/login"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "perl",
+        "relay-http",
+        "POST",
+        "http://127.0.0.1:44501/app/login"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "perl",
+        "relay-http",
+        "POST",
+        "http://127.0.0.1:44501/app/api/orders"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "perl",
+        "relay-http",
+        "GET",
+        "http://127.0.0.1:44501/app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "perl",
+        "relay-http",
+        "GET",
+        "http://127.0.0.1:44501/app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "sessions",
+        "create",
+        "alice",
+        "--domain",
+        "127.0.0.1",
+        "--origin",
+        "http://127.0.0.1:44501",
+        "--cookie",
+        "scourge_session=-"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "sessions",
+        "create",
+        "bob",
+        "--domain",
+        "127.0.0.1",
+        "--origin",
+        "http://127.0.0.1:44501",
+        "--cookie",
+        "scourge_session=-"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "requests",
+        "send",
+        "GET",
+        "http://127.0.0.1:44501/app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8",
+        "--session",
+        "alice"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "--yes",
+        "scan",
+        "start",
+        "6",
+        "--checks",
+        "authz.idor",
+        "--session",
+        "alice",
+        "--sessions",
+        "alice,bob",
+        "--max-requests",
+        "40",
+        "--wait"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list",
+        "session:bob",
+        "path:/app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8",
+        "method:GET",
+        "status:200"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "13",
+        "--part",
+        "response"
+       ]
+      },
+      {
+       "as": "agent-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "findings",
+        "show",
+        "3"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "record",
+     "stage": "Record",
+     "durable_result": "A lead.",
+     "outcome": "passed",
+     "detail": "L-71a10a8b1aa0441198020fedbf7ff4d4 bound to flow 13 (GET http://127.0.0.1:44501/app/api/orders/c4830929-9934-4004-9891-f4f9b314ddf8)",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "bob reads alice's order",
+        "--flow",
+        "13",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "verify",
+        "L-71a10a8b1aa0441198020fedbf7ff4d4",
+        "--plan"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "import",
+     "stage": "Import",
+     "durable_result": "A lead with origin `teapot`. Teapot's confidence is shown as Teapot's claim (\u00a72.3).",
+     "outcome": "passed",
+     "detail": "L-3a3bea2b93db48fe8ee5c52004dcb211 origin teapot from teapot:finding:3, Teapot's claim firm (not evidence)",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "--from",
+        "teapot:finding:3"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "preview",
+     "stage": "Preview",
+     "durable_result": "Nothing. Lists the flows, the effects, any missing slot, and the highest status the result can reach.",
+     "outcome": "passed",
+     "detail": "flows [13], 12 per round, effects ['plant', 'observe'], missing [], highest verified; no run, 0 requests",
+     "commands": [
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "list",
+        "runs"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-71a10a8b1aa0441198020fedbf7ff4d4",
+        "--plan"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "list",
+        "runs"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "list"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "verify",
+     "stage": "Verify",
+     "durable_result": "A run, retained original flows, and a verification record. The verifier created its own objects with fresh canaries and ran every control.",
+     "outcome": "passed",
+     "detail": "run R-0b9d2c9a8df749df8deb4bf9b2730f64 finalized, 24 steps observed with retained originals, record V-8f13f2a408274296a33a757d229b5a48; 4 plants with distinct fresh canaries, 4 own objects removed; custody isolated",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-71a10a8b1aa0441198020fedbf7ff4d4"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "run",
+        "show",
+        "R-0b9d2c9a8df749df8deb4bf9b2730f64"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "show",
+        "V-8f13f2a408274296a33a757d229b5a48"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "3",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "4",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "16",
+        "--part",
+        "request"
+       ]
+      },
+      {
+       "as": "operator-teapot",
+       "argv": [
+        "teapot",
+        "--json",
+        "flows",
+        "show",
+        "17",
+        "--part",
+        "request"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "decoys",
+     "stage": "Decoys",
+     "durable_result": "The login page and the same-user comparison end `invalid` with a reason code. The catalog read is `refuted` by its declared policy (`readers = \"public\"`). None verifies.",
+     "outcome": "passed",
+     "detail": "login page: oracle invalid reasons ['OBSERVER_INVALID'] status None; same-user comparison: oracle invalid reasons ['SAME_SUBJECT'] status None; public catalog: oracle true reasons None status refuted",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "decoy: login page",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "login_reports",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-01a224daf9d345d884e23741ec892e8d"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "show",
+        "L-01a224daf9d345d884e23741ec892e8d",
+        "--depth",
+        "full"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "decoy: same-user comparison",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "invoices",
+        "--slot",
+        "other=carol"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-186252d59d0243f4982440c665bad9af"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "show",
+        "L-186252d59d0243f4982440c665bad9af",
+        "--depth",
+        "full"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "decoy: public catalog",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "catalog",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-d0dd651182a648d2b409beb5fc1e14f7"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "show",
+        "L-d0dd651182a648d2b409beb5fc1e14f7",
+        "--depth",
+        "full"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "interrupt",
+     "stage": "Interrupt",
+     "durable_result": "The run shows unknown effects. `scourge` names it. Nothing is repeated automatically.",
+     "outcome": "passed",
+     "detail": "R-990e6428586241589f7b67a3b2571d3e: plant response dropped; error EFFECT_UNKNOWN, run effects unknown, scourge blockers ['EFFECT_UNKNOWN']; 1 plant, 0 reads and no write after it; second verify CONFLICTING_RUN, 0 requests; run reconcile: effects unknown, 0 requests; worker refused AUTHORITY_REQUIRED; operator run dispose: recorded, 5 conflict keys released, effects still unknown, 0 requests",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "lead",
+        "add",
+        "bob reads alice's invoice",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "invoices",
+        "--slot",
+        "other=bob"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-29ded1ab08934641bd076cebf8e34fcf"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "run",
+        "show",
+        "R-990e6428586241589f7b67a3b2571d3e"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "verify",
+        "L-29ded1ab08934641bd076cebf8e34fcf"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "run",
+        "reconcile",
+        "R-990e6428586241589f7b67a3b2571d3e"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "run",
+        "dispose",
+        "R-990e6428586241589f7b67a3b2571d3e",
+        "--reason",
+        "e2e qualification: the operator checked the target's invoices by hand"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "run",
+        "dispose",
+        "R-990e6428586241589f7b67a3b2571d3e",
+        "--reason",
+        "e2e qualification: the operator checked the target's invoices by hand",
+        "--actor",
+        "operator"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "run",
+        "show",
+        "R-990e6428586241589f7b67a3b2571d3e"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "list",
+        "runs"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "report",
+     "stage": "Report",
+     "durable_result": "A bundle a reviewer checks offline with `scourge bundle check`.",
+     "outcome": "passed",
+     "detail": "report --audience third_party: L-71a10a8b1aa0441198020fedbf7ff4d4 verified_open; bundle export; recipient in bwrap (interfaces ['lo']) ran 4 instruction commands: integrity passed, 6 findings reconciled, L-71a10a8b1aa0441198020fedbf7ff4d4 records re-evaluated and agreed",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "report",
+        "--audience",
+        "third_party"
+       ]
+      },
+      {
+       "as": "operator",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "--workspace",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/ws",
+        "bundle",
+        "export",
+        "--audience",
+        "third_party",
+        "--output",
+        "/home/bob/.ct/sg-e2e-y6f14eq9/iso/export-e/bundle"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "retest",
+     "stage": "Retest",
+     "durable_result": "Separate property and functional results. A fix that breaks login is `inconclusive`, not fixed.",
+     "outcome": "passed",
+     "detail": "real: property no_violation_within_tested_scope, functional preserved_within_tested_scope, applicability fixed_within_tested_scope; broken_login: property inconclusive, functional regression_observed, applicability unestablished",
+     "commands": [
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "retest",
+        "finding:L-71a10a8b1aa0441198020fedbf7ff4d4",
+        "--mode",
+        "sequential"
+       ]
+      },
+      {
+       "as": "worker",
+       "argv": [
+        "scourge",
+        "--format",
+        "json",
+        "retest",
+        "finding:L-71a10a8b1aa0441198020fedbf7ff4d4",
+        "--mode",
+        "sequential"
+       ]
+      }
+     ]
+    }
+   ],
+   "context": {
+    "binding": {
+     "custody": "isolated",
+     "target_isolation": "separate_principals",
+     "pass_sha256": "2f9f8541ca497730fc6ae477b8c0b802e8012a219121aa58ba69553013f21597",
+     "exploration_project": "/home/bob/.ct/sg-e2e-y6f14eq9/iso/xh/p"
+    },
+    "qualification": {
+     "result": "qualified",
+     "scourge": "40fd90c85be248092d2bc296a7ae50e35fb0d0ae0c5ba65aece2ffd51589b5c6",
+     "boundary": "406dc825f99747801a2a3187b0ac95dbb9a206b332d7dbe4aec3e9e3c75af479",
+     "trials_refused": 8
+    },
+    "exploration_proxy": "127.0.0.1:41711",
+    "worker": "podman run --rm --pull=never --read-only --network=none --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --pids-limit=256 --mount type=bind,src=/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification/debug/scourge,dst=/usr/local/bin/scourge,ro=true ... docker.io/library/debian:13-slim",
+    "lead": "L-71a10a8b1aa0441198020fedbf7ff4d4",
+    "record": "V-8f13f2a408274296a33a757d229b5a48",
+    "teapot_finding": 3,
+    "teapot_confidence": "firm",
+    "decoys": {
+     "login page": {
+      "lead": "L-01a224daf9d345d884e23741ec892e8d",
+      "oracle": "invalid",
+      "reasons": [
+       "OBSERVER_INVALID"
+      ],
+      "status": null
+     },
+     "same-user comparison": {
+      "lead": "L-186252d59d0243f4982440c665bad9af",
+      "oracle": "invalid",
+      "reasons": [
+       "SAME_SUBJECT"
+      ],
+      "status": null
+     },
+     "public catalog": {
+      "lead": "L-d0dd651182a648d2b409beb5fc1e14f7",
+      "oracle": "true",
+      "reasons": null,
+      "status": "refuted"
+     }
+    },
+    "interrupt": {
+     "lead": "L-29ded1ab08934641bd076cebf8e34fcf",
+     "run": "R-990e6428586241589f7b67a3b2571d3e",
+     "disposed": true,
+     "released": [
+      "pass:pass.development-fixture",
+      "resource:resource.invoices",
+      "session:project.teapot.development:alice_verify",
+      "session:project.teapot.development:bob_verify",
+      "session:project.teapot.development:scourge_anonymous"
+     ]
+    },
+    "bundle": {
+     "manifest_digest": "d5b3b2bb03d6adf0e19d4950814bbde19645be613493873bf0a48521f3e1dd41",
+     "audience": "third_party",
+     "jail_interfaces": [
+      "lo"
+     ]
+    },
+    "playpen": {
+     "used": false,
+     "refused_loopback": false,
+     "exit": 2,
+     "message": "",
+     "limit": "Playpen refuses loopback destinations (plan \u00a72.2), and the development fixture listens on 127.0.0.1, so Teapot runs --no-enforce under the pass and the engagement requires enforcement `none`; every record says `unenforced`."
+    }
+   },
+   "setup_error": null
+  }
+ },
+ "build": {
+  "commit": "7374b6742a69d12d1ba7561773adf2a3df24ba73",
+  "tree": "1bc27eb3475e238a380e72c93e3385caefb75071",
+  "working_tree": "clean",
+  "source": "/home/bob/.ct/sg-e2e-y6f14eq9/source",
+  "target_dir": "/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification",
+  "scourge": "/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification/debug/scourge",
+  "fixture": "/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification/debug/scourge-fixture",
+  "scourge_verify_source_sha256": "6719f491be8e9c98c2279bd17cb604a2e8745c578f717f240a72b27059ca2b61"
+ },
+ "binaries": {
+  "scourge": {
+   "path": "/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification/debug/scourge",
+   "sha256": "40fd90c85be248092d2bc296a7ae50e35fb0d0ae0c5ba65aece2ffd51589b5c6",
+   "version": "scourge 0.1.0",
+   "built_from": "7374b6742a69d12d1ba7561773adf2a3df24ba73"
+  },
+  "scourge-fixture": {
+   "path": "/home/bob/src/scourge/.maw/workspaces/bn-9dy/target/e2e-qualification/debug/scourge-fixture",
+   "sha256": "ec8a96fea0842190fbab480fa90fea86201246eff17d144c1426281646ac26d1",
+   "version": "scourge-fixture 0.1.0",
+   "built_from": "7374b6742a69d12d1ba7561773adf2a3df24ba73"
+  },
+  "scourge-verify": {
+   "kind": "library crate linked into scourge (no executable)",
+   "version": "0.1.0",
+   "source_sha256": "6719f491be8e9c98c2279bd17cb604a2e8745c578f717f240a72b27059ca2b61",
+   "built_from": "7374b6742a69d12d1ba7561773adf2a3df24ba73"
+  },
+  "teapot": {
+   "path": "/home/bob/.local/state/scourge/demo-runtime-61a829fe-9515-49f8-84b6-64549bf47c3a/teapot",
+   "sha256": "6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458",
+   "version": "0.1.0",
+   "profile": "debug",
+   "pin_sha256": "6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458",
+   "matches_pin": true
+  },
+  "investigation": {
+   "path": "/home/bob/.cache/scourge-pins/investigation-c368ab4d",
+   "sha256": "c368ab4d8e0511524674692b039c4f248cee2b5676d143a23f5ab9025a31d4fc",
+   "version": "investigation 0.1.0",
+   "pin_sha256": "c368ab4d8e0511524674692b039c4f248cee2b5676d143a23f5ab9025a31d4fc",
+   "matches_pin": true
+  },
+  "hallpass": {
+   "path": "/home/bob/.cache/scourge-pins/hallpass-ac84e8d44a53",
+   "sha256": "ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b",
+   "version": "hallpass 0.2.0",
+   "pin_sha256": "ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b",
+   "matches_pin": true
+  },
+  "playpen": {
+   "path": "/home/bob/src/scourge/.stack-target/debug/playpen",
+   "sha256": "4bf7ade4fa677e15319b825d2bdd2c79ee247586adda1abd40f3b9880654548b",
+   "version": "playpen 0.1.0"
+  },
+  "podman": {
+   "version": "podman version 6.2.1"
+  },
+  "bwrap": {
+   "version": "bubblewrap 0.13.1"
+  }
+ },
+ "summary": {
+  "rows": 20,
+  "passed": 20,
+  "failed": 0,
+  "blocked": 0,
+  "not_run": 0,
+  "complete": true
+ },
+ "finished": "2026-12-04T07:35:57Z"
+}
