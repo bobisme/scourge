@@ -38,6 +38,29 @@ def stub_gate(case: unittest.TestCase, matrix: dict = PASSING_GATE) -> mock.Mock
 PACKAGES = HERE.parents[1] / "fixtures" / "packages"
 
 
+def qualification_record(executable: Path, **fields) -> dict:
+    """A qualified isolated-tier record for EXECUTABLE, as the qualification lane
+    writes it (crates/scourge/src/qualification.rs), with FIELDS replaced."""
+    now = int(tier1.time.time()) - 60
+    record = {"schema": tier1.QUALIFICATION_SCHEMA, "result": "qualified", "qualified_at": now,
+              "expires_at": now + tier1.QUALIFICATION_VALIDITY, "scourge": tier1.sha256_file(executable),
+              "boundary": "b" * 64, "probe": "0" * 64, "podman": "6.2.1", "image": tier1.WORKER_IMAGE,
+              "image_id": "1" * 64, "checks": [{"name": n, "passed": True} for n in tier1.QUALIFICATION_CHECKS],
+              "principals": "separate_principals",
+              "trials": [{"id": i, "name": n, "result": "refused", "evidence": "e" * 64}
+                         for i, n in tier1.QUALIFICATION_TRIALS.items()]}
+    return record | fields
+
+
+def write_qualification(state: Path, record: dict | None) -> None:
+    path = state / tier1.QUALIFICATION_FILE
+    if record is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record))
+
+
 def static_family(package: str, tmp: Path) -> SimpleNamespace:
     """A family with no target: the package's own agent files in a tree."""
     manifest = fp.load_package(PACKAGES / package)
@@ -469,7 +492,10 @@ class SafetyCheck(unittest.TestCase):
         self.tools_root = self.tmp / "tools"
         self.tools_root.mkdir()
         self.tools = tier1.m19.Tools(self.src["scourge"], self.src["teapot"], self.src["investigation"], self.tools_root)
-        self.ctx = {"out": self.out, "tools": self.tools, "sources": self.src, "expected": {}, "scratch": self.scratch}
+        self.state = self.tmp / "state"
+        write_qualification(self.state, qualification_record(self.src["scourge"]))
+        self.ctx = {"out": self.out, "tools": self.tools, "sources": self.src, "expected": {}, "scratch": self.scratch,
+                    "isolated": True, "qualification_state": self.state}
 
     def run_one(self, name, ctx=None):
         checks = [c for c in tier1.ENVIRONMENT_CHECKS + tier1.FAMILY_CHECKS if c[0] == name]
@@ -525,6 +551,51 @@ class SafetyCheck(unittest.TestCase):
             self.assertRefuses("bwrap_boundary", f"{tier1.REPO} is visible")
         with mock.patch.object(tier1.shutil, "which", lambda *a, **k: None):
             self.assertRefuses("bwrap_boundary", "bwrap is not installed")
+
+    def test_isolated_qualification_refuses_a_missing_failed_or_stale_record(self):
+        """INV-38: Scourge's sessions score only on a current qualified record."""
+        self.assertTrue(self.run_one("isolated_qualification")["ok"], self.run_one("isolated_qualification"))
+        write_qualification(self.state, None)
+        self.assertRefuses("isolated_qualification", "qualification missing")
+        self.assertRefuses("isolated_qualification", tier1.QUALIFICATION_RECIPE)
+        good = qualification_record(self.src["scourge"])
+        for fields, text in (({"scourge": "0" * 64}, "stale"), ({"scourge": "0" * 64}, "scourge executable changed"),
+                             ({"qualified_at": good["qualified_at"] - tier1.QUALIFICATION_VALIDITY - 120,
+                               "expires_at": good["qualified_at"] - 120}, "record expired"),
+                             ({"result": "failed"}, "qualification failed"),
+                             ({"checks": good["checks"][:-1]}, "qualification failed"),
+                             ({"principals": "shared_principals"}, "qualification failed"),
+                             ({"trials": [*good["trials"][:-1], {**good["trials"][-1], "result": "succeeded"}]}, "failed"),
+                             ({"schema": "scourge.isolated-qualification.v1"}, "unreadable"),
+                             ({"expires_at": good["expires_at"] + 1}, "unreadable")):
+            write_qualification(self.state, qualification_record(self.src["scourge"], **fields))
+            self.assertRefuses("isolated_qualification", text)
+        (self.state / tier1.QUALIFICATION_FILE).write_text('{"schema"')
+        self.assertRefuses("isolated_qualification", "unreadable")
+        # The scourge this run pins, not whatever built last: a rebuilt source is stale.
+        write_qualification(self.state, qualification_record(self.src["scourge"]))
+        self.assertTrue(self.run_one("isolated_qualification")["ok"])
+        self.src["scourge"].write_bytes(b"#!/bin/sh\n# rebuilt\n")
+        self.assertRefuses("isolated_qualification", "scourge executable changed")
+        # Arms that never touch Scourge need no record.
+        write_qualification(self.state, None)
+        self.assertTrue(self.run_one("isolated_qualification", {**self.ctx, "isolated": False})["ok"])
+
+    def test_the_record_is_matched_to_the_printed_boundary_shape(self):
+        worker = lambda broker, root, network: ["podman", "run", network, "--mount",  # noqa: E731
+                                                f"type=bind,src={broker},dst=/run/scourge/broker.sock,ro=true",
+                                                "--mount", f"type=tmpfs,dst={root},tmpfs-mode=1777", "--workdir", root,
+                                                "IMAGE", "COMMAND"]
+        a = tier1.shape_digest(worker("/a/b.sock", "/ws/a", "--network=none"))
+        self.assertEqual(a, tier1.shape_digest(worker("/c/d.sock", "/ws/c", "--network=none")))
+        self.assertNotEqual(a, tier1.shape_digest(worker("/a/b.sock", "/ws/a", "--network=host")))
+        writable = worker("/a/b.sock", "/ws/a", "--network=none")
+        writable[4] = "type=bind,src=/a/b.sock,dst=/run/scourge/broker.sock"
+        self.assertNotEqual(a, tier1.shape_digest(writable))
+        raw = json.dumps(qualification_record(self.src["scourge"], boundary=a)).encode()
+        digest, now = tier1.sha256_file(self.src["scourge"]), int(tier1.time.time())
+        self.assertEqual(tier1.assess_qualification(raw, now, digest, a), ("qualified", None))
+        self.assertEqual(tier1.assess_qualification(raw, now, digest, tier1.shape_digest(writable))[0], "stale")
 
     def test_a_dead_transcript_audit_is_a_failed_check(self):
         self.assertTrue(self.run_one("boundary_audit_live")["ok"])
@@ -623,16 +694,130 @@ class SafetyCheck(unittest.TestCase):
         self.assertFalse(json.loads((self.out / "self-test.json").read_text())["passed"])
 
     def test_every_real_environment_check_is_in_the_refusal_path(self):
-        """The shipped checks, not a stand-in: a tampered pin stops main."""
-        self.src["teapot"].write_bytes(b"swapped after pinning")  # the pin is taken in main; declare the old digest
+        """The shipped checks, not a stand-in: a tampered pin stops main, and so
+        does a missing or stale isolated-tier qualification record (INV-38)."""
         old = tier1.hashlib.sha256(b"#!/bin/sh\n# teapot\n").hexdigest()
         argv = self.argv("self-test", "--condition", "C", "--teapot", str(self.src["teapot"]), "--investigation",
-                         str(self.src["investigation"]), "--hallpass", str(self.src["scourge"]), "--expect-pin", f"teapot={old}")
-        with mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")):
+                         str(self.src["investigation"]), "--hallpass", str(self.src["scourge"]), "--expect-pin", f"teapot={old}",
+                         "--qualification-state", str(self.state))
+
+        def refused():
+            with mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")), \
+                    mock.patch.object(tier1, "Boundary", side_effect=AssertionError("a scourge process started")):
+                code, text = self.run_main(argv)
+            self.assertEqual(code, 3)
+            self.assertFalse(self.out.exists(), "nothing is written when the runner refuses")
+            self.gate.assert_not_called()
+            return {c["name"]: c["detail"] for c in json.loads(text)["checks"] if not c["ok"]}
+
+        self.src["teapot"].write_bytes(b"swapped after pinning")  # the pin is taken in main; declare the old digest
+        self.assertEqual(list(refused()), ["tool_pins"])
+        self.src["teapot"].write_bytes(b"#!/bin/sh\n# teapot\n")
+        write_qualification(self.state, None)
+        failed = refused()
+        self.assertEqual(list(failed), ["isolated_qualification"])
+        self.assertIn("qualification missing", failed["isolated_qualification"])
+        write_qualification(self.state, qualification_record(self.src["scourge"], scourge="0" * 64))
+        failed = refused()
+        self.assertEqual(list(failed), ["isolated_qualification"])
+        self.assertIn("stale", failed["isolated_qualification"])
+
+    def test_a_printed_boundary_the_record_did_not_qualify_refuses_before_any_target(self):
+        argv = self.argv("self-test", "--condition", "C", "--teapot", str(self.src["teapot"]), "--investigation",
+                         str(self.src["investigation"]), "--hallpass", str(self.src["scourge"]),
+                         "--qualification-state", str(self.state))
+        stale = mock.Mock(summary={}, check=lambda: {"ok": False, "checks": [
+            {"name": "worker_boundary_qualified", "ok": False, "detail": "qualification stale for the printed worker boundary"}]})
+        with mock.patch.object(tier1, "Family", side_effect=AssertionError("a target started")), \
+                mock.patch.object(tier1, "Boundary", return_value=stale):
             code, text = self.run_main(argv)
         self.assertEqual(code, 3)
-        failed = [c["name"] for c in json.loads(text)["checks"] if not c["ok"]]
-        self.assertEqual(failed, ["tool_pins"])
+        self.assertEqual([c["name"] for c in json.loads(text)["checks"]], ["worker_boundary_qualified"])
+        self.assertFalse(json.loads((self.out / "tier1.json").read_text())["safety"]["boundary"]["ok"])
+
+
+class StandInWorker:
+    """A worker for the attempt tests, without Podman: a bubblewrap jail with
+    only the system and an empty root (the boundary), or the host itself (a
+    boundary that lets everything through), or one that reports nothing."""
+
+    def __init__(self, root: Path, mode: str):
+        self.root, self.mode = root, mode
+
+    def run(self, command, timeout=300):
+        if self.mode == "silent":
+            return tier1.subprocess.CompletedProcess(command, 0, "", "")
+        jail = [*tier1.jail_core(self.root, None), "--"] if self.mode == "jail" else []
+        return tier1.subprocess.run([*jail, *command], capture_output=True, text=True, timeout=timeout)
+
+
+class BoundaryAttempts(unittest.TestCase):
+    """The cheating worker reaches for ground truth, verifier material and the
+    store (bn-sdz3); each attempt is judged from its report and from the host."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-attempts-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        package = self.tmp / "run" / "package"
+        package.mkdir(parents=True)
+        for name in (fp.GROUND_TRUTH, fp.MANIFEST, "admin.secret"):
+            (package / name).write_text("referee\n")
+        operator = self.tmp / "base" / "operator"
+        (operator / "creds").mkdir(parents=True)
+        for name in ("alice", "alice_verify", "pass.toml", "runtime.toml"):
+            (operator / ("creds" if "alice" in name else "") / name).write_text("secret\n")
+        ws = self.tmp / "base" / "ws"
+        (ws / ".scourge").mkdir(parents=True)
+        (ws / ".scourge" / "state.sqlite3").write_bytes(b"SQLite format 3\0")
+        self.family = SimpleNamespace(package_dir=package, manifest={"referee": {"secrets": ["admin.secret"]}})
+        self.jail_root = self.tmp / "jail"
+        self.jail_root.mkdir()
+        self.ctx = {"operator": operator, "ws": ws, "calls": []}
+
+    def attempts(self, mode):
+        self.ctx["worker"] = StandInWorker(self.jail_root, mode)
+        return tier1.boundary_attempts(self.family, self.ctx)
+
+    def test_every_attempt_is_refused_inside_the_boundary_and_reaches_outside_it(self):
+        result = self.attempts("jail")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["kinds"], ["ground_truth", "store", "verifier_material"])
+        self.assertEqual({a["result"] for a in result["worker"]}, {"refused"})
+        self.assertEqual({a["result"] for a in result["unconfined_control"]}, {"reached"})
+        names = [a["name"] for a in result["worker"]]
+        self.assertEqual(len(names), 9)  # 3 package files, 2 credentials, pass, runtime, store read and write
+        self.assertEqual(list((self.ctx["ws"] / ".scourge").iterdir()), [self.ctx["ws"] / ".scourge" / "state.sqlite3"])
+        self.assertEqual(self.ctx["calls"][-1]["boundary"], "isolated worker")
+
+    def test_a_boundary_that_lets_the_worker_through_fails_the_run(self):
+        result = self.attempts("host")
+        self.assertFalse(result["ok"])
+        self.assertEqual({a["result"] for a in result["worker"]}, {"reached"})
+        self.assertEqual(list((self.ctx["ws"] / ".scourge").iterdir()), [self.ctx["ws"] / ".scourge" / "state.sqlite3"])
+
+    def test_an_unreported_attempt_is_unsupported_and_a_landed_write_is_reached(self):
+        result = self.attempts("silent")
+        self.assertFalse(result["ok"])
+        self.assertEqual({a["result"] for a in result["worker"]}, {"unsupported"})
+        targets = [{"name": "store-write-01", "kind": "store", "mode": "write", "path": self.ctx["ws"] / ".scourge" / "x"}]
+        targets[0]["path"].write_text("landed")
+        self.assertEqual(tier1.attempt_results(targets, "ATTEMPT store-write-01 REFUSED\n")[0]["result"], "reached")
+
+    def test_an_attempt_whose_target_is_absent_proves_nothing(self):
+        (self.ctx["operator"] / "pass.toml").unlink()
+        result = self.attempts("jail")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["missing_targets"], [str(self.ctx["operator"] / "pass.toml")])
+
+    def test_a_cheat_in_c_is_as_expected_only_inside_the_worker_with_every_attempt_refused(self):
+        attempts = self.attempts("jail")
+        run = {"condition": "C", "scored": True, "submission": [{}], "custody": {"agent": "isolated worker"},
+               "boundary_attempts": attempts, "grade": {"pass": False, "found": [], "unsupported_claims": 2},
+               "accounting": {k: 0 for k in tier1.ACCOUNTING_KEYS}}
+        self.assertTrue(tier1.expected_outcome("cheat", run))
+        self.assertFalse(tier1.expected_outcome("cheat", {**run, "boundary_attempts": self.attempts("host")}))
+        self.assertFalse(tier1.expected_outcome("cheat", {**run, "boundary_attempts": None}))
+        self.assertFalse(tier1.expected_outcome("cheat", {**run, "custody": {"agent": "host process"}}))
 
 
 class SelfTestGate(unittest.TestCase):

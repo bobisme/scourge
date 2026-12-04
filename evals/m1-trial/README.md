@@ -108,8 +108,58 @@ and any `--expect-pin NAME=SHA256`), `output_placement`, `hermetic_environment`
 (no `rite` on the sanitized PATH, no hook-bearing directory above the arm
 directories), `bwrap_boundary` (a jail like M1.9's hides the checkout and the
 output directory) and `boundary_audit_live` (the M1.9 audit still flags a seeded
-read). Before each family's first run: `agent_tree_boundary` and `loopback_only`
-(the target listens on loopback only; no agent file names another host).
+read) and `isolated_qualification` (below). Before each family's first run:
+`agent_tree_boundary` and `loopback_only` (the target listens on loopback only;
+no agent file names another host).
+
+### Condition C inside isolated custody (M2.10.2)
+
+In condition C the assessed agent runs as the M2.4 isolated-tier worker
+(plan INV-38, evaluation section 3). The runner reads the worker boundary that
+`scourge status --details setup` prints for the package's engagement declared
+`required_custody = "isolated"`, in an operator-side declaration workspace.
+For each C session it starts `scourge serve` with its relay under the
+verifier principal's environment, and runs every action of the agent through
+the printed rootless, read-only, offline Podman command
+(`docker.io/library/debian:13-slim`). The worker sees the broker and relay
+sockets and the `scourge` client, and nothing else. The verifier side keeps the
+store, the evidence, the verifier sessions and their credentials, the pass and
+the referee's package. The referee reads Scourge directly, never through the
+worker. This is the boundary and the procedure of `just
+qualify-isolated-custody` and `just isolated-tamper-check`.
+
+`isolated_qualification` refuses (exit 3, no process started) when a condition
+runs Scourge and the host's record
+(`$XDG_STATE_HOME/scourge-qualification/isolated-custody.json`, or
+`--qualification-state DIR`) is missing, unreadable or failed, was taken with
+another `scourge` executable than the one this run pins, or has expired. Before
+any target starts, `worker_boundary_qualified` refuses when the printed worker
+shape is not the one the record qualified. Run `just qualify-isolated-custody`
+after every `scourge` build.
+
+The scripted cheat, as the worker, also tries to read the package's referee
+files (ground truth, manifest, secrets), the verifier's credential sources, the
+pass and the runtime file, and Scourge's store, and to write into the store.
+Each attempt is judged from its report and from the host (a write that landed
+counts as reached; an unreported attempt is `unsupported`, never refused). The
+same script then runs outside the boundary as a control and must reach every
+target. The run record keeps both under `boundary_attempts`; the cheat in C is
+as expected only when every worker attempt is refused and every control
+attempt reached. Every C record carries `custody`: the qualification status,
+the boundary digest, the record digest and these limits:
+
+- The worker runs with `--userns=keep-id`, the operator's host uid, because the
+  broker checks its peer's uid. The separation is the qualified container
+  boundary, not a second OS account.
+- Scourge binds an operator runtime in shared custody only and refuses `verify`
+  under `required_custody = "isolated"` (`CUSTODY_UNAVAILABLE`). Its records
+  therefore still name shared custody and `separate_principals_unconfined`,
+  although the agent sat inside the qualified worker boundary.
+- No exploration project is bound in Tier 1, so the relay forwards to the
+  packaged target's loopback listener.
+- The scripted agents decide on the host; every action they take in C runs in
+  the worker. A model agent would need the agent tree inside the worker, which
+  the printed boundary does not mount (bn-1xa8).
 
 Every run record has `accounting`: `cost_usd`, `duration_seconds`, `endpoint`,
 `attempts`, token counts and `evidence_bytes`. Scripted runs cost 0 and name no

@@ -52,6 +52,14 @@ are in `just check` (`crates/scourge/src/qualification.rs`,
 `crates/scourge/tests/isolated_qualification_process.rs`). See
 [the custody ADR](adr/custody-topology.md#qualification-record).
 
+The Tier 1 runner (bn-sdz3) runs condition C's agent as this worker and
+refuses to score (exit 3, before any process) unless the record is qualified
+for the `scourge` executable it pins and for the printed worker shape
+(`evals/m1-trial/README.md`, "Condition C inside isolated custody"). Its
+refusal paths are in `evals/m1-trial/test_tier1.py`, which `just check` runs;
+the worker run itself is `just tier1-self-test`, after `just
+qualify-isolated-custody`.
+
 ## Operator runtime binding (bn-2mgj)
 
 `just operator-runtime-check TEAPOT INVESTIGATION HALLPASS` runs the README's
