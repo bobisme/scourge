@@ -5,7 +5,9 @@
 //!
 //! - `<!-- doc-check: demo -->`: run by `documented_demo_examples_run_on_a_fresh_demo`
 //!   (`just demo-check`) in a fresh directory, with a file's demo examples
-//!   in order in one shell.
+//!   in order in one shell. A demo example whose commands are
+//!   `./checker/scourge` is the recipient's: it runs after them, in a jail
+//!   over the export the demo produced (bn-160r).
 //! - `<!-- doc-check: just RECIPE -->`: needs more than the demo (an operator
 //!   runtime, a recipient jail, host pins); the named native recipe runs it.
 //! - `<!-- doc-check: host -->`: a host or developer command that invokes no
@@ -58,6 +60,16 @@ pub struct Fence {
 impl Fence {
     pub fn is_shell(&self) -> bool {
         matches!(self.lang.as_str(), "sh" | "bash" | "shell" | "console")
+    }
+
+    /// Whether every command of this example is the recipient's checker,
+    /// run in the export directory rather than beside the workspace.
+    pub fn is_recipient(&self) -> bool {
+        let lines = logical_lines(&self.body);
+        !lines.is_empty()
+            && lines
+                .iter()
+                .all(|line| line.starts_with("./checker/scourge "))
     }
 }
 

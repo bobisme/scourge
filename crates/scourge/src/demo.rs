@@ -35,7 +35,7 @@ use scourge_core::{
 use serde_json::json;
 use time::OffsetDateTime;
 
-use instrument::{Instrument, VERIFIER_SESSIONS};
+use instrument::{AUTHENTICATED_SESSIONS, Instrument, VERIFIER_SESSIONS};
 use preparation::{PreparedMaterials, ProtectedRoot};
 use supervisor::Supervisor;
 pub use supervisor::run_fixture_child_if_requested;
@@ -773,6 +773,8 @@ fn prepare(
     let (mut supervisor, fixture) =
         Supervisor::start(home, root, state, expires, token, evaluator_owned)
             .map_err(|_| SetupFailure::Stage("Could not start the owned loopback fixture."))?;
+    let credential_sources = record_credential_sources(home, &fixture.cookies)
+        .map_err(|_| SetupFailure::Stage("Could not record the demo credential sources."))?;
     let instrument = Instrument::new(home, &fixture.runtime);
     instrument
         .stage(teapot)
@@ -808,7 +810,7 @@ fn prepare(
     let counter_before = protected
         .map(|_| instrument.request_counter())
         .transpose()?;
-    let runtime = runtime(
+    let mut runtime = runtime(
         retained.clone(),
         investigation.clone(),
         &instrument,
@@ -817,6 +819,8 @@ fn prepare(
         pass_digest.clone(),
         &manifest,
     );
+    // Paths only: `bundle export` reads the values back to redact them.
+    runtime.credential_sources = credential_sources;
     let adapter = Teapot::from_runtime(&runtime).map_err(|_| process::invalid())?;
     let sessions = VERIFIER_SESSIONS.map(|session| session.parse().expect("demo session name"));
     adapter
@@ -861,6 +865,34 @@ fn prepare(
         authority,
         control,
     })
+}
+
+/// Where the demo keeps the credential of each session it creates (INV-23):
+/// one owner-only file per cookie value in the private runtime home, as an
+/// operator's runtime file names them for `init --runtime`. The binding
+/// records these paths, never the values; `bundle export` reads them back to
+/// redact every value in place.
+fn record_credential_sources(home: &Path, cookies: &[String; 6]) -> io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let directory = home.join("credentials");
+    fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let sources = AUTHENTICATED_SESSIONS
+        .iter()
+        .zip(cookies)
+        .map(|(session, cookie)| {
+            let path = directory.join(session);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(cookie.as_bytes())?;
+            file.sync_all()?;
+            Ok(path)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    fs::File::open(&directory)?.sync_all()?;
+    Ok(sources)
 }
 
 pub(crate) fn provision_investigation(
@@ -1194,6 +1226,33 @@ mod tests {
             .prepare(ENGAGEMENT, DECLARATION, authority)
             .unwrap();
         (temp, root, state, control, reservation)
+    }
+
+    /// bn-160r: each demo session's cookie is in its own owner-only file in
+    /// the private runtime home, and the paths say nothing of the values.
+    #[test]
+    fn the_demo_records_an_owner_only_source_for_each_session_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let cookies = std::array::from_fn(|at| format!("cookie-value-{at}"));
+        let sources = record_credential_sources(temp.path(), &cookies).unwrap();
+        assert_eq!(sources.len(), AUTHENTICATED_SESSIONS.len());
+        let directory = temp.path().join("credentials");
+        assert_eq!(
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for ((source, session), cookie) in sources.iter().zip(AUTHENTICATED_SESSIONS).zip(&cookies)
+        {
+            assert_eq!(source, &directory.join(session));
+            assert_eq!(fs::read_to_string(source).unwrap(), *cookie);
+            assert_eq!(
+                fs::metadata(source).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(!source.to_str().unwrap().contains("cookie-value"));
+        }
+        // A second preparation in the same home never overwrites a source.
+        assert!(record_credential_sources(temp.path(), &cookies).is_err());
     }
 
     #[test]

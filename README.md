@@ -179,23 +179,27 @@ for this audience".
 
 ### Hand a report and bundle to a reviewer
 
-The producer writes both and sends nothing. `bundle export` needs a binding
-made with `scourge init --runtime` (below), because it redacts the credentials
-that binding recorded. The demo records no credential source, so an export
-from the demo is refused with `CAPABILITY_UNAVAILABLE` and writes nothing.
+The producer writes both and sends nothing. `bundle export` redacts the
+credentials the binding recorded, read back from their source files. The
+demo writes the cookie of each session it creates to an owner-only file in
+its private runtime home and records those paths; `scourge init --runtime`
+(below) records the sources the operator's runtime file names. A binding
+that records no credential source cannot prove a credential stays out, so
+its export is refused with `CAPABILITY_UNAVAILABLE` and writes nothing. On
+the stopped demo:
 
-<!-- doc-check: just recipient-check -->
+<!-- doc-check: demo -->
 ```sh
-scourge report --audience third_party
-scourge bundle export --audience third_party
+scourge --workspace ./scourge-demo report --audience third_party
+scourge --workspace ./scourge-demo bundle export --audience third_party
 ```
 
 `bundle export` writes `.scourge/generated/bundles/<snapshot id>/` (or
 `--output PATH`). It reads every cited artifact again by ID and ships it byte
 for byte, and it writes the Markdown and JSON report of the very snapshot it
 exports into `report/` inside the bundle, so the pair always agrees. It
-redacts every credential the operator bound with `init --runtime` (read back
-from the recorded source files), in every spelling, including base64;
+redacts every credential the binding recorded (read back from the source
+files), in every spelling, including base64;
 `--secret-file PATH` only adds values. An export that cannot read a bound
 source, or would ship a bound credential, is refused. The verifier's flows
 carry the session cookie, so each flow and identity probe that holds a
@@ -210,12 +214,13 @@ omitted (cause `redacted`) and whatever depends on it reads `uncheckable`.
 `bundle export` from a worker: it ships the verifier's flows. Send the
 reviewer the bundle directory, a `scourge` binary and
 [docs/recipient-instructions.md](docs/recipient-instructions.md), and nothing
-else. `just recipient-check` rehearses this on a clean jail (below).
+else. `just demo-check` runs the commands below on the demo's export in a
+clean jail; `just recipient-check` rehearses the whole handoff (below).
 
 The recipient needs no workspace, network, store or model. In the export
 directory:
 
-<!-- doc-check: just recipient-check -->
+<!-- doc-check: demo -->
 ```sh
 ./checker/scourge --version
 ./checker/scourge bundle check bundle

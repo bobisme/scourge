@@ -881,20 +881,29 @@ fn committed_config_loss_stops_fixture_and_uses_private_fallback_control() {
 /// bn-38z): each file's examples run in order in one shell, in a fresh
 /// directory with a fresh state root, the qualified executables on PATH and
 /// the repository's fixtures/ beside them. The README's first example is the
-/// tutorial, which starts and stops the demo.
+/// tutorial, which starts and stops the demo. Its bundle export runs on that
+/// demo, and its recipient examples then run in a jail over the export
+/// (bn-160r): the demo records its credential sources, so the export
+/// redacts every demo credential in place and none reaches the export, the
+/// binding or any output.
 #[test]
-#[ignore = "requires the exact qualified native executables, jq and disposable loopback sockets"]
+#[ignore = "requires the exact qualified native executables, jq, bwrap and disposable loopback sockets"]
 fn documented_demo_examples_run_on_a_fresh_demo() {
     let root = doc_examples::repo_root();
     let mut ran = Vec::new();
     for path in doc_examples::markdown_files() {
         let text = fs::read_to_string(&path).unwrap();
-        let script: Vec<String> = doc_examples::fences(&text)
+        let (recipient, producer): (Vec<_>, Vec<_>) = doc_examples::fences(&text)
             .into_iter()
             .filter(|fence| fence.is_shell() && fence.marker.as_deref() == Some("demo"))
-            .map(|fence| fence.body)
-            .collect();
+            .partition(doc_examples::Fence::is_recipient);
+        let script: Vec<String> = producer.into_iter().map(|fence| fence.body).collect();
         if script.is_empty() {
+            assert!(
+                recipient.is_empty(),
+                "{}: a recipient example needs a demo export",
+                path.display()
+            );
             continue;
         }
         let name = path.strip_prefix(&root).unwrap().display().to_string();
@@ -920,12 +929,35 @@ fn documented_demo_examples_run_on_a_fresh_demo() {
             .unwrap();
         assert!(output.status.success(), "{name}: {output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut outputs = vec![output.stdout.clone(), output.stderr.clone()];
         if name == "README.md" {
             assert!(stdout.contains("demo  demo-stopped"), "{stdout}");
             assert!(stdout.contains("# Scourge summary report"), "{stdout}");
             assert!(stdout.contains("Worker  podman run"), "{stdout}");
+            assert!(stdout.contains("exported  "), "{stdout}");
+            assert!(
+                !recipient.is_empty(),
+                "the README's recipient examples run on the demo export"
+            );
         }
-        println!("{name}: {} demo examples ran", script.len());
+        let mut recipient_ran = 0;
+        if !recipient.is_empty() {
+            let export = package_demo_export(&fixture);
+            for fence in &recipient {
+                let output = jail(&export, &fence.body);
+                assert!(output.status.success(), "{name}:{}: {output:?}", fence.line);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(stdout.contains("integrity  passed"), "{stdout}");
+                assert!(stdout.contains("redacted in place"), "{stdout}");
+                outputs.extend([output.stdout, output.stderr]);
+                recipient_ran += 1;
+            }
+            assert_no_demo_credential(&fixture, &export, &outputs);
+        }
+        println!(
+            "{name}: {} demo examples ran, {recipient_ran} as the recipient",
+            script.len()
+        );
         ran.push(name);
     }
     for expected in [
@@ -937,6 +969,152 @@ fn documented_demo_examples_run_on_a_fresh_demo() {
             ran.iter().any(|name| name == expected),
             "{expected}: {ran:?}"
         );
+    }
+}
+
+/// What the producer sends a recipient (README "Hand a report and bundle to
+/// a reviewer"): the one bundle the demo exported, a `scourge` binary and
+/// the recipient instructions, and nothing else.
+fn package_demo_export(fixture: &Fixture) -> PathBuf {
+    let bundles = fixture
+        .root
+        .path()
+        .join("scourge-demo/.scourge/generated/bundles");
+    let exported: Vec<_> = fs::read_dir(&bundles)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [bundle] = exported.as_slice() else {
+        panic!("one demo bundle under {}: {exported:?}", bundles.display());
+    };
+    let export = fixture.root.path().join("export");
+    fs::create_dir_all(export.join("checker")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_scourge"),
+        export.join("checker/scourge"),
+    )
+    .unwrap();
+    fs::copy(
+        doc_examples::repo_root().join("docs/recipient-instructions.md"),
+        export.join("RECIPIENT-INSTRUCTIONS.md"),
+    )
+    .unwrap();
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(bundle)
+        .arg(export.join("bundle"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    export
+}
+
+/// The recipient's jail, as `jail()` in scripts/recipient-check.py: no
+/// network, no source tree or store, a tmpfs home, the export read-only as
+/// the working directory.
+fn jail(export: &Path, script: &str) -> std::process::Output {
+    Command::new("bwrap")
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/home/recipient",
+        ])
+        .arg("--ro-bind")
+        .arg(export)
+        .args([
+            "/export",
+            "--chdir",
+            "/export",
+            "--setenv",
+            "HOME",
+            "/home/recipient",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "/bin/sh",
+            "-euc",
+            script,
+        ])
+        .output()
+        .unwrap()
+}
+
+/// INV-23 on the demo (bn-160r): the binding records one owner-only source
+/// per demo session credential, by path; and no spelling of any of those
+/// credentials is in an exported file, the binding, or what any command
+/// printed.
+fn assert_no_demo_credential(fixture: &Fixture, export: &Path, outputs: &[Vec<u8>]) {
+    let workspace = fixture.root.path().join("scourge-demo");
+    let bound =
+        scourge_core::workspace::select(fixture.root.path(), Some(&workspace), &fixture.state)
+            .unwrap();
+    let sources = &bound.authority.verifier_runtime["demo"].credential_sources;
+    assert_eq!(sources.len(), 6, "{sources:?}");
+    let secrets = sources
+        .iter()
+        .map(|source| {
+            assert!(source.starts_with(&fixture.state), "{}", source.display());
+            let metadata = fs::metadata(source).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            scourge_core::bundle::Secret::new(fs::read(source).unwrap()).unwrap()
+        })
+        .collect();
+    let redactor = scourge_core::bundle::Redactor::new(secrets);
+    let mut files = Vec::new();
+    let mut pending = vec![export.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            files.push(path);
+        }
+    }
+    // The binding's own records, beside each demo's private runtime home.
+    for entry in fs::read_dir(fixture.state.join("scourge")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    let exported = files
+        .iter()
+        .filter(|path| path.starts_with(export.join("bundle")))
+        .count();
+    assert!(exported > 2, "{files:?}");
+    for path in &files {
+        let found = redactor.spellings_in(&fs::read(path).unwrap());
+        assert!(found.is_empty(), "{}: {found:?}", path.display());
+    }
+    for output in outputs {
+        let found = redactor.spellings_in(output);
+        assert!(found.is_empty(), "{found:?}");
     }
 }
 
