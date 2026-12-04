@@ -490,6 +490,23 @@ impl Evidence {
         }
     }
 
+    /// Evidence over a scripted Investigation: `call` answers every command
+    /// the real bridge would run, with the full reply checks applied.
+    #[cfg(test)]
+    pub(crate) fn scripted_fixture(
+        case_id: &str,
+        call: impl Fn(&[&str], Option<&Value>, Instant) -> Result<Value> + 'static,
+    ) -> Self {
+        Self {
+            backend: Investigation::fake_fixture(call),
+            case_id: case_id.into(),
+            execution_effects: None,
+            probe_artifact: None,
+            retained_capture: None,
+            retained_reads: Vec::new(),
+        }
+    }
+
     pub fn case_id(&self) -> &str {
         &self.case_id
     }

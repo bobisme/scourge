@@ -4743,16 +4743,18 @@ impl super::recovery::RecoveryServices for ScriptedRecovery {
         self.leftovers
     }
 
-    fn link_original(
+    fn link_originals(
         &self,
         _store: &mut Store,
         _handle: &crate::evidence::CaptureHandle,
         _run: &RunId,
-        step: u64,
-        flow: u64,
-    ) -> bool {
-        self.calls.borrow_mut().push(format!("link {step} {flow}"));
-        true
+        flows: &[(u64, u64)],
+    ) -> u64 {
+        let mut calls = self.calls.borrow_mut();
+        for (step, flow) in flows {
+            calls.push(format!("link {step} {flow}"));
+        }
+        flows.len() as u64
     }
 }
 
@@ -5265,4 +5267,237 @@ fn a_pass_refusal_is_an_audit_event_with_no_run_or_conflict() {
         .query_row("SELECT count(*) FROM run_conflicts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(conflicts, 0);
+}
+
+/// bn-txc2: reconciliation linked each retained original with its own full
+/// `capture recover` (and with it a `show` of the whole capture manifest)
+/// plus a fresh check of the run's experiment, so an 80-round run's 960
+/// originals each re-read its 977-item inventory and the first reconcile took
+/// 10m37s. The inventory and the experiment are now read once per reconcile;
+/// each original still costs exactly its own checked read (the artifact
+/// `show`, its lineage source and the `evidence read`), and every link is
+/// verified against the inventory entry and the decoded bytes as before.
+#[test]
+fn reconcile_reads_the_capture_inventory_once_for_all_originals() {
+    use crate::{evidence::EvidenceError, rounds::RoundFlow};
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+    const CASE: &str = "case_01a24021-c8ca-7c62-993d-be1261ec4d25";
+    const INV_RUN: &str = "run_01a24026-fb7e-74e0-b870-198ffbd01b50";
+    const ROUNDS: u64 = 6;
+    let hash = |digest: &Sha256Digest| format!("sha256:{}", digest.as_str());
+    let uuid_id =
+        |prefix: &str, number: u128| format!("{prefix}_{}", uuid::Uuid::from_u128(number));
+
+    let (_dir, mut store) = open();
+    let scope = scope("local", "workspace:local");
+    let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+    let (run, _, handle) =
+        accepted_recovery_run(&mut store, &scope, &lead, &manifest, &artifact, "inventory");
+    let experiment = Artifact {
+        artifact_id: uuid_id("art", 1).parse().unwrap(),
+        digest: run.experiment_digest.clone(),
+    };
+    store.link_experiment(&run.id, &experiment).unwrap();
+
+    // Two identity flows per round, each retained under its own key.
+    let read_flow: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/read-flow.json"
+    ))
+    .unwrap();
+    let mut items = vec![("edit-surface-start".to_owned(), b"start".to_vec())];
+    let mut linked_flows = Vec::new();
+    let mut id = 100;
+    for round in 1..=ROUNDS {
+        for flow in [RoundFlow::I1, RoundFlow::I2] {
+            id += 1;
+            let mut step = observed_identity_step(flow, id);
+            step.number = flow.step_number(round).unwrap();
+            step.step = format!("round.{round}.{}", flow.as_str()).parse().unwrap();
+            let mut intent = step.clone();
+            intent.instrument_reference = None;
+            intent.effects = None;
+            intent.flows.clear();
+            store.record_step(&run.id, &intent).unwrap();
+            store.record_step(&run.id, &step).unwrap();
+            let mut output = read_flow["output"].clone();
+            output["flow"]["id"] = id.into();
+            let bytes = serde_json::to_vec(&output).unwrap();
+            assert_eq!(
+                crate::teapot::decode_retained_flow(&bytes, id)
+                    .unwrap()
+                    .retained_response()
+                    .completeness,
+                Completeness::Complete
+            );
+            items.push((
+                crate::rounds::flow_original_key(round, step.number, "request", id),
+                bytes,
+            ));
+            linked_flows.push((step.number, id));
+        }
+    }
+    items.push(("edit-surface-end".to_owned(), b"end".to_vec()));
+    let originals = linked_flows.len();
+
+    // A scripted Investigation holding the run's finalized capture.
+    let source = uuid_id("src", 1);
+    let mut records = BTreeMap::new();
+    records.insert(
+        experiment.artifact_id.as_str().to_owned(),
+        (hash(&experiment.digest), 2_usize, Vec::new()),
+    );
+    let mut artifacts = Vec::new();
+    let mut inventory = Vec::new();
+    for (index, (key, bytes)) in items.iter().enumerate() {
+        let digest = Sha256Digest::of(bytes);
+        let art = uuid_id("art", 1000 + index as u128);
+        records.insert(art.clone(), (hash(&digest), bytes.len(), bytes.clone()));
+        artifacts.push(json!({
+            "role": "original-output", "availability": "staged",
+            "digest": hash(&digest), "size_bytes": bytes.len(),
+            "receipt": {
+                "handle": handle.as_str(), "run_id": INV_RUN, "result": "accepted",
+                "key": key, "position": index + 1,
+                "request_digest": hash(&Sha256Digest::of(key.as_bytes())),
+                "accepted_at": "2026-12-04T08:23:46Z",
+            },
+        }));
+        inventory.push(json!({
+            "key": key, "position": index + 1,
+            "retention": {
+                "state": "retained", "digest": hash(&digest), "size_bytes": bytes.len(),
+                "artifact_ref": {"id": art, "revision": 1},
+            },
+        }));
+    }
+    let manifest_digest = hash(&Sha256Digest::of(b"inventory manifest"));
+    let receipt = json!({
+        "handle": handle.as_str(), "run_id": INV_RUN, "finalization": "finalized",
+        "manifest_digest": manifest_digest, "missing_positions": [],
+        "commit": {"transaction_id": "tx_01a24026-fb7e-74e0-b870-1997ea50bea4"},
+    });
+    let identity = Evidence::scripted_fixture(CASE, |_, _, _| Err(EvidenceError::Protocol))
+        .investigation()
+        .clone();
+    let head = json!({"head_hash": hash(&Sha256Digest::of(b"head")), "sequence": 1});
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = calls.clone();
+    let scourge_run = run.id.as_str().to_owned();
+    let recover_handle = handle.as_str().to_owned();
+    let evidence = Evidence::scripted_fixture(CASE, move |args, payload, _| match args {
+        ["capture", "recover", "--handle", requested] if *requested == recover_handle => {
+            log.borrow_mut().push("capture recover".to_owned());
+            Ok(json!({"handles": [{
+                "case_id": CASE, "run_id": INV_RUN, "handle": recover_handle,
+                "external_run_id": scourge_run,
+                "producer": {"name": "scourge", "version": "0.1.0"},
+                "artifacts": artifacts, "last_position": artifacts.len(),
+                "seal": "finalized", "finalized": receipt,
+            }]}))
+        }
+        ["--case", CASE, "show", INV_RUN, "--depth", "full"] => {
+            log.borrow_mut().push("show capture run".to_owned());
+            Ok(json!({
+                "result": "record_shown", "id": INV_RUN,
+                "record": {"header": {"case_id": CASE}, "body": {
+                    "external_ref": scourge_run, "producer": "agent:scourge",
+                    "capture": {
+                        "handle": recover_handle, "protocol": "inv.capture.v1",
+                        "metadata": {"scourge_investigation": identity},
+                    },
+                    "capture_finalization": {
+                        "finalization": "finalized",
+                        "manifest": {"digest": manifest_digest},
+                        "artifacts": inventory,
+                    },
+                }},
+            }))
+        }
+        ["--case", CASE, "show", target, "--depth", "full"] => {
+            let body = if *target == source {
+                log.borrow_mut().push("show source".to_owned());
+                json!({})
+            } else {
+                let (digest, size, _) = records.get(*target).ok_or(EvidenceError::Missing)?;
+                log.borrow_mut().push(format!("show {target}"));
+                json!({
+                    "availability": "retained", "digest": digest, "size_bytes": size,
+                    "source": {"id": source, "revision": 1}, "transforms": [],
+                })
+            };
+            Ok(json!({
+                "result": "record_shown", "id": target, "snapshot": head, "historical": false,
+                "record": {"header": {"id": target, "revision": 1, "case_id": CASE}, "body": body},
+                "evidentiary_use": {"state": "in_use", "withdrawals": []},
+            }))
+        }
+        [
+            "--case",
+            CASE,
+            "evidence",
+            "read",
+            target,
+            "--selector-file",
+            "-",
+        ] => {
+            log.borrow_mut().push(format!("read {target}"));
+            let (_, _, bytes) = records.get(*target).ok_or(EvidenceError::Missing)?;
+            Ok(json!({
+                "result": "evidence_read", "artifact": {"id": target, "revision": 1},
+                "selector": payload.unwrap(), "snapshot": head,
+                "evidentiary_use": {"state": "in_use", "withdrawals": []},
+                "excerpt": {
+                    "availability": "text", "start": 0, "end": bytes.len(),
+                    "text": String::from_utf8(bytes.clone()).unwrap(),
+                },
+            }))
+        }
+        other => {
+            log.borrow_mut().push(format!("unexpected {other:?}"));
+            Err(EvidenceError::Protocol)
+        }
+    });
+    let (teapot, _) = refusal_runtime();
+
+    let reconciled = store
+        .reconcile_run_with_evidence(&scope, &run.id, &evidence, &teapot)
+        .unwrap();
+    let query = reconciled.query.clone().unwrap();
+    assert_eq!(query.capture, super::CaptureSeal::Finalized);
+    assert_eq!(query.originals_linked, originals as u64);
+    let steps = store.recover_run(&run.id).unwrap().steps;
+    for (number, flow_id) in &linked_flows {
+        let step = steps.iter().find(|step| step.number == *number).unwrap();
+        assert!(
+            step.flows
+                .iter()
+                .any(|flow| flow.flow_id == Some(*flow_id) && flow.original.is_some()),
+            "step {number} flow {flow_id} is linked"
+        );
+    }
+
+    let calls = calls.borrow();
+    let count = |prefix: &str| calls.iter().filter(|call| call.starts_with(prefix)).count();
+    assert_eq!(count("unexpected"), 0, "{calls:?}");
+    // One inventory read to classify the capture and one to link from.
+    assert_eq!(
+        count("capture recover"),
+        2,
+        "the inventory is read once to link"
+    );
+    assert_eq!(count("show capture run"), 2);
+    assert_eq!(
+        count(&format!("show {}", experiment.artifact_id.as_str())),
+        1,
+        "the experiment is checked once"
+    );
+    // Each original: its artifact record, its lineage source, its bytes.
+    assert_eq!(count("read "), originals);
+    let fixed = 2 + 2 + 2;
+    assert_eq!(
+        calls.len(),
+        fixed + 3 * originals,
+        "Investigation calls per linked original: {}",
+        (calls.len() as f64 - fixed as f64) / originals as f64
+    );
 }

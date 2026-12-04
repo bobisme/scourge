@@ -209,14 +209,17 @@ pub(crate) trait RecoveryServices {
     /// Remove the leftovers of the killed finalize of `finalized`
     /// ([`Evidence::remove_import_leftovers`]).
     fn remove_import_leftovers(&self, finalized: &Finalized) -> Option<ImportLeftovers>;
-    fn link_original(
+    /// Link each `(step, flow)` original from the run's finalized capture
+    /// and return how many were linked. The capture's inventory is read once
+    /// for the whole set ([`Store::recover_flow_originals`]), so the cost is
+    /// linear in the number of originals (bn-txc2).
+    fn link_originals(
         &self,
         store: &mut Store,
         handle: &CaptureHandle,
         run: &RunId,
-        step: u64,
-        flow: u64,
-    ) -> bool;
+        flows: &[(u64, u64)],
+    ) -> u64;
 }
 
 struct LiveRecovery<'a> {
@@ -266,17 +269,18 @@ impl RecoveryServices for LiveRecovery<'_> {
         self.evidence.remove_import_leftovers(finalized).ok()
     }
 
-    fn link_original(
+    fn link_originals(
         &self,
         store: &mut Store,
         handle: &CaptureHandle,
         run: &RunId,
-        step: u64,
-        flow: u64,
-    ) -> bool {
+        flows: &[(u64, u64)],
+    ) -> u64 {
         store
-            .recover_flow_original(self.evidence, handle, run, step, flow)
-            .is_ok()
+            .recover_flow_originals(self.evidence, handle, run, flows)
+            .map_or(0, |linked| {
+                linked.iter().filter(|outcome| outcome.is_ok()).count() as u64
+            })
     }
 }
 
@@ -473,6 +477,12 @@ impl Store {
                 None => None,
             };
             if let Some(finalized) = finalized {
+                let retained = finalized
+                    .original_artifacts
+                    .iter()
+                    .map(|original| original.attachment.key.as_str())
+                    .collect::<BTreeSet<_>>();
+                let mut flows = Vec::new();
                 for step in &current.steps {
                     for flow in &step.flows {
                         let (Some(id), None) = (flow.flow_id, &flow.original) else {
@@ -481,15 +491,13 @@ impl Store {
                         let Ok((key, _)) = original_identity(step, flow, id) else {
                             continue;
                         };
-                        if finalized
-                            .original_artifacts
-                            .iter()
-                            .any(|original| original.attachment.key == key)
-                            && services.link_original(self, handle, run, step.number, id)
-                        {
-                            originals_linked += 1;
+                        if retained.contains(key.as_str()) {
+                            flows.push((step.number, id));
                         }
                     }
+                }
+                if !flows.is_empty() {
+                    originals_linked = services.link_originals(self, handle, run, &flows);
                 }
             }
         }
@@ -929,7 +937,42 @@ impl Store {
     ) -> Result<()> {
         let step = stored_step(&self.db, run, step_number)?.ok_or(StoreError::SelectorNotFound)?;
         let flow = recorded_flow(&step, flow_id)?;
-        let (key, cleanup) = original_identity(&step, flow, flow_id)?;
+        original_identity(&step, flow, flow_id)?;
+        let finalized = self.linkable_capture(evidence, handle, run)?;
+        self.link_flow_original(evidence, &finalized, run, step_number, flow_id)
+    }
+
+    /// [`Self::recover_flow_original`] for many flows of one run, with the
+    /// run's experiment and the capture's inventory read once for the whole
+    /// set instead of once per flow (bn-txc2: an 80-round run's 960 originals
+    /// each re-read the 977-item inventory, so linking took minutes). Every
+    /// flow still gets its own exact checks: its step, flow and attachment
+    /// key, exactly one inventory entry with that key, and a read of the
+    /// original whose artifact reference, size, digest and decoded
+    /// completeness must match. The outer error means nothing could be
+    /// linked; otherwise there is one outcome per flow, in order.
+    pub fn recover_flow_originals(
+        &mut self,
+        evidence: &Evidence,
+        handle: &CaptureHandle,
+        run: &RunId,
+        flows: &[(u64, u64)],
+    ) -> Result<Vec<Result<()>>> {
+        let finalized = self.linkable_capture(evidence, handle, run)?;
+        Ok(flows
+            .iter()
+            .map(|&(step, flow)| self.link_flow_original(evidence, &finalized, run, step, flow))
+            .collect())
+    }
+
+    /// The run's finalized capture, read once from Investigation after
+    /// checking the run's retained experiment.
+    fn linkable_capture(
+        &self,
+        evidence: &Evidence,
+        handle: &CaptureHandle,
+        run: &RunId,
+    ) -> Result<Finalized> {
         let experiment = linked_experiment(&self.db, &load_run(&self.db, run)?)?;
         if evidence
             .describe(&experiment.artifact_id)
@@ -942,10 +985,25 @@ impl Store {
         let state = evidence
             .recover_for_run(handle, run)
             .map_err(|_| StoreError::Integrity)?;
-        let finalized = state.finalized.ok_or(StoreError::Conflict)?;
+        state.finalized.ok_or(StoreError::Conflict)
+    }
+
+    /// Link one flow's original from `finalized`, the capture
+    /// [`Self::linkable_capture`] read for this run.
+    fn link_flow_original(
+        &mut self,
+        evidence: &Evidence,
+        finalized: &Finalized,
+        run: &RunId,
+        step_number: u64,
+        flow_id: u64,
+    ) -> Result<()> {
+        let step = stored_step(&self.db, run, step_number)?.ok_or(StoreError::SelectorNotFound)?;
+        let flow = recorded_flow(&step, flow_id)?;
+        let (key, cleanup) = original_identity(&step, flow, flow_id)?;
         let mut originals = finalized
             .original_artifacts
-            .into_iter()
+            .iter()
             .filter(|original| original.attachment.key == key);
         let original = originals.next().ok_or(StoreError::SelectorNotFound)?;
         if originals.next().is_some() {
