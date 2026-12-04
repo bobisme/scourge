@@ -129,6 +129,12 @@ numeric, otherwise an object, so lists nest in lists (`/rows/1/cells/0/text`).
 The last token may index a list too (`/tags/1`). Numeric tokens on an
 existing object stay object keys.
 
+The operator registry's request bodies use the same grammar, with one
+difference: the registry refuses a gap in a list when it loads, where the
+package format pads with `null`. `fixtures/packages/pointer_cases.json` holds
+the cases both setters (`pointer_set` here, `operator_registry::set_pointer` in
+Rust) are tested against.
+
 `canary_prefix` is optional. When present, every canary the screen plants for
 that operation is the prefix followed by the 128-bit value, for example
 `canary_prefix = "CANARY-"`. The prefix is 1 to 32 characters of letters,

@@ -535,7 +535,7 @@ impl OperatorRegistry {
             return Err(refuse(
                 ErrorCode::SchemaInvalid,
                 at("canary_prefix"),
-                "must be at most 16 letters, digits, '_', '.' or '-'",
+                "must be at most 64 letters, digits, '_', '.', '-', '/' or ':'",
             ));
         }
         if let Some(key) = &ext.key
@@ -872,6 +872,30 @@ fn check_body_fields(
         }
         seen.push(pointer);
     }
+    if body == Body::Json {
+        // The body the verifier will build must exist: a list grows from
+        // index 0 with no gap (`/items/1/name` alone is refused).
+        let mut ordered: Vec<&(&str, String)> = canaries.iter().chain(constants).collect();
+        ordered.sort_by_cached_key(|(target, _)| pointer_order(target));
+        let mut root = serde_json::Value::Object(serde_json::Map::new());
+        for (target, field) in ordered {
+            if let Err(error) = set_pointer(&mut root, target, serde_json::Value::Bool(true)) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field.clone(),
+                    match error {
+                        PointerError::Gap => {
+                            "indexes a list past its end; list indexes start at 0 and grow by one"
+                        }
+                        PointerError::NotAnIndex => {
+                            "names a member of a list; use a numeric index such as /items/0/name"
+                        }
+                        PointerError::Occupied => "places two values in one body field",
+                    },
+                ));
+            }
+        }
+    }
     for value in values.values() {
         if value.len() > 64 || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             return Err(refuse(
@@ -894,12 +918,20 @@ fn shown_field(name: &str) -> &str {
     if valid_json_name(name) { name } else { "*" }
 }
 
+/// A canary prefix is put before the 32-character canary in a body value
+/// only. The oracle matches the bare canary inside responses, never the
+/// prefix, and a form body percent-encodes it, so URL characters are safe:
+/// `/` and `:` let a target that requires a URL-shaped value (`https://c/`)
+/// be planted. The bound keeps the value under the 128 characters a target's
+/// text field commonly accepts.
+const MAX_PREFIX: usize = 64;
+
 fn valid_prefix(prefix: &str) -> bool {
     !prefix.is_empty()
-        && prefix.len() <= 16
+        && prefix.len() <= MAX_PREFIX
         && prefix
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/' | b':'))
 }
 
 /// A JSON pointer (RFC 6901) of plain segments, at most eight deep. The
@@ -1133,35 +1165,127 @@ pub fn encode_body(body: Body, pairs: &[(String, String)]) -> Option<String> {
             )
         }
         Body::Json => {
-            let mut root = serde_json::Map::new();
-            for (location, value) in pairs {
-                let pointer = if location.starts_with('/') {
-                    location.clone()
-                } else {
-                    format!("/{location}")
-                };
-                let names: Vec<String> = pointer[1..]
-                    .split('/')
-                    .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
-                    .collect();
-                let (last, parents) = names.split_last()?;
-                let mut object = &mut root;
-                for name in parents {
-                    object = object
-                        .entry(name.clone())
-                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                        .as_object_mut()?;
-                }
-                if object
-                    .insert(last.clone(), serde_json::Value::String(value.clone()))
-                    .is_some()
-                {
-                    return None;
-                }
+            let mut ordered: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(location, value)| (location.as_str(), value.as_str()))
+                .collect();
+            ordered.sort_by_cached_key(|(location, _)| pointer_order(location));
+            let mut root = serde_json::Value::Object(serde_json::Map::new());
+            for (location, value) in ordered {
+                set_pointer(
+                    &mut root,
+                    location,
+                    serde_json::Value::String(value.to_owned()),
+                )
+                .ok()?;
             }
-            serde_json::to_string(&serde_json::Value::Object(root)).ok()
+            serde_json::to_string(&root).ok()
         }
     }
+}
+
+/// Why a pointer cannot be set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerError {
+    /// A non-numeric token met a list.
+    NotAnIndex,
+    /// A numeric token past the end of its list: lists grow one element at a
+    /// time, so `/items/1/name` needs `/items/0/...` first.
+    Gap,
+    /// The location is already set, or a scalar sits where a container is
+    /// needed.
+    Occupied,
+}
+
+fn pointer_tokens(pointer: &str) -> Vec<String> {
+    pointer
+        .strip_prefix('/')
+        .unwrap_or(pointer)
+        .split('/')
+        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+        .collect()
+}
+
+fn index_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The order pointers are applied in, so that a list fills from index 0 up:
+/// numeric tokens compare by value, others as text, a number before a name.
+fn pointer_order(pointer: &str) -> Vec<(u8, u128, String)> {
+    pointer_tokens(pointer)
+        .into_iter()
+        .map(|token| {
+            if index_token(&token) {
+                (0, token.parse().unwrap_or(u128::MAX), token)
+            } else {
+                (1, 0, token)
+            }
+        })
+        .collect()
+}
+
+/// Set `value` at JSON pointer `pointer` (a location without a leading `/` is
+/// a top-level member), creating what is missing. This is the one request body
+/// grammar of the operator registry, and the fixture package format follows it
+/// (`fixtures/packages/pointer_cases.json` holds the cases both read):
+///
+/// - a numeric token indexes a list; on a missing container it makes a list,
+///   and an index equal to the length appends;
+/// - an index past the length is `Gap`, which registry load refuses;
+/// - any other token is an object member; a numeric token on an object is a
+///   member name; the root is always an object.
+pub fn set_pointer(
+    root: &mut serde_json::Value,
+    pointer: &str,
+    value: serde_json::Value,
+) -> Result<(), PointerError> {
+    fn go(
+        node: &mut serde_json::Value,
+        tokens: &[String],
+        value: serde_json::Value,
+    ) -> Result<(), PointerError> {
+        let Some((token, rest)) = tokens.split_first() else {
+            return Err(PointerError::Occupied);
+        };
+        let slot = match node {
+            serde_json::Value::Array(list) => {
+                if !index_token(token) {
+                    return Err(PointerError::NotAnIndex);
+                }
+                let index: usize = token.parse().map_err(|_| PointerError::Gap)?;
+                if index > list.len() {
+                    return Err(PointerError::Gap);
+                }
+                if index == list.len() {
+                    list.push(serde_json::Value::Null);
+                }
+                &mut list[index]
+            }
+            serde_json::Value::Object(map) => {
+                map.entry(token.clone()).or_insert(serde_json::Value::Null)
+            }
+            _ => return Err(PointerError::Occupied),
+        };
+        match rest.first() {
+            None if slot.is_null() => {
+                *slot = value;
+                Ok(())
+            }
+            None => Err(PointerError::Occupied),
+            Some(next) => {
+                if slot.is_null() {
+                    *slot = if index_token(next) {
+                        serde_json::Value::Array(Vec::new())
+                    } else {
+                        serde_json::Value::Object(serde_json::Map::new())
+                    };
+                }
+                go(slot, rest, value)
+            }
+        }
+    }
+    go(root, &pointer_tokens(pointer), value)
 }
 
 fn percent(text: &str) -> String {
@@ -1955,6 +2079,103 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
             ("/a".to_owned(), "2".to_owned()),
         ];
         assert_eq!(encode_body(Body::Json, &clash), None);
+    }
+
+    // -- List pointers and canary prefixes (bn-pf8x) -------------------------
+
+    #[test]
+    fn set_pointer_agrees_with_the_shared_pointer_cases() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/packages/pointer_cases.json"
+        ))
+        .unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let mut root = serde_json::json!({});
+            let mut outcome = Ok(());
+            for pair in case["set"].as_array().unwrap() {
+                let (pointer, value) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
+                outcome = outcome.and(set_pointer(&mut root, pointer, value.into()));
+            }
+            let name = case["name"].as_str().unwrap();
+            if case["expect"].is_null() {
+                assert!(outcome.is_err(), "{name}: refused");
+            } else {
+                assert_eq!(outcome, Ok(()), "{name}");
+                assert_eq!(root, case["expect"], "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_pointer_builds_a_list_whatever_order_the_pairs_come_in() {
+        let pairs: Vec<(String, String)> = [
+            ("/items/10/name", "k"),
+            ("/items/2/name", "c"),
+            ("/items/0/name", "a"),
+            ("/items/1/name", "b"),
+            ("/items/3/name", "d"),
+            ("/items/4/name", "e"),
+            ("/items/5/name", "f"),
+            ("/items/6/name", "g"),
+            ("/items/7/name", "h"),
+            ("/items/8/name", "i"),
+            ("/items/9/name", "j"),
+        ]
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .into();
+        let body: serde_json::Value =
+            serde_json::from_str(&encode_body(Body::Json, &pairs).unwrap()).unwrap();
+        let names: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
+        );
+        let gap = [("/items/1/name".to_owned(), "x".to_owned())];
+        assert_eq!(encode_body(Body::Json, &gap), None);
+    }
+
+    #[test]
+    fn a_registry_create_body_with_a_list_pointer_loads_and_a_gap_is_refused() {
+        let listed = NOTES.replace(
+            "fields = { note = \"/data/attributes/memo\", detail = \"/data/attributes/more\" }",
+            "fields = { note = \"/items/0/name\", detail = \"/items/1/name\" }",
+        );
+        assert!(extended(&listed).is_ok(), "{:?}", extended(&listed).err());
+        let gapped = NOTES.replace(
+            "fields = { note = \"/data/attributes/memo\", detail = \"/data/attributes/more\" }",
+            "fields = { note = \"/items/0/name\", detail = \"/items/2/name\" }",
+        );
+        let refusal = extended(&gapped).unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::SchemaInvalid);
+        assert_eq!(refusal.field, "resources.notes.fields.detail");
+        assert!(
+            refusal.problem.contains("past its end"),
+            "{}",
+            refusal.problem
+        );
+    }
+
+    #[test]
+    fn a_canary_prefix_may_be_url_shaped_up_to_64_characters() {
+        let with = |prefix: &str| {
+            extended(&NOTES.replace(
+                "canary_prefix = \"scg-\"",
+                &format!("canary_prefix = \"{prefix}\""),
+            ))
+        };
+        assert!(with("https://c.example/").is_ok());
+        assert!(with(&"a".repeat(64)).is_ok());
+        for bad in [&"a".repeat(65)[..], "a b", "a?b", "a\\b", ""] {
+            let refusal = with(bad).unwrap_err();
+            assert_eq!(refusal.field, "resources.notes.canary_prefix", "{bad:?}");
+        }
     }
 
     // -- Round 2 (bn-1oe2) ---------------------------------------------------

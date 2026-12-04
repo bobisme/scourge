@@ -156,6 +156,8 @@ operator-registry-check teapot investigation hallpass:
     python3 -B scripts/operator-runtime-check.py --header-api --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --put-routes --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
     python3 -B scripts/operator-runtime-check.py --round2 --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --list-body --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
+    python3 -B scripts/operator-runtime-check.py --plant-fail --scourge target/debug/scourge --fixture target/debug/scourge-fixture --teapot "$1" --investigation "$2" --hallpass "$3"
 
 # A verify of more rounds than one record can cite is planned with its record
 # count, and a 10-round intermittent run publishes 4 linked records that

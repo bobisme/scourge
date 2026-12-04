@@ -353,6 +353,20 @@ class Packages(unittest.TestCase):
         self.assertFalse(receipt["passed"])
         self.assertTrue(receipt["failures"][0].startswith("default: functional checks failed: ['operation:notes']"))
 
+    def test_pointer_set_agrees_with_the_shared_pointer_cases(self):
+        # The registry's Rust setter reads the same file (bn-pf8x).
+        cases = json.loads((HERE / "pointer_cases.json").read_text())["cases"]
+        for case in cases:
+            document: dict = {}
+            try:
+                for pointer, value in case["set"]:
+                    fp.pointer_set(document, pointer, value)
+                got = document
+            except (ValueError, TypeError, AttributeError):
+                got = None
+            want = case.get("python", case["expect"])
+            self.assertEqual(got, want, case["name"])
+
     def test_pointer_set_indexes_and_creates_lists(self):
         document: dict = {}
         fp.pointer_set(document, "/items/0/name", "a")

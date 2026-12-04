@@ -961,7 +961,7 @@ fn execution_failure(
             None,
         );
     }
-    committed_failure(
+    let response = committed_failure(
         context,
         store,
         acceptance,
@@ -969,7 +969,14 @@ fn execution_failure(
         failure.effects,
         "Verification acquisition failed. Inspect the accepted run; do not start a fresh verification.",
         failure.capture_handle.as_ref(),
-    )
+    );
+    match &*failure.error {
+        // The target's create answer is the cause an operator must fix.
+        cause @ scourge_core::rounds::RoundError::PlantRefused(_) => {
+            crate::name_cause(response, cause)
+        }
+        _ => response,
+    }
 }
 
 /// A refusal before the run's first step intent: the run row is committed but

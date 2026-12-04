@@ -601,6 +601,8 @@ pub enum RoundError {
     ReadbackMismatch,
     #[error("the plant response did not establish a new object identity")]
     ObjectNotEstablished,
+    #[error("the target answered the plant with HTTP {0}, so no object was created")]
+    PlantRefused(u16),
     #[error("an identity response did not contain the registered subject")]
     IdentityNotEstablished,
     #[error("the evidence capture did not publish every attached original")]
@@ -631,7 +633,8 @@ impl RoundError {
             Self::EffectsUnknown => ErrorCode::EffectUnknown,
             Self::EndGate(error) => error.code(),
             Self::Accounting(error) => error.error().code(),
-            Self::Passive(_)
+            Self::PlantRefused(_)
+            | Self::Passive(_)
             | Self::Random
             | Self::VerifierUnavailable(_)
             | Self::ClockDiscontinuity => ErrorCode::DependencyUnavailable,
@@ -2531,7 +2534,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         // round keeps its twelve steps and sends nothing it has no object for.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
         let acquisition: Result<(), RoundError> = (|| {
-            let (id, flows) = plant_object(
+            let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
@@ -2548,12 +2551,12 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 state,
             )?;
             if id.is_none() && !tolerant {
-                return Err(RoundError::ObjectNotEstablished);
+                return Err(plant_failure(status));
             }
             primary_id = id;
             acquired.flows.extend(flows);
 
-            let (id, flows) = plant_object(
+            let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
@@ -2570,7 +2573,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 state,
             )?;
             if id.is_none() && !tolerant {
-                return Err(RoundError::ObjectNotEstablished);
+                return Err(plant_failure(status));
             }
             control_id = id;
             acquired.flows.extend(flows);
@@ -2768,7 +2771,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
 
         let mut object: Option<String> = None;
         let acquisition: Result<(), RoundError> = (|| {
-            let (id, flows) = plant_object(
+            let (id, flows, status) = plant_object(
                 store,
                 run,
                 operations,
@@ -2786,7 +2789,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             )?;
             object = id;
             acquired.flows.extend(flows);
-            let id = object.as_deref().ok_or(RoundError::ObjectNotEstablished)?;
+            let id = object.as_deref().ok_or_else(|| plant_failure(status))?;
             let url = item_url(origin, &operations.read_path, id)?;
             // The owner's control write goes to the owner's route, and each
             // treatment to the route of the principal it speaks for.
@@ -2886,6 +2889,10 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
     Ok(rounds)
 }
 
+/// What a plant gave: the object's key when it was created, the step's flows,
+/// and the status the target answered.
+type Planted = (Option<String>, Vec<AcquiredFlow>, Option<u16>);
+
 #[allow(clippy::too_many_arguments)]
 fn plant_object<I: RoundIo>(
     store: &mut ExecutionStore<'_>,
@@ -2897,7 +2904,7 @@ fn plant_object<I: RoundIo>(
     action: RequestAction,
     io: &mut I,
     state: &mut AcquisitionState,
-) -> Result<(Option<String>, Vec<AcquiredFlow>), RoundError> {
+) -> Result<Planted, RoundError> {
     let actions = vec![action];
     let (plant_step, plant_request_digest) = step_identity(operations, round, contract, &actions)?;
     let mut cleanup = RunCleanup {
@@ -2942,7 +2949,7 @@ fn plant_object<I: RoundIo>(
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
             cleanup.ownership = CleanupOwnership::Established;
             store.record_cleanup(run, &cleanup)?;
-            Ok((Some(id), execution.flows))
+            Ok((Some(id), execution.flows, action.status))
         }
         (ownership, _) => {
             cleanup.ownership = ownership;
@@ -2953,8 +2960,18 @@ fn plant_object<I: RoundIo>(
             // The step is complete and its flows are evidence. A verify
             // cannot go on without the object; a retest records that the
             // owner could not create one (the legitimate path failed).
-            Ok((None, execution.flows))
+            Ok((None, execution.flows, action.status))
         }
+    }
+}
+
+/// Why a plant gave no object: a 4xx or 5xx answer is the target refusing or
+/// failing the create and names its status; any other answer (a 2xx without a
+/// usable key, no answer) leaves the object's identity unestablished.
+fn plant_failure(status: Option<u16>) -> RoundError {
+    match status {
+        Some(status) if (400..600).contains(&status) => RoundError::PlantRefused(status),
+        _ => RoundError::ObjectNotEstablished,
     }
 }
 
@@ -5613,6 +5630,42 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             assert_eq!(cleanup.len(), 1);
             assert_eq!(cleanup[0].ownership, CleanupOwnership::Unknown);
             assert!(cleanup[0].object_id.is_none());
+        }
+    }
+
+    #[test]
+    fn a_plant_answered_4xx_or_5xx_is_a_plant_failure_naming_the_status() {
+        let (manifest, experiment) = fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        for status in [500, 503, 404, 422] {
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let mut mint = CanaryMint::new(CounterEntropy {
+                next: u128::from(status),
+            });
+            let mut io = FakeIo {
+                plant_statuses: vec![status],
+                ..FakeIo::default()
+            };
+            let mut state = AcquisitionState::default();
+            let error = acquire_rounds(
+                &mut ExecutionStore::fixture(&mut store),
+                &run.id,
+                &operations,
+                &origin,
+                1,
+                &mut mint,
+                &mut io,
+                &mut state,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, RoundError::PlantRefused(got) if got == status),
+                "{error:?}"
+            );
+            assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+            assert!(error.to_string().contains(&format!("HTTP {status}")));
+            assert_eq!(io.deletes, 0);
         }
     }
 

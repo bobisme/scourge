@@ -293,7 +293,18 @@ path   = "/api/projects/{id}/notes.json?format=full"
 - `create.method` is `POST` or `PUT`. `create.body` is `json` (default) or
   `form` (`application/x-www-form-urlencoded`; plain field names only).
   `create.extra` holds constant extra body fields (strings, at most 8).
-  `canary_prefix` is put before each canary the verifier writes.
+  `canary_prefix` is put before each canary the verifier writes. It is 1 to 64
+  characters of letters, digits and `_.-/:`, so a target that wants a
+  URL-shaped value (`https://c.example/`) can be planted. The prefix goes in a
+  body value only (form bodies percent-encode it); the oracle looks for the
+  bare 32-character canary in responses, so a prefix never changes what
+  matches. `?`, `#`, spaces and `\` stay refused.
+- JSON `fields` and `extra` pointers follow one grammar, the same as the fixture
+  package format. A numeric token indexes a list and creates it:
+  `/items/0/name` builds `{"items":[{"name":...}]}`. Index 0 starts a list and an
+  index equal to its length appends; a gap (`/items/2/name` with no `/items/1/...`)
+  is refused when the registry loads (`SCHEMA_INVALID` naming the field).
+  Any other token is an object member, and `-` has no special meaning.
 - `create.key` says where the response names the new object's key, which then
   stands in `{id}` for every later request: a JSON pointer into the body
   (`"/data/slug"`; a string or whole number; `""` is a bare JSON string body)

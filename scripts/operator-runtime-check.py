@@ -74,6 +74,14 @@ pinned Investigation's 64 inputs, reporting k of 10. The lane prints each
 record's input count beside its bound. The same request key replays the run
 with no request and no new record; `show` of a part, `run show` and `status`
 read the run as one.
+
+With --list-body (bn-pf8x) the proxy serves /edge/v4 and takes only a JSON create
+whose canaries sit in a list, {"items": [{"memo": ..., "remarks": ...}]}, with
+URL-shaped values (the entry declares /items/0/memo and a canary_prefix of
+`https://c/`); a flat body or an unprefixed memo is 400. The private object
+read is expected `true`. With --plant-fail (it implies --list-body) the same
+proxy answers every create 500: verify must not report IDENTITY_UNESTABLISHED;
+it names the plant failure (DEPENDENCY_UNAVAILABLE, "HTTP 500"), sends no delete, and the proxy records exactly the failed create.
 """
 
 import argparse
@@ -636,6 +644,79 @@ def start_put_proxy(upstream_port):
     return server, seen
 
 
+# -- bn-pf8x: list pointers in a create body and a failing plant -----------------
+
+LIST_REGISTRY = """\
+[identity]
+path = "/edge/v4/whoami"
+
+[resources.ledgers]
+fields = { note = "/items/0/memo", detail = "/items/0/remarks" }
+canary_prefix = "https://c/"
+read = { method = "GET", path = "/edge/v4/orders/{id}" }
+create = { method = "POST", path = "/edge/v4/orders", body = "json", key = "/id" }
+delete = { method = "DELETE", path = "/edge/v4/orders/{id}" }
+"""
+
+
+def start_list_proxy(upstream_port, plant_status=None):
+    """The --list-body target: the create body is a list of one item. With
+    `plant_status` every create answers that status and creates nothing."""
+    seen = []
+    item = re.compile(r"^/edge/v4/orders/([A-Za-z0-9_-]+)$")
+
+    class Handler(EdgeHandler):
+        def handle_any(self):
+            path = self.path
+            seen.append((self.command, path, None))
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() in ("cookie", "content-type", "accept")}
+            if path == "/edge/v4/whoami" and self.command == "GET":
+                status, payload, kind = upstream(upstream_port, "GET", "/app/api/me", None, headers)
+                return self.send_reply(status, payload, kind)
+            if path == "/edge/v4/orders" and self.command == "POST":
+                if plant_status is not None:
+                    return self.send_reply(plant_status, b'{"error":"boom"}')
+                try:
+                    entry = json.loads(self.request_body())["items"][0]
+                    memo, remarks = entry["memo"], entry["remarks"]
+                except (ValueError, KeyError, IndexError, TypeError):
+                    return self.send_reply(400, b'{"error":"items[0] needs memo and remarks"}')
+                if not str(memo).startswith("https://c/"):
+                    return self.send_reply(400, b'{"error":"memo must be a URL"}')
+                body = json.dumps({"note": memo, "detail": remarks}).encode()
+                status, payload, kind = upstream(
+                    upstream_port, "POST", "/app/api/orders", body, headers)
+                return self.send_reply(status, payload, kind)
+            match = item.match(path)
+            if match and self.command in ("GET", "DELETE"):
+                status, payload, kind = upstream(
+                    upstream_port, self.command, f"/app/api/orders/{match.group(1)}", None, headers)
+                return self.send_reply(status, payload, kind)
+            return self.send_reply(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def check_plant_failure(binary, workspace, lead_id, verdict, code, seen):
+    """A create the target answers 500 is reported as the plant failure, with
+    its status; never as an unestablished identity."""
+    error = verdict.get("error") or {}
+    if error.get("code") != "DEPENDENCY_UNAVAILABLE" or "HTTP 500" not in error.get("message", ""):
+        fail(f"verify did not name the plant failure and status: {json.dumps(verdict)[:800]}")
+    if code != 7 or (verdict.get("run") or {}).get("oracle_result") == "invalid":
+        fail(f"a failed plant exited {code} with run {json.dumps(verdict.get('run'))[:300]}")
+    if "IDENTITY_UNESTABLISHED" in json.dumps(verdict):
+        fail("a failed plant was reported as IDENTITY_UNESTABLISHED")
+    creates = [entry for entry in seen if entry[0] == "POST"]
+    deletes = [entry for entry in seen if entry[0] == "DELETE"]
+    if len(creates) != 1 or deletes:
+        fail(f"expected exactly one failed create and no delete, saw {seen}")
+    print(f"failed plant: exit {code}, {error['code']}: {error['message']}")
+
+
 def engagement_for(resources, state_change=False):
     """The example engagement plus one copy of the orders property per
     (resource, read operation suffix). A state-change run needs the mutate
@@ -971,10 +1052,19 @@ def main():
     parser.add_argument("--record-cap", action="store_true",
                         help="the --header-api target: a verify of more rounds than one record "
                              "can cite is published as linked records (bn-4khu, bn-2a1o)")
+    parser.add_argument("--list-body", action="store_true",
+                        help="a proxy that takes a create body whose canaries sit in a list "
+                             "(/items/0/memo) under a URL-shaped canary prefix (bn-pf8x)")
+    parser.add_argument("--plant-fail", action="store_true",
+                        help="the --list-body target answering every create 500: verify names "
+                             "the plant failure and its status, not IDENTITY_UNESTABLISHED "
+                             "(bn-pf8x)")
     args = parser.parse_args()
     if args.retest_alt:
         args.routed = True
-    variant = ("round2" if args.round2 else "header" if args.header_api or args.record_cap
+    if args.plant_fail:
+        args.list_body = True
+    variant = ("list" if args.list_body else "round2" if args.round2 else "header" if args.header_api or args.record_cap
                else "put" if args.put_routes
                else "routed" if args.routed else "classic")
     scourge_bin, fixture_bin = args.scourge.resolve(), args.fixture.resolve()
@@ -1065,6 +1155,19 @@ def main():
             pinned_resources = ["parcels", "tickets"]
             registry_file = operator / "registry.toml"
             registry_file.write_text(PUT_REGISTRY)
+        elif variant == "list":
+            proxy, seen = start_list_proxy(fixture_port, 500 if args.plant_fail else None)
+            port = proxy.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            print(f"proxy: list-shaped creates under /edge/v4 at {origin}"
+                  + (" (every create answers 500)" if args.plant_fail else ""))
+            engagement = operator / "engagement.toml"
+            engagement.write_text(engagement_for([("ledgers", None)]))
+            leads = [("bob reads alice's ledger", "web-authz/private-object-read", "ledgers",
+                      ["other=bob"])]
+            pinned_resources = ["ledgers"]
+            registry_file = operator / "registry.toml"
+            registry_file.write_text(LIST_REGISTRY)
         elif variant == "round2":
             proxy, seen, violations, round2_tokens, round2_kinds = start_round2_proxy(fixture_port)
             port = proxy.server_address[1]
@@ -1217,6 +1320,12 @@ def main():
                 scan_for_secrets(secrets, [workspace, base / "state"])
                 print("operator-runtime-check: OK (same-subject): invalid result names SAME_SUBJECT")
                 return
+            if args.plant_fail:
+                check_plant_failure(scourge_bin, workspace, lead_id, verdict, code, seen)
+                scan_for_secrets(secrets, [workspace, base / "state"])
+                print("operator-runtime-check: OK (plant-fail): a 500 plant names the status "
+                      "and is not IDENTITY_UNESTABLISHED")
+                return
             finding = verdict.get("finding") or {}
             if code != 0 or verdict.get("result") not in ("verified", "true", "false", "invalid") \
                     or (verdict.get("run") or {}).get("oracle_result") not in ("true", "false"):
@@ -1269,6 +1378,14 @@ def main():
                 fail(f"the verifier did not use the operator routes: missing {needed - routes}")
             if ("GET", "/edge/v3/tickets/{id}") in routes or ("POST", "/edge/v3/tickets") in routes:
                 fail("the verifier used a route the entry did not declare")
+        elif variant == "list":
+            routes = {(method, re.sub(r"/orders/[^/]+$", "/orders/{id}", path))
+                      for method, path, _ in seen}
+            print("proxy served (method, route):", sorted(routes))
+            needed = {("POST", "/edge/v4/orders"), ("GET", "/edge/v4/whoami"),
+                      ("GET", "/edge/v4/orders/{id}"), ("DELETE", "/edge/v4/orders/{id}")}
+            if not needed <= routes:
+                fail(f"the verifier did not use the operator routes: missing {needed - routes}")
         elif variant == "round2":
             def normal(path):
                 path = re.sub(r"spaces%2F[A-Za-z0-9_-]+", "spaces%2F{uid}", path)

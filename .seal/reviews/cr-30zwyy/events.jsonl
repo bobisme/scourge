@@ -1,0 +1,3 @@
+{"ts":"2026-12-04T01:42:22.133625326Z","author":"scourge-dev","event":"ReviewCreated","data":{"review_id":"cr-30zwyy","jj_change_id":"detached:1e10069a36f933ebc29668d4d9ad7fad38b9305f","scm_kind":"git","scm_anchor":"detached:1e10069a36f933ebc29668d4d9ad7fad38b9305f","initial_commit":"1e10069a36f933ebc29668d4d9ad7fad38b9305f","base_commit":"88b77c07e8964f733c7eb6e87edcad50cc420475","title":"bn-pf8x"}}
+{"ts":"2026-12-04T01:42:22.597927428Z","author":"scourge-dev","event":"ReviewApproved","data":{"review_id":"cr-30zwyy","target_commit":"1e10069a36f933ebc29668d4d9ad7fad38b9305f"}}
+{"ts":"2026-12-04T01:42:25.172199239Z","author":"scourge-dev","event":"ReviewMerged","data":{"review_id":"cr-30zwyy","final_commit":"1e10069a36f933ebc29668d4d9ad7fad38b9305f"}}

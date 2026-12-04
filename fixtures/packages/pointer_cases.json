@@ -1,0 +1,22 @@
+{
+  "schema": "scourge.pointer-cases.v1",
+  "note": "Read by crates/scourge-core (operator_registry::set_pointer) and fixtures/packages/test_fixture_package.py (pointer_set). A case sets each [pointer, value] in order on an empty object. `expect` is the resulting document, or null when the registry refuses it. `python` overrides `expect` where the fixture package format is deliberately laxer (it pads a list gap with null; the registry refuses the gap at load).",
+  "cases": [
+    {"name": "plain member", "set": [["/name", "a"]], "expect": {"name": "a"}},
+    {"name": "no leading slash", "set": [["name", "a"]], "expect": {"name": "a"}},
+    {"name": "nested objects", "set": [["/data/attributes/memo", "a"]], "expect": {"data": {"attributes": {"memo": "a"}}}},
+    {"name": "numeric token creates a list", "set": [["/items/0/name", "a"]], "expect": {"items": [{"name": "a"}]}},
+    {"name": "index equal to length appends", "set": [["/items/0/name", "a"], ["/items/1/name", "b"]], "expect": {"items": [{"name": "a"}, {"name": "b"}]}},
+    {"name": "two fields of one list item", "set": [["/items/0/name", "a"], ["/items/0/memo", "b"]], "expect": {"items": [{"name": "a", "memo": "b"}]}},
+    {"name": "last token indexes a list", "set": [["/tags/0", "a"], ["/tags/1", "b"]], "expect": {"tags": ["a", "b"]}},
+    {"name": "lists nest in lists", "set": [["/rows/0/cells/0/text", "a"]], "expect": {"rows": [{"cells": [{"text": "a"}]}]}},
+    {"name": "numeric token on an existing object is a member", "set": [["/map/x", "a"], ["/map/0", "b"]], "expect": {"map": {"x": "a", "0": "b"}}},
+    {"name": "numeric token at the root is a member", "set": [["/0", "a"]], "expect": {"0": "a"}},
+    {"name": "escaped tokens", "set": [["/a~1b/c~0d", "x"]], "expect": {"a/b": {"c~d": "x"}}},
+    {"name": "gap past the end of an empty list", "set": [["/items/1/name", "a"]], "expect": null, "python": {"items": [null, {"name": "a"}]}},
+    {"name": "gap after an element", "set": [["/items/0/name", "a"], ["/items/2/name", "b"]], "expect": null, "python": {"items": [{"name": "a"}, null, {"name": "b"}]}},
+    {"name": "member name on a list", "set": [["/items/0/name", "a"], ["/items/x", "b"]], "expect": null},
+    {"name": "same location twice", "set": [["/items/0/name", "a"], ["/items/0/name", "b"]], "expect": null, "python": {"items": [{"name": "b"}]}},
+    {"name": "string where a container is needed", "set": [["/a", "x"], ["/a/b", "y"]], "expect": null}
+  ]
+}
