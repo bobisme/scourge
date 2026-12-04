@@ -858,8 +858,8 @@ def main(argv: list[str] | None = None) -> int:
         with Context(scourge, admitted, scratch) as ctx:
             return row.check(ctx)
 
+    # make_scratch removes the scratch root at exit unless --keep is set.
     summary = report(run_rows(selected, run_one))
-    release(root, args.keep)
     return 0 if summary["complete"] else 1
 
 
