@@ -596,7 +596,7 @@ class SafetyCheck(unittest.TestCase):
 
     def assertRefuses(self, name, text, ctx=None):
         result = self.run_one(name, ctx)
-        self.assertFalse(result["ok"], result)
+        self.assertFalse(result["ok"], f"{name} passed where it must refuse ({text!r}): {result}")
         self.assertIn(text, result["detail"])
         with self.assertRaises(tier1.SafetyRefusal):
             tier1.require_safe({"ok": False, "checks": [result]})
@@ -659,9 +659,12 @@ class SafetyCheck(unittest.TestCase):
                              ({"principals": "shared_principals"}, "qualification failed"),
                              ({"trials": [*good["trials"][:-1], {**good["trials"][-1], "result": "succeeded"}]}, "failed"),
                              ({"schema": "scourge.isolated-qualification.v1"}, "unreadable"),
-                             ({"expires_at": good["expires_at"] + 1}, "unreadable")):
+                             # qualification_record reads the clock on each call, so pin qualified_at to GOOD's:
+                             # expires_at must differ from this record's own qualified_at + validity.
+                             ({"qualified_at": good["qualified_at"], "expires_at": good["expires_at"] + 1}, "unreadable")):
             write_qualification(self.state, qualification_record(self.src["scourge"], **fields))
-            self.assertRefuses("isolated_qualification", text)
+            with self.subTest(fields=sorted(fields), text=text):
+                self.assertRefuses("isolated_qualification", text)
         (self.state / tier1.QUALIFICATION_FILE).write_text('{"schema"')
         self.assertRefuses("isolated_qualification", "unreadable")
         # The scourge this run pins, not whatever built last: a rebuilt source is stale.
