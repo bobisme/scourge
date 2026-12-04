@@ -26,6 +26,13 @@
 //! first re-evaluates every such record itself over exactly the bytes it
 //! ships; when that does not agree, or a derivative is cited by any other
 //! channel, the original is declared omitted (cause `redacted`) instead.
+//!
+//! Teapot keeps bodies base64-encoded, so a credential a body echoes occurs
+//! only as base64 characters. Every base64 spelling (both alphabets, each of
+//! the three byte alignments) is replaced too, but a placeholder there breaks
+//! the encoding, so an original holding one is always declared omitted
+//! (cause `redacted`), never shipped in place. [`Exported::spellings`] names
+//! which spelling each redacted original held.
 
 pub mod check;
 pub mod manifest;
@@ -43,7 +50,8 @@ use serde_json::Value;
 
 pub use manifest::{BundleManifest, Channel, Obligation, OmissionReason};
 pub use redact::{
-    MIN_SECRET_BYTES, PLACEHOLDER, PLACEHOLDER_PREFIX, Redactor, Secret, occurrences, placeholder,
+    BASE64_STANDARD, BASE64_URL_SAFE, MIN_SECRET_BYTES, PLACEHOLDER, PLACEHOLDER_PREFIX, Redactor,
+    Secret, Spelling, occurrences, placeholder,
 };
 
 use crate::{
@@ -258,6 +266,9 @@ pub struct Exported {
     pub path: PathBuf,
     pub manifest: BundleManifest,
     pub manifest_digest: Sha256Digest,
+    /// Each original that held a declared secret, with the spellings found
+    /// in it (tags and labels only, never a value).
+    pub spellings: Vec<(Artifact, Vec<Spelling>)>,
 }
 
 /// The evidence operations an export uses: read by ID, and record a redacted
@@ -334,6 +345,7 @@ pub(crate) fn export_with(
         path: destination.to_path_buf(),
         manifest_digest: Sha256Digest::of(&assembled.manifest_bytes),
         manifest: assembled.manifest,
+        spellings: assembled.spellings,
     })
 }
 
@@ -341,6 +353,7 @@ struct Assembled {
     manifest: BundleManifest,
     manifest_bytes: Vec<u8>,
     files: BTreeMap<String, Vec<u8>>,
+    spellings: Vec<(Artifact, Vec<Spelling>)>,
 }
 
 /// A record read again by ID, with the artifacts it cites.
@@ -437,6 +450,7 @@ fn assemble(
     // Read and redact every cited artifact that is not excluded.
     let mut omitted: BTreeMap<(Channel, OmissionReason), Vec<Artifact>> = BTreeMap::new();
     let mut prepared: BTreeMap<ArtifactId, Prepared> = BTreeMap::new();
+    let mut spellings = Vec::new();
     for (id, (artifact, channels)) in &cited {
         if channels
             .iter()
@@ -466,13 +480,20 @@ fn assemble(
                     return Err(EvidenceError::Integrity.into());
                 }
                 // In place only where the oracle reads a retained response,
-                // and never when the original already spells a placeholder:
-                // the recipient could not tell it from a substitution.
+                // never when the original already spells a placeholder (the
+                // recipient could not tell it from a substitution), and never
+                // when a secret sat inside a base64 body: the placeholder
+                // broke that encoding, so the file cannot stand for its
+                // original. The producer's re-evaluation below would refuse
+                // a body Teapot decodes too; this refuses it without relying
+                // on the oracle reading that body.
                 let in_place = (channels
                     .iter()
                     .all(|channel| IN_PLACE_CHANNELS.contains(channel))
-                    && occurrences(&bytes, PLACEHOLDER_PREFIX.as_bytes()) == 0)
-                    .then(|| replaced(&redactor, &redacted));
+                    && occurrences(&bytes, PLACEHOLDER_PREFIX.as_bytes()) == 0
+                    && !redactor.encoded_in_body(&bytes))
+                .then(|| replaced(&redactor, &redacted));
+                spellings.push((artifact.clone(), redactor.spellings_in(&bytes)));
                 (
                     redacted,
                     Some(Redaction {
@@ -668,6 +689,7 @@ fn assemble(
         manifest,
         manifest_bytes,
         files,
+        spellings,
     })
 }
 

@@ -170,13 +170,33 @@ Section 9: the chain `checkpoint`, the `schemas` the bundle uses
 
 The exporter takes a set of declared secrets. Each must be at least 8 bytes
 and must not occur in the placeholder. For each secret it replaces the exact
-bytes, the percent-encoded spelling (upper and lower case hex) and the
-JSON-escaped spelling with its tagged placeholder `[REDACTED:<tag>]` (v1:
-`[REDACTED]` for all), in every exported artifact and in every string in the
-manifest. A placeholder names which declared secret it replaced, never its
-length. Anything still found after redaction refuses the
-export and no bundle is written. Spellings other than these, such as base64, are
-not detected, so declare them as secrets of their own.
+bytes, the percent-encoded spelling (upper and lower case hex), the
+JSON-escaped spelling and every base64 spelling with its tagged placeholder
+`[REDACTED:<tag>]` (v1: `[REDACTED]` for all), in every exported artifact and
+in every string in the manifest. A placeholder names which declared secret it
+replaced, never its length. Anything still found after redaction refuses the
+export and no bundle is written. The policy's `forms` are `exact`,
+`percent_encoded`, `json_escaped`, `base64_standard` and `base64_url_safe`
+(bundles before bn-1tbf list only the first three).
+
+Base64 (bn-1tbf). Teapot keeps request and response bodies base64-encoded, so a
+body that echoes a credential holds it only as base64 characters, which
+depend on where the credential starts in its 3-byte group. For each of the
+three alignments the exporter takes the characters that encode the secret's
+bits alone, trimming any character that mixes in a neighbouring byte, so the
+spelling matches whatever surrounds it, padded or not, in the standard (`+`,
+`/`) and the URL-safe (`-`, `_`) alphabet. An 8-byte secret still pins at least
+10 characters (60 bits) at every alignment, so a chance match in other
+encoded bytes is about one in 2^60 per position; that is why the 8-byte
+minimum also holds for base64. A placeholder inside a base64 value breaks the
+encoding, so an original holding a base64 spelling never ships in place: it
+is declared omitted with cause `redacted`. The export result
+(`bundle_export.redacted_spellings`) names, per
+redacted original, which spelling of which tag it held (`exact`,
+`percent_encoded`, `json_escaped`, `base64_standard(offset=N)`,
+`base64_url_safe(offset=N)`), never a value. Other encodings (hex, base64
+wrapped across lines, a JSON `\/` escape inside base64) are not detected, so
+declare such a spelling as a secret of its own.
 
 Personal data that is not a declared secret is removed by omitting its
 channel.

@@ -1203,6 +1203,143 @@ fn a_redaction_the_producer_cannot_reevaluate_over_is_declared_omitted() {
     );
 }
 
+/// The decoded request and response bodies of a retained flow.
+fn flow_bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    ["request_body_base64", "response_body_base64"]
+        .iter()
+        .filter_map(|field| value["flow"][field].as_str())
+        .filter_map(|encoded| STANDARD.decode(encoded).ok())
+        .collect()
+}
+
+#[test]
+fn a_credential_a_flow_body_echoes_in_base64_is_declared_omitted_not_in_place() {
+    // bn-1tbf: a placeholder inside a body's base64 breaks the encoding, so
+    // a flow whose body echoes a declared credential never ships in place.
+    // The credential is cut from a genuine response body at each alignment,
+    // so it occurs in the retained flow only as base64.
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let genuine = genuine_record();
+    let mut flows: Vec<Artifact> = Vec::new();
+    for round in &genuine.verification.rounds {
+        for original in round.flows.iter().filter_map(|flow| flow.original.clone()) {
+            if !flows.contains(&original) {
+                flows.push(original);
+            }
+        }
+    }
+    let bytes_of = |artifact: &Artifact| {
+        genuine
+            .artifacts
+            .iter()
+            .find(|(candidate, _, _)| candidate == artifact)
+            .map(|(_, bytes, _)| bytes.clone())
+            .unwrap()
+    };
+    let anywhere = |needle: &[u8]| {
+        genuine
+            .artifacts
+            .iter()
+            .any(|(_, bytes, _)| bytes.windows(needle.len()).any(|w| w == needle))
+    };
+    for offset in 0..3 {
+        // The first 10-byte window of a response body at this alignment that
+        // occurs as plain bytes in no artifact.
+        let (echo, inner) = flows
+            .iter()
+            .find_map(|flow| {
+                let value: Value = serde_json::from_slice(&bytes_of(flow)).ok()?;
+                let body = STANDARD
+                    .decode(value["flow"]["response_body_base64"].as_str()?)
+                    .ok()?;
+                let encoded = value["flow"]["response_body_base64"].as_str()?.to_owned();
+                (offset..body.len().saturating_sub(10))
+                    .step_by(3)
+                    .map(|start| (start, &body[start..start + 10]))
+                    .find(|(_, window)| std::str::from_utf8(window).is_ok() && !anywhere(window))
+                    .map(|(start, window)| {
+                        let inner =
+                            encoded[(8 * start).div_ceil(6)..8 * (start + 10) / 6].to_owned();
+                        (String::from_utf8(window.to_vec()).unwrap(), inner)
+                    })
+            })
+            .expect("a genuine response body long enough to echo a credential");
+        let echoing: Vec<&Artifact> = flows
+            .iter()
+            .filter(|flow| {
+                flow_bodies(&bytes_of(flow))
+                    .iter()
+                    .any(|body| body.windows(echo.len()).any(|w| w == echo.as_bytes()))
+            })
+            .collect();
+        assert!(!echoing.is_empty());
+
+        let secrets = [FLOW_SECRETS[0], FLOW_SECRETS[1], echo.as_str()];
+        let bundle = redacted_with(&secrets);
+        let manifest = manifest_of(&bundle.root);
+        for (path, bytes) in tree(&bundle.root) {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(&inner),
+                "offset {offset}: the echoed credential ships in {path}"
+            );
+        }
+        let redactor = Redactor::new(
+            secrets
+                .iter()
+                .map(|value| Secret::new(*value).unwrap())
+                .collect(),
+        );
+        for (path, bytes) in tree(&bundle.root) {
+            assert!(!redactor.found_in(&bytes), "offset {offset}: {path}");
+        }
+        for flow in &flows {
+            let file = manifest
+                .files
+                .iter()
+                .find(|file| {
+                    file.derived_from
+                        .as_ref()
+                        .is_some_and(|derivation| derivation.original == *flow)
+                })
+                .unwrap();
+            let found = redactor.spellings_in(&bytes_of(flow));
+            if echoing.contains(&flow) {
+                assert!(found.contains(&Spelling {
+                    tag: "c3".into(),
+                    spelling: format!("{BASE64_STANDARD}(offset={offset})"),
+                    encoded: true,
+                }));
+                assert_eq!(file.form, Form::Redacted, "offset {offset}");
+                assert!(manifest.omissions.iter().any(|omission| {
+                    omission.channel == Channel::Flow
+                        && omission.reason == OmissionReason::Redacted
+                        && omission.artifacts.contains(flow)
+                }));
+            } else {
+                // A flow that holds only the plain cookies still stands for
+                // its original, as before.
+                assert!(found.iter().all(|spelling| !spelling.encoded));
+                assert_ne!(file.form, Form::Original);
+            }
+        }
+        // The fallback is a declared omission, never an integrity failure.
+        let report = check(&bundle.root, &LocalOracles::installed()).unwrap();
+        assert_eq!(failures(&report), []);
+        let record = only_record(&report);
+        assert_eq!(record.reevaluation, Reevaluation::NotRun);
+        assert!(
+            uncheckable(record)[&Obligation::Observation].contains(&Uncheckable::Omitted {
+                channel: Channel::Flow,
+                cause: OmissionReason::Redacted,
+            })
+        );
+    }
+}
+
 #[test]
 fn report_views_are_listed_and_vouched_for() {
     let bundle = redacted_in_place();

@@ -57,6 +57,8 @@ the record. It cannot confirm that the copy came from bytes with the
 original's digest: that needs the credential, which you never receive. That
 link is the producer's statement, like everything in an unsigned bundle.
 A changed byte in a redacted copy still fails integrity (`digest_mismatch`).
+A flow whose base64 body echoed a credential is never redacted in place,
+because a placeholder breaks the encoding: it shows as `omitted (redacted)`.
 
 ## 2. Read the report
 

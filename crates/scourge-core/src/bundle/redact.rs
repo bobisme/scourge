@@ -33,15 +33,64 @@ pub fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     count
 }
 /// Spellings replaced for each secret, in the manifest's redaction policy.
-pub const FORMS: [&str; 3] = ["exact", "percent_encoded", "json_escaped"];
-/// A shorter value would redact ordinary text and prove nothing.
+pub const FORMS: [&str; 5] = [
+    "exact",
+    "percent_encoded",
+    "json_escaped",
+    BASE64_STANDARD,
+    BASE64_URL_SAFE,
+];
+/// The base64 spelling in the standard alphabet (`+`, `/`), padded or not.
+pub const BASE64_STANDARD: &str = "base64_standard";
+/// The base64 spelling in the URL-safe alphabet (`-`, `_`), padded or not.
+pub const BASE64_URL_SAFE: &str = "base64_url_safe";
+/// A shorter value would redact ordinary text and prove nothing. At 8 bytes
+/// every base64 spelling still pins at least 10 characters (60 bits), each
+/// standing for bits of the secret alone, so a match by chance in other
+/// encoded bytes is about one in 2^60 per position.
 pub const MIN_SECRET_BYTES: usize = 8;
 const MAX_PASSES: usize = 4;
+
+/// One spelling of a secret: the bytes looked for and what they are.
+#[derive(Clone)]
+struct Form {
+    bytes: Vec<u8>,
+    /// `exact`, `percent_encoded`, `json_escaped`, or a base64 alphabet.
+    kind: &'static str,
+    /// For base64: how many bytes of its 3-byte group precede the secret.
+    offset: Option<usize>,
+}
+
+impl Form {
+    fn label(&self) -> String {
+        match self.offset {
+            Some(offset) => format!("{}(offset={offset})", self.kind),
+            None => self.kind.to_owned(),
+        }
+    }
+
+    fn encoded(&self) -> bool {
+        self.offset.is_some()
+    }
+}
 
 /// A value that must appear nowhere in an export. Debug never prints it.
 #[derive(Clone)]
 pub struct Secret {
-    forms: Vec<Vec<u8>>,
+    forms: Vec<Form>,
+}
+
+/// One spelling of one declared secret found in some bytes: the secret's
+/// tag and the spelling's label (`exact`, `percent_encoded`,
+/// `json_escaped`, `base64_standard(offset=N)`, `base64_url_safe(offset=N)`),
+/// never the value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Spelling {
+    pub tag: String,
+    pub spelling: String,
+    /// The spelling sits inside an encoding (base64), where a placeholder
+    /// cannot stand in for the bytes without breaking the encoding.
+    pub encoded: bool,
 }
 
 impl fmt::Debug for Secret {
@@ -56,18 +105,49 @@ impl Secret {
         if value.len() < MIN_SECRET_BYTES {
             return Err(ExportError::InvalidSecret);
         }
-        let mut forms = vec![value.clone()];
+        let plain = |bytes: Vec<u8>, kind: &'static str| Form {
+            bytes,
+            kind,
+            offset: None,
+        };
+        let mut forms = vec![plain(value.clone(), "exact")];
         for upper in [true, false] {
-            forms.push(percent_encoded(&value, upper));
+            forms.push(plain(percent_encoded(&value, upper), "percent_encoded"));
         }
         if let Ok(text) = std::str::from_utf8(&value) {
             let quoted = serde_json::to_string(text).expect("a string serializes");
-            forms.push(quoted.as_bytes()[1..quoted.len() - 1].to_vec());
+            forms.push(plain(
+                quoted.as_bytes()[1..quoted.len() - 1].to_vec(),
+                "json_escaped",
+            ));
         }
-        forms.sort();
-        forms.dedup();
+        for offset in 0..3 {
+            let standard = base64_inner(&value, offset);
+            let url_safe: Vec<u8> = standard
+                .iter()
+                .map(|&byte| match byte {
+                    b'+' => b'-',
+                    b'/' => b'_',
+                    byte => byte,
+                })
+                .collect();
+            forms.push(Form {
+                bytes: standard,
+                kind: BASE64_STANDARD,
+                offset: Some(offset),
+            });
+            forms.push(Form {
+                bytes: url_safe,
+                kind: BASE64_URL_SAFE,
+                offset: Some(offset),
+            });
+        }
+        // One entry per distinct byte string; the first label stays (an
+        // alphabet-free base64 spelling is reported as standard).
+        let mut seen = std::collections::BTreeSet::new();
+        forms.retain(|form| seen.insert(form.bytes.clone()));
         // Replace the longest spelling first so a shorter one cannot split it.
-        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        forms.sort_by_key(|form| std::cmp::Reverse(form.bytes.len()));
         let secret = Self { forms };
         // No placeholder may spell the secret it replaces. One that would
         // only for a longer tag still refuses later, as `SecretRemains`.
@@ -79,8 +159,25 @@ impl Secret {
     }
 
     fn found_in(&self, bytes: &[u8]) -> bool {
-        self.forms.iter().any(|form| find(bytes, form).is_some())
+        self.forms
+            .iter()
+            .any(|form| find(bytes, &form.bytes).is_some())
     }
+}
+
+/// The base64 characters that encode `value` alone when it starts `offset`
+/// bytes (0, 1 or 2) into a 3-byte group of a longer encoded value: the
+/// characters that mix a bit of a neighbouring byte are trimmed from both
+/// ends, so these occur wherever the value sits, padded or not.
+fn base64_inner(value: &[u8], offset: usize) -> Vec<u8> {
+    use base64::Engine as _;
+    let mut shifted = vec![0u8; offset];
+    shifted.extend_from_slice(value);
+    let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&shifted);
+    // Character i holds bits [6i, 6i + 6); the value holds [8 offset, 8 (offset + len)).
+    let start = (8 * offset).div_ceil(6);
+    let end = 8 * shifted.len() / 6;
+    encoded.as_bytes()[start..end].to_vec()
 }
 
 fn percent_encoded(value: &[u8], upper: bool) -> Vec<u8> {
@@ -142,7 +239,7 @@ impl Redactor {
             for (secret, tag) in &self.secrets {
                 let placeholder = placeholder(tag);
                 for form in &secret.forms {
-                    output = replace_all(&output, form, placeholder.as_bytes());
+                    output = replace_all(&output, &form.bytes, placeholder.as_bytes());
                 }
             }
             if !self.found_in(&output) {
@@ -162,6 +259,62 @@ impl Redactor {
         self.secrets
             .iter()
             .any(|(secret, _)| secret.found_in(bytes))
+    }
+
+    /// Whether a base64 spelling of a declared secret lies inside a
+    /// base64-encoded value, where a placeholder breaks the encoding: a JSON
+    /// string under a key ending `_base64` (Teapot's `request_body_base64`
+    /// and `response_body_base64`), or anywhere in bytes that are not JSON.
+    /// A base64 spelling elsewhere, such as an `Authorization: Basic` value
+    /// in a retained head, is replaced like any other spelling.
+    pub fn encoded_in_body(&self, bytes: &[u8]) -> bool {
+        let encoded = |bytes: &[u8]| {
+            self.secrets.iter().any(|(secret, _)| {
+                secret
+                    .forms
+                    .iter()
+                    .any(|form| form.encoded() && find(bytes, &form.bytes).is_some())
+            })
+        };
+        fn visit(value: &serde_json::Value, encoded: &dyn Fn(&[u8]) -> bool) -> bool {
+            match value {
+                serde_json::Value::Object(object) => {
+                    object.iter().any(|(key, value)| match value {
+                        serde_json::Value::String(text) if key.ends_with("_base64") => {
+                            encoded(text.as_bytes())
+                        }
+                        value => visit(value, encoded),
+                    })
+                }
+                serde_json::Value::Array(values) => {
+                    values.iter().any(|value| visit(value, encoded))
+                }
+                _ => false,
+            }
+        }
+        match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(value) => visit(&value, &encoded),
+            Err(_) => encoded(bytes),
+        }
+    }
+
+    /// Every spelling of every declared secret that occurs in `bytes`, by
+    /// tag and label, in tag order.
+    pub fn spellings_in(&self, bytes: &[u8]) -> Vec<Spelling> {
+        let mut found = Vec::new();
+        for (secret, tag) in &self.secrets {
+            for form in &secret.forms {
+                if find(bytes, &form.bytes).is_some() {
+                    found.push(Spelling {
+                        tag: tag.clone(),
+                        spelling: form.label(),
+                        encoded: form.encoded(),
+                    });
+                }
+            }
+        }
+        found.sort();
+        found
     }
 }
 

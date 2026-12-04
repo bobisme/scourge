@@ -22,6 +22,7 @@ of the checker binary in `recipient-check.json` under --output.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -53,6 +54,20 @@ def fail(message):
 
 rt.fail = fail
 base.fail = fail
+
+
+def base64_spellings(value):
+    """The base64 characters that carry `value` alone at each of the three
+    byte alignments, in both alphabets, as (label, bytes): the characters
+    that mix in a neighbouring byte are trimmed, so each occurs wherever the
+    value sits in a longer encoded body, padded or not (bn-1tbf)."""
+    found = {}
+    for offset in range(3):
+        encoded = base64.b64encode(bytes(offset) + value).rstrip(b"=")
+        inner = encoded[(8 * offset + 5) // 6:8 * (offset + len(value)) // 6]
+        found.setdefault(inner, f"base64_standard(offset={offset})")
+        found.setdefault(inner.translate(bytes.maketrans(b"+/", b"-_")), f"base64_url_safe(offset={offset})")
+    return [(label, inner) for inner, label in found.items()]
 
 
 def sha256(path):
@@ -309,12 +324,30 @@ def main():
 
         token_values = [p.read_text().strip() for p in state["credentials"].values()]
         need(token_values and all(len(t) >= 8 for t in token_values), "no bound credential to look for")
-        # Every spelling the exporter redacts, so a miss in any is caught.
-        spellings = set()
+        # Every spelling the exporter redacts, so a miss in any is caught,
+        # labelled so a hit names the spelling that leaked.
+        spellings = {}
         for token in token_values:
-            spellings |= {token, json.dumps(token)[1:-1],
-                          "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02X}" for c in token),
-                          "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02x}" for c in token)}
+            for label, spelled in [
+                    ("exact", token), ("json_escaped", json.dumps(token)[1:-1]),
+                    ("percent_encoded", "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02X}" for c in token)),
+                    ("percent_encoded", "".join(c if c.isalnum() or c in "-._~" else f"%{ord(c):02x}" for c in token))]:
+                spellings.setdefault(spelled.encode(), label)
+            for label, spelled in base64_spellings(token.encode()):
+                spellings.setdefault(spelled, label)
+        # Positive control: the grep finds each bound credential inside a
+        # base64 body at every alignment and in both alphabets, so a clean
+        # scan below is not vacuous.
+        for token in token_values:
+            for offset in range(3):
+                for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                    body = encode(b"x" * offset + token.encode() + b'"}')
+                    need(any(spelled in body for spelled, label in spellings.items() if label.startswith("base64")),
+                         f"the credential grep misses a base64 body at offset {offset}")
+        for name, export in exports.items():
+            matched = sorted({s["spelling"] for r in export["bundle_export"]["redacted_spellings"]
+                              for s in r["spellings"]})
+            print(f"export {name}: redacted originals held {matched}")
         results = {"scenarios": {}}
         interfaces = check_jail(packages["redacted"])
         checker_sha = sha256(scourge_bin)
@@ -327,8 +360,8 @@ def main():
                 if path.is_file() and path.name != "scourge":
                     data = path.read_bytes()
                     scanned[name] += 1
-                    for token in spellings:
-                        need(token.encode() not in data, f"{name}: a bound credential appears in {path}")
+                    for spelled, label in spellings.items():
+                        need(spelled not in data, f"{name}: a bound credential ({label}) appears in {path}")
             recipient = Recipient(directory, name)
             recipient.run_instructions()
             version = recipient.by("--version")
@@ -371,7 +404,7 @@ def main():
                 need("evidence  flow  redacted in place" in text, "redacted: the text does not show it")
                 print(f"recipient redacted: {len(in_place)} flow and identity-probe originals redacted in place; "
                       "capability, causality, observation, oracle, reproduction re-evaluated and agreed for "
-                      f"{len(finding['records'])} records; no bound credential byte in {scanned[name]} exported files")
+                      f"{len(finding['records'])} records; no bound credential (exact, percent, JSON or base64, both alphabets, 3 alignments) in {scanned[name]} exported files")
             else:
                 for r in finding["records"]:
                     flows = [l for l in r["evidence"] if l["channel"] == "flow"]

@@ -222,6 +222,12 @@ pub(crate) fn execute_export(
                     "audience": review.snapshot.audience,
                     "files": exported.manifest.files.len(),
                     "omissions": exported.manifest.omissions.iter().map(|o| o.channel).collect::<Vec<_>>(),
+                    // Which spelling of which declared credential each
+                    // redacted original held: tags and labels, never values.
+                    "redacted_spellings": exported.spellings.iter().map(|(artifact, found)| serde_json::json!({
+                        "artifact_id": artifact.artifact_id.as_str(),
+                        "spellings": found.iter().map(|s| serde_json::json!({"tag": s.tag, "spelling": s.spelling})).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
                 }),
             );
             response

@@ -451,7 +451,20 @@ witness is `just recipient-check TEAPOT INVESTIGATION HALLPASS`: on the
 development fixture, whose every flow carries a bound session cookie, the
 redacted export must re-evaluate capability, causality, observation, oracle
 and reproduction as agreed in the network-less jail, with no bound credential
-byte (exact, percent-encoded or JSON-escaped) in any exported file.
+byte (exact, percent-encoded, JSON-escaped, or base64 in either alphabet at any
+alignment) in any exported file.
+
+Base64 spellings (bn-1tbf): Teapot keeps bodies base64-encoded, so a body that
+echoes a credential holds it only as base64.
+`a_credential_echoed_in_a_base64_body_ships_at_no_alignment_or_alphabet` in
+`bundle/tests.rs` echoes one at each of the three byte alignments, in both
+alphabets, padded and unpadded, behind three different neighbours: the scan
+names the spelling (`base64_standard(offset=N)`, `base64_url_safe(offset=N)`),
+the flow original is declared omitted (cause `redacted`) and no exported byte
+holds it. `a_credential_a_flow_body_echoes_in_base64_is_declared_omitted_not_in_place`
+in `check_tests.rs` cuts the credential from a genuine response body, so the
+fallback is a declared omission the recipient check accepts, not an integrity
+failure.
 
 ## Pass lifecycle and engagement stop
 

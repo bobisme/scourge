@@ -832,3 +832,187 @@ fn a_header_credential_in_a_retained_request_head_appears_nowhere() {
             .any(|(_, bytes)| redactor.found_in(bytes))
     );
 }
+
+/// bn-1tbf: an ASCII credential whose base64 holds `+` and `/` wherever it
+/// sits, so the standard and URL-safe spellings differ at every alignment.
+const ECHOED: &str = "tok?>?>?>?>~~en-9Lq";
+
+/// A Teapot-shaped flow whose response body echoes `credential` after
+/// `prefix`, base64-encoded by `encode`. The credential occurs nowhere else.
+fn echoed_flow(
+    prefix: &[u8],
+    credential: &[u8],
+    encode: &dyn Fn(&[u8]) -> String,
+) -> (String, String) {
+    let mut body = prefix.to_vec();
+    body.extend_from_slice(credential);
+    body.extend_from_slice(b"\",\"label\":\"x\"}");
+    let encoded = encode(&body);
+    // The characters of this very encoding that carry the credential's bits
+    // alone: cut from the real embedding, not built the redactor's way.
+    let start = (8 * prefix.len()).div_ceil(6);
+    let end = 8 * (prefix.len() + credential.len()) / 6;
+    let inner = encoded[start..end].to_owned();
+    let flow = json!({
+        "flow": {
+            "request_head": "GET /api/v1/orders/7 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+            "response_head": "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+            "response_body_base64": encoded,
+        }
+    });
+    (serde_json::to_string(&flow).unwrap(), inner)
+}
+
+fn export_flow(flow: String, secrets: Vec<Secret>, destination: &Path) -> (Fixture, Exported) {
+    let fixture = Fixture::with_flow(flow);
+    let record = fixture.record("V-echo", "isolated");
+    let mut selection = Selection::new(Audience::Internal);
+    selection
+        .push(
+            "L-1".parse().unwrap(),
+            crate::domain::LeadOrigin::Local,
+            read_with_reason(vec![record], Status::Verified, "reused".into()),
+        )
+        .unwrap();
+    let options = ExportOptions {
+        secrets,
+        omit: Default::default(),
+        views: Default::default(),
+    };
+    let exported = export_with(&fixture.store, &selection, &options, destination).unwrap();
+    (fixture, exported)
+}
+
+/// bn-1tbf, INV-23: Teapot keeps bodies base64-encoded, so a credential a
+/// body echoes occurs only as base64 characters. At each of the three byte
+/// alignments, in both alphabets, padded or not and whatever bytes surround
+/// it, the spelling is found, named, and never shipped: the flow's original
+/// is declared omitted (cause redacted) and its derivative ships as
+/// `redacted`, never in place.
+#[test]
+fn a_credential_echoed_in_a_base64_body_ships_at_no_alignment_or_alphabet() {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+    };
+    type Encode = dyn Fn(&[u8]) -> String;
+    let engines: [(&str, &Encode); 4] = [
+        (BASE64_STANDARD, &|b| STANDARD.encode(b)),
+        (BASE64_STANDARD, &|b| STANDARD_NO_PAD.encode(b)),
+        (BASE64_URL_SAFE, &|b| URL_SAFE.encode(b)),
+        (BASE64_URL_SAFE, &|b| URL_SAFE_NO_PAD.encode(b)),
+    ];
+    let mut cases = 0;
+    for offset in 0..3 {
+        // Different neighbours at the same alignment: the spelling must not
+        // depend on the bytes beside the credential.
+        for neighbours in [&b"{\"id\":\""[..], b"\xff\xfe\xfd\xfc", b"A"] {
+            let mut prefix = neighbours.to_vec();
+            while prefix.len() % 3 != offset {
+                prefix.push(b'~');
+            }
+            for (alphabet, encode) in engines {
+                let (flow, inner) = echoed_flow(&prefix, ECHOED.as_bytes(), encode);
+                // The alphabet is exercised: the inner spelling holds its
+                // alphabet's two specific characters.
+                let specific: &[char] = if alphabet == BASE64_STANDARD {
+                    &['+', '/']
+                } else {
+                    &['-', '_']
+                };
+                assert!(inner.contains(specific), "{inner}");
+                assert!(!flow.contains(ECHOED));
+
+                let directory = tempfile::tempdir().unwrap();
+                let destination = directory.path().join("bundle");
+                let (fixture, exported) =
+                    export_flow(flow, vec![Secret::new(ECHOED).unwrap()], &destination);
+                let original = &fixture.originals["flow-17"];
+                let redactor = Redactor::new(vec![Secret::new(ECHOED).unwrap()]);
+                for (path, bytes) in bundle_contents(&destination) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        !text.contains(&inner),
+                        "offset {offset}, {alphabet}: the echoed credential ships in {path}"
+                    );
+                    assert!(!redactor.found_in(&bytes), "{path}");
+                }
+                // The scan flags it and says which spelling matched.
+                assert_eq!(
+                    redactor.spellings_in(fixture.store.bytes(&original.artifact_id).as_slice()),
+                    vec![Spelling {
+                        tag: "c1".into(),
+                        spelling: format!("{alphabet}(offset={offset})"),
+                        encoded: true,
+                    }],
+                    "offset {offset}, {alphabet}, neighbours {neighbours:?}"
+                );
+                let file = exported
+                    .manifest
+                    .files
+                    .iter()
+                    .find(|file| file.channels == [Channel::Flow])
+                    .unwrap();
+                assert_eq!(file.form, Form::Redacted);
+                assert_eq!(file.derived_from.as_ref().unwrap().original, *original);
+                assert!(exported.manifest.omissions.iter().any(|omission| {
+                    omission.channel == Channel::Flow
+                        && omission.reason == OmissionReason::Redacted
+                        && omission.artifacts == [original.clone()]
+                }));
+                assert_eq!(
+                    exported.spellings,
+                    vec![(
+                        original.clone(),
+                        vec![Spelling {
+                            tag: "c1".into(),
+                            spelling: format!("{alphabet}(offset={offset})"),
+                            encoded: true,
+                        }]
+                    )]
+                );
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 3 * 3 * 4);
+}
+
+/// bn-1tbf: only a base64 spelling inside a base64 body (a `*_base64` JSON
+/// value, or anywhere in bytes that are not JSON) refuses in place. The same
+/// spelling in an `Authorization: Basic` head is replaced like any other, so
+/// such a flow is not omitted needlessly.
+#[test]
+fn only_a_base64_spelling_inside_a_base64_body_refuses_in_place() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let redactor = Redactor::new(vec![Secret::new(ECHOED).unwrap()]);
+    let (flow, _) = echoed_flow(b"{\"id\":\"", ECHOED.as_bytes(), &|b| STANDARD.encode(b));
+    assert!(redactor.encoded_in_body(flow.as_bytes()));
+
+    // "alice:" is 6 bytes, so the credential starts a 3-byte group.
+    let basic = STANDARD.encode(format!("alice:{ECHOED}"));
+    let headed = serde_json::to_vec(&json!({
+        "flow": {
+            "request_head": format!("GET / HTTP/1.1\r\nAuthorization: Basic {basic}\r\n\r\n"),
+            "response_body_base64": STANDARD.encode(b"{\"id\":\"o-1\"}"),
+        }
+    }))
+    .unwrap();
+    assert!(!redactor.encoded_in_body(&headed));
+    assert_eq!(
+        redactor.spellings_in(&headed),
+        [Spelling {
+            tag: "c1".into(),
+            spelling: format!("{BASE64_STANDARD}(offset=0)"),
+            encoded: true,
+        }]
+    );
+    let redacted = redactor.redact(&headed).unwrap().unwrap();
+    assert!(!redactor.found_in(&redacted));
+    assert_eq!(occurrences(&redacted, placeholder("c1").as_bytes()), 1);
+
+    // Bytes that are not JSON: any base64 spelling counts.
+    assert!(redactor.encoded_in_body(format!("Authorization: Basic {basic}\r\n").as_bytes()));
+    // The exact spelling is no encoded spelling.
+    assert!(!redactor.encoded_in_body(format!("{{\"x_base64\":\"{ECHOED}\"}}").as_bytes()));
+}
