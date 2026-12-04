@@ -53,13 +53,27 @@ fn quoted(path: &Path) -> String {
 
 /// A shell wrapper that starts a broker for one invocation, waits for its
 /// ready line on a FIFO (no polling), runs the client and stops the broker.
-/// The socket directory is private and short enough for sockaddr_un.
+/// The socket directory is private and short enough for sockaddr_un. It is
+/// built once per test binary (`scourge()` memoises it) and removed by an
+/// `atexit` hook: statics are never dropped, but libc runs `atexit` handlers
+/// when the test harness returns from `main` or calls `process::exit`.
 fn broker_wrapper() -> PathBuf {
+    static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+    extern "C" fn remove_directory() {
+        if let Some(directory) = DIRECTORY.get() {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
     let directory = tempfile::Builder::new()
         .prefix("scourge-broker-")
         .tempdir_in(std::env::temp_dir())
         .unwrap()
         .keep();
+    DIRECTORY
+        .set(directory.clone())
+        .expect("one broker wrapper per process");
+    // SAFETY: registers a plain `extern "C"` function that takes no arguments.
+    assert_eq!(unsafe { libc::atexit(remove_directory) }, 0);
     let script = directory.join("scourge");
     fs::write(
         &script,
