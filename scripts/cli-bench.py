@@ -587,7 +587,7 @@ def bench(args):
             "storage": profile,
             "sqlite": {"journal_mode": "wal", "synchronous": "FULL",
                        "wal_autocheckpoint_pages": 1000, "persist_wal": True,
-                       "journal_size_limit": None},
+                       "journal_size_limit_bytes": 8388608},
             "build": {"profile": "release", "revision": revision, "tree": "dirty" if dirty else "clean",
                       "scourge_sha256": sha256(args.scourge),
                       "driver_sha256": sha256(args.driver)},

@@ -78,6 +78,18 @@ const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 /// Wait this long for another writer, then report a typed conflict. Local
 /// contention is retryable; it is not evidence that the store is corrupt.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The size SQLite truncates a writer's `-wal` file to when it restarts the
+/// log (`PRAGMA journal_size_limit`). 8 MiB is twice the log's steady-state
+/// size (`wal_autocheckpoint` of 1,000 pages is about 4 MiB), so normal
+/// operation never truncates and regrows; it is far below the 60 to 71 MB a
+/// 30 s pinned reader makes the log grow to (bn-1bux, bn-3r75).
+///
+/// SQLite applies the limit only when a writer restarts the log. That needs
+/// every frame backfilled and no reader holding a read mark, so it never
+/// shortens a file a reader's snapshot still needs. It is not a checkpoint of
+/// an installed store and does not remove sidecars; `PersistWal` stays on.
+const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// How long a request acceptance waits for the writer lock in total, in
 /// successive [`BUSY_TIMEOUT`] attempts, before it reports a typed conflict.
 const ACCEPT_WAIT: Duration = Duration::from_secs(3);
@@ -628,6 +640,15 @@ impl Store {
         }
         // Keep checkpointed sidecars available to purely read-only clients.
         db.file_control(Some("main"), FileControl::PersistWal(&mut 1))?;
+        // The persistent file would otherwise keep its high-water size.
+        let limit: i64 = db.query_row(
+            &format!("PRAGMA journal_size_limit={WAL_SIZE_LIMIT}"),
+            [],
+            |row| row.get(0),
+        )?;
+        if limit != WAL_SIZE_LIMIT {
+            return Err(StoreError::ConnectionSettings);
+        }
         after_settings();
         if current < MIGRATIONS.len() {
             migrate(&mut db)?;

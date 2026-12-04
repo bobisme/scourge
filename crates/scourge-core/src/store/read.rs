@@ -168,6 +168,13 @@ impl ReadStore {
     ///   Scourge writers also persist the WAL (`PersistWal`), and no Scourge
     ///   path checkpoints an installed store explicitly (only
     ///   `checkpoint_new_file`, on a staged file no reader can open).
+    ///   Writers also set `journal_size_limit` ([`WAL_SIZE_LIMIT`]). SQLite
+    ///   then truncates the `-wal` file in two places only: when a writer
+    ///   restarts the log (every frame backfilled, no read mark held, so no
+    ///   reader's snapshot needs any frame), and when the last connection
+    ///   closes (under the EXCLUSIVE lock above, after its checkpoint, to
+    ///   zero length; the empty log persists and readers accept it). It
+    ///   never truncates while a reader holds a read mark.
     /// - A switch out of WAL mode needs the EXCLUSIVE lock too.
     pub fn snapshot<T>(&self, inspect: impl FnOnce(Snapshot<'_>) -> Result<T>) -> Result<T> {
         let deadline = Instant::now() + BUSY_TIMEOUT;

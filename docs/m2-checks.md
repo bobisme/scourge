@@ -599,8 +599,27 @@ inherited the 14,288 frames of the pinned phase; the overlapping `next` and
 `show` readers delayed the log restart for 7.6 s (high-water 17,292
 frames, 71.2 MB), after which it stayed under 3,500 frames. The one refused
 foreground mutation (`CONFLICTING_RUN` after 524 ms) waited on the other
-writer, not on a reader. The `-wal` file keeps its high-water size (finding
-5).
+writer, not on a reader. Before bn-3r75 the `-wal` file kept its high-water
+size (finding 5).
+
+**The log file after the reader exits (bn-3r75).** Writer connections now set
+`journal_size_limit` to 8 MiB (`WAL_SIZE_LIMIT` in `store/mod.rs`; twice the
+4 MiB the 1,000-page autocheckpoint keeps the log at, a fifth of the 60 to
+71 MB a 30 s hold reaches). SQLite truncates the file to the limit only when
+a writer restarts the log, which needs every frame backfilled and no reader
+holding a read mark, so it never cuts frames a snapshot needs. The only other
+truncation is when the last connection closes, under the exclusive lock, to
+zero length (readers accept an empty log). Readers set
+nothing, `PersistWal` stays on and no checkpoint is added. One `pinned`
+repeat (`cli-latency-wal-limit-result.json`): the log reached 26.6 MB (6,467 frames) during the 30 s hold
+(the foreground and concurrent writers committed less often this run than in
+`concurrent-writers`), was 26.2 MB when the reader exited, and 3.6 s later
+the file was 32 bytes (a restarted log); it stayed under 1.4 MB for the
+remaining 6 s, and `end_bytes` is 57,712. Test:
+`the_wal_file_returns_under_its_size_limit_after_a_pinning_reader_exits` in
+`crates/scourge-core/src/store/tests.rs` grows the log to 14.2 MB under a
+`ReadStore::snapshot`, then commits twice after it exits and requires the
+file at or under 8 MiB; it fails (14,246,992 bytes) with the limit removed.
 
 **Findings.**
 **Findings.**
@@ -664,21 +683,18 @@ writer, not on a reader. The `-wal` file keeps its high-water size (finding
    and the quiet `next` p95 was 445.9 ms. The mutation's cost is its flushes,
    so its tail follows the shared device. These numbers are this machine under
    that load, not an idle-machine figure.
-5. *WAL size.* `PersistWal` keeps `state.sqlite3-wal` at its high-water size
-   after a checkpoint, and no `journal_size_limit` is set. The file does not
-   shrink when the reader exits. It is reused from its start, so it stays
-   bounded by the auto-checkpoint threshold (1,000 pages) plus the commits
-   made while a checkpoint is blocked. Since bn-1bux, writes continue under
-   a pinned reader, so a 30 s pin left a 59.7 to 71.2 MB `-wal` file on disk.
-   A `journal_size_limit` would shrink the file after a checkpoint. It is not
-   set.
+5. *Fixed (bn-3r75): the WAL file stayed at its high-water size.*
+   `PersistWal` keeps `state.sqlite3-wal` after a checkpoint, and with no
+   `journal_size_limit` the file never shrank; since bn-1bux a 30 s pin left
+   it at 59.7 to 71.2 MB. Writer connections now set an 8 MiB limit, which
+   SQLite applies only when a writer restarts the log (see above).
 
 **Recorded results.** `cli-latency-before-index-result.json` (before the
 index, 5 rounds), `cli-latency-1-result.json` and `cli-latency-2-result.json`
 (two independent runs, three repeats each),
 `cli-latency-contention-result.json`, and, after bn-1bux,
 `cli-latency-concurrent-writers-result.json` (`pinned` and `export`, two
-repeats).
+repeats), and `cli-latency-wal-limit-result.json` (`pinned`, one repeat, bn-3r75).
 
 ## Engagement close and prior objects (M2.3.5)
 

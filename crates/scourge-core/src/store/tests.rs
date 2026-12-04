@@ -2969,6 +2969,47 @@ fn every_connection_verifies_wal_foreign_keys_full_sync_and_recursive_triggers()
 }
 
 #[test]
+fn the_wal_file_returns_under_its_size_limit_after_a_pinning_reader_exits() {
+    let (dir, store) = open();
+    let path = dir.path().join("state.sqlite3");
+    let wal_len = || std::fs::metadata(path.with_file_name("state.sqlite3-wal")).map(|m| m.len());
+    store
+        .db
+        .execute_batch("CREATE TABLE scratch (x BLOB)")
+        .unwrap();
+    let grow = || {
+        store
+            .db
+            .execute("INSERT INTO scratch VALUES (zeroblob(1048576))", [])
+            .unwrap();
+    };
+    let limit = WAL_SIZE_LIMIT as u64;
+    let grown = read::ReadStore::open(&path)
+        .unwrap()
+        .snapshot(|_| {
+            // Writers commit under the snapshot; SQLite cannot backfill past
+            // the reader's read mark, so the log grows beyond the limit.
+            for _ in 0..12 {
+                grow();
+            }
+            Ok(wal_len().unwrap())
+        })
+        .unwrap();
+    assert!(grown > limit, "the pinned log grew to {grown} bytes");
+    // The first commit after the reader exits backfills the log (the
+    // autocheckpoint); the next restarts it and SQLite truncates it.
+    grow();
+    grow();
+    let after = wal_len().unwrap();
+    assert!(after <= limit, "the log is {after} bytes, over {limit}");
+    assert_eq!(
+        pragma(&store.db, "journal_size_limit").unwrap(),
+        WAL_SIZE_LIMIT
+    );
+    assert_eq!(sidecars(&path), [true, true], "the sidecars persist");
+}
+
+#[test]
 fn existing_store_opens_for_readers_while_a_writer_holds_the_lock() {
     let (dir, mut store) = open();
     let tx = store

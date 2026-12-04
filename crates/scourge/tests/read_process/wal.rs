@@ -123,7 +123,14 @@ pub(super) fn damaged_sidecars(fixture: &Fixture) {
     restore(&mut baseline);
 
     for (failed, backup, bad_bytes) in [
-        (&wal, &wal_copy, &baseline[1].2[..8]),
+        // The magic and format version of a WAL header, and nothing more. A
+        // writer's close leaves the persisted log empty (journal_size_limit),
+        // so there is no real header to cut.
+        (
+            &wal,
+            &wal_copy,
+            [0x37, 0x7f, 0x06, 0x82, 0x00, 0x2d, 0xe2, 0x18].as_slice(),
+        ),
         (
             &wal,
             &wal_copy,
