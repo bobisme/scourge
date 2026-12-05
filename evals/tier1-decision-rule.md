@@ -150,3 +150,48 @@ one of the implementing agents: weaker blinding than a separate human owner.
 ## Owner approval
 
 - [x] Approved by the owner as drafted, 2026-12-02, before the corpus was frozen and before any Tier 1 trial.
+
+## Amendment 1 (preregistered 2026-12-04)
+
+**Status:** binding; approved by the owner on 2026-12-04 (bn-2gf7), after the
+corpus fingerprint was recorded (M1.10.6) and before any scored Tier 1 trial.
+Under the status note at the top of this rule it is a new preregistration with a new date. The Tier 1
+report shows the original §1 next to this amendment.
+
+**Reason.** The owner ruled out the Anthropic API on cost. H2 keeps the same
+frontier model but reaches it through Claude Code instead of Pi and the API.
+
+**Change to §1.** H2 is:
+
+| Combination | Primary | Fallback |
+| --- | --- | --- |
+| **H2: frontier model, Claude Code** | headless Claude Code (`claude -p --output-format stream-json`) with `claude-sonnet-5-5` | the same harness with `claude-haiku-5-5` |
+
+The H2 harness is `evals/m1-trial/hosts.py` (`claude-code:<model>`): safe
+mode, an isolated per-session configuration (no user settings, project
+memory, plugins beyond the built-ins, MCP servers, hooks, skills or slash
+commands), only the Bash, Read and Write tools, a wall-clock budget and a turn
+cap, inside the same bubblewrap jail and visibility boundary as H1, with the
+isolation checked from each session's own init event. The session's login is
+an owner-issued, revocable Claude Code token handed only to that session's
+environment, and a token audit invalidates any session whose retained
+evidence contains it. Each run records the Claude Code version, the model id
+and the endpoint class (public service).
+
+H1 is unchanged: Pi with `ingine/inkling` (fallback `maya/inkling`). Because
+the two combinations now differ in harness as well as model, they are reported
+separately, as §1 already requires, and nothing compares H1 with H2.
+
+**Change to §3 (spend cap).** For H2 the cap applies to the per-session cost
+that Claude Code itself reports (`total_cost_usd`, an API-equivalent figure;
+the owner's subscription pays). The cap is still set at freeze from the
+M2.10.6b pilot's measured cost per trial, at most twice the pilot estimate for
+the whole round, and written into the ledger header before the first scored
+trial. H1 reports no per-call cost, so in practice its round is bounded
+by the per-trial budget.
+
+Nothing else in this rule changes: the ledger, allocation, estimands,
+interval, margins, gates and the decision for M3 stand as approved on
+2026-12-02.
+
+- [x] Approved by the owner, 2026-12-04, before any scored Tier 1 trial.
