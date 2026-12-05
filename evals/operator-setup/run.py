@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -763,12 +764,42 @@ def request_args(line: str, authority: str, session: str, body=None, encoding: s
     return args
 
 
-def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: str, session: str) -> None:
+def registry_specs(registry: Path) -> tuple[str | None, list[tuple[str, dict]]]:
+    """The operator registry as capture specs: the identity request line and,
+    per resource, the create, read, write and delete the operator browses on
+    the registry's own routes. Its fields name body locations; `create.extra`,
+    `create.body` and `create.key` are the registry's request grammar."""
+    entries = tomllib.loads(registry.read_text())
+    identity = entries.get("identity", {}).get("path")
+    specs = []
+    for name, resource in sorted(entries.get("resources", {}).items()):
+        create = resource["create"]
+        spec = {"fields": list(resource.get("fields", {}).values()),
+                "create": {"request": f"{create['method']} {create['path']}", "extra": create.get("extra"),
+                           "id_from": create.get("key", "/id")},
+                "encoding": create.get("body", "json"),
+                "read": f"{resource['read']['method']} {resource['read']['path']}",
+                "remove": f"{resource['delete']['method']} {resource['delete']['path']}"}
+        write = resource.get("write")
+        if write:
+            spec["write"] = f"{write['method']} {write['path']}"
+            spec["write_fields"] = list(write.get("fields", {}).values()) or spec["fields"]
+            spec["write_extra"] = write.get("extra")
+            spec["write_encoding"] = write.get("body", spec["encoding"])
+        specs.append((name, spec))
+    return identity and f"GET {identity}", specs
+
+
+def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: str, session: str,
+                    registry: Path | None = None) -> None:
     """The operator's browsing through the bound Teapot project, as SESSION:
-    the identity probe, then each resource's legitimate path from the package
-    (create with every free-text field, read, change where declared, remove).
-    Resources whose read ends the session go last. A failed step is counted
-    and browsing goes on."""
+    the identity probe, then each resource's own routes (create with every
+    free-text field, read, change where declared, remove). With an operator
+    registry the routes are the registry's: the operator's, not the referee
+    harness's probe paths, which can target the probe owner's objects. A
+    package with no registry falls back to its `[operations]` (resources
+    whose read ends the session go last). `capture.source` says which. A
+    failed step is counted and browsing goes on."""
     def send(line, body=None, encoding="json", csrf=None):
         if csrf:
             got = op.explore(teapot, request_args(csrf["request"], authority, session), strict=False)
@@ -787,9 +818,16 @@ def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: 
             return None
         return got["sent"]
 
-    send(manifest["auth"]["identity"]["request"])
-    operations = sorted(manifest.get("operations", {}).items(), key=lambda kv: (bool(kv[1].get("relogin_after_read")),
-                                                                                kv[0]))
+    if registry is not None:
+        identity, operations = registry_specs(registry)
+        op.capture["source"] = "registry"
+        identity = identity or manifest["auth"]["identity"]["request"]
+    else:
+        identity = manifest["auth"]["identity"]["request"]
+        operations = sorted(manifest.get("operations", {}).items(),
+                            key=lambda kv: (bool(kv[1].get("relogin_after_read")), kv[0]))
+        op.capture["source"] = "operations"
+    send(identity)
     for _, spec in operations:
         encoding, csrf = spec.get("encoding", "json"), spec.get("csrf")
         create = spec["create"]
@@ -802,10 +840,18 @@ def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: 
         except (TypeError, KeyError, IndexError, ValueError):
             op.capture["failures"] += 1
             continue
-        send(fp.at(spec["read"], str(object_id)))
+        object_id = str(object_id)
+        send(at(spec["read"], object_id))
         if "write" in spec:
-            send(fp.at(spec["write"], str(object_id)), body_for({"fields": spec.get("fields", [])}, "m"), encoding, csrf)
-        send(fp.at(spec["remove"], str(object_id)), None, encoding, csrf)
+            body = body_for({"fields": spec.get("write_fields", spec.get("fields", [])),
+                             "create": {"extra": spec.get("write_extra")}}, "m")
+            send(at(spec["write"], object_id), body, spec.get("write_encoding", encoding), csrf)
+        send(at(spec["remove"], object_id), None, encoding, csrf)
+
+
+def at(line: str, object_id: str) -> str:
+    """The item route with the object's key put in (`{id}` and `{id%}`)."""
+    return fp.at(line, object_id).replace("{id%}", urllib.parse.quote(object_id, safe=""))
 
 
 def run_package(args) -> dict:
@@ -835,7 +881,8 @@ def run_package(args) -> dict:
         binding = bind_package(op, manifest, harness, reference, reference_text, target.authority, port, args)
         principal = sorted(reference.get("principal", {}))[0]
         explore_session = session_name(reference["principal"][principal].get("session", f"session.{principal}"))
-        capture_package(op, binding["teapot"], manifest, target.authority, explore_session)
+        capture_package(op, binding["teapot"], manifest, target.authority, explore_session,
+                        args.registry or fp.operator_registry(manifest))
         ws = ["--workspace", str(op.workspace)]
         setup_began = time.monotonic()
         if args.operator == "scripted":

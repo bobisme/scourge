@@ -468,6 +468,96 @@ class Pieces(unittest.TestCase):
         self.assertEqual({(t["header"], t["scheme"]) for t in tables.values()}, {("Authorization", "Token")})
         self.assertNotEqual(*(Path(t["source"]).read_text() for t in tables.values()))
 
+    def capture_against_stub(self, registry_text, operations=None):
+        """Run capture_package against the stub notes target, with a stand-in
+        Teapot that sends each request for real as amy."""
+        sys.path.insert(0, str(run.REPO / "fixtures" / "packages"))
+        import test_fixture_package as tfp
+        import urllib.request
+        fp = run.fp
+        base = Path(tempfile.mkdtemp(prefix="osu-test-"))
+        self.addCleanup(shutil.rmtree, base)
+        root = base / "pkg"
+        root.mkdir()
+        shutil.copyfile(run.REPO / "fixtures" / "packages" / "tests" / "stub_target.py", root / "stub_target.py")
+        (root / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
+        (root / "engagement.toml").write_text(tfp.STUB_ENGAGEMENT)
+        (root / "package.toml").write_text(tfp.stub_manifest("bearer_token", "admin_http"))
+        if registry_text is not None:
+            (root / "operator").mkdir()
+            (root / "operator" / "registry.toml").write_text(registry_text)
+        manifest = fp.load_package(root)
+        if operations:
+            manifest["operations"]["notes"].update(operations)
+        prepared = fp.prepare(manifest, base / "run")
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        base_url = f"http://{target.authority}"
+        login = urllib.request.Request(
+            base_url + "/login", json.dumps({"username": "amy", "password": "amy-pw"}).encode(),
+            {"Content-Type": "application/json"})
+        token = json.load(urllib.request.urlopen(login))["user"]["token"]
+        sent, flows = [], {}
+
+        def explore(argv, args, strict=True):
+            op.capture["calls"] += 1
+            if args[:2] == ["flows", "show"]:
+                return {"flow": {"response_body": flows[args[2]]}}
+            method, url = args[2], args[3]
+            headers = {"Authorization": f"Token {token}"}
+            data = None
+            if "--body" in args:
+                headers["Content-Type"] = "application/json"
+                data = args[args.index("--body") + 1].encode()
+            try:
+                reply = urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method))
+            except urllib.error.HTTPError as error:
+                reply = error
+            flow = str(len(sent))
+            flows[flow] = reply.read().decode()
+            sent.append((method, url.removeprefix(base_url), reply.status, json.loads(data) if data else None))
+            return {"sent": {"flow": flow, "status": reply.status}}
+
+        op = SimpleNamespace(capture={"calls": 0, "failures": 0, "ms": 0}, explore=explore)
+        registry = fp.operator_registry(manifest)
+        run.capture_package(op, ["teapot"], manifest, target.authority, "amy", registry)
+        return op.capture, sent
+
+    REGISTRY = """[identity]
+path = "/me"
+[resources.notes]
+fields = { note = "/note/text" }
+read = { method = "GET", path = "/notes/{id}" }
+create = { method = "POST", path = "/notes", key = "/note/id" }
+delete = { method = "DELETE", path = "/notes/{id}" }
+write = { method = "PUT", path = "/notes/{id}", fields = { note = "/note/text" } }
+"""
+    PROBE_ONLY = {"create": {"request": "POST /probe/notes", "id_from": "/note/id"},
+                  "read": "GET /probe/notes/{id}", "write": "PUT /probe/notes/{id}",
+                  "remove": "DELETE /probe/notes/{id}"}
+
+    def test_the_capture_browses_the_operator_registry_not_the_probe_paths(self):
+        """bn-1xi9: operations that the operator cannot use (the harness's
+        probe paths) do not decide the capture when the package has an
+        operator registry: the registry's identity, create, read, write and
+        delete are what the operator browses."""
+        capture, sent = self.capture_against_stub(self.REGISTRY, self.PROBE_ONLY)
+        self.assertEqual(capture["source"], "registry")
+        self.assertEqual(capture["failures"], 0)
+        verbs = [(m, p.rsplit("/", 1)[0] if p.count("/") > 1 else p, status) for m, p, status, _ in sent]
+        self.assertEqual(verbs, [("GET", "/me", 200), ("POST", "/notes", 201), ("GET", "/notes", 200),
+                                 ("PUT", "/notes", 204), ("DELETE", "/notes", 204)])
+        self.assertEqual(sent[1][3], {"note": {"text": "n"}})
+        self.assertEqual(sent[3][3], {"note": {"text": "m"}})
+
+    def test_without_a_registry_the_capture_replays_the_operations(self):
+        capture, sent = self.capture_against_stub(None)
+        self.assertEqual(capture["source"], "operations")
+        self.assertEqual(capture["failures"], 0)
+        self.assertEqual([(m, status) for m, _, status, _ in sent],
+                         [("GET", 200), ("POST", 201), ("GET", 200), ("PUT", 204), ("DELETE", 204)])
+
     def test_agent_steps_name_calls_as_the_scripted_operator_does(self):
         self.assertEqual(run.agent_step(["--format", "json", "engagement", "draft", "--from-teapot"]), "draft")
         self.assertEqual(run.agent_step(["engagement", "add", "f.toml", "--name", "x"]), "add")
