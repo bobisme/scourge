@@ -92,6 +92,45 @@ fn a_cookie_value_is_one_token_of_printable_bytes() {
 }
 
 #[test]
+fn a_cookie_name_is_an_rfc_6265_token() {
+    let longest = "a".repeat(128);
+    for name in [
+        "sid",
+        "app.access_token",
+        "__Host-id",
+        "-lead",
+        ".AspNetCore.Identity.Application",
+        "a!#$%&'*+-.^_`|~9",
+        longest.as_str(),
+    ] {
+        assert!(valid_cookie_name(name), "{name}");
+    }
+    let too_long = "a".repeat(129);
+    for name in [
+        "",
+        "two words",
+        "a=b",
+        "a;b",
+        "a,b",
+        "\"a\"",
+        "a\\b",
+        "a/b",
+        "a:b",
+        "(a)",
+        "a@b",
+        "a?b",
+        "[a]",
+        "{a}",
+        "a\tb",
+        "a\nb",
+        "caf\u{e9}",
+        too_long.as_str(),
+    ] {
+        assert!(!valid_cookie_name(name), "{name:?}");
+    }
+}
+
+#[test]
 fn a_header_credential_carries_its_scheme_and_stays_redacted() {
     let credential = |kind| SessionCredential {
         session: "alice_verify".parse().unwrap(),

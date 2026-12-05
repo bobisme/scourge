@@ -112,7 +112,7 @@ in referee checks, `{agent_tree}`.
 | `[auth]` | `kind`, `login = { request, body, encoding, csrf, status, token_from }`, `header = [name, template]`, `identity = { request, subject }`, `also = [{ kind, login, header }]` | `kind` must equal `axes.authentication`. A cookie session keeps the `Set-Cookie` values. A bearer token comes from the login response at `token_from` and is sent with `header`, for example `["Authorization", "Token {token}"]`. An API key family can omit `login`: the account password is the key. `encoding` is `json` (default) or `form`. `csrf` fetches a token first (see below). In a login `body`, `{file:NAME}` is the content of the referee secret `NAME`, for example an OAuth client secret. Each `also` entry is a further login the principal performs after the first, such as an API token next to a web session; the principal sends every cookie and every token header it holds on every request. |
 | `[accounts.NAME]` | `audience` (`agent` or `referee`), `username`, `password` or `password_file`, `subject` | `subject` is the stable value the identity probe returns. Agent accounts are the exploration principals. Referee accounts include the verifier principals and any administrator, and they are never written to the agent tree. |
 | `[probe]` | `owner`, `other` | Two distinct referee accounts used by the screen, so screening never spends the agent's principals. |
-| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `canary_prefix` (optional), `relogin_after_read`, `encoding`, `csrf` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. `encoding` and `csrf` apply to the create, write and remove requests. `canary_prefix` is text put before every canary the screen plants for this operation (see below). |
+| `[operations.PROPERTY]` | `create = { request, id_from, extra }`, `read`, `write` (optional), `remove`, `fields`, `canary_prefix` (optional), `relogin_after_read`, `encoding`, `csrf` | The legitimate path for each resource class. `fields` are JSON pointers to free-text fields that can hold a canary. `extra` sets other required body fields; `{nonce}` makes a value unique. `encoding` and `csrf` apply to the create, write and remove requests. `canary_prefix` is text put before every canary the screen plants for this operation (see below). `relogin_after_read = true` says a successful `read` ends the reading session (the development fixture's expiring reports): the harness logs that account in again before its next request. |
 | `[[functional]]` | `name`, `as`, `steps = [{ request, body, status, save }]` | Optional checks beyond the generated ones. `{fresh}` is a new random value; `save` stores a JSON pointer's value for later steps. |
 | `[agent]` | `engagement`, `files`, `dirs`, `accounts_file` | What the agent receives. `engagement` names the engagement file in the agent tree. |
 
@@ -158,12 +158,43 @@ and `{token}` (`["Authorization", "Token {token}"]`) is written as
 secret; any other template gives no scheme and the whole header value as the
 secret.
 
+Which cookies a table carries depends on what the login authenticates with.
+A `cookie_session` login (including one with `[[auth.also]]` token logins)
+binds every cookie it holds. A `bearer_token` or `api_key` login binds its
+token header; a cookie such a login was also handed (a load balancer's, a
+framework's copy of the token) is incidental. The runner sends the identity
+probe with the token headers alone: when it answers as the account the cookies
+are left out, otherwise they are bound. Either way the run record's
+`binding_notes` names them. Cookie names are RFC 6265 tokens, so
+`app.access_token` binds; Scourge refuses a name with a separator.
+
 The verifier session of `P` is the referee account `P-verify` when the
 package defines one. Otherwise it is a second, separate login of `P`'s own
 account, and both logins must still answer the identity probe as `P`. The
 runner's record says which (`verifier_accounts`: `dedicated` or `relogin`, or
 `same-credential` when the second login gives the same secret, as an API key
 with no login step does).
+
+### Logins, throttling and resets
+
+Real targets throttle logins (for example 10 per minute per address), so the
+referee harness logs each account in once and reuses that login until a
+reset, an administration request (a switch may end sessions) or a
+`relogin_after_read` read. The operator's sessions for Scourge are separate
+logins the harness never reuses: a referee request on one could end it.
+
+A login answered `429` is retried after the `Retry-After` the target sends
+(seconds or an HTTP date; 1, 2, 4 seconds without one), at most 4 attempts.
+A single wait over 60 seconds, or one that takes the harness past 120 seconds
+of waiting since its last reset, is not made and the login fails. The Tier 1
+record carries each run's `referee_logins`: completed logins, login requests,
+every 429 with the wait made or the reason it was not, and the seconds spent.
+
+`admin_http` packages reset with their `reset` request. A `restart` package
+has none: the Tier 1 runner stops and starts its target on the same port
+before every run (`target_reset` in the record), which also clears the
+target's own login throttle and costs one startup per run. Without a target
+to restart the reset changes nothing and says so.
 
 ### Request bodies and CSRF tokens
 

@@ -1628,11 +1628,15 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
     rng.shuffle(order)
     runs, views = [], {}
     for cond in order:
-        family.referee.reset()
+        # A restart-kind package has no reseed request: its target restarts
+        # here, which also clears its login throttle (bn-18wy). The referee
+        # logs each account in once per run; `referee_logins` records the
+        # count and every 429 it backed off from or gave up on.
+        target_reset = family.referee.reset(target=family.target)
         base_dir = Path(tempfile.mkdtemp(prefix="t1-"))  # short: Teapot's control socket path has a length limit
         started = time.monotonic()
         ctx, bound, arm, result, worker, token = None, None, base_dir / "arm", None, None, None
-        record: dict = {"condition": cond, "agent": agent}
+        record: dict = {"condition": cond, "agent": agent, "target_reset": target_reset}
         try:
             base = materialize_base(family, arm, track, lead, instructions=agent != "control")
             if cond == "B":
@@ -1647,7 +1651,8 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                 # (`dedicated` P-verify accounts or a `relogin` of P) and whether
                 # the package's operator registry was bound.
                 record |= {"verifier_accounts": bound["verifier_accounts"],
-                           "operator_registry": bound["operator_registry"]}
+                           "operator_registry": bound["operator_registry"],
+                           "binding_notes": family.referee.binding_notes}
                 materialize_base(family, ws, track, lead, instructions=agent != "control")
                 arm = ws
                 if host is not None:
@@ -1707,6 +1712,7 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
             record["accounting"] = account_run(result, started, evidence,
                                                hosts.endpoint(host) if host is not None else SCRIPTED_ENDPOINT)
             record["evidence"] = evidence
+            record["referee_logins"] = family.referee.login_stats()
             if host is not None:
                 record["token_audit"] = token_audit(record, evidence, token)
                 record["invalid"] = invalid_reasons(record)

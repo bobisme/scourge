@@ -400,6 +400,11 @@ cookie = "scourge_session"
 source = "/home/me/scourge-op/creds/bob_verify"
 ```
 
+A cookie name is an RFC 6265 token: 1 to 128 letters, digits and
+``!#$%&'*+-.^_`|~``, so `app.access_token` and `__Host-id` are names. A space,
+`=`, `;`, `,`, a quote or another separator is refused with the field named
+(`credentials.alice_verify.cookie`).
+
 A session that authenticates by a request header instead of a cookie names the
 header, and optionally a scheme (such as `Bearer`, `Token` or `Basic`), where the
 cookie name was. Exactly one of `cookie` and `header` is allowed per session,

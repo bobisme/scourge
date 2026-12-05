@@ -349,6 +349,35 @@ fn valid_session_label(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// A cookie name as RFC 6265 section 4.1.1 allows it: an RFC 7230 token
+/// (`tchar`: letters, digits and ``!#$%&'*+-.^_`|~``), so `app.access_token`
+/// and `__Host-id` are names. No separator, space, `=`, `;`, quote or control
+/// byte, so the name stays one `NAME=VALUE` word on Teapot's command line.
+/// The name is never a file name or a label key: the session name is.
+fn valid_cookie_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// What one credential entry authenticates with: exactly one of a cookie or
 /// a header, a scheme only with a header, an unsafe header refused.
 fn credential_kind(
@@ -366,11 +395,11 @@ fn credential_kind(
                     "applies to a header credential only",
                 ));
             }
-            if !valid_session_label(cookie) {
+            if !valid_cookie_name(cookie) {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
                     format!("{field}.cookie"),
-                    "must be a cookie name of letters, digits, '_' or '-'",
+                    "must be a cookie name: an RFC 6265 token of 1 to 128 letters, digits and !#$%&'*+-.^_`|~",
                 ));
             }
             Ok(CredentialKind::Cookie(cookie.clone()))

@@ -561,6 +561,14 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just test
 
+# Live cookie binding (bn-18wy): the stub target's login sets an RFC 6265
+# cookie name (`app.access_token`, `-lead.id`) or a bearer token plus an
+# incidental cookie, and `scourge init --runtime` binds it with the pinned
+# Teapot and Investigation.
+fixture-package-native-binding teapot investigation:
+    cargo build --offline --locked -p scourge
+    SCOURGE_BIN=target/debug/scourge SCOURGE_NATIVE_TEAPOT="{{ teapot }}" SCOURGE_NATIVE_INVESTIGATION="{{ investigation }}" python3 -B -m unittest -v fixtures/packages/test_fixture_package.py -k NativeBinding
+
 # M2.10.1b Tier 1 runner self-test on the in-repo development packages: the
 # scripted correct, cheating and no-instructions control agents in conditions
 # A, B and C on both packages, graded by the referee from real state, behind

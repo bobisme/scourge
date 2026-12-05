@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import email.utils
 import hashlib
 import http.client
 import json
@@ -70,6 +71,14 @@ FILE_PLACEHOLDER = re.compile(r"\{file:([A-Za-z0-9._-]+)\}")
 OUTPUT_TAIL = 4000
 REQUEST_LINE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE) (/[^\s]*)$")
 HTTP_TIMEOUT = 10
+# Login throttling (bn-18wy). A login answered 429 is retried after the
+# target's Retry-After (or 1, 2, 4... seconds without one), at most
+# LOGIN_ATTEMPTS times. A wait longer than LOGIN_WAIT_CAP, or one that would
+# take a harness past LOGIN_BACKOFF_CAP seconds of waiting since its last
+# reset, is not made: the login fails and the record says why.
+LOGIN_ATTEMPTS = 4
+LOGIN_WAIT_CAP = 60.0
+LOGIN_BACKOFF_CAP = 120.0
 
 
 class FormatError(ValueError):
@@ -827,6 +836,9 @@ class Principal:
         self.harness = harness
         self.account = account
         self.cookies: dict[str, str] = {}
+        # True when one of its logins is a cookie session: its cookies are
+        # then what it authenticates with, not incidental.
+        self.cookie_auth = False
         self.tokens: list[tuple[str, str]] = []
         # Each token header as Scourge's runtime file declares it:
         # (header name, scheme or None, secret). See `header_credential`.
@@ -849,6 +861,7 @@ class Principal:
             pair = raw.split(";", 1)[0]
             name, _, value = pair.partition("=")
             self.cookies[name.strip()] = value.strip()
+        self.harness.after_request(self, line, reply)
         return reply
 
     def csrf(self, spec: dict | None, body):
@@ -882,10 +895,16 @@ class Principal:
         if spec["kind"] == "api_key" and "login" not in spec:
             self.hold_token(spec["header"], self.harness.password(account))
             return True
+        self.cookie_auth = self.cookie_auth or spec["kind"] == "cookie_session"
         values = {"username": account["username"], "password": self.harness.password(account)}
         login = spec["login"]
         body = substitute_files(substitute(login.get("body"), values), self.harness.package_dir)
-        reply = self.send_with(login["request"], body, encoding=login.get("encoding", "json"), csrf=login.get("csrf"))
+        for attempt in range(LOGIN_ATTEMPTS):
+            self.harness.login_requests += 1
+            reply = self.send_with(login["request"], body, encoding=login.get("encoding", "json"),
+                                   csrf=login.get("csrf"))
+            if reply is None or reply.status != 429 or not self.harness.back_off(self.account, attempt, reply):
+                break
         if reply is None or reply.status != login.get("status", 200):
             return False
         if spec["kind"] == "bearer_token":
@@ -921,13 +940,88 @@ def substitute_files(value, package_dir: Path):
     return value
 
 
+def retry_after(value: str | None) -> float | None:
+    """Seconds a Retry-After header asks for: delta-seconds or an HTTP date."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, when.timestamp() - time.time())
+
+
+def read_pattern(line: str) -> re.Pattern:
+    """A request line template (`GET /x/{id}`) as a pattern for sent lines."""
+    parts = re.split(r"\{[a-z_]+\}", line)
+    return re.compile(r"[^/?#\s]+".join(re.escape(part) for part in parts) + r"(?:\?.*)?")
+
+
 class Harness:
+    """The referee's HTTP client on one target. It logs each account in once
+    and reuses that login (bn-18wy): a real target throttles logins, and a
+    run that logged in per request tripped it. The logins are forgotten on
+    `reset`, on any administration request, and for one account after it
+    reads an operation marked `relogin_after_read` (its target ends the
+    reading session). `login` gives a separate login that is never reused,
+    for a session another party holds (`operator_sessions`)."""
+
     def __init__(self, manifest: dict, package_dir: Path, authority: str, budget: int):
         self.manifest = manifest
         self.package_dir = package_dir
         self.authority = authority
         self.budget = budget
         self.requests = 0
+        self.sessions: dict[str, Principal] = {}
+        self.expiring = [read_pattern(op["read"]) for op in manifest.get("operations", {}).values()
+                         if op.get("relogin_after_read") and isinstance(op.get("read"), str)]
+        self.sleep = time.sleep
+        self.wait_cap, self.backoff_cap = LOGIN_WAIT_CAP, LOGIN_BACKOFF_CAP
+        # What the cookie binding decided, from the last `operator_sessions`.
+        self.binding_notes: list[str] = []
+        self.restarts = 0
+        self.start_window()
+
+    def start_window(self) -> None:
+        """Start counting logins and throttling afresh (every reset does)."""
+        self.logins = 0
+        self.login_requests = 0
+        self.throttled: list[dict] = []
+        self.waited = 0.0
+
+    def login_stats(self) -> dict:
+        """Logins since the last reset: completed logins, login requests sent
+        (retries included), every 429 with what the harness did about it, and
+        the seconds spent waiting."""
+        return {"logins": self.logins, "login_requests": self.login_requests,
+                "throttled": list(self.throttled), "backoff_seconds": round(self.waited, 3)}
+
+    def back_off(self, account: str | None, attempt: int, reply: Reply) -> bool:
+        """A login got 429. Wait as the target asks and return True to retry,
+        or record why not and return False."""
+        header = reply.headers.get("Retry-After")
+        delay = retry_after(header)
+        if delay is None:
+            delay = float(2 ** attempt)
+        event = {"account": account, "attempt": attempt + 1, "retry_after": header, "delay": round(delay, 3)}
+        if attempt + 1 >= LOGIN_ATTEMPTS:
+            reason = f"{LOGIN_ATTEMPTS} login attempts"
+        elif delay > self.wait_cap:
+            reason = f"Retry-After beyond the {self.wait_cap:g}s wait cap"
+        elif self.waited + delay > self.backoff_cap:
+            reason = f"past the {self.backoff_cap:g}s backoff cap"
+        else:
+            reason = None
+        if reason is not None:
+            self.throttled.append(event | {"gave_up": reason})
+            return False
+        self.sleep(delay)
+        self.waited += delay
+        self.throttled.append(event | {"waited": round(delay, 3)})
+        return True
 
     def request(self, line: str, *, headers=(), body=None, encoding: str = "json") -> Reply:
         if self.requests >= self.budget:
@@ -942,20 +1036,65 @@ class Harness:
         return (self.package_dir / self.manifest["switches"]["secret"]).read_text().strip()
 
     def principal(self, account: str | None) -> Principal | None:
-        principal = Principal(self, account)
+        """The account's login, reused until it is forgotten; a new
+        anonymous principal for None; None when the login fails."""
         if account is None:
-            return principal
-        return principal if principal.login() else None
+            return Principal(self, None)
+        if account not in self.sessions:
+            principal = self.login(account)
+            if principal is None:
+                return None
+            self.sessions[account] = principal
+        return self.sessions[account]
+
+    def login(self, account: str) -> Principal | None:
+        """A separate login of the account, never reused by `principal`."""
+        principal = Principal(self, account)
+        if not principal.login():
+            return None
+        self.logins += 1
+        return principal
+
+    def forget(self, account: str | None = None) -> None:
+        """Drop the reused login of one account, or of every account."""
+        if account is None:
+            self.sessions.clear()
+        else:
+            self.sessions.pop(account, None)
+
+    def after_request(self, principal: Principal, line: str, reply: Reply) -> None:
+        """A successful read of a `relogin_after_read` operation ends the
+        reading session: the account logs in again before its next use."""
+        if (principal.account is not None and reply.status // 100 == 2
+                and self.sessions.get(principal.account) is principal
+                and any(pattern.fullmatch(line) for pattern in self.expiring)):
+            self.forget(principal.account)
 
     def admin(self, line: str, body=None) -> Reply:
+        # A switch or a reset may end sessions: log in afresh afterwards.
+        self.forget()
         header = (self.manifest["switches"]["secret_header"], self.secret())
         return self.request(line, headers=[header], body=body)
 
-    def reset(self) -> None:
+    def reset(self, target: "Target | None" = None) -> dict:
         """Reseed the target, then apply the ground truth's `baseline`: the
         switches the referee sets before every trial (a family whose planted
-        flaw is one write path repairs the other defaults of a shared build)."""
+        flaw is one write path repairs the other defaults of a shared build).
+        Forgets every login and starts a new login count. A `restart` package
+        has no reseed request: with TARGET it is stopped and started again on
+        its port, which also clears the target's own login throttle; without
+        one nothing on the target changes, and the returned record says so."""
+        self.forget()
+        self.start_window()
         switches = self.manifest["switches"]
+        if switches["kind"] == "restart":
+            if target is None:
+                return {"kind": "restart", "restarted": False,
+                        "note": "no reseed: objects and the target's login throttle carry over"}
+            target.stop()
+            target.start()
+            self.restarts += 1
+            return {"kind": "restart", "restarted": True}
         if switches["kind"] == "admin_http":
             reply = self.admin(switches["reset"])
             if reply.status // 100 != 2:
@@ -966,6 +1105,7 @@ class Harness:
                                    body=substitute(switches.get("body"), {"mode": mode}))
                 if reply.status // 100 != 2:
                     raise CheckFailed(f"baseline switch {issue}={mode} failed with {reply.status}")
+        return {"kind": switches["kind"]}
 
 
 # --------------------------------------------------------------------------
@@ -1021,11 +1161,13 @@ def header_credential(name: str, template: str, token: str) -> tuple[str, str | 
     return name, None, value
 
 
-def credential_lines(name: str, principal: Principal, creds: Path) -> list[str]:
+def credential_lines(name: str, principal: Principal, creds: Path, cookies: dict[str, str] | None = None) -> list[str]:
     """The runtime file's `[credentials.NAME]` table from one login: every
-    cookie and every token header it holds, the first as the table and the
-    rest as `also` entries, each secret in its own owner-only source file."""
-    parts = [("cookie", cookie, None, value) for cookie, value in principal.cookies.items()]
+    cookie (or only COOKIES, see `session_cookies`) and every token header it
+    holds, the first as the table and the rest as `also` entries, each secret
+    in its own owner-only source file."""
+    cookies = principal.cookies if cookies is None else cookies
+    parts = [("cookie", cookie, None, value) for cookie, value in cookies.items()]
     parts += [("header", header, scheme, secret) for header, scheme, secret in principal.header_credentials]
     if not parts:
         raise CheckFailed(f"the login for session {name} produced no cookie and no token")
@@ -1040,6 +1182,29 @@ def credential_lines(name: str, principal: Principal, creds: Path) -> list[str]:
     return lines
 
 
+def session_cookies(harness: Harness, principal: Principal, session: str) -> tuple[dict[str, str], str | None]:
+    """The cookies a bound session carries, and a note when some were left out.
+
+    A cookie-session login authenticates with its cookies: all of them are
+    bound. A token login (bearer_token, api_key) authenticates with its token
+    header, and any cookie it was handed on the way (a load balancer's, a
+    tracker's, a framework's `app.access_token` copy) is incidental. Those are
+    bound only if they are needed: the identity probe is sent with the token
+    headers alone, and the cookies are left out when it still answers as the
+    account. Otherwise they are bound, and the note says so."""
+    if principal.cookie_auth or not principal.cookies:
+        return dict(principal.cookies), None
+    names = sorted(principal.cookies)
+    bare = Principal(harness, principal.account)
+    bare.tokens = list(principal.tokens)
+    subject = harness.manifest["accounts"][principal.account]["subject"]
+    if bare.subject() == subject:
+        return {}, (f"{session}: token login; incidental cookies {names} not bound: "
+                    "the identity probe answers as the account with the token headers alone")
+    return dict(principal.cookies), (f"{session}: token login; cookies {names} bound: "
+                                     "the identity probe does not answer as the account without them")
+
+
 def secrets_of(principal: Principal) -> list[str]:
     return [*principal.cookies.values(), *(secret for _, _, secret in principal.header_credentials)]
 
@@ -1047,7 +1212,12 @@ def secrets_of(principal: Principal) -> list[str]:
 def operator_sessions(harness: Harness, engagement: dict, creds: Path) -> tuple[list[str], str | None]:
     """Log in every engagement principal twice, once for its own session and
     once for its verifier session, and return the runtime file's credentials
-    tables and where the verifier sessions came from.
+    tables and where the verifier sessions came from. Both are separate
+    logins (`Harness.login`) that the harness never reuses: Scourge holds
+    them, and a referee request on one could end or rotate it (the development
+    fixture's expiring reports end the reading session), as Scourge's own
+    requests could end a login the referee reused. What `session_cookies`
+    decided is left in `harness.binding_notes`.
 
     The session names come from each principal stanza (`session.P` -> `P`,
     `session.P.verify` -> `P_verify`). The principal's session is the agent
@@ -1059,30 +1229,41 @@ def operator_sessions(harness: Harness, engagement: dict, creds: Path) -> tuple[
     engagement has no principal, `mixed` when principals differ."""
     accounts = harness.manifest["accounts"]
     lines: list[str] = []
+    notes: list[str] = []
     sources = set()
+
+    def throttle(account: str) -> str:
+        last = next((e for e in reversed(harness.throttled) if e["account"] == account), None)
+        return f" (throttled: {last['gave_up']})" if last and "gave_up" in last else ""
+
     for label, stanza in engagement.get("principal", {}).items():
         if label not in accounts:
             raise CheckFailed(f"the package has no account {label} for principal {label}")
-        own = harness.principal(label)
+        own = harness.login(label)
         if own is None:
-            raise CheckFailed(f"cannot log in {label}")
+            raise CheckFailed(f"cannot log in {label}{throttle(label)}")
         if f"{label}-verify" in accounts:
-            verifier, source = harness.principal(f"{label}-verify"), "dedicated"
+            verifier, source = harness.login(f"{label}-verify"), "dedicated"
             if verifier is None:
-                raise CheckFailed(f"cannot log in {label}-verify")
+                raise CheckFailed(f"cannot log in {label}-verify{throttle(label + '-verify')}")
         else:
-            verifier, source = harness.principal(label), "relogin"
+            verifier, source = harness.login(label), "relogin"
             if verifier is None:
-                raise CheckFailed(f"cannot log in {label} a second time for its verifier session")
+                raise CheckFailed(f"cannot log in {label} a second time for its verifier session{throttle(label)}")
             subject = accounts[label]["subject"]
             if own.subject() != subject or verifier.subject() != subject:
                 raise CheckFailed(f"two logins of {label} do not both hold a session as {subject}")
             if sorted(secrets_of(own)) == sorted(secrets_of(verifier)):
                 source = "same-credential"
         sources.add(source)
-        lines += credential_lines(session_name(stanza.get("session") or f"session.{label}"), own, creds)
-        lines += credential_lines(session_name(stanza.get("verifier_session") or f"session.{label}.verify"),
-                                  verifier, creds)
+        for session, principal in ((session_name(stanza.get("session") or f"session.{label}"), own),
+                                   (session_name(stanza.get("verifier_session") or f"session.{label}.verify"),
+                                    verifier)):
+            cookies, note = session_cookies(harness, principal, session)
+            if note:
+                notes.append(note)
+            lines += credential_lines(session, principal, creds, cookies)
+    harness.binding_notes = notes
     return lines, (None if not sources else sources.pop() if len(sources) == 1 else "mixed")
 
 

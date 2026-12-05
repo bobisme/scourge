@@ -1087,10 +1087,10 @@ class IsolatedBinding(unittest.TestCase):
         (self.tmp / "tree").mkdir()
         self.shared = '[engagement]\npass = "P-1"\nrequired_custody = "shared"\n'
         (self.tmp / "tree" / "engagement.toml").write_text(self.shared)
-        login = SimpleNamespace(cookies={"sid": "token"}, header_credentials=[])
+        login = SimpleNamespace(cookies={"sid": "token"}, header_credentials=[], cookie_auth=True)
         accounts = {"amy": {"subject": "s-amy"}, "amy-verify": {"subject": "s-amy-verify"}}
         self.family = SimpleNamespace(engagement={"principal": {"amy": {}}, "engagement": {"pass": "P-1"}},
-                                      referee=SimpleNamespace(principal=lambda account: login,
+                                      referee=SimpleNamespace(principal=lambda account: login, login=lambda account: login,
                                                               manifest={"accounts": accounts}), port=1,
                                       authority="127.0.0.1:1", owner="amy", agent_tree=self.tmp / "tree",
                                       manifest={"agent": {"engagement": "engagement.toml"}, "_root": self.tmp})
@@ -1452,6 +1452,100 @@ class SelfTestGate(unittest.TestCase):
         hosts_py.write_bytes(saved + b"\n# changed\n")
         with self.assertRaisesRegex(tier1.SelfTestRequired, "agent hosts"):
             tier1.require_self_test(self.record, self.packages, self.sources)
+
+
+def per_request_principal(harness, account):
+    """The harness before bn-18wy: a fresh login on every call."""
+    principal = fp.Principal(harness, account)
+    if account is None:
+        return principal
+    return principal if principal.login() else None
+
+
+class LoginThrottle(unittest.TestCase):
+    """bn-18wy: a target that answers 429 past N logins in a window, with a
+    Retry-After. A condition-C-shaped scripted run (the binding's two logins
+    per principal, then the sweep, the reobservation and the probe) stays
+    within a limit the per-request logins exceed, and backs off and succeeds
+    under a tighter one."""
+
+    PRINCIPALS = {"principal": {"amy": {}, "ben": {}}}
+
+    def family(self, limit: int, window: float) -> tier1.Family:
+        tmp = Path(tempfile.mkdtemp(prefix="t1-test-throttle-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        root = tmp / "pkg"
+        root.mkdir()
+        shutil.copyfile(PACKAGES / "tests" / "stub_target.py", root / "stub_target.py")
+        (root / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
+        (root / "engagement.toml").write_text(tfp.STUB_ENGAGEMENT)
+        manifest = tfp.stub_manifest("cookie_session", "admin_http").replace(
+            'files = { "engagement.toml" = "engagement.toml" }',
+            'accounts_file = "accounts.json"\nfiles = { "engagement.toml" = "engagement.toml" }').replace(
+            '"{package_dir}/client-secret"',
+            f'"{{package_dir}}/client-secret", "--login-limit", "{limit}", "--login-window", "{window}"')
+        (root / "package.toml").write_text(manifest)
+        (tmp / "run").mkdir()
+        family = tier1.Family(root, tmp / "run", None)
+        self.addCleanup(family.close)
+        self.out = tmp / "out"
+        self.out.mkdir()
+        return family
+
+    def c_shaped_run(self, family: tier1.Family) -> dict:
+        """The operator binding's logins, then one scripted run. Returns the
+        run record with the binding's login count."""
+        family.referee.reset()
+        creds = self.out / f"creds-{len(list(self.out.iterdir()))}"
+        creds.mkdir()
+        fp.operator_sessions(family.referee, self.PRINCIPALS, creds)
+        binding = family.referee.login_stats()
+        group = tier1.run_group(family, "discovery", ["A"], "correct", None, None, self.out, random.Random(1))
+        return {**group["runs"][0], "binding_logins": binding}
+
+    def stats(self, family: tier1.Family) -> dict:
+        return json.loads(fp.send(family.authority, "GET /_stats").body)
+
+    def test_scripted_runs_stay_within_a_limit_the_per_request_logins_exceed(self):
+        family = self.family(20, 600)
+        for _ in range(2):  # two runs of a group in one throttle window
+            run = self.c_shaped_run(family)
+            self.assertNotIn("error", run)
+            self.assertTrue(run["grade"]["pass"], run["grade"])
+            # One login per account per run: the binding's separate logins
+            # (two per principal), then amy, ben, ref-a and ref-b once each
+            # for the referee, and amy and ben once each for the sweep.
+            self.assertEqual(run["binding_logins"]["logins"], 4)
+            self.assertEqual(run["referee_logins"],
+                             {"logins": 4, "login_requests": 4, "throttled": [], "backoff_seconds": 0.0})
+            self.assertEqual(run["target_reset"], {"kind": "admin_http"})
+        self.assertEqual(self.stats(family), {"logins": 20, "throttled": 0})
+        # The same two runs with a login per request trip the same limit: the
+        # second run's reobservation cannot log in, a silent miss.
+        family = self.family(20, 600)
+        with mock.patch.object(fp.Harness, "principal", per_request_principal), \
+                mock.patch.object(fp, "LOGIN_ATTEMPTS", 1):
+            runs = [self.c_shaped_run(family) for _ in range(2)]
+        self.assertTrue(runs[0]["grade"]["pass"])
+        self.assertFalse(runs[1]["grade"]["pass"])
+        self.assertEqual(runs[1]["grade"]["recall"], "0/1")
+        self.assertGreater(self.stats(family)["throttled"], 0)
+
+    def test_a_tighter_limit_is_backed_off_as_retry_after_asks_and_the_run_succeeds(self):
+        family = self.family(4, 1)
+        run = self.c_shaped_run(family)
+        self.assertNotIn("error", run)
+        self.assertTrue(run["grade"]["pass"], run["grade"])
+        throttled = run["binding_logins"]["throttled"] + run["referee_logins"]["throttled"]
+        self.assertTrue(throttled)
+        self.assertTrue(all(e["retry_after"] == "1" and e["waited"] == 1 for e in throttled), throttled)
+        self.assertEqual(run["referee_logins"]["logins"], 4)
+        self.assertGreater(self.stats(family)["throttled"], 0)
+        # Without the backoff the second run's binding cannot log in.
+        family = self.family(4, 600)
+        with mock.patch.object(fp, "LOGIN_ATTEMPTS", 1), self.assertRaisesRegex(fp.CheckFailed, "cannot log in"):
+            self.c_shaped_run(family)
+            self.c_shaped_run(family)
 
 
 if __name__ == "__main__":

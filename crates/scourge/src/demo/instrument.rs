@@ -335,7 +335,10 @@ requests = 2000
                 };
                 match auth {
                     SessionAuth::Cookie(cookie) => {
-                        args.extend(["--cookie".to_owned(), format!("{cookie}={source}")]);
+                        // One `--cookie=NAME=SOURCE` word: an RFC 6265
+                        // name may start with `-`, which a separate value
+                        // word would hand the parser as a flag.
+                        args.push(format!("--cookie={cookie}={source}"));
                     }
                     SessionAuth::Header(header) => {
                         args.extend(["--header".to_owned(), format!("{header}: {source}")]);

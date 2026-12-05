@@ -807,6 +807,47 @@ fn header_credentials_reach_the_pin_check_and_never_print_their_value() {
     }
 }
 
+/// The runtime with `alice_verify`'s cookie name replaced by `name`, written
+/// as a TOML basic string.
+fn cookie_runtime(op: &Operator, name: &str) -> String {
+    let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+    op.runtime_text().replace(
+        "[credentials.alice_verify]\ncookie = \"scourge_session\"\n",
+        &format!("[credentials.alice_verify]\ncookie = \"{quoted}\"\n"),
+    )
+}
+
+#[test]
+fn cookie_names_are_rfc_6265_tokens() {
+    // bn-18wy: a login may set `app.access_token`; every token character
+    // passes the schema and the runtime stops at the pin check.
+    for name in [
+        "app.access_token",
+        "__Host-id",
+        "-lead",
+        "a!#$%&'*+-.^_`|~9",
+    ] {
+        let op = Operator::new();
+        op.write_runtime(&cookie_runtime(&op, name));
+        op.refused(
+            &op.runtime,
+            7,
+            "DEPENDENCY_UNAVAILABLE",
+            "executables.teapot",
+        );
+    }
+    for name in ["", "two words", "a=b", "a;b", "a,b", "a\"b", "a:b", "(a)"] {
+        let op = Operator::new();
+        op.write_runtime(&cookie_runtime(&op, name));
+        op.refused(
+            &op.runtime,
+            2,
+            "SCHEMA_INVALID",
+            "credentials.alice_verify.cookie",
+        );
+    }
+}
+
 #[test]
 fn unsafe_or_malformed_credential_headers_are_refused_by_field() {
     for (header, scheme, field) in [

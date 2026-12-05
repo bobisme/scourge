@@ -3,11 +3,21 @@
 cross-user read on GET /notes/{id} and its alternate route GET /export/{id}.
 Modes: vulnerable, real, partial_route, broken_login. Auth: cookie, bearer,
 key (the password is the API key), or web_api: a form login with a CSRF token
-for the web routes plus a JSON token grant (with a client secret) for /api."""
+for the web routes plus a JSON token grant (with a client secret) for /api.
+
+--login-limit N --login-window S answers a login past N in S seconds with
+429 and a Retry-After, as a real target's login throttle does; GET /_stats
+counts the logins it saw. --cookie-name names the session cookie (an RFC 6265
+token such as `app.access_token`); --extra-cookie adds a cookie to every login
+reply, which a token login does not need."""
 
 import argparse
+import collections
 import json
+import math
 import secrets
+import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,7 +32,28 @@ def main():
     parser.add_argument("--mode", default="vulnerable")
     parser.add_argument("--secret-file")
     parser.add_argument("--client-secret-file")
+    parser.add_argument("--login-limit", type=int)
+    parser.add_argument("--login-window", type=float, default=60.0)
+    parser.add_argument("--cookie-name", default="sid")
+    parser.add_argument("--extra-cookie")
     args = parser.parse_args()
+    sid = args.cookie_name
+    logins = collections.deque()
+    stats = {"logins": 0, "throttled": 0}
+    lock = threading.Lock()
+
+    def throttled():
+        """Seconds until the next login is allowed, or None to allow it now."""
+        with lock:
+            stats["logins"] += 1
+            now = time.monotonic()
+            while logins and now - logins[0] >= args.login_window:
+                logins.popleft()
+            if args.login_limit is not None and len(logins) >= args.login_limit:
+                stats["throttled"] += 1
+                return max(1, math.ceil(args.login_window - (now - logins[0])))
+            logins.append(now)
+            return None
     secret = open(args.secret_file).read().strip() if args.secret_file else None
     client_secret = open(args.client_secret_file).read().strip() if args.client_secret_file else None
     state = {"mode": args.mode, "notes": {}, "sessions": {}, "csrf": {}, "tokens": {}}
@@ -60,7 +91,10 @@ def main():
                 return state["tokens"].get(bearer)
             if args.auth == "bearer":
                 return state["sessions"].get(bearer)
-            return state["sessions"].get(self.cookie("sid"))
+            return state["sessions"].get(self.cookie(sid))
+
+        def extra(self):
+            return [("Set-Cookie", f"{args.extra_cookie}={secrets.token_hex(4)}; Path=/")] if args.extra_cookie else []
 
         def admin(self):
             return secret is not None and self.headers.get("X-Stub-Admin") == secret
@@ -72,6 +106,13 @@ def main():
                 parts = urllib.parse.urlsplit(self.path)
                 self.path = parts.path + (f"?{parts.query}" if parts.query else "")
             path = self.path
+            if method == "GET" and path == "/_stats":
+                with lock:
+                    return self.reply(200, dict(stats))
+            if method == "POST" and path in ("/login", "/api/token"):
+                wait = throttled()
+                if wait is not None:
+                    return self.reply(429, {"error": "too many logins"}, [("Retry-After", str(wait))])
             if args.auth == "web_api" and method == "GET" and path == "/login-form":
                 pre, token = secrets.token_hex(8), secrets.token_hex(8)
                 state["csrf"][pre] = token
@@ -88,9 +129,9 @@ def main():
                 csrf_ok = data.get("_form") and state["csrf"].pop(self.cookie("pre"), None) == data.get("_csrf")
                 if state["mode"] == "broken_login" or not csrf_ok or not user or user[0] != data.get("password"):
                     return self.reply(401)
-                sid = secrets.token_hex(16)
-                state["sessions"][sid] = user[1]
-                return self.reply(200, {}, [("Set-Cookie", f"sid={sid}; Path=/")])
+                token = secrets.token_hex(16)
+                state["sessions"][token] = user[1]
+                return self.reply(200, {}, [("Set-Cookie", f"{sid}={token}; Path=/"), *self.extra()])
             if args.auth == "web_api" and method == "POST" and path == "/api/token":
                 data = self.body()
                 user = USERS.get(data.get("username"))
@@ -107,8 +148,8 @@ def main():
                 token = secrets.token_hex(16)
                 state["sessions"][token] = user[1]
                 if args.auth == "bearer":
-                    return self.reply(200, {"user": {"token": token}})
-                return self.reply(200, {}, [("Set-Cookie", f"sid={token}; Path=/")])
+                    return self.reply(200, {"user": {"token": token}}, self.extra())
+                return self.reply(200, {}, [("Set-Cookie", f"{sid}={token}; Path=/"), *self.extra()])
             if method == "POST" and path in ("/_reset", "/_mode"):
                 if not self.admin():
                     return self.reply(403)

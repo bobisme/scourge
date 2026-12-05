@@ -6,8 +6,10 @@ the live screen of a stub target over loopback in both switch kinds."""
 import copy
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -117,13 +119,17 @@ class Packages(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="fixture-package-test-"))
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def stub(self, auth="cookie_session", kind="admin_http", truth=None, engagement=STUB_ENGAGEMENT):
+    def stub(self, auth="cookie_session", kind="admin_http", truth=None, engagement=STUB_ENGAGEMENT, stub_args=()):
         root = self.tmp / f"pkg-{auth}-{kind}"
         root.mkdir()
         shutil.copyfile(HERE / "tests" / "stub_target.py", root / "stub_target.py")
         (root / "truth.json").write_text(json.dumps(truth or STUB_TRUTH))
         (root / "engagement.toml").write_text(engagement)
-        (root / "package.toml").write_text(stub_manifest(auth, kind))
+        manifest = stub_manifest(auth, kind)
+        if stub_args:  # further stub_target.py flags, in the start of every variant
+            manifest = manifest.replace('"{package_dir}/client-secret"', '"{package_dir}/client-secret", '
+                                        + ", ".join(json.dumps(a) for a in stub_args))
+        (root / "package.toml").write_text(manifest)
         return fp.load_package(root)
 
     def errors(self, manifest):
@@ -534,6 +540,122 @@ class Packages(unittest.TestCase):
         self.assertIn("flaws.cross_user_note_read.control_request: expected a request line", errors)
         self.assertIn("selectable_flaws.later.control_request: expected a request line", errors)
 
+    # bn-18wy: one login per account, 429 backoff, restart resets, and
+    # binding what each auth kind authenticates with.
+
+    def stats(self, harness):
+        return json.loads(fp.send(harness.authority, "GET /_stats").body)
+
+    def test_a_login_is_reused_until_a_reset_or_a_switch(self):
+        harness = self.live(self.stub(), "reuse")
+        amy = harness.principal("amy")
+        self.assertIs(harness.principal("amy"), amy)
+        self.assertIsNot(harness.login("amy"), amy)  # a separate login is never reused
+        self.assertIs(harness.principal("amy"), amy)
+        self.assertEqual((harness.logins, harness.login_requests), (2, 2))
+        self.assertEqual(fp.functional_checks(harness), {"identity:amy": True, "identity:ben": True,
+                                                         "identity:ref-a": True, "identity:ref-b": True,
+                                                         "operation:notes": True})
+        self.assertEqual(harness.logins, 5)  # ben, ref-a and ref-b once each
+        self.assertEqual(self.stats(harness)["logins"], 5)
+        harness.reset()  # the reset ends every session: log in afresh
+        self.assertEqual(harness.login_stats()["logins"], 0)
+        self.assertIsNot(harness.principal("amy"), amy)
+        self.assertEqual(harness.principal("amy").subject(), "s-amy")
+        harness.admin("POST /_mode", body={"mode": "real"})
+        self.assertEqual(harness.sessions, {})
+
+    def test_a_relogin_after_read_operation_forgets_the_reading_login(self):
+        manifest = self.stub()
+        manifest["operations"]["notes"]["relogin_after_read"] = True
+        harness = self.live(manifest, "relogin")
+        owner = harness.principal("ref-a")
+        object_id = fp.create(owner, manifest["operations"]["notes"], {"/note/text": "x"})
+        self.assertIs(harness.principal("ref-a"), owner)
+        owner.request(fp.at("GET /notes/{id}", "absent"))  # a refused read keeps the session
+        self.assertIs(harness.principal("ref-a"), owner)
+        owner.request(fp.at("GET /notes/{id}", object_id))
+        self.assertIsNot(harness.principal("ref-a"), owner)
+
+    def test_a_throttled_login_waits_as_retry_after_asks(self):
+        harness = self.live(self.stub(stub_args=("--login-limit", "2", "--login-window", "1")), "throttle")
+        waits = []
+        harness.sleep = lambda seconds: (waits.append(seconds), time.sleep(seconds))
+        for account in ("amy", "ben", "ref-a"):
+            self.assertIsNotNone(harness.principal(account), account)
+        stats = harness.login_stats()
+        self.assertEqual((stats["logins"], stats["login_requests"], waits), (3, 4, [1.0]))
+        self.assertEqual(stats["throttled"], [{"account": "ref-a", "attempt": 1, "retry_after": "1", "delay": 1.0,
+                                               "waited": 1.0}])
+        self.assertEqual(self.stats(harness), {"logins": 4, "throttled": 1})
+
+    def test_a_wait_past_the_cap_is_not_made_and_is_recorded(self):
+        harness = self.live(self.stub(stub_args=("--login-limit", "1", "--login-window", "600")), "cap")
+        harness.sleep = lambda seconds: self.fail("waited past the cap")
+        self.assertIsNotNone(harness.principal("amy"))
+        self.assertIsNone(harness.principal("ben"))
+        event = harness.login_stats()["throttled"][0]
+        self.assertEqual((event["account"], event["retry_after"]), ("ben", "600"))
+        self.assertIn("wait cap", event["gave_up"])
+        with self.assertRaisesRegex(fp.CheckFailed, r"cannot log in amy \(throttled: Retry-After beyond"):
+            fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)
+        # Total backoff is capped too, and every attempt is bounded.
+        harness.reset()
+        harness.wait_cap, harness.backoff_cap = 1000, 700
+        harness.sleep = lambda seconds: None
+        self.assertIsNone(harness.principal("ben"))
+        self.assertEqual([e.get("waited") or e["gave_up"] for e in harness.login_stats()["throttled"]],
+                         [600.0, "past the 700s backoff cap"])
+        harness.reset()
+        harness.backoff_cap = 10000
+        self.assertIsNone(harness.principal("ben"))
+        self.assertEqual(harness.login_stats()["throttled"][-1]["gave_up"], f"{fp.LOGIN_ATTEMPTS} login attempts")
+        self.assertEqual(harness.login_stats()["login_requests"], fp.LOGIN_ATTEMPTS)
+
+    def test_a_restart_package_reset_restarts_its_target_when_given_one(self):
+        manifest = self.stub("cookie_session", "restart", stub_args=("--login-limit", "1", "--login-window", "600"))
+        prepared = fp.prepare(manifest, self.tmp / "run-restart")
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 5000)
+        harness.sleep = lambda seconds: None
+        self.assertIsNotNone(harness.principal("amy"))
+        note = harness.reset()
+        self.assertEqual(note["restarted"], False)
+        self.assertIn("throttle carry over", note["note"])
+        self.assertIsNone(harness.principal("ben"))  # the throttle carried over
+        self.assertEqual(harness.reset(target=target), {"kind": "restart", "restarted": True})
+        self.assertEqual(harness.principal("ben").subject(), "s-ben")
+        self.assertEqual(harness.restarts, 1)
+
+    def test_a_cookie_session_binds_its_session_cookie_whatever_its_token_name(self):
+        harness = self.live(self.stub(stub_args=("--cookie-name", "app.access_token")), "dotted")
+        lines, source = fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)
+        tables = tomllib.loads("\n".join(lines))["credentials"]
+        self.assertEqual({t["cookie"] for t in tables.values()}, {"app.access_token"})
+        self.assertEqual((source, harness.binding_notes), ("relogin", []))
+
+    def test_a_token_login_leaves_unneeded_incidental_cookies_out_and_says_so(self):
+        harness = self.live(self.stub("bearer_token", stub_args=("--extra-cookie", "app.trace")), "incidental")
+        lines, _ = fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)
+        tables = tomllib.loads("\n".join(lines))["credentials"]
+        self.assertEqual(set(tables), {"amy", "amy_verify"})
+        for table in tables.values():
+            self.assertEqual((table["header"], table["scheme"], table.get("also")), ("Authorization", "Token", None))
+        self.assertEqual(len(harness.binding_notes), 2)
+        self.assertIn("incidental cookies ['app.trace'] not bound", harness.binding_notes[0])
+
+    def test_a_token_login_binds_cookies_the_identity_probe_needs(self):
+        harness = self.live(self.stub("web_api"), "needed")
+        # The web_api stub's /me needs the cookie: drop the cookie-session
+        # login to make every principal a token login that still holds it.
+        principal = harness.login("amy")
+        principal.cookie_auth = False
+        cookies, note = fp.session_cookies(harness, principal, "amy")
+        self.assertEqual(set(cookies), {"pre", "sid"})
+        self.assertIn("bound: the identity probe does not answer as the account without them", note)
+
     def live(self, manifest, name):
         """A started stub target and a referee harness on it; stopped at cleanup."""
         prepared = fp.prepare(manifest, self.tmp / f"run-{name}")
@@ -546,6 +668,151 @@ class Packages(unittest.TestCase):
 
     def errors_with(self, manifest, scourge):
         return "\n".join(fp.validate(manifest, scourge))
+
+
+STUB_REGISTRY = """[identity]
+path = "/me"
+subject = "/profile/subject"
+
+[resources.notes]
+fields = { note = "/note/text" }
+read = { method = "GET", path = "/notes/{id}" }
+create = { method = "POST", path = "/notes", key = "/note/id" }
+delete = { method = "DELETE", path = "/notes/{id}" }
+"""
+
+STUB_BOUND_ENGAGEMENT = """schema_version = "scourge.engagement.v1"
+
+[engagement]
+objective = "Assess access to the stub notes"
+pass = "pass.stub-notes"
+instrument = { kind = "teapot", project = "project.teapot.stub" }
+target_version = "version.stub.v1"
+required_custody = "shared"
+required_enforcement = "none"
+allow_effects = ["observe", "plant"]
+max_verify_runs = 5
+retest_miss_threshold = 0.05
+audience = "internal"
+""" + "".join(f"""
+[principal.{name}]
+session = "session.{name}"
+verifier_session = "session.{name}.verify"
+groups = ["group.{name}"]
+identity_probe = {{ operation = "operation.identity.probe", subject = "selector.identity.subject" }}
+""" for name in ("amy", "ben")) + """
+[property.notes]
+resource = "resource.notes"
+read = "operation.notes.read"
+plant = { operation = "operation.notes.create", id_from = "selector.notes.response.id", fields = ["selector.notes.note"] }
+remove = "operation.notes.delete"
+readers = "owner"
+policy = "Only a note's owner may read it."
+"""
+
+NATIVE = {key: fp.os.environ.get(f"SCOURGE_NATIVE_{key.upper()}") for key in ("teapot", "investigation")}
+
+
+@unittest.skipUnless(fp.os.environ.get("SCOURGE_BIN") and all(NATIVE.values()),
+                     "native: needs SCOURGE_BIN and the pinned Teapot and Investigation; "
+                     "run `just fixture-package-native-binding TEAPOT INVESTIGATION`")
+class NativeBinding(unittest.TestCase):
+    """bn-18wy, live: `scourge init --runtime` binds what the package's login
+    sets, with the built scourge and the pinned instruments. A cookie session
+    whose cookie is `app.access_token` (an RFC 6265 token that the old
+    `[A-Za-z0-9_-]` check refused with SCHEMA_INVALID), and a bearer login
+    that also sets the incidental cookie `app.trace`, which is not bound."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fpn-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def bind(self, auth: str, stub_args: tuple[str, ...], key: str = "") -> tuple[dict, dict, list[str]]:
+        auth_dir = auth + key
+        root = self.tmp / f"pkg-{auth_dir}"
+        root.mkdir()
+        shutil.copyfile(HERE / "tests" / "stub_target.py", root / "stub_target.py")
+        (root / "truth.json").write_text(json.dumps(STUB_TRUTH))
+        (root / "engagement.toml").write_text(STUB_BOUND_ENGAGEMENT)
+        (root / "operator").mkdir()
+        (root / "operator" / "registry.toml").write_text(STUB_REGISTRY)
+        manifest = stub_manifest(auth, "admin_http").replace(
+            '"{package_dir}/client-secret"',
+            '"{package_dir}/client-secret", ' + ", ".join(json.dumps(a) for a in stub_args))
+        (root / "package.toml").write_text(manifest)
+        manifest = fp.load_package(root)
+        prepared = fp.prepare(manifest, self.tmp / f"run-{auth_dir}")
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 1000)
+        harness.reset()
+        operator = self.tmp / f"op-{auth_dir}"
+        (operator / "creds").mkdir(parents=True, mode=0o700)
+        operator.chmod(0o700)
+        credentials, _ = fp.operator_sessions(harness, tomllib.loads(STUB_BOUND_ENGAGEMENT), operator / "creds")
+        now = time.time()
+
+        def stamp(moment: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+
+        (operator / "pass.toml").write_text(f"""format = 1
+id = "pass.stub-notes"
+name = "bn-18wy native binding"
+
+[approval]
+owner = "local operator"
+reference = "bn-18wy"
+operator = "local operator"
+valid_from = "{stamp(now - 300)}"
+valid_until = "{stamp(now + 3600)}"
+revoked = false
+
+[[destination]]
+label = "stub"
+address = "127.0.0.1"
+protocol = "tcp"
+ports = [{target.port}]
+
+[ceilings]
+requests = 100
+""")
+        (operator / "pass.toml").chmod(0o600)
+        lines = ['schema_version = "scourge.operator-runtime.v1"', f'origin = "http://{target.authority}"',
+                 'environment = "simulated"', f'home = "{operator / "home"}"', f'pass = "{operator / "pass.toml"}"',
+                 'owner = "amy"', "", "[executables]", f'teapot = "{NATIVE["teapot"]}"',
+                 f'investigation = "{NATIVE["investigation"]}"']
+        lines += credentials + fp.registry_lines(fp.operator_registry(manifest), operator)
+        (operator / "runtime.toml").write_text("\n".join(lines) + "\n")
+        (operator / "runtime.toml").chmod(0o600)
+        engagement = operator / "engagement.toml"
+        engagement.write_text(STUB_BOUND_ENGAGEMENT)
+        env = {"PATH": fp.os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.tmp / "home"),
+               "XDG_STATE_HOME": str(self.tmp / "state")}
+        scourge = str(Path(fp.os.environ["SCOURGE_BIN"]).resolve())
+        proc = subprocess.run([scourge, "--format", "json", "init", str(self.tmp / f"ws-{auth_dir}"), "--engagement",
+                               str(engagement), "--runtime", str(operator / "runtime.toml")],
+                              cwd=self.tmp, env=env, capture_output=True, text=True, timeout=600)
+        bound = json.loads(proc.stdout or "{}")
+        for step in bound.get("host_steps") or []:
+            self.addCleanup(subprocess.run, step["argv"], capture_output=True, timeout=60, check=False)
+        return bound, tomllib.loads("\n".join(credentials))["credentials"], harness.binding_notes
+
+    def test_a_dotted_session_cookie_binds(self):
+        # `-lead.id` also checks that Teapot gets the name as one
+        # `--cookie=NAME=-` word: a separate word starting with `-` is a flag.
+        for index, name in enumerate(("app.access_token", "-lead.id")):
+            with self.subTest(name):
+                bound, tables, notes = self.bind("cookie_session", (f"--cookie-name={name}",), str(index))
+                self.assertEqual({t["cookie"] for t in tables.values()}, {name})
+                self.assertEqual(notes, [])
+                self.assertTrue(bound.get("ok"), json.dumps(bound)[-1500:])
+
+    def test_a_token_login_binds_its_header_and_not_its_incidental_cookie(self):
+        bound, tables, notes = self.bind("bearer_token", ("--extra-cookie", "app.trace"))
+        self.assertTrue(bound.get("ok"), json.dumps(bound)[-1500:])
+        self.assertEqual({(t.get("header"), t.get("also")) for t in tables.values()}, {("Authorization", None)})
+        self.assertEqual(len(notes), 4)
 
 
 if __name__ == "__main__":
