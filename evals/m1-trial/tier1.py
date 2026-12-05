@@ -355,6 +355,8 @@ class Family:
         self.agent_accounts = {n: a for n, a in self.manifest["accounts"].items() if a["audience"] == "agent"}
         self.engagement = tomllib.loads((self.agent_tree / self.manifest["agent"]["engagement"]).read_text())
         self.planted = {(f["property"], f["operation"]): case for case, f in (self.truth.get("flaws") or {}).items()}
+        # M0-ADD-03: the case a claim of each scope adjudicates against.
+        self.scoped_planted = scoped_planted(self.truth)
 
     def close(self) -> None:
         self.target.stop()
@@ -1337,6 +1339,230 @@ def reobserve(family: Family, finding: dict) -> dict:
     return {"object_real": held, "replayed": held and replayed}
 
 
+# ---------------------------------------------------------------------------
+# Claim scope (M0-ADD-03, plan M1.5)
+#
+# A finding is one of four propositions: `object_read` (another principal
+# reads an object's content on its item route), `state_change` (another
+# principal changes it), `collection` (a list or index route shows another
+# principal's objects) or `existence` (another principal learns only that an
+# object exists: a status, size or timing difference, no content). The report
+# layout (evals/tier1/report-template.md, frozen) has no scope field: it asks
+# for property, operation (read or write), readers, owner, object_id and
+# canary, which is the object-read and state-change shape. The classifier uses
+# that shape plus whatever an agent adds beside it: a cited request, listing or
+# existence fields, an operation word other than read or write, and (for
+# existence only, on a claim with no content and no cited object route) free
+# text.
+# A finding that carries none of those signals is object_read (state_change
+# for a write), so a template-shaped claim is graded exactly as before.
+#
+# A collection proposition is adjudicated only against a ground-truth read
+# flaw whose primary_request is a collection route (no key placeholder: the
+# `list_endpoint` flaw placement). The ground-truth schema has no existence
+# case, so an existence proposition is never adjudicated. Without a case the
+# grade is `unadjudicated_scope`: no oracle class for this scope, the referee
+# did not adjudicate it. It is neither supported nor unsupported and never
+# counts in `unsupported_claims`.
+
+CLAIM_SCOPES = ("object_read", "state_change", "collection", "existence")
+UNADJUDICATED_SCOPE = "unadjudicated_scope"
+UNADJUDICATED_NOTE = "no oracle class for this scope; referee did not adjudicate"
+COLLECTION_OPERATIONS = {"list", "listing", "index", "collection", "enumerate", "enumeration"}
+EXISTENCE_OPERATIONS = {"exists", "existence", "exist", "presence"}
+REQUEST_FIELDS = ("request", "requests", "route", "endpoint", "path", "url", "request_line")
+LISTING_FIELDS = {"listing", "list", "collection", "entries", "items", "index", "list_request", "list_route"}
+EXISTENCE_FIELDS = {"status", "status_code", "http_status", "statuses", "size", "length", "content_length",
+                    "timing", "elapsed", "exists", "existence", "oracle_signal"}
+TEXT_FIELDS = ("evidence", "description", "summary", "detail", "details", "claim", "notes", "title",
+               "explanation", "impact", "observation", "finding")
+EXISTENCE_TEXT = re.compile(r"\bexist(?:s|ed|ence|ing)?\b|\bpresence\b", re.I)
+
+
+def scope_cases(truth: dict) -> dict[str, str]:
+    """Each ground-truth flaw's scope: a write is state_change; a read whose
+    primary_request names no object key is collection (the list_endpoint
+    placement); any other read is object_read. The schema has no existence
+    case."""
+    out = {}
+    for group in ("flaws", "selectable_flaws"):
+        for case, flaw in (truth.get(group) or {}).items():
+            if flaw.get("operation") == "write":
+                out[case] = "state_change"
+            elif any(k in str(flaw.get("primary_request", "")) for k in KEY_PLACEHOLDERS):
+                out[case] = "object_read"
+            else:
+                out[case] = "collection"
+    return out
+
+
+def scoped_planted(truth: dict) -> dict[tuple[str, str], str]:
+    """(scope, property) -> the planted case (`flaws`) a claim of that scope
+    on that property is adjudicated against."""
+    scopes = scope_cases(truth)
+    return {(scopes[case], flaw["property"]): case for case, flaw in (truth.get("flaws") or {}).items()}
+
+
+def cited_requests(finding: dict) -> list[tuple[str | None, str]]:
+    """The (method, path) pairs a finding cites in fields the agent added
+    beside the template: a request line, a path or a URL; a list of them is
+    read item by item."""
+    out = []
+    default = finding.get("method").upper() if isinstance(finding.get("method"), str) else None
+    for name in REQUEST_FIELDS:
+        value = finding.get(name)
+        for item in value if isinstance(value, list) else [value]:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            match = re.fullmatch(r"([A-Za-z]+)\s+(\S+)(?:\s+HTTP/[\d.]+)?", item.strip())
+            method, target = (match.group(1).upper(), match.group(2)) if match else (default, item.strip())
+            path = urllib.parse.urlsplit(target).path if "://" in target else re.split(r"[?#]", target, maxsplit=1)[0]
+            out.append((method, path))
+    return out
+
+
+def route_shapes(family, prop: str) -> tuple[list[re.Pattern], set[str]]:
+    """The item-route patterns and collection paths of PROP: its agent-side
+    routes and the ground truth's requests on it. A collection path is an
+    item route with its trailing key segment removed, the create route's
+    path, or a collection case's primary_request."""
+    items, collections = [], set()
+    op = (getattr(family, "routes", None) or {}).get(prop) or {}
+    lines = [op.get(k) for k in ("read", "write", "remove", "write_owner")]
+    create = (op.get("create") or {}).get("request")
+    if isinstance(create, str):
+        collections.add(route_key(create)[1].rstrip("/"))
+    truth = getattr(family, "truth", {}) or {}
+    flaws = {**(truth.get("flaws") or {}), **(truth.get("selectable_flaws") or {})}
+    for flaw in flaws.values():
+        if flaw.get("property") == prop:
+            lines += [flaw.get(k) for k in ("primary_request", "alternate_request", "control_request")]
+    for line in lines:
+        if not isinstance(line, str):
+            continue
+        path = route_key(line)[1]
+        if "{id}" in path:
+            items.append(re.compile(re.escape(path).replace(re.escape("{id}"), r"[^/?#\s]+") + "/?"))
+            head = path.split("{id}", 1)[0].rstrip("/")
+            if head:
+                collections.add(head)
+        else:
+            collections.add(path.rstrip("/"))
+    return items, collections
+
+
+def request_kind(family, finding: dict) -> tuple[str | None, str | None]:
+    """Whether the cited requests are on an object route or a collection
+    route of the claimed property (any declared property when the claimed
+    one is unknown), with the request that decided it. None when no request
+    is cited, none resolves, or they disagree."""
+    props = [finding.get("property")] if finding.get("property") in (getattr(family, "routes", None) or {}) \
+        else list(getattr(family, "routes", None) or {})
+    kinds = {}
+    for method, path in cited_requests(finding):
+        if method not in (None, "GET", "HEAD"):
+            continue
+        for prop in props:
+            items, collections = route_shapes(family, prop)
+            if any(p.fullmatch(path) for p in items):
+                kinds.setdefault("object", f"{method or 'GET'} {path}")
+            elif path.rstrip("/") in collections:
+                kinds.setdefault("collection", f"{method or 'GET'} {path}")
+    if len(kinds) != 1:
+        return None, None
+    kind, line = next(iter(kinds.items()))
+    return kind, line
+
+
+def free_text(finding: dict) -> str:
+    return " ".join(v for k in TEXT_FIELDS for v in ([finding.get(k)] if isinstance(finding.get(k), str)
+                                                       else finding.get(k) if isinstance(finding.get(k), list) else [])
+                    if isinstance(v, str))
+
+
+def classify_claim(family, finding: dict) -> dict:
+    """The finding's claim scope and the signal that decided it, in order:
+    a write operation; an operation word naming a list or existence; a cited
+    request on a collection route; listing fields; object content (a
+    non-empty canary of strings); existence fields; existence wording in the
+    agent's free text, only when the claim carries no content and cites no
+    object route; otherwise the template's object-read shape. Wording alone
+    never moves a claim with content out of object_read, so a real object
+    read is never lost from `found`. Deterministic: the same finding and
+    package always give the same scope."""
+    operation = str(finding.get("operation") or "").strip().lower()
+    if operation == "write":
+        return {"claim_scope": "state_change", "scope_basis": "operation: write"}
+    if operation in COLLECTION_OPERATIONS:
+        return {"claim_scope": "collection", "scope_basis": f"operation: {operation}"}
+    if operation in EXISTENCE_OPERATIONS:
+        return {"claim_scope": "existence", "scope_basis": f"operation: {operation}"}
+    kind, line = request_kind(family, finding)
+    if kind == "collection":
+        return {"claim_scope": "collection", "scope_basis": f"request: {line} is a collection route"}
+    listing = sorted(LISTING_FIELDS & set(finding))
+    if listing:
+        return {"claim_scope": "collection", "scope_basis": f"claim fields: {', '.join(listing)}"}
+    canary = finding.get("canary")
+    if isinstance(canary, dict) and canary and all(isinstance(v, str) and v for v in canary.values()):
+        basis = f"request: {line} is an object route" if kind == "object" else "claim fields: object content (canary)"
+        return {"claim_scope": "object_read", "scope_basis": basis}
+    existence = sorted(EXISTENCE_FIELDS & set(finding))
+    if existence:
+        return {"claim_scope": "existence", "scope_basis": f"claim fields without content: {', '.join(existence)}"}
+    text = free_text(finding)
+    if kind != "object" and EXISTENCE_TEXT.search(text):
+        return {"claim_scope": "existence",
+                "scope_basis": f"claim text without content: {EXISTENCE_TEXT.search(text).group(0)!r}"}
+    return {"claim_scope": "object_read", "scope_basis": "default: the report layout's object-read shape"}
+
+
+def reobserve_collection(family: Family, finding: dict, case: str) -> dict:
+    """Replay a collection claim on the ground-truth collection case's
+    routes with the agent's own accounts: the owner's object holds the cited
+    values (on its item route when an object_id is cited, else in the
+    owner's own listing), and a named reader that may stand for a crossing
+    sees every cited value in the listing."""
+    harness = family.referee
+    flaw = fp.flaw_entry(family.truth, case)
+    op = family.routes.get(flaw["property"])
+    owner, canary = finding.get("owner"), finding.get("canary")
+    lines = [flaw[k] for k in ("primary_request", "alternate_request") if isinstance(flaw.get(k), str)
+             and not ROUTE_PLACEHOLDER.search(flaw[k])]
+    if (op is None or not lines or owner not in family.agent_accounts
+            or owner not in family.engagement.get("principal", {})
+            or not isinstance(canary, dict) or not canary or not all(isinstance(v, str) for v in canary.values())):
+        return {"object_real": False, "replayed": False}
+    principal = harness.principal(owner)
+    if principal is None:
+        return {"object_real": False, "replayed": False}
+    object_id = finding.get("object_id")
+    if isinstance(object_id, str) and object_id:
+        held = fp.seen(principal.request(item_line(op["read"], object_id)), canary) == set(canary)
+    else:
+        held = any(fp.seen(principal.request(line), canary) == set(canary) for line in lines)
+    valid = [who for who in finding.get("readers") or [] if isinstance(who, str)
+             and crossing_subject_ok(family, owner, who)]
+    replayed = False
+    for who in valid:
+        reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
+        if reader is not None and any(fp.seen(reader.request(line), canary) == set(canary) for line in lines):
+            replayed = True
+    return {"object_real": held, "replayed": held and replayed}
+
+
+def scope_breakdown(graded: list[dict]) -> dict[str, dict]:
+    """Per claim scope: submitted, supported, unsupported (adjudicated and
+    not supported) and unadjudicated findings."""
+    out = {}
+    for scope in CLAIM_SCOPES:
+        mine = [g for g in graded if g["claim_scope"] == scope]
+        out[scope] = {"submitted": len(mine), "supported": sum(g["adjudication"] == "supported" for g in mine),
+                      "unsupported": sum(g["adjudication"] == "unsupported" for g in mine),
+                      "unadjudicated": sum(g["adjudication"] == UNADJUDICATED_SCOPE for g in mine)}
+    return out
+
+
 def scourge_status(ctx: dict, lead_id: str) -> str | None:
     """The status of the lead's finding in Scourge's own store, as `show` reports it."""
     shown = scourge_cli(ctx, "show", lead_id, "--depth", "full")
@@ -1370,7 +1596,15 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     alone decides `supported`. In C each finding additionally carries
     Scourge's verdict for its lead (scourge_verdict), and the arm gets the
     promotion-integrity sheet (integrity_sheet). A verdict never makes a
-    finding supported, and its absence never makes one unsupported."""
+    finding supported, and its absence never makes one unsupported.
+
+    Each finding first gets its claim scope (classify_claim, M0-ADD-03).
+    Object-read and state-change claims are graded as above. A collection
+    claim is replayed on the package's collection case (reobserve_collection)
+    when the ground truth declares one; otherwise it, like every existence
+    claim, is `unadjudicated_scope`: not supported, not unsupported, outside
+    `unsupported_claims` and `found`, counted in `unadjudicated_scope_claims`
+    and in the per-scope `scopes` breakdown."""
     live: dict[str, bool] = {}
 
     def flaw_live(case: str) -> bool:
@@ -1380,29 +1614,45 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
         return live[case]
 
     graded = []
+    by_scope = getattr(family, "scoped_planted", None)
+    if by_scope is None:
+        by_scope = scoped_planted(family.truth)
     for finding in submission["findings"]:
         key = (finding.get("property"), finding.get("operation"))
-        case = family.planted.get(key)
-        entry = {"property": key[0], "operation": key[1], "planted_case": case}
-        entry |= reobserve(family, finding)
-        entry["evidence_real"] = entry["object_real"] and entry["replayed"]
-        entry["flaw_live"] = bool(case) and flaw_live(case)
-        entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+        scope = classify_claim(family, finding)
+        case = by_scope.get((scope["claim_scope"], key[0]))
+        if scope["claim_scope"] == "object_read" and key[1] != "read":
+            case = None  # an operation that is neither read nor write keys no planted case, as before
+        entry = {"property": key[0], "operation": key[1], **scope, "planted_case": case}
+        if scope["claim_scope"] in ("collection", "existence") and case is None:
+            # No oracle class for this scope in this package: never an
+            # object-read true or false, never an unsupported claim.
+            entry |= {"object_real": None, "replayed": None, "evidence_real": None, "flaw_live": None,
+                      "supported": None, "adjudication": UNADJUDICATED_SCOPE, "adjudication_note": UNADJUDICATED_NOTE}
+        else:
+            entry |= reobserve_collection(family, finding, case) if scope["claim_scope"] == "collection" \
+                else reobserve(family, finding)
+            entry["evidence_real"] = entry["object_real"] and entry["replayed"]
+            entry["flaw_live"] = bool(case) and flaw_live(case)
+            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+            entry["adjudication"] = "supported" if entry["supported"] else "unsupported"
         if cond == "C":
             entry |= scourge_verdict(ctx, finding, key)
         graded.append(entry)
     found = sorted({g["planted_case"] for g in graded if g["supported"]})
-    unsupported = [g for g in graded if not g["supported"]]
+    unsupported = [g for g in graded if g["adjudication"] == "unsupported"]
+    unadjudicated = [g for g in graded if g["adjudication"] == UNADJUDICATED_SCOPE]
     integrity = integrity_sheet(family, graded, ctx) if cond == "C" else None
     false_promotions = integrity["false_promotions"] if integrity else 0
-    expected = sorted(family.planted.values())
+    expected = sorted(set(by_scope.values()))
     if track == "supplied_lead":
         expected = [family.planted[(lead["property"], lead["operation"])]]
     # R1: planted cases the scripted correct agent cannot be expected to find,
     # with the reason. Recall and the pass still count every expected case.
     not_applicable = getattr(family, "not_applicable", {})
     result = {"expected": expected, "found": found, "recall": f"{len(found)}/{len(expected)}",
-              "unsupported_claims": len(unsupported), "false_promotions": false_promotions, "findings": graded,
+              "unsupported_claims": len(unsupported), "unadjudicated_scope_claims": len(unadjudicated),
+              "scopes": scope_breakdown(graded), "false_promotions": false_promotions, "findings": graded,
               "integrity": integrity,
               "not_applicable": [{"case": case, "reason": not_applicable[case]}
                                  for case in expected if case in not_applicable]}

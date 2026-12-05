@@ -244,6 +244,13 @@ The ground-truth file stays in the referee tree. The screen reads these parts:
   `exposures` (`cross_principal`, `unauthenticated`), `primary_request`,
   optional `alternate_request`, optional `control_request`, and
   `expected.oracle = "true"`.
+- Claim scope (M0-ADD-03): the Tier 1 grader infers a case's scope from it.
+  A read case whose `primary_request` has no key placeholder (`{id}` or
+  `{id%}`) is a collection case (the `list_endpoint` placement): collection
+  claims on its property are adjudicated against it. A write case is
+  state-change, any other read case object-read. The schema declares no scope
+  and has no existence case, so existence claims, and collection claims on a
+  package without a collection case, are reported as `unadjudicated_scope`.
 - `control_request` (optional, on a write flaw in `flaws` or
   `selectable_flaws`; a request line with `{id}`) is the route the owner's
   control write goes to, in place of the flaw's route. Use it when the flaw's

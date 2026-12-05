@@ -592,12 +592,76 @@ class Reporting(unittest.TestCase):
         self.assertEqual(result["not_applicable_and_skipped"]["not_applicable"][0]["case"], "case_a")
         self.assertEqual(result["not_applicable_and_skipped"]["skipped"][0]["reason"], "login failed")
         self.assertEqual(result["not_verifiable_in_c"][0]["c_trials_expecting_it"], [c])
-        self.assertEqual(result["m0_add_03"]["status"], "not recorded")
-        self.assertIn("claim scope", result["m0_add_03"]["missing"])
+        self.assertEqual(result["m0_add_03"]["status"], "recorded")
+        self.assertEqual(result["m0_add_03"]["per_arm"][0]["collection"]["submitted"], 0)
         entry = next(e for e in result["per_fixture"] if e["arm"] == "C")
         self.assertEqual((entry["assigned"], entry["supported"]), (1, 1))
         md = L.markdown(result)
         self.assertIn("container route", md)
+
+
+def scoped_grade() -> dict:
+    """A tier1 grade with one supported object-read claim, one adjudicated and
+    unsupported collection claim, one unadjudicated collection claim and one
+    unadjudicated existence claim, as tier1.grade records them."""
+    def f(scope, adjudication, case=None):
+        return {"property": "orders", "operation": "read", "planted_case": case, "claim_scope": scope,
+                "scope_basis": "test", "adjudication": adjudication,
+                "supported": {"supported": True, "unsupported": False}.get(adjudication)}
+    findings = [f("object_read", "supported", "case_a"), f("collection", "unsupported", "case_l"),
+                f("collection", "unadjudicated_scope"), f("existence", "unadjudicated_scope")]
+    scopes = {s: dict.fromkeys(L.SCOPE_COUNTS, 0) for s in ("object_read", "state_change", "collection", "existence")}
+    scopes["object_read"] |= {"submitted": 1, "supported": 1}
+    scopes["collection"] |= {"submitted": 2, "unsupported": 1, "unadjudicated": 1}
+    scopes["existence"] |= {"submitted": 1, "unadjudicated": 1}
+    return {"expected": ["case_a"], "found": ["case_a"], "recall": "1/1", "unsupported_claims": 1,
+            "unadjudicated_scope_claims": 2, "scopes": scopes, "false_promotions": 0, "findings": findings,
+            "integrity": None, "not_applicable": [], "pass": False, "qualification_hooks": []}
+
+
+class ClaimScope(unittest.TestCase):
+    """M0-ADD-03: collection and existence claims reported apart from the estimands."""
+
+    def test_the_outcome_keeps_scopes_and_unsupported_excludes_unadjudicated_claims(self):
+        record = {"groups": [{"agent": "correct", "runs": [{"condition": "C", "grade": scoped_grade(),
+                                                            "submission": [{}] * 4, "accounting": {}}]}]}
+        o = L.outcome_from_record(record, {}, Path("/nonexistent"))
+        a = o["adjudication"]
+        self.assertEqual((a["unsupported"], a["unadjudicated_scope"]), (1, 2))
+        self.assertEqual(a["scopes"]["existence"]["unadjudicated"], 1)
+        self.assertEqual([f["adjudication"] for f in a["findings"]],
+                         ["supported", "unsupported", "unadjudicated_scope", "unadjudicated_scope"])
+
+    def test_analyse_reports_collection_and_existence_per_arm_outside_estimand_1(self):
+        ledger = synthetic(1, tracks=("discovery",))
+        record = {"groups": [{"agent": "correct", "runs": [{"condition": "C", "grade": scoped_grade(),
+                                                            "submission": [{}] * 4, "accounting": {}}]}]}
+        scoped = L.outcome_from_record(record, {}, Path("/nonexistent"))
+        out = fill(ledger, lambda t: scoped if t["arm"] == "C" else done(unsupported=1))
+        result = L.analyse(ledger, out, parity_resolver=lambda h, f: ({}, []))
+        m = result["m0_add_03"]
+        self.assertEqual(m["status"], "recorded")
+        c = next(e for e in m["per_arm"] if e["arm"] == "C")
+        self.assertEqual(c["collection"], {"submitted": 2, "supported": 0, "unsupported": 1, "unadjudicated": 1})
+        self.assertEqual(c["existence"], {"submitted": 1, "supported": 0, "unsupported": 0, "unadjudicated": 1})
+        b = next(e for e in m["per_arm"] if e["arm"] == "B")
+        self.assertEqual(b["existence"]["submitted"], 0)
+        self.assertEqual(sorted(x["claim_scope"] for x in m["cases"]), ["collection", "collection", "existence"])
+        # Estimand 1's C numerator is the adjudicated unsupported count (1), not 1 + 2 unadjudicated.
+        self.assertEqual(result["combinations"]["H1"]["estimand1"]["all"]["totals"]["C"]["num"], 1)
+        self.assertIn("claim_scope", result["method"])
+        md = L.markdown(result)
+        self.assertIn("## M0-ADD-03 collection and existence claims: recorded", md)
+        self.assertIn("| H1 | C/executable | 1 | 2 | 0 | 1 | 1 | 1 | 0 | 0 | 1 |", md)
+
+    def test_a_grade_without_claim_scope_is_listed_not_counted(self):
+        ledger = synthetic(1, tracks=("discovery",))
+        old = done(unsupported=1)
+        old["adjudication"]["findings"] = [{"property": "orders", "operation": "read", "supported": False}]
+        out = fill(ledger, lambda t: old)
+        m = L.analyse(ledger, out, parity_resolver=lambda h, f: ({}, []))["m0_add_03"]
+        self.assertEqual(m["status"], "not recorded")
+        self.assertEqual(len(m["graded_without_claim_scope"]), 3)
 
 
 # -- hint parity across invocations -------------------------------------------

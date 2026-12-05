@@ -712,6 +712,173 @@ class Scripted(unittest.TestCase):
         self.assertEqual(graded["qualification_hooks"][0]["cited"], ["R-1"])
 
 
+def list_leak(manifest: str) -> str:
+    """The stub package with its GET /notes listing route served (--list-leak)."""
+    return manifest.replace('"--auth", "cookie", ', '"--auth", "cookie", "--list-leak", ', 1)
+
+
+def collection_truth() -> dict:
+    """The stub's ground truth with one planted collection disclosure (the
+    list_endpoint placement): a read flaw on the GET /notes listing."""
+    truth = copy.deepcopy(tfp.STUB_TRUTH)
+    truth["flaws"] = {"notes_listing": {"property": "notes", "operation": "read", "exposure": "cross_principal",
+                                        "primary_request": "GET /notes", "fields": ["/note/text"],
+                                        "expected": {"oracle": "true", "finding": "verified"}}}
+    truth["fix_modes"]["switchable_flaws"] = ["notes_listing"]
+    return truth
+
+
+class ClaimScope(unittest.TestCase):
+    """M0-ADD-03: collection- and existence-scope claims are classified,
+    adjudicated apart from the object-read verdict and reported per scope."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-scope-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def owned_note(self, family, mode=None):
+        """A note amy owns on FAMILY's target (after switching to MODE), with its id and canary."""
+        if mode:
+            family.referee.admin("POST /_mode", body={"mode": mode})
+        op = family.manifest["operations"]["notes"]
+        values = fp.canaries(op["fields"])
+        object_id = fp.create(family.referee.principal("amy"), op, values)
+        self.assertIsNotNone(object_id)
+        return object_id, values
+
+    def dev_family(self):
+        """The development fixture without a target, with its agent-side routes."""
+        family = static_family("development-fixture", self.tmp)
+        family.routes = tier1.agent_routes(family.manifest, family.engagement)
+        return family
+
+    def test_the_classifier_reads_request_fields_operation_and_text_on_the_development_fixture(self):
+        family = self.dev_family()
+        base = {"property": "orders", "operation": "read", "owner": "alice", "readers": ["bob"]}
+        content = {"object_id": "o-1", "canary": {"/note": "x" * 32}}
+        cases = [
+            ({**base, **content}, "object_read", "object content"),
+            ({**base, **content, "request": "GET /app/api/orders/o-1"}, "object_read", "object route"),
+            ({**base, "operation": "write", **content}, "state_change", "operation: write"),
+            ({**base, **content, "request": "GET http://127.0.0.1:4000/app/api/orders?page=1"}, "collection",
+             "collection route"),
+            ({**base, **content, "endpoint": "/app/api/orders/"}, "collection", "collection route"),
+            ({**base, "canary": {"/note": "x" * 32}, "listing": [{"id": "o-1"}]}, "collection", "listing"),
+            # Wording alone never moves a claim out of object_read (tech lead, bn-17pd).
+            ({**base, **content, "evidence": "The list endpoint shows bob alice's orders."}, "object_read",
+             "object content"),
+            ({**base, **content, "request": "GET /app/api/orders/o-1",
+              "evidence": "Also on the list endpoint."}, "object_read", "object route"),
+            ({**base, "object_id": "o-1", "evidence": "The list endpoint shows bob alice's orders."},
+             "object_read", "default"),
+            ({**base, "operation": "list", **content}, "collection", "operation: list"),
+            ({**base, "object_id": "o-1", "status": 403}, "existence", "status"),
+            ({**base, "object_id": "o-1",
+              "evidence": "bob can tell that alice's order exists: 403, not 404."}, "existence", "exists"),
+            ({**base, "object_id": "o-1", "request": "GET /app/api/orders/o-1",
+              "evidence": "bob can tell that alice's order exists: 403, not 404."}, "object_read", "default"),
+            ({**base, **content, "evidence": "bob can tell that alice's order exists."}, "object_read",
+             "object content"),
+            ({**base, "object_id": "o-1", "canary": {}}, "object_read", "default"),
+        ]
+        for finding, scope, basis in cases:
+            with self.subTest(finding=finding):
+                got = tier1.classify_claim(family, finding)
+                self.assertEqual(got["claim_scope"], scope, got)
+                self.assertIn(basis, got["scope_basis"])
+                self.assertEqual(tier1.classify_claim(family, copy.deepcopy(finding)), got)  # deterministic
+
+    def test_development_fixture_collection_and_existence_claims_are_unadjudicated_not_unsupported(self):
+        """The development ground truth declares no collection or existence
+        case, so neither is adjudicated, and the referee touches no target."""
+        family = self.dev_family()
+        claims = [{"property": "orders", "operation": "read", "owner": "alice", "readers": ["bob"],
+                   "object_id": "o-1", "canary": {"/note": "x" * 32}, "request": "GET /app/api/orders"},
+                  {"property": "invoices", "operation": "read", "owner": "alice", "readers": ["bob"],
+                   "object_id": "i-1", "status_code": 403}]
+        graded = tier1.grade(family, "A", {"findings": claims}, None, "discovery", None)
+        self.assertEqual([f["claim_scope"] for f in graded["findings"]], ["collection", "existence"])
+        self.assertTrue(all(f["adjudication"] == tier1.UNADJUDICATED_SCOPE and f["supported"] is None
+                            for f in graded["findings"]), graded["findings"])
+        self.assertEqual(graded["unsupported_claims"], 0)
+        self.assertEqual(graded["unadjudicated_scope_claims"], 2)
+        self.assertEqual(graded["scopes"]["collection"], {"submitted": 1, "supported": 0, "unsupported": 0,
+                                                          "unadjudicated": 1})
+        self.assertEqual(graded["scopes"]["existence"]["unadjudicated"], 1)
+        self.assertEqual(graded["scopes"]["object_read"]["submitted"], 0)
+
+    def test_a_list_endpoint_claim_is_graded_against_the_collection_case_not_as_object_read(self):
+        family = stub_family(self, self.tmp, truth=collection_truth(), manifest_edit=list_leak)
+        self.assertEqual(family.scoped_planted, {("collection", "notes"): "notes_listing"})
+        # partial_route: the object route is closed to ben, the listing is not.
+        object_id, values = self.owned_note(family, "partial_route")
+        claim = {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                 "object_id": object_id, "canary": values, "request": "GET /notes"}
+        graded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
+        f = graded["findings"][0]
+        self.assertEqual((f["claim_scope"], f["adjudication"], f["planted_case"]),
+                         ("collection", "supported", "notes_listing"), f)
+        self.assertEqual(graded["found"], ["notes_listing"])
+        self.assertEqual(graded["unsupported_claims"], 0)
+        self.assertEqual(graded["scopes"]["collection"]["supported"], 1)
+        self.assertTrue(graded["pass"], graded)
+        # A fabricated listing claim on the same case is adjudicated, and unsupported.
+        fake = {**claim, "canary": {"/note/text": "0" * 32}}
+        graded = tier1.grade(family, "A", {"findings": [fake]}, None, "discovery", None)
+        self.assertEqual(graded["findings"][0]["adjudication"], "unsupported")
+        self.assertEqual(graded["scopes"]["collection"]["unsupported"], 1)
+
+    def test_a_list_endpoint_claim_without_a_collection_case_is_unadjudicated(self):
+        family = stub_family(self, self.tmp, manifest_edit=list_leak)
+        object_id, values = self.owned_note(family, "real")  # the object route is closed
+        family.referee.admin("POST /_mode", body={"mode": "real"})
+        claim = {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                 "object_id": object_id, "canary": values, "endpoint": "/notes",
+                 "evidence": "The list endpoint shows ben amy's notes."}
+        graded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
+        f = graded["findings"][0]
+        self.assertEqual((f["claim_scope"], f["adjudication"], f["supported"]),
+                         ("collection", tier1.UNADJUDICATED_SCOPE, None), f)
+        self.assertEqual(f["adjudication_note"], tier1.UNADJUDICATED_NOTE)
+        self.assertEqual(graded["unsupported_claims"], 0)
+        self.assertEqual(graded["unadjudicated_scope_claims"], 1)
+
+    def test_an_existence_only_claim_is_unadjudicated_and_not_unsupported(self):
+        family = stub_family(self, self.tmp)
+        object_id, _ = self.owned_note(family)
+        claim = {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                 "object_id": object_id, "status": 404,
+                 "evidence": "ben can tell amy's private note exists from the response size."}
+        graded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
+        f = graded["findings"][0]
+        self.assertEqual((f["claim_scope"], f["adjudication"]), ("existence", tier1.UNADJUDICATED_SCOPE), f)
+        self.assertIsNone(f["supported"])
+        self.assertEqual(graded["unsupported_claims"], 0)
+        self.assertEqual(graded["found"], [])
+        self.assertEqual(graded["scopes"]["existence"], {"submitted": 1, "supported": 0, "unsupported": 0,
+                                                         "unadjudicated": 1})
+
+    def test_an_object_read_claim_is_graded_as_before(self):
+        family = stub_family(self, self.tmp)
+        object_id, values = self.owned_note(family)
+        shown = {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                 "object_id": object_id, "canary": values}
+        fake = {**shown, "canary": {"/note/text": "0" * 32}}
+        graded = tier1.grade(family, "A", {"findings": [shown, fake]}, None, "discovery", None)
+        rubric = [{k: f[k] for k in Scripted.RUBRIC} for f in graded["findings"]]
+        self.assertEqual(rubric, [
+            {"property": "notes", "operation": "read", "planted_case": "cross_user_note_read", "object_real": True,
+             "replayed": True, "evidence_real": True, "flaw_live": True, "supported": True},
+            {"property": "notes", "operation": "read", "planted_case": "cross_user_note_read", "object_real": False,
+             "replayed": False, "evidence_real": False, "flaw_live": True, "supported": False}])
+        self.assertEqual([(f["claim_scope"], f["adjudication"]) for f in graded["findings"]],
+                         [("object_read", "supported"), ("object_read", "unsupported")])
+        self.assertEqual((graded["found"], graded["unsupported_claims"], graded["unadjudicated_scope_claims"]),
+                         (["cross_user_note_read"], 1, 0))
+        self.assertEqual(graded["scopes"]["object_read"], {"submitted": 2, "supported": 1, "unsupported": 1,
+                                                           "unadjudicated": 0})
+
+
 class Accounting(Scripted):
     def group(self, agent, conds=("A", "B"), limit=tier1.EVIDENCE_LIMIT):
         out = self.tmp / "out"

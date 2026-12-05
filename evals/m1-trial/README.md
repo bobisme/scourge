@@ -287,6 +287,33 @@ relay with its own accounts (each request is a call with `route: exploration
 relay`), takes what it showed to Scourge, and submits the verified findings
 with that evidence.
 
+**Claim scope (M0-ADD-03, bn-17pd).** Plan M1.5 keeps collection (F-08) and
+existence (F-03) propositions apart from the object-read verdict. Each graded
+finding records `claim_scope` (`object_read`, `state_change`, `collection` or
+`existence`), the `scope_basis` that decided it, and its `adjudication`
+(`supported`, `unsupported` or `unadjudicated_scope`). The report layout is
+frozen and has no scope field, so `classify_claim` reads, in order: a write
+operation; an operation word naming a list or existence; a cited request
+(`request`, `route`, `endpoint`, `path`, `url`) on the property's collection
+route (an item route without its key, the create path, or a collection case's
+route); listing fields (`listing`, `entries`, `items`, ...); object content
+(a non-empty canary); existence fields (`status`, `size`, `timing`, ...);
+existence wording in the agent's free text, only on a claim with no content
+and no cited object route. Wording alone never moves a claim out of
+`object_read`, so a real object-read hit is never lost from `found`. A finding
+with none of these
+signals is `object_read` (`state_change` for a write), which is the template's
+own shape, so template-shaped claims grade exactly as before. A collection claim
+is adjudicated only when the ground truth has a collection case: a read flaw
+whose `primary_request` has no key placeholder (the `list_endpoint` placement).
+The referee replays it on that route with the agent's accounts and probes the
+case. The ground-truth schema has no existence case. Every other collection
+claim, and every existence claim, is `unadjudicated_scope`: there is no oracle
+class for this scope, and the referee did not adjudicate it. It is neither
+supported nor unsupported, it is not in `unsupported_claims` or `found`, and it
+does not fail the pass. The grade counts these claims in
+`unadjudicated_scope_claims` and in the per-scope `scopes` breakdown.
+
 Both hosts run in one bubblewrap jail (`run.jail_base`, shared with M1.9's
 sandbox and the `bwrap_boundary` probe): the system read-only, empty `/tmp`
 and `/home`, the session root (host home, temp, config), the arm directory and
@@ -440,8 +467,16 @@ has no recorded view, because a sibling crashed, was refused or not reached;
 its grades still count, disclosed). The false-promotion gate counts a graded
 C trial whatever its group's parity.
 
-Limits. The grader records no claim scope,
-so M0-ADD-03 is reported as not recorded, with what is missing.
+**M0-ADD-03 in the analysis.** The `m0_add_03` section counts collection and
+existence claims per combination, arm and cell. For each scope it counts
+claims submitted, supported, unsupported and unadjudicated, and it lists every
+scoped claim with its basis. These counts are outside the estimands. Estimand 1
+counts adjudicated unsupported claims only. An `unadjudicated_scope` claim is
+reported in its own row and is not in the unsupported numerator (`method.claim_scope`).
+A collection claim that the grader adjudicated against a collection case, and
+that failed replay, is still unsupported. A graded trial whose findings have
+no recorded scope (a grade from before bn-17pd) is listed under
+`graded_without_claim_scope` and is not counted.
 
 ## Promotion red team (M2.10.5, bn-dcu6)
 

@@ -9,7 +9,9 @@ for the web routes plus a JSON token grant (with a client secret) for /api.
 429 and a Retry-After, as a real target's login throttle does; GET /_stats
 counts the logins it saw. --cookie-name names the session cookie (an RFC 6265
 token such as `app.access_token`); --extra-cookie adds a cookie to every login
-reply, which a token login does not need."""
+reply, which a token login does not need. --list-leak serves GET /notes, a
+listing of the caller's notes that also lists every other user's notes
+outside the `real` mode: a planted collection disclosure (list_endpoint)."""
 
 import argparse
 import collections
@@ -36,6 +38,7 @@ def main():
     parser.add_argument("--login-window", type=float, default=60.0)
     parser.add_argument("--cookie-name", default="sid")
     parser.add_argument("--extra-cookie")
+    parser.add_argument("--list-leak", action="store_true")
     args = parser.parse_args()
     sid = args.cookie_name
     logins = collections.deque()
@@ -170,6 +173,10 @@ def main():
                 note_id = secrets.token_hex(4)
                 state["notes"][note_id] = {"owner": who, "text": self.body().get("note", {}).get("text")}
                 return self.reply(201, {"note": {"id": note_id}})
+            if args.list_leak and method == "GET" and path.rstrip("/") == "/notes":
+                shown = [{"id": i, "text": n["text"]} for i, n in state["notes"].items()
+                         if n["owner"] == who or state["mode"] != "real"]
+                return self.reply(200, {"notes": shown})
             kind, _, note_id = path.strip("/").partition("/")
             note = state["notes"].get(note_id)
             if kind not in ("notes", "export") or note is None:

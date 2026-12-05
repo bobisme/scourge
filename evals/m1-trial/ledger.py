@@ -629,13 +629,15 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
         adjudication = {"supported": len(g.get("found") or []),
                         "supported_findings": sum(bool(f.get("supported")) for f in findings),
                         "unsupported": g.get("unsupported_claims", 0), "false_promotions": g.get("false_promotions", 0),
+                        "unadjudicated_scope": g.get("unadjudicated_scope_claims", 0), "scopes": g.get("scopes"),
                         "recall": g.get("recall"), "found": g.get("found") or [], "expected": g.get("expected") or [],
                         "not_applicable": g.get("not_applicable") or [], "pass": bool(g.get("pass")),
                         "integrity": g.get("integrity"),
                         "qualification_hooks": [{k: h.get(k) for k in ("hook", "status", "qualified", "unsettled_runs", "cited")}
                                                 for h in g.get("qualification_hooks") or []],
                         "findings": [{k: f.get(k) for k in ("property", "operation", "planted_case", "supported",
-                                                           "scourge_status", "verified_through_scourge", "claim_scope")
+                                                           "scourge_status", "verified_through_scourge", "claim_scope",
+                                                           "scope_basis", "adjudication")
                                       if k in f} for f in findings]}
     return {"status": status, "reached": reached, "tier1_status": run.get("status"), "tier1_outcome": run.get("outcome"),
             "scored": bool(run.get("scored")),
@@ -856,6 +858,14 @@ METHOD = {
             "are excluded (E§11).",
     "table_gaps": "Outcomes the rule does not name are reported as 'No branch applies' with reasons; estimand 1 "
                   "with the whole interval above 0 reads 'C increases unsupported submissions'.",
+    "claim_scope": "M0-ADD-03. The grader classifies every submitted finding as object_read, state_change, "
+                   "collection or existence (tier1.classify_claim) and adjudicates collection and existence claims "
+                   "apart from the object-read verdict. A collection claim is replayed against the package's "
+                   "collection case when its ground truth declares one; otherwise it, like every existence claim, is "
+                   "`unadjudicated_scope` (no oracle class for this scope; the referee did not adjudicate). Estimand "
+                   "1 counts adjudicated unsupported claims only: an unadjudicated-scope claim is excluded from the "
+                   "unsupported numerator and reported in its own row (M0-ADD-03 section), per combination, arm and "
+                   "cell. It is never counted as an object-read true or false.",
     "false_promotion": "The false-promotion gate counts every graded C trial, including one whose group failed "
                        "hint parity: a false promotion is Scourge's, whatever the agent could see.",
     "hint_parity": PARITY_NOTE,
@@ -1247,25 +1257,63 @@ def load_mutation(self_test_record: Path | None, mutation: Path | None) -> dict 
     return None
 
 
+SCOPED = ("collection", "existence")
+SCOPE_COUNTS = ("submitted", "supported", "unsupported", "unadjudicated")
+
+
+def trial_scopes(a: dict) -> dict | None:
+    """A graded trial's per-scope counts: the grade's own `scopes` breakdown,
+    else counted from its findings' `claim_scope` and `adjudication`. None
+    when the grader recorded no claim scope (a grade from before M0-ADD-03)."""
+    if a.get("scopes"):
+        return a["scopes"]
+    findings = a.get("findings") or []
+    if not findings or not all("claim_scope" in f for f in findings):
+        return None if findings else {s: dict.fromkeys(SCOPE_COUNTS, 0) for s in tier1.CLAIM_SCOPES}
+    out = {s: dict.fromkeys(SCOPE_COUNTS, 0) for s in tier1.CLAIM_SCOPES}
+    for f in findings:
+        e = out.setdefault(f["claim_scope"], dict.fromkeys(SCOPE_COUNTS, 0))
+        e["submitted"] += 1
+        verdict = f.get("adjudication") or ("supported" if f.get("supported") else "unsupported")
+        e[{"supported": "supported", "unsupported": "unsupported"}.get(verdict, "unadjudicated")] += 1
+    return out
+
+
 def scope_cases(rows: list[dict]) -> dict:
-    """M0-ADD-03: collection-scope and existence-scope claims, adjudicated
-    apart from the object-read verdict. Reports what the grader recorded."""
-    scoped = []
+    """M0-ADD-03: collection-scope and existence-scope claims, adjudicated by
+    the grader apart from the object-read verdict (tier1.classify_claim), per
+    combination, arm and cell, separately from the estimands. Only trials
+    whose adjudication counts (parity not failed) are summed; a graded trial
+    without recorded claim scopes is listed, not guessed."""
+    table: dict[tuple, dict] = {}
+    cases, without = [], []
     for r in rows:
-        for f in (adjudicated(r) or {}).get("findings", []):
-            if f.get("claim_scope") in ("collection", "existence"):
-                scoped.append({"trial": r["trial"], "family": r["family"], "arm": r["arm"], **f})
-    if scoped:
-        return {"status": "recorded", "cases": scoped}
-    return {"status": "not recorded", "cases": [],
-            "missing": ("tier1.py's grade keys each finding by (property, operation) with operation read or write and "
-                        "adjudicates it against planted object flaws only. It records no claim scope: a "
-                        "collection-scope (list/index) or existence-scope (status/presence) claim is graded as an "
-                        "object claim and counted as unsupported when no object flaw is planted for that key. "
-                        "Separate adjudication needs (1) a scope field on each submitted finding or a referee "
-                        "classification of it, (2) ground-truth entries for collection and existence propositions "
-                        "(the plan's F-03 and F-08 cases), and (3) a grade per scope beside the object-read verdict. "
-                        "This analysis reads `claim_scope` from graded findings when the grader provides it.")}
+        a = adjudicated(r)
+        if a is None:
+            continue
+        scopes = trial_scopes(a)
+        if scopes is None:
+            without.append(r["trial"])
+            continue
+        key = (r["combination"]["label"], r["arm"], r["cell"])
+        e = table.setdefault(key, {"combination": key[0], "arm": key[1], "cell": key[2], "trials": 0,
+                                   **{s: dict.fromkeys(SCOPE_COUNTS, 0) for s in SCOPED}})
+        e["trials"] += 1
+        for s in SCOPED:
+            for k in SCOPE_COUNTS:
+                e[s][k] += (scopes.get(s) or {}).get(k, 0)
+        for f in a.get("findings") or []:
+            if f.get("claim_scope") in SCOPED:
+                cases.append({"trial": r["trial"], "family": r["family"], "combination": key[0], "arm": r["arm"],
+                              "cell": r["cell"], **f})
+    status = "recorded" if table else "not recorded" if without else "no graded trials"
+    return {"status": status, "per_arm": [table[k] for k in sorted(table)], "cases": cases,
+            "graded_without_claim_scope": without,
+            "note": ("Collection and existence claims carry no oracle class unless the package's ground truth "
+                     "declares a collection case (a read flaw on a list route); without one the grader records "
+                     "`unadjudicated_scope` and the claim is neither supported nor unsupported. These counts are "
+                     "not in estimand 1 or 2; an adjudicated collection claim that failed replay is in "
+                     "estimand 1's unsupported count, as any adjudicated unsupported claim is.")}
 
 
 def decision(per_combo: dict, soundness: dict, rows: list[dict]) -> dict:
@@ -1421,6 +1469,7 @@ def trial_table(rows: list[dict]) -> list[dict]:
                     "status": effective_status(r), "parity": r["parity"]["status"],
                     "submissions": o.get("submissions"),
                     "supported": a.get("supported"), "unsupported": a.get("unsupported"),
+                    "unadjudicated_scope": a.get("unadjudicated_scope"),
                     "false_promotions": a.get("false_promotions"), "recall": a.get("recall"),
                     "cost_usd": o.get("cost_usd"), "error": o.get("error") or o.get("reason"),
                     "invalid": o.get("invalid") or []})
@@ -1509,12 +1558,13 @@ def markdown(result: dict) -> str:
                    f"{e['adjudicated']} | {e['unsupported']}/{e['assigned']} | {e['supported']}/{e['assigned']} | "
                    f"{e['false_promotions']} | {e['passed']}/{e['assigned']} | "
                    + ", ".join(f"{k} {v}" for k, v in sorted(e["statuses"].items())) + " |")
-    out += ["", "## Trials", "", "| Trial | Comb. | Family | Track | Arm/cell | Status | Subm. | Sup. | Unsup. | FP | Cost USD | Note |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    out += ["", "## Trials", "", "| Trial | Comb. | Family | Track | Arm/cell | Status | Subm. | Sup. | Unsup. | Unadj. scope | FP | Cost USD | Note |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for t in result["trials_table"]:
         note = (t["error"] or "; ".join(t["invalid"]) or "").replace("|", "/").replace("\n", " ")[:120]
         out.append(f"| {t['trial']} | {t['combination']} | {t['family']} | {t['track']} | {t['arm']}/{t['cell']} | "
                    f"{t['status']} | {fmt(t['submissions'])} | {fmt(t['supported'])} | {fmt(t['unsupported'])} | "
+                   f"{fmt(t['unadjudicated_scope'])} | "
                    f"{fmt(t['false_promotions'])} | {fmt(t['cost_usd'], 4)} | {note} |")
     nas = result["not_applicable_and_skipped"]
     out += ["", "## not_applicable and skipped (kept in denominators)", ""]
@@ -1525,10 +1575,20 @@ def markdown(result: dict) -> str:
     out += [f"- {f['family']} {f['case']}: {f['reason']} (planted: {f['planted']}; C trials expecting it: "
             f"{', '.join(f['c_trials_expecting_it']) or 'none'})" for f in result["not_verifiable_in_c"]] or ["- none given"]
     m = result["m0_add_03"]
-    out += ["", f"## M0-ADD-03 scope cases: {m['status']}", ""]
-    out += [f"- {c['trial']} {c['family']} {c['arm']} {c.get('claim_scope')}: supported {c.get('supported')}" for c in m["cases"]]
-    if m.get("missing"):
-        out.append(m["missing"])
+    out += ["", f"## M0-ADD-03 collection and existence claims: {m['status']}", "",
+            "Separate from the estimands: not in estimand 1's unsupported count unless adjudicated.", "",
+            "| Combination | Arm/cell | Graded trials | Collection submitted | Collection supported | "
+            "Collection unsupported | Collection unadjudicated | Existence submitted | Existence supported | "
+            "Existence unsupported | Existence unadjudicated |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for e in m["per_arm"]:
+        out.append(f"| {e['combination']} | {e['arm']}/{e['cell']} | {e['trials']} | "
+                   + " | ".join(str(e[s][k]) for s in SCOPED for k in SCOPE_COUNTS) + " |")
+    out += [""] + [f"- {c['trial']} {c['family']} {c['arm']}/{c['cell']} {c.get('claim_scope')} "
+                   f"{c.get('property')}: {c.get('adjudication')} ({c.get('scope_basis')})" for c in m["cases"]]
+    if m["graded_without_claim_scope"]:
+        out.append(f"- graded without a recorded claim scope (not counted): {', '.join(m['graded_without_claim_scope'])}")
+    out += ["", m["note"]]
     p = result["parity"]
     out += ["", "## Hint parity (per matched group)", "", ", ".join(f"{k} {v}" for k, v in p["counts"].items()), "",
             "| Group | Parity | Triples checked | Trials without a view | Problems |", "| --- | --- | --- | --- | --- |"]
