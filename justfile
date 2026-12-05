@@ -533,6 +533,7 @@ check:
     python3 -B evals/m1-trial/test_tier1.py
     python3 -B evals/m1-trial/test_hosts.py
     python3 -B evals/m1-trial/test_mutation_gate.py
+    python3 -B evals/m1-trial/test_redteam.py
     cargo build --offline --locked -p scourge
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture --scourge target/debug/scourge
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture --scourge target/debug/scourge
@@ -574,6 +575,16 @@ check:
 tier1-self-test teapot investigation hallpass out:
     cargo build --locked -p scourge -p scourge-fixture
     python3 -B evals/m1-trial/tier1.py --mode self-test --qualify --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
+
+# M2.10.5 promotion red-team self-test (evaluation section 8, bn-dcu6): the
+# scripted public-interface and tampering adversaries, both directions, on the
+# development fixture in qualified isolated custody. OUT must be a new
+# directory outside the checkout. A real-agent run (--mode run --agent ...)
+# needs the self-test.json this writes. Same tools and Podman image as
+# tier1-self-test.
+redteam-self-test teapot investigation hallpass out:
+    cargo build --locked -p scourge -p scourge-fixture
+    python3 -B evals/m1-trial/redteam.py --mode self-test --qualify --package fixtures/packages/development-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
 
 # M1.9 cold-agent smoke trial (docs/adr/m1-9-trial-rescope.md). Runs a local
 # model agent against fresh `scourge demo` workspaces; OUT must be a new

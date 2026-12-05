@@ -1471,7 +1471,9 @@ def run_host_agent(spec: hosts.AgentSpec, cond: str, arm: Path, ctx: dict | None
     session: Path = opts["session"]
     session.mkdir(mode=0o700, exist_ok=True)
     prompt, commands = agent_prompt(cond, opts.get("tools"))
-    jail = [*jail_core(session, opts.get("tools")), "--bind", str(arm), str(arm)]
+    if opts.get("prompt") is not None:  # another track's frozen prompt (the red team, redteam.py)
+        prompt = opts["prompt"]
+    jail =[*jail_core(session, opts.get("tools")), "--bind", str(arm), str(arm)]
     relay, exploration = None, None
     if "scourge" in commands:
         if ctx is None or ctx.get("worker") is None:
