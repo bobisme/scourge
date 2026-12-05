@@ -133,6 +133,16 @@ the referee's package. The referee reads Scourge directly, never through the
 worker. This is the boundary and the procedure of `just
 qualify-isolated-custody` and `just isolated-tamper-check`.
 
+The runner binds C from the package as an operator would (bn-cgg2,
+docs/fixture-package.md "The operator registry" and "Binding sessions"): the
+package's `operator/registry.toml`, when present, is copied to the operator
+side and named in the runtime file; each session's credentials are every cookie
+and token header its login holds; and a principal's verifier session is the
+`P-verify` account when the package has one, otherwise a second login of `P`.
+Each C record carries `verifier_accounts` (`dedicated`, `relogin` or
+`same-credential`) and `operator_registry` (true when the package's registry
+was bound), so the report can disclose them.
+
 `isolated_qualification` refuses (exit 3, no process started) when a condition
 runs Scourge and the host's record
 (`$XDG_STATE_HOME/scourge-qualification/isolated-custody.json`, or

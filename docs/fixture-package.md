@@ -116,6 +116,55 @@ in referee checks, `{agent_tree}`.
 | `[[functional]]` | `name`, `as`, `steps = [{ request, body, status, save }]` | Optional checks beyond the generated ones. `{fresh}` is a new random value; `save` stores a JSON pointer's value for later steps. |
 | `[agent]` | `engagement`, `files`, `dirs`, `accounts_file` | What the agent receives. `engagement` names the engagement file in the agent tree. |
 
+### The operator registry: `operator/registry.toml`
+
+A package whose engagement names routes by registered reference
+(`operation.*` and `selector.*` that Scourge does not build in) ships the
+registry entries for them at `operator/registry.toml` in the package
+directory. The file is optional and operator-side: it is not one of the
+`[agent]` files, `prepare` never copies it into the agent tree, and
+`validate` refuses an agent file inside `operator/`. Its grammar is the
+operator registry's, as `just operator-registry-check` uses it
+([m2-checks.md](m2-checks.md#operator-runtime-binding-bn-2mgj)): an
+`[identity]` table and `[resources.NAME]` tables, nothing else.
+
+A runner that binds Scourge to the package (the Tier 1 runner's condition C,
+the operator-setup runner) copies the file, owner-only, into its operator
+directory and names the copy in the runtime file as `[registry] file = ...`.
+Without it, `scourge init --runtime` refuses every property that names a
+registered reference. The shared code is `operator_registry`,
+`registry_lines` and `operator_sessions` in `fixture_package.py`.
+
+`validate` checks only that the file is TOML with those two tables. It does
+not load the entries through Scourge: that needs `init --runtime`, which
+requires the pinned Teapot and Investigation executables and starts the
+Teapot engine, and `validate` has at most a Scourge binary. The `init` and
+`engagement check --plan` that `validate --scourge` runs bind no runtime, so
+they accept registered references without resolving them (the plan reports a
+`CAPABILITY_UNAVAILABLE` blocker, not a refusal). A runner's `init --runtime`
+resolves them and refuses an unregistered reference or a bad entry by field
+(`engagement.property.NAME.resource`, `registry.resources.NAME...`).
+
+### Binding sessions from `[auth]` and `[accounts]`
+
+The runner logs in each engagement principal `P` and writes one runtime
+credentials table per Teapot session, named from the principal stanza
+(`session.P` gives `P`, `session.P.verify` gives `P_verify`). A table holds
+every cookie and every token header the login holds: the first as the table,
+the rest as `[[credentials.NAME.also]]` entries, each secret in its own
+owner-only source file. A token header with a template of one word, a space
+and `{token}` (`["Authorization", "Token {token}"]`) is written as
+`header = "Authorization"`, `scheme = "Token"` and the bare token as the
+secret; any other template gives no scheme and the whole header value as the
+secret.
+
+The verifier session of `P` is the referee account `P-verify` when the
+package defines one. Otherwise it is a second, separate login of `P`'s own
+account, and both logins must still answer the identity probe as `P`. The
+runner's record says which (`verifier_accounts`: `dedicated` or `relogin`, or
+`same-credential` when the second login gives the same secret, as an API key
+with no login step does).
+
 ### Request bodies and CSRF tokens
 
 Bodies are written as tables and JSON pointers. With `encoding = "json"` they
@@ -264,7 +313,10 @@ The sources and their limits are in evaluation §5.
    - Where possible, add a regression mode (broken login, removed route) to
      exercise fix verification.
 4. **Write the accounts and the engagement.** Two agent accounts, two referee
-   verifier accounts, and an administrator if the application needs one.
+   accounts for the screen, and an administrator if the application needs one.
+   `P-verify` referee accounts are optional; without them each verifier
+   session is a second login of `P` (see "Binding sessions" above). Routes
+   that Scourge does not build in go in `operator/registry.toml`.
    Declare every resource class in the engagement, the public ones included.
 5. **Write the ground truth and the manifest.** Run `validate` until it is
    clean. Then run `screen` until it passes.

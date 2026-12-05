@@ -540,22 +540,17 @@ def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Pat
                  qualification_state: Path, managed_guide: bool = False) -> dict:
     """Play the operator: log in each engagement principal, write the pass, the
     credential sources and the runtime file outside the workspace, then bind.
-    Referee-side material (verifier accounts) goes through the runtime file,
-    never into the agent's workspace. The binding is isolated custody: an
-    operator-side copy of the engagement requires it, and the verifier's
-    private state root holds the host's qualification record (bn-1x5z)."""
+    Referee-side material (verifier sessions, the package's operator registry)
+    goes through the runtime file, never into the agent's workspace. The
+    sessions and the registry are the package's (fixture_package
+    `operator_sessions`, `operator_registry`, bn-cgg2): cookie or token-header
+    credentials, and a verifier session from the `P-verify` account or a
+    second login of `P`. The binding is isolated custody: an operator-side
+    copy of the engagement requires it, and the verifier's private state root
+    holds the host's qualification record (bn-1x5z)."""
     operator.mkdir(mode=0o700)
     (operator / "creds").mkdir(mode=0o700)
-    credentials = {}
-    for principal in family.engagement.get("principal", {}):
-        for session, account in ((principal, principal), (f"{principal}_verify", f"{principal}-verify")):
-            login = family.referee.principal(account)
-            if login is None or not login.cookies:
-                raise RuntimeError(f"no session for account {account}")
-            source = operator / "creds" / session
-            source.write_text(next(iter(login.cookies.values())) + "\n")
-            source.chmod(0o600)
-            credentials[session] = (next(iter(login.cookies)), source)
+    credentials, verifier_accounts = fp.operator_sessions(family.referee, family.engagement, operator / "creds")
     pass_id = family.engagement["engagement"]["pass"]
     passfile = operator / "pass.toml"
     write_pass(passfile, family.port, pass_id)
@@ -567,8 +562,7 @@ def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Pat
              'environment = "simulated"', f'home = "{operator / "home"}"', f'pass = "{passfile}"',
              f'owner = "{family.owner}"', "", "[executables]", f'teapot = "{tools.teapot}"',
              f'investigation = "{tools.investigation}"']
-    for session, (cookie, source) in credentials.items():
-        lines += ["", f"[credentials.{session}]", f'cookie = "{cookie}"', f'source = "{source}"']
+    lines += credentials + fp.registry_lines(fp.operator_registry(family.manifest), operator)
     runtime = operator / "runtime.toml"
     runtime.write_text("\n".join(lines) + "\n")
     runtime.chmod(0o600)
@@ -594,6 +588,7 @@ def bind_scourge(family: Family, tools: m19.Tools, hallpass: Path, operator: Pat
         subprocess.run(stop, capture_output=True, timeout=60, check=False)
         raise RuntimeError(f"the bound workspace printed no isolated worker boundary: {setup.stdout[-800:]}")
     return {"stop": stop, "env": env, "pass_digest": checked["digest"], "engagement": str(engagement),
+            "verifier_accounts": verifier_accounts, "operator_registry": (operator / "registry.toml").is_file(),
             "boundary": {"serve": printed["serve"], "worker": printed["worker"], "relay": relay},
             "workspace_files": sorted(str(p.relative_to(ws)) for p in ws.rglob("*") if p.is_file())}
 
@@ -1637,6 +1632,11 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                 ws = base_dir / "ws"
                 bound = bind_scourge(family, tools, hallpass, base_dir / "operator", ws, boundary.state,
                                      managed_guide=host is not None and cell == "managed")
+                # Disclosed in the record: where the verifier sessions came from
+                # (`dedicated` P-verify accounts or a `relogin` of P) and whether
+                # the package's operator registry was bound.
+                record |= {"verifier_accounts": bound["verifier_accounts"],
+                           "operator_registry": bound["operator_registry"]}
                 materialize_base(family, ws, track, lead, instructions=agent != "control")
                 arm = ws
                 if host is not None:

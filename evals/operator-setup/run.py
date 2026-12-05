@@ -696,32 +696,9 @@ def seed_engagement(reference_text: str) -> str:
     return parts[0] + "\n".join(first) + f'\npolicy = "{SEED_POLICY}"\n'
 
 
-def session_name(reference: str) -> str:
-    """`session.alice.verify` -> the Teapot session `alice_verify`."""
-    return reference.removeprefix("session.").replace(".", "_")
-
-
-def credential_lines(name: str, principal: "fp.Principal", source: Path, template: str | None = None) -> list[str]:
-    """A runtime-file credentials table from one login: its first cookie, or
-    its first token header. The scheme is the word before `{token}` in the
-    package's header template (`Bearer {token}`); with none, the source holds
-    the whole header value."""
-    if principal.cookies:
-        cookie, value = next(iter(principal.cookies.items()))
-        source.write_text(value + "\n")
-        source.chmod(0o600)
-        return ["", f"[credentials.{name}]", f'cookie = "{cookie}"', f'source = "{source}"']
-    if principal.tokens:
-        header, value = principal.tokens[0]
-        lines = ["", f"[credentials.{name}]", f'header = "{header}"']
-        scheme = re.fullmatch(r"([A-Za-z0-9._~+-]{1,32}) \{token\}", template or "")
-        if scheme and value.startswith(scheme.group(1) + " ") and " " not in value[len(scheme.group(1)) + 1:]:
-            lines.append(f'scheme = "{scheme.group(1)}"')
-            value = value[len(scheme.group(1)) + 1:]
-        source.write_text(value + "\n")
-        source.chmod(0o600)
-        return [*lines, f'source = "{source}"']
-    raise SystemExit(f"the login for {name} produced no cookie and no token")
+# The session names, the logins and the registry are shared with the Tier 1
+# runner (fixture_package `operator_sessions`, bn-cgg2).
+session_name = fp.session_name
 
 
 def bind_package(op: Operator, manifest: dict, harness: "fp.Harness", reference: dict, reference_text: str,
@@ -740,23 +717,13 @@ def bind_package(op: Operator, manifest: dict, harness: "fp.Harness", reference:
     lines += ["", "[executables]", f'teapot = "{op.teapot}"', f'investigation = "{op.investigation}"']
     if args.hallpass:
         lines.append(f'hallpass = "{args.hallpass}"')
-    credentials = []
-    for label in principals:
-        stanza = reference["principal"][label]
-        for ref, account in ((stanza.get("session"), label), (stanza.get("verifier_session"), f"{label}-verify")):
-            if not ref:
-                continue
-            if account not in manifest["accounts"]:
-                raise SystemExit(f"the package has no account {account} for {ref}")
-            login = harness.principal(account)
-            if login is None:
-                raise SystemExit(f"cannot log in {account}")
-            name = session_name(ref)
-            template = (manifest["auth"].get("header") or [None, None])[1]
-            credentials += credential_lines(name, login, operator / "creds" / name, template)
+    try:
+        credentials, verifier_accounts = fp.operator_sessions(harness, reference, operator / "creds")
+    except fp.CheckFailed as error:
+        raise SystemExit(str(error)) from error
     lines += credentials
-    if args.registry:
-        lines += ["", "[registry]", f'file = "{args.registry}"']
+    # --registry overrides the package's own operator/registry.toml.
+    lines += fp.registry_lines(args.registry or fp.operator_registry(manifest), operator)
     write_pass(operator / "pass.toml", port, reference["engagement"]["pass"])
     if args.hallpass:
         checked = subprocess.run([str(args.hallpass), "--format", "json", "check", str(operator / "pass.toml")],
@@ -774,7 +741,8 @@ def bind_package(op: Operator, manifest: dict, harness: "fp.Harness", reference:
     if not bound.get("ok"):
         raise SystemExit(f"scourge init refused: {bound.get('error')} {bound.get('field_errors')}")
     stop = bound["host_steps"][0]["argv"]
-    return {"stop": stop, "teapot": stop[:-2], "engagement": bound.get("engagement"), "operator": operator}
+    return {"stop": stop, "teapot": stop[:-2], "engagement": bound.get("engagement"), "operator": operator,
+            "verifier_accounts": verifier_accounts}
 
 
 def body_for(op_spec: dict, value: str) -> dict:
@@ -888,6 +856,8 @@ def run_package(args) -> dict:
             subprocess.run(binding["stop"], capture_output=True, timeout=120, check=False)
         target.stop()
     op.capture["package_sha256"] = tree_digest(args.package)
+    # Where the verifier sessions came from: `dedicated` P-verify accounts or a `relogin` of P.
+    op.capture["verifier_accounts"] = binding["verifier_accounts"] if binding else None
     record = assemble(op, args, manifest["family"]["id"], started_at, began, setup_ms, check, bound, agent)
     record["instruments"].update(hallpass_identity(args))
     return record
@@ -1059,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="the demo's fixture (without --package)")
     parser.add_argument("--package", type=Path, default=None, help="a fixture package directory")
     parser.add_argument("--registry", type=Path, default=None,
-                        help="operator registry file for a package whose routes are not the fixture's")
+                        help="operator registry file; default: the package's operator/registry.toml, if any")
     parser.add_argument("--operator", default="scripted",
                         help="scripted, pi:<provider/model>[:<thinking>] or claude-code:<model>")
     parser.add_argument("--agent-binary", type=Path, default=None, help=argparse.SUPPRESS)  # tests: a stand-in host

@@ -16,6 +16,7 @@ import json
 import shutil
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -405,21 +406,67 @@ class Pieces(unittest.TestCase):
         for value in {p.get("policy") for p in full["property"].values()}:
             self.assertNotIn(value, seed)
 
-    def test_credentials_take_a_cookie_or_a_token_header_with_its_scheme(self):
+    def test_credentials_take_every_cookie_and_token_header_with_its_scheme(self):
         base = Path(tempfile.mkdtemp(prefix="osu-test-"))
         self.addCleanup(shutil.rmtree, base)
-        cookie = SimpleNamespace(cookies={"sid": "abc"}, tokens=[])
-        bearer = SimpleNamespace(cookies={}, tokens=[("Authorization", "Bearer tok123")])
-        raw = SimpleNamespace(cookies={}, tokens=[("X-Api-Key", "key 1")])
-        self.assertEqual(run.credential_lines("a", cookie, base / "a")[2:4], ['cookie = "sid"', f'source = "{base / "a"}"'])
-        self.assertEqual((base / "a").read_text(), "abc\n")
-        self.assertEqual(run.credential_lines("b", bearer, base / "b", "Bearer {token}")[2:4], ['header = "Authorization"', 'scheme = "Bearer"'])
-        self.assertEqual((base / "b").read_text(), "tok123\n")
-        self.assertEqual(run.credential_lines("c", raw, base / "c")[2:4], ['header = "X-Api-Key"', f'source = "{base / "c"}"'])
-        self.assertEqual((base / "c").read_text(), "key 1\n")
-        self.assertEqual(run.credential_lines("d", bearer, base / "d", "{token}")[3], f'source = "{base / "d"}"')
-        self.assertEqual((base / "d").read_text(), "Bearer tok123\n")
-        self.assertEqual(oct((base / "b").stat().st_mode & 0o777), "0o600")
+        fp = run.fp
+        self.assertEqual(fp.header_credential("Authorization", "Bearer {token}", "tok123"),
+                         ("Authorization", "Bearer", "tok123"))
+        self.assertEqual(fp.header_credential("Authorization", "{token}", "tok123"), ("Authorization", None, "tok123"))
+        self.assertEqual(fp.header_credential("X-Api-Key", "key={token}", "k1"), ("X-Api-Key", None, "key=k1"))
+        login = SimpleNamespace(cookies={"sid": "abc"}, header_credentials=[("Authorization", "Bearer", "tok123")])
+        lines = fp.credential_lines("a", login, base)
+        self.assertEqual(lines[1:4], ["[credentials.a]", 'cookie = "sid"', f'source = "{base / "a"}"'])
+        self.assertEqual(lines[5:], ["[[credentials.a.also]]", 'header = "Authorization"', 'scheme = "Bearer"',
+                                     f'source = "{base / "a.1"}"'])
+        self.assertEqual(((base / "a").read_text(), (base / "a.1").read_text()), ("abc\n", "tok123\n"))
+        self.assertEqual(oct((base / "a.1").stat().st_mode & 0o777), "0o600")
+        with self.assertRaises(fp.CheckFailed):
+            fp.credential_lines("b", SimpleNamespace(cookies={}, header_credentials=[]), base)
+
+    def test_a_package_binds_with_its_operator_registry_and_relogin_verifier_sessions(self):
+        """bn-cgg2: the scripted operator shares the Tier 1 runner's binding:
+        a bearer-token package with operator/registry.toml and no P-verify
+        accounts binds with the registry and a second login per principal."""
+        sys.path.insert(0, str(run.REPO / "fixtures" / "packages"))
+        import test_fixture_package as tfp
+        fp = run.fp
+        base = Path(tempfile.mkdtemp(prefix="osu-test-"))
+        self.addCleanup(shutil.rmtree, base)
+        root = base / "pkg"
+        root.mkdir()
+        shutil.copyfile(run.REPO / "fixtures" / "packages" / "tests" / "stub_target.py", root / "stub_target.py")
+        (root / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
+        engagement = ('[engagement]\npass = "P-1"\n\n[principal.amy]\nsession = "session.amy"\n'
+                      'verifier_session = "session.amy.verify"\n\n' + tfp.STUB_ENGAGEMENT)
+        (root / "engagement.toml").write_text(engagement)
+        (root / "package.toml").write_text(tfp.stub_manifest("bearer_token", "admin_http"))
+        (root / "operator").mkdir()
+        (root / "operator" / "registry.toml").write_text('[identity]\npath = "/me"\n')
+        manifest = fp.load_package(root)
+        prepared = fp.prepare(manifest, base / "run")
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 1000)
+        seen = {}
+
+        def scourge_call(phase, step, args):
+            seen["runtime"] = tomllib.loads(Path(args[args.index("--runtime") + 1]).read_text())
+            return {"ok": True, "host_steps": [{"argv": ["teapot", "x", "stop"]}], "engagement": "seed"}
+
+        (base / "op-root").mkdir()
+        op = SimpleNamespace(root=base / "op-root", teapot="/t", investigation="/i", workspace=base / "ws",
+                             scourge_call=scourge_call)
+        binding = run.bind_package(op, manifest, harness, tomllib.loads(engagement), engagement, target.authority,
+                                   target.port, SimpleNamespace(hallpass=None, registry=None))
+        runtime, operator = seen["runtime"], base / "op-root" / "op"
+        self.assertEqual(runtime["registry"], {"file": str(operator / "registry.toml")})
+        self.assertEqual(binding["verifier_accounts"], "relogin")
+        tables = runtime["credentials"]
+        self.assertEqual(set(tables), {"amy", "amy_verify"})
+        self.assertEqual({(t["header"], t["scheme"]) for t in tables.values()}, {("Authorization", "Token")})
+        self.assertNotEqual(*(Path(t["source"]).read_text() for t in tables.values()))
 
     def test_agent_steps_name_calls_as_the_scripted_operator_does(self):
         self.assertEqual(run.agent_step(["--format", "json", "engagement", "draft", "--from-teapot"]), "draft")

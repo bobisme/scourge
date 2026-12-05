@@ -983,11 +983,13 @@ class IsolatedBinding(unittest.TestCase):
         (self.tmp / "tree").mkdir()
         self.shared = '[engagement]\npass = "P-1"\nrequired_custody = "shared"\n'
         (self.tmp / "tree" / "engagement.toml").write_text(self.shared)
-        login = SimpleNamespace(cookies={"sid": "token"})
+        login = SimpleNamespace(cookies={"sid": "token"}, header_credentials=[])
+        accounts = {"amy": {"subject": "s-amy"}, "amy-verify": {"subject": "s-amy-verify"}}
         self.family = SimpleNamespace(engagement={"principal": {"amy": {}}, "engagement": {"pass": "P-1"}},
-                                      referee=SimpleNamespace(principal=lambda account: login), port=1,
+                                      referee=SimpleNamespace(principal=lambda account: login,
+                                                              manifest={"accounts": accounts}), port=1,
                                       authority="127.0.0.1:1", owner="amy", agent_tree=self.tmp / "tree",
-                                      manifest={"agent": {"engagement": "engagement.toml"}})
+                                      manifest={"agent": {"engagement": "engagement.toml"}, "_root": self.tmp})
         self.scourge = self.tmp / "scourge"
         self.scourge.write_bytes(b"#!/bin/sh\n# scourge\n")
         self.tools = SimpleNamespace(scourge=self.scourge, teapot=self.tmp / "teapot", investigation=self.tmp / "inv")
@@ -1030,6 +1032,8 @@ class IsolatedBinding(unittest.TestCase):
         self.assertEqual(bound["boundary"]["worker"], self.WORKER)
         # The exploration relay's path inside the worker, as printed: the jail binds it there.
         self.assertEqual(bound["boundary"]["relay"], "/run/scourge/relay.sock")
+        # The package defines amy-verify, so the verifier session is that account's (bn-cgg2).
+        self.assertEqual(bound["verifier_accounts"], "dedicated")
 
     def test_a_printed_boundary_without_an_agreeing_relay_route_is_refused(self):
         for explore in (None, {"relay": "/elsewhere/relay.sock"}, {"relay": "run/scourge/relay.sock"}):
@@ -1054,6 +1058,141 @@ class IsolatedBinding(unittest.TestCase):
     def test_the_stale_custody_limit_is_gone(self):
         self.assertFalse([limit for limit in tier1.CUSTODY_LIMITS if "CUSTODY_UNAVAILABLE" in limit
                           or "shared custody" in limit])
+
+
+PACKAGE_ENGAGEMENT = """[engagement]
+pass = "P-1"
+required_custody = "shared"
+
+[principal.amy]
+session = "session.amy"
+verifier_session = "session.amy.verify"
+
+[principal.ben]
+session = "session.ben"
+verifier_session = "session.ben.verify"
+
+[property.notes]
+resource = "resource.notes"
+read = "operation.notes.read"
+readers = "owner"
+policy = "Only a note's owner may read it."
+"""
+PACKAGE_REGISTRY = """[identity]
+path = "/me"
+subject = "/profile/subject"
+
+[resources.notes]
+fields = { note = "/note/text" }
+read = { method = "GET", path = "/notes/{id}" }
+create = { method = "POST", path = "/notes", key = "/note/id" }
+delete = { method = "DELETE", path = "/notes/{id}" }
+"""
+
+
+class PackageBinding(unittest.TestCase):
+    """bn-cgg2: condition C binds a package shaped like the frozen Tier 1
+    packages: routes from the package's operator registry, token-header
+    credentials from its [auth] block, and no P-verify accounts, so each
+    verifier session is a second login of P. A real stub target answers the
+    logins; Scourge is the IsolatedBinding stand-in."""
+
+    WORKER, EXPLORE = IsolatedBinding.WORKER, IsolatedBinding.EXPLORE
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-package-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.scourge = self.tmp / "scourge"
+        self.scourge.write_bytes(b"#!/bin/sh\n# scourge\n")
+        self.tools = SimpleNamespace(scourge=self.scourge, teapot=self.tmp / "teapot", investigation=self.tmp / "inv")
+        self.state = self.tmp / "host-state"
+        write_qualification(self.state, qualification_record(self.scourge))
+        self.calls, self.explore = [], self.EXPLORE
+
+    scourge_stand_in = IsolatedBinding.scourge_stand_in
+
+    def family(self, auth: str, registry: bool = True) -> SimpleNamespace:
+        root = self.tmp / f"pkg-{auth}"
+        root.mkdir()
+        shutil.copyfile(PACKAGES / "tests" / "stub_target.py", root / "stub_target.py")
+        (root / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
+        (root / "engagement.toml").write_text(PACKAGE_ENGAGEMENT)
+        (root / "package.toml").write_text(tfp.stub_manifest(auth, "admin_http"))
+        if registry:
+            (root / "operator").mkdir()
+            (root / "operator" / "registry.toml").write_text(PACKAGE_REGISTRY)
+        manifest = fp.load_package(root)
+        self.assertEqual(fp.validate(manifest), [])
+        prepared = fp.prepare(manifest, self.tmp / f"run-{auth}")
+        self.assertFalse((prepared["agent_tree"] / "operator").exists())
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        target.start()
+        self.addCleanup(target.stop)
+        harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 5000)
+        return SimpleNamespace(engagement=tomllib.loads(PACKAGE_ENGAGEMENT), referee=harness, port=target.port,
+                               authority=target.authority, owner="amy", agent_tree=prepared["agent_tree"],
+                               manifest=manifest)
+
+    def bind(self, family) -> tuple[dict, dict, Path]:
+        base = Path(tempfile.mkdtemp(prefix="b-", dir=self.tmp))
+        with mock.patch.object(tier1.subprocess, "run", side_effect=self.scourge_stand_in):
+            bound = tier1.bind_scourge(family, self.tools, self.tmp / "hallpass", base / "operator", base / "ws",
+                                       self.state)
+        operator = base / "operator"
+        return bound, tomllib.loads((operator / "runtime.toml").read_text()), operator
+
+    def whoami(self, family, header: str, value: str):
+        reply = fp.send(family.authority, "GET /me", headers=[(header, value)])
+        return reply.json()["profile"]["subject"] if reply.status == 200 else None
+
+    def test_a_bearer_package_binds_its_registry_its_token_headers_and_relogin_verifier_sessions(self):
+        family = self.family("bearer_token")
+        bound, runtime, operator = self.bind(family)
+        # (1) the registry: an owner-only operator-side copy, named the way the runtime schema expects.
+        self.assertEqual(runtime["registry"], {"file": str(operator / "registry.toml")})
+        self.assertEqual((operator / "registry.toml").read_text(), PACKAGE_REGISTRY)
+        self.assertEqual(oct((operator / "registry.toml").stat().st_mode & 0o777), "0o600")
+        self.assertTrue(bound["operator_registry"])
+        # (2) header credentials from ["Authorization", "Token {token}"]: the source holds the bare token.
+        self.assertEqual(set(runtime["credentials"]), {"amy", "amy_verify", "ben", "ben_verify"})
+        tokens = {}
+        for session, table in runtime["credentials"].items():
+            self.assertEqual((table["header"], table["scheme"]), ("Authorization", "Token"), session)
+            self.assertNotIn("cookie", table)
+            self.assertNotIn("also", table)
+            tokens[session] = Path(table["source"]).read_text().strip()
+            self.assertEqual(oct(Path(table["source"]).stat().st_mode & 0o777), "0o600")
+        # (3) no P-verify accounts: each verifier session is a separate, live login of P.
+        self.assertEqual(bound["verifier_accounts"], "relogin")
+        self.assertEqual(len(set(tokens.values())), 4)
+        for session, token in tokens.items():
+            self.assertEqual(self.whoami(family, "Authorization", f"Token {token}"),
+                             "s-" + session.removesuffix("_verify"), session)
+
+    def test_a_web_api_package_binds_its_session_cookie_and_its_also_token(self):
+        family = self.family("web_api", registry=False)
+        bound, runtime, _ = self.bind(family)
+        self.assertNotIn("registry", runtime)
+        self.assertFalse(bound["operator_registry"])
+        amy = runtime["credentials"]["amy"]
+        # Every cookie the login holds (the CSRF form's `pre` and the session's
+        # `sid`) and the `also` token, as the referee's principal sends them.
+        held = {(e.get("cookie") or e["header"], e.get("scheme")): Path(e["source"]).read_text().strip()
+                for e in [amy, *amy["also"]]}
+        self.assertEqual(set(held), {("pre", None), ("sid", None), ("Authorization", "Token")})
+        token = held[("Authorization", "Token")]
+        # The stub's API takes only the token: a create with it alone succeeds.
+        reply = fp.send(family.authority, "POST /api/notes", headers=[("Authorization", f"Token {token}")],
+                        body={"note": {"text": "x"}})
+        self.assertEqual(reply.status, 201)
+        self.assertNotEqual(Path(amy["source"]).read_text(),
+                            Path(runtime["credentials"]["amy_verify"]["source"]).read_text())
+
+    def test_an_api_key_package_discloses_that_the_verifier_shares_the_key(self):
+        family = self.family("api_key", registry=False)
+        bound, runtime, _ = self.bind(family)
+        self.assertEqual(bound["verifier_accounts"], "same-credential")
+        self.assertEqual(Path(runtime["credentials"]["amy_verify"]["source"]).read_text(), "amy-pw\n")
 
 
 class StandInWorker:

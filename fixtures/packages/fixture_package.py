@@ -392,9 +392,21 @@ def validate(manifest: dict, scourge: str | None = None) -> list[str]:
             need(not Path(dest).is_absolute() and ".." not in Path(dest).parts, errors,
                  f"agent file {dest}: must be a relative path inside the agent tree")
         need(agent.get("engagement") in files, errors, "agent.engagement must name one of the agent files")
+        operator_dir = Path(manifest.get("_root", ".")).resolve() / OPERATOR_REGISTRY.parent
+        for dest, src in files.items():
+            need(not src.resolve().is_relative_to(operator_dir), errors,
+                 f"agent file {dest}: {OPERATOR_REGISTRY.parent}/ is operator-side and never enters the agent tree")
     except FormatError as error:
         errors.append(str(error))
         files = {}
+    registry = operator_registry(manifest) if "_root" in manifest else None
+    if registry is not None:
+        try:
+            entries = tomllib.loads(registry.read_text())
+            need(set(entries) <= REGISTRY_KEYS and isinstance(entries.get("resources", {}), dict), errors,
+                 f"{OPERATOR_REGISTRY}: only [identity] and [resources.NAME] tables belong in an operator registry")
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+            errors.append(f"{OPERATOR_REGISTRY}: not TOML: {error}")
 
     if truth is None:
         return errors
@@ -816,6 +828,9 @@ class Principal:
         self.account = account
         self.cookies: dict[str, str] = {}
         self.tokens: list[tuple[str, str]] = []
+        # Each token header as Scourge's runtime file declares it:
+        # (header name, scheme or None, secret). See `header_credential`.
+        self.header_credentials: list[tuple[str, str | None, str]] = []
 
     @property
     def token(self) -> str | None:
@@ -865,8 +880,7 @@ class Principal:
     def login_with(self, spec: dict) -> bool:
         account = self.harness.manifest["accounts"][self.account]
         if spec["kind"] == "api_key" and "login" not in spec:
-            name, template = spec["header"]
-            self.tokens.append((name, template.replace("{token}", self.harness.password(account))))
+            self.hold_token(spec["header"], self.harness.password(account))
             return True
         values = {"username": account["username"], "password": self.harness.password(account)}
         login = spec["login"]
@@ -879,9 +893,13 @@ class Principal:
                 token = str(pointer_get(reply.json(), login["token_from"]))
             except (KeyError, IndexError, TypeError, ValueError):
                 return False
-            name, template = spec["header"]
-            self.tokens.append((name, template.replace("{token}", token)))
+            self.hold_token(spec["header"], token)
         return True
+
+    def hold_token(self, header: list[str], token: str) -> None:
+        name, template = header
+        self.tokens.append((name, template.replace("{token}", token)))
+        self.header_credentials.append(header_credential(name, template, token))
 
     def subject(self):
         identity = self.harness.manifest["auth"]["identity"]
@@ -948,6 +966,124 @@ class Harness:
                                    body=substitute(switches.get("body"), {"mode": mode}))
                 if reply.status // 100 != 2:
                     raise CheckFailed(f"baseline switch {issue}={mode} failed with {reply.status}")
+
+
+# --------------------------------------------------------------------------
+# Operator binding: the parts of Scourge's runtime file a package decides
+#
+# Every runner that binds Scourge to a packaged target (the Tier 1 runner's
+# condition C, the operator-setup runner) plays the operator the same way:
+# the package's optional operator registry, one credentials table per Teapot
+# session from a real login, and a verifier session per principal.
+
+# Operator-side registry entries for routes the engagement names by registered
+# reference. It sits in the package source, never in the agent tree.
+OPERATOR_REGISTRY = Path("operator") / "registry.toml"
+REGISTRY_KEYS = {"identity", "resources"}
+# A header template whose scheme Scourge can hold apart from the secret:
+# one word (Scourge's scheme grammar), one space, then the token.
+SCHEME_TEMPLATE = re.compile(r"([A-Za-z0-9._~+-]{1,32}) \{token\}")
+
+
+def operator_registry(manifest: dict) -> Path | None:
+    """The package's operator registry file, or None when it ships none."""
+    path = manifest["_root"] / OPERATOR_REGISTRY
+    return path if path.is_file() else None
+
+
+def registry_lines(source: Path | None, operator: Path) -> list[str]:
+    """Copy the registry into the operator directory, owner-only, and return
+    the runtime file's `[registry]` table naming the copy. Scourge pins the
+    entries' digest at bind time; the copy keeps the bound file under the
+    operator's custody, beside the pass and the credential sources."""
+    if source is None:
+        return []
+    copy_path = operator / "registry.toml"
+    shutil.copyfile(source, copy_path)
+    copy_path.chmod(0o600)
+    return ["", "[registry]", f'file = "{copy_path}"']
+
+
+def session_name(reference: str) -> str:
+    """`session.alice.verify` -> the Teapot session (credential) `alice_verify`."""
+    return reference.removeprefix("session.").replace(".", "_")
+
+
+def header_credential(name: str, template: str, token: str) -> tuple[str, str | None, str]:
+    """A token header as the runtime file declares it: (name, scheme, secret).
+    `Token {token}` gives scheme `Token` and the token as the secret; any
+    other template (`{token}`, `key={token}`) gives no scheme and the whole
+    header value as the secret."""
+    value = template.replace("{token}", token)
+    scheme = SCHEME_TEMPLATE.fullmatch(template)
+    if scheme and token and not any(c.isspace() for c in token):
+        return name, scheme.group(1), token
+    return name, None, value
+
+
+def credential_lines(name: str, principal: Principal, creds: Path) -> list[str]:
+    """The runtime file's `[credentials.NAME]` table from one login: every
+    cookie and every token header it holds, the first as the table and the
+    rest as `also` entries, each secret in its own owner-only source file."""
+    parts = [("cookie", cookie, None, value) for cookie, value in principal.cookies.items()]
+    parts += [("header", header, scheme, secret) for header, scheme, secret in principal.header_credentials]
+    if not parts:
+        raise CheckFailed(f"the login for session {name} produced no cookie and no token")
+    lines = ["", f"[credentials.{name}]"]
+    for index, (key, label, scheme, secret) in enumerate(parts):
+        source = creds / (name if index == 0 else f"{name}.{index}")
+        source.write_text(secret + "\n")
+        source.chmod(0o600)
+        if index:
+            lines += ["", f"[[credentials.{name}.also]]"]
+        lines += [f'{key} = "{label}"', *([f'scheme = "{scheme}"'] if scheme else []), f'source = "{source}"']
+    return lines
+
+
+def secrets_of(principal: Principal) -> list[str]:
+    return [*principal.cookies.values(), *(secret for _, _, secret in principal.header_credentials)]
+
+
+def operator_sessions(harness: Harness, engagement: dict, creds: Path) -> tuple[list[str], str | None]:
+    """Log in every engagement principal twice, once for its own session and
+    once for its verifier session, and return the runtime file's credentials
+    tables and where the verifier sessions came from.
+
+    The session names come from each principal stanza (`session.P` -> `P`,
+    `session.P.verify` -> `P_verify`). The principal's session is the agent
+    account `P`. Its verifier session is the referee account `P-verify` when the
+    package defines one (`dedicated`); otherwise a second, separate login of
+    `P` (`relogin`), which must leave both logins answering the identity probe
+    as `P`. A relogin that hands back the same credential (an API key with no
+    login step) is `same-credential`. Returns None for the source when the
+    engagement has no principal, `mixed` when principals differ."""
+    accounts = harness.manifest["accounts"]
+    lines: list[str] = []
+    sources = set()
+    for label, stanza in engagement.get("principal", {}).items():
+        if label not in accounts:
+            raise CheckFailed(f"the package has no account {label} for principal {label}")
+        own = harness.principal(label)
+        if own is None:
+            raise CheckFailed(f"cannot log in {label}")
+        if f"{label}-verify" in accounts:
+            verifier, source = harness.principal(f"{label}-verify"), "dedicated"
+            if verifier is None:
+                raise CheckFailed(f"cannot log in {label}-verify")
+        else:
+            verifier, source = harness.principal(label), "relogin"
+            if verifier is None:
+                raise CheckFailed(f"cannot log in {label} a second time for its verifier session")
+            subject = accounts[label]["subject"]
+            if own.subject() != subject or verifier.subject() != subject:
+                raise CheckFailed(f"two logins of {label} do not both hold a session as {subject}")
+            if sorted(secrets_of(own)) == sorted(secrets_of(verifier)):
+                source = "same-credential"
+        sources.add(source)
+        lines += credential_lines(session_name(stanza.get("session") or f"session.{label}"), own, creds)
+        lines += credential_lines(session_name(stanza.get("verifier_session") or f"session.{label}.verify"),
+                                  verifier, creds)
+    return lines, (None if not sources else sources.pop() if len(sources) == 1 else "mixed")
 
 
 # --------------------------------------------------------------------------

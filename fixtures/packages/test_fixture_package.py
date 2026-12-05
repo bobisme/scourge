@@ -163,6 +163,24 @@ class Packages(unittest.TestCase):
                 self.assertEqual(fp.validate(self.stub(auth, kind)), [], (auth, kind))
                 shutil.rmtree(self.tmp / f"pkg-{auth}-{kind}")
 
+    def test_the_operator_registry_is_checked_and_stays_out_of_the_agent_tree(self):
+        """bn-cgg2: operator/registry.toml is operator-side. validate refuses
+        an agent file inside operator/ and a registry with other tables."""
+        manifest = self.stub()
+        root = manifest["_root"]
+        (root / "operator").mkdir()
+        (root / "operator" / "registry.toml").write_text('[identity]\npath = "/me"\n')
+        self.assertIsNone(fp.operator_registry({"_root": self.tmp}))
+        self.assertEqual(fp.operator_registry(manifest), root / "operator" / "registry.toml")
+        self.assertEqual(fp.validate(manifest), [])
+        leaky = copy.deepcopy(manifest)
+        leaky["agent"]["files"]["registry.toml"] = "operator/registry.toml"
+        self.assertIn("operator/ is operator-side", self.errors(leaky))
+        (root / "operator" / "registry.toml").write_text('[credentials.amy]\nsource = "x"\n')
+        self.assertIn("only [identity] and [resources.NAME]", self.errors(manifest))
+        (root / "operator" / "registry.toml").write_text("[identity\n")
+        self.assertIn("not TOML", self.errors(manifest))
+
     def test_answer_key_in_agent_files_is_refused(self):
         manifest = self.stub(engagement=STUB_ENGAGEMENT + "# see cross_user_note_read\n")
         self.assertIn("ground-truth case flaws.cross_user_note_read", self.errors(manifest))
