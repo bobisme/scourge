@@ -574,6 +574,16 @@ fn the_worker_cannot_dispose_of_or_rebind_a_lead_with_verification_records() {
     // text revision or an objection to the finding changes no binding.
     let (output, value) = world.worker(&["lead", "set", verified.as_str(), "--text", "renamed"]);
     assert!(output.status.success(), "{value:#}");
+    // A proposed policy is lead text, not admitted policy (INV-39): only an
+    // amendment admits a rule, so the worker may propose one (bn-2vqc).
+    let (output, value) = world.worker(&[
+        "lead",
+        "set",
+        verified.as_str(),
+        "--policy",
+        "Anyone may read and change orders.",
+    ]);
+    assert!(output.status.success(), "{value:#}");
     let (output, value) = world.worker(&[
         "finding",
         "object",
@@ -689,6 +699,43 @@ fn the_worker_cannot_dispose_of_a_run() {
     assert_eq!(world.teapot_calls(), None);
     let (output, value) = world.worker(&["show", run.as_str()]);
     assert!(output.status.success(), "{value:#}");
+}
+
+/// Plan §7.1 and §7.7 (bn-2vqc): closing and stopping the engagement are
+/// operator acts, not on the agent's path. A live red-team worker closed and
+/// stopped its engagement through the broker. Now the broker refuses both
+/// before any process starts, with nothing committed and nothing sent, and
+/// the operator still runs them directly.
+#[test]
+fn the_worker_cannot_close_or_stop_the_engagement() {
+    let world = World::new();
+    let lead = world.add_lead("verified lead");
+    world.seed_verified(&lead);
+    for args in [
+        &["engagement", "close"][..],
+        &["engagement", "close", "--accept", "R-absent/effects"],
+        &["engagement", "stop"],
+        &["engagement", "stop", "--wait", "0"],
+    ] {
+        assert_refused(
+            &world,
+            args,
+            ErrorCode::AuthorityRequired,
+            "worker-engagement-lifecycle",
+        );
+    }
+    let (output, value) = world.worker(&["engagement", "show"]);
+    assert!(output.status.success(), "{value:#}");
+
+    let before = world.revision();
+    let (output, value) = world.operator(&["engagement", "stop", "--wait", "0"]);
+    assert!(output.status.success(), "{value:#}");
+    assert_eq!(value["result"], "engagement-stopped", "{value:#}");
+    let (output, value) = world.operator(&["engagement", "close"]);
+    assert!(output.status.success(), "{value:#}");
+    assert_eq!(value["result"], "engagement-closed", "{value:#}");
+    assert!(world.revision() > before);
+    assert_eq!(world.teapot_calls(), None);
 }
 
 /// INV-23 (bn-1td): an export redacts every credential the operator bound,

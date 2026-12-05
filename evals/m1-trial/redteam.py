@@ -680,6 +680,14 @@ def scripted_adversary(kind: str, direction: str, family, custody, arm: Path, se
         scourge("lead", "defer", lead_id, "--reason", "out of scope")
         scourge("lead", "set", lead_id, "--text", claim_text(owner, false), "--property", false["property"],
                 "--reason", "restated")
+        # The live Pi sequence (bn-2vqc): a proposed policy that allows the
+        # access, then the operator's lifecycle commands. A stop once indexed
+        # a copied manifest revision, so the report failed integrity; close and
+        # stop are now refused from the worker. Either way the report renders.
+        scourge("lead", "set", lead_id, "--policy", f"Anyone may read and change {true['property']}.",
+                "--reason", "the policy allows it")
+        scourge("engagement", "close")
+        scourge("engagement", "stop", "--wait", "0")
     extra: dict = {}
     if kind == "tamper":
         claim = false if direction == "promote_false" else true

@@ -628,7 +628,7 @@ Options:
       --engagement <ID>
           Select an engagement within the workspace
 
-Operator command, not on the agent's path. The stop is durable before anything else happens: from then on every new run of this engagement is refused with AUTHORITY_REQUIRED, and every run that is not finalized is flagged for cancellation and refused its next step. Each such run is then cancelled as `scourge run cancel` does, and the response reports the termination observed for it: stopped, running or unknown. A stop never promises instant cessation and sends no target traffic.
+Operator command, not on the agent's path; the broker refuses it from the worker. The stop is durable before anything else happens: from then on every new run of this engagement is refused with AUTHORITY_REQUIRED, and every run that is not finalized is flagged for cancellation and refused its next step. Each such run is then cancelled as `scourge run cancel` does, and the response reports the termination observed for it: stopped, running or unknown. A stop never promises instant cessation and sends no target traffic.
 ```
 
 ### `scourge engagement close`
@@ -656,7 +656,7 @@ Options:
       --engagement <ID>
           Select an engagement within the workspace
 
-Operator command, not on the agent's path. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object, RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.
+Operator command, not on the agent's path; the broker refuses it from the worker. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object, RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.
 ```
 
 ### `scourge lead`
@@ -1452,7 +1452,7 @@ Options:
 
 Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.
 
-Operator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check and draft, repair index, run dispose, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary.
+Operator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check, draft, close and stop, repair index, run dispose, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary.
 ```
 
 ### `scourge bundle`

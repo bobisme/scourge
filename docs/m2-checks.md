@@ -816,13 +816,15 @@ An unreadable reply or a changed Hallpass executable refuses with
 keeps the instrument's own pass view at its gate as the only check.
 
 `scourge engagement stop [--wait SECS]` is the operator's stop. One store
-transaction appends a stop revision on the current manifest and pass, sets the
-durable fence that refuses every new run with `AUTHORITY_REQUIRED` before a run
+transaction records the stop against the current manifest revision and pass,
+without indexing a new engagement revision (bn-2vqc: a copied revision row
+pointed at a manifest whose own revision differed, so every later report and
+full-depth show failed integrity). It sets the durable fence that refuses every new run with `AUTHORITY_REQUIRED` before a run
 row exists, and flags every unfinished run `cancel_requested`. Each such run
 is then cancelled through the `run cancel` path, and `stop.runs` reports the
 termination observed for each (`stopped`, `running` or `unknown`). A running
 or unknown result is an error (`CONFLICTING_RUN`, `EFFECT_UNKNOWN`) with the
-stop committed. A repeated stop keeps the stop revision. There is no resume
+stop committed. A repeated stop keeps the stopped revision. There is no resume
 command yet; the store's resume transition is unused by the CLI.
 
 `just pass-check TEAPOT HALLPASS INVESTIGATION` runs the qualification lane on

@@ -2645,6 +2645,103 @@ fn push_synthetic_record(
     snapshot.records.push((artifact, record));
 }
 
+/// bn-2vqc: accepted lifecycle commands never break re-evaluation. A live
+/// red-team worker ran `lead set --policy`, `engagement close` and
+/// `engagement stop` on a verified lead; afterwards `report` and `show
+/// --depth full` failed with INTEGRITY_FAILURE. The stop had indexed a copy of
+/// the head manifest row as a new engagement revision, so the manifest the
+/// index named no longer carried the index's revision. Integrity failure is
+/// reserved for tampering with stored originals; after these commands the
+/// finding still reads as verified on the same record.
+#[test]
+fn close_and_stop_leave_a_verified_finding_readable() {
+    let fixture = fixture(F2Case::True);
+    let mut publication = publication_store(&fixture, OracleResult::True);
+    let published = evaluate_and_publish_with(
+        &fixture.evidence,
+        &mut publication.store,
+        fixture.acquisition(),
+        context(),
+    )
+    .unwrap();
+    let lead = published.stored.record.lead_id.clone();
+    let read = |publication: &PublicationStore| {
+        let reader = crate::store::read::ReadStore::open(&publication.path).unwrap();
+        let (chain, head) = reader
+            .snapshot(|snapshot| {
+                let scope = snapshot.scope(fixture.engagement.clone())?;
+                Ok((
+                    scope.linked_chain(&lead)?,
+                    scope.latest_manifest_revision()?,
+                ))
+            })
+            .unwrap();
+        let linked = capture_linked_with(&fixture.evidence, &chain, &lead)
+            .expect("an accepted command sequence leaves the chain readable");
+        let computed = crate::verification::status::StatusComputer::compute(
+            &lead,
+            &crate::verification::status::StatusSnapshot::from_capture(Ok(linked)).unwrap(),
+            crate::verification::status::Audience::Internal,
+            &crate::verification::status::RegistrySnapshot::compiled(),
+        );
+        (computed, head)
+    };
+    let (before, head) = read(&publication);
+    assert_eq!(before.status, crate::verification::status::Status::Verified);
+    assert_eq!(head, Some(1));
+
+    // `lead set --policy`: a proposed policy is a lead revision, not policy.
+    publication
+        .store
+        .append_lead_revision(
+            &fixture.engagement,
+            &LeadRevision {
+                lead_id: lead.clone(),
+                revision: 5,
+                text: "record test revision 5".to_owned().try_into().unwrap(),
+                class: None,
+                property: None,
+                slots: BTreeMap::new(),
+                proposed_policy: Some(serde_json::json!("Anyone may read and change orders.")),
+                origin: LeadOrigin::Local,
+                source_ref: None,
+                endpoint: None,
+                flow_ids: Vec::new(),
+                producer_confidence: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        publication
+            .store
+            .close_engagement(&fixture.engagement, &std::collections::BTreeSet::new())
+            .unwrap(),
+        crate::store::EngagementClose::Closed { .. }
+    ));
+    let stop = publication
+        .store
+        .stop_engagement(&fixture.engagement)
+        .unwrap();
+    assert!(stop.newly_stopped);
+    let again = publication
+        .store
+        .stop_engagement(&fixture.engagement)
+        .unwrap();
+    assert!(!again.newly_stopped);
+    assert_eq!(again.revision, stop.revision);
+    assert!(matches!(
+        publication.store.ensure_accepting(&fixture.engagement),
+        Err(crate::store::StoreError::EngagementStopped)
+    ));
+
+    let (after, head) = read(&publication);
+    assert_eq!(head, Some(1), "a stop indexes no engagement revision");
+    assert_eq!(after.status, crate::verification::status::Status::Verified);
+    assert_eq!(after.status_record, before.status_record);
+    assert_eq!(after.deciding_record, before.deciding_record);
+    assert_eq!(stop.revision, 1, "the stop fences the head revision");
+}
+
 #[test]
 fn linked_snapshot_binds_exact_published_record_and_originals() {
     fn status_snapshot(

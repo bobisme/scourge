@@ -357,6 +357,11 @@ pub(crate) enum WorkerRefusal {
     /// `run dispose`: the operator disposes of a run whose effects stay
     /// unknown and releases its conflict keys (plan §7.5).
     RunDisposition,
+    /// `engagement close` and `engagement stop`: the operator ends the
+    /// engagement or fences its runs (plan §7.1, §7.7). Close can accept
+    /// owed cleanup and unknown effects by name (INV-19); neither is on the
+    /// agent's path.
+    EngagementLifecycle,
 }
 
 impl WorkerRefusal {
@@ -371,6 +376,7 @@ impl WorkerRefusal {
             Self::RecordedLead => "worker-recorded-lead",
             Self::LocalRepair => "worker-local-repair",
             Self::RunDisposition => "worker-run-disposition",
+            Self::EngagementLifecycle => "worker-engagement-lifecycle",
         }
     }
 
@@ -397,6 +403,9 @@ impl WorkerRefusal {
             }
             Self::RunDisposition => {
                 "Disposing of a run whose effects are unknown releases the conflicts that block later runs. Only the operator does it, outside the worker boundary; use run show for the run."
+            }
+            Self::EngagementLifecycle => {
+                "Closing or stopping the engagement is an operator action, run outside the worker boundary. The broker refuses it from the worker."
             }
             Self::RecordedLead => {
                 "This lead has verification records. Only the operator disposes of it or changes its class, property or slots; record an objection with finding object instead."
@@ -430,6 +439,9 @@ impl WorkerRefusal {
             Command::Engagement {
                 action: Some(EngagementCommand::Check(_)),
             } => Some(Self::VerifierSession),
+            Command::Engagement {
+                action: Some(EngagementCommand::Close(_) | EngagementCommand::Stop(_)),
+            } => Some(Self::EngagementLifecycle),
             Command::Repair { .. } => Some(Self::LocalRepair),
             Command::Run {
                 action: Some(crate::run::RunCommand::Dispose { .. }),
@@ -1104,6 +1116,16 @@ mod tests {
                 &["run", "dispose", "R-1", "--reason", "checked by hand"],
                 WorkerRefusal::RunDisposition,
             ),
+            (&["engagement", "close"], WorkerRefusal::EngagementLifecycle),
+            (
+                &["engagement", "close", "--accept", "R-1/effects"],
+                WorkerRefusal::EngagementLifecycle,
+            ),
+            (&["engagement", "stop"], WorkerRefusal::EngagementLifecycle),
+            (
+                &["--engagement", "demo", "engagement", "stop", "--wait", "0"],
+                WorkerRefusal::EngagementLifecycle,
+            ),
         ] {
             let argv = argv(words);
             let refusal = admit(&argv, &context_for(&argv)).unwrap();
@@ -1123,6 +1145,8 @@ mod tests {
             &["init", "--help"],
             &["help", "init"],
             &["engagement", "add", "--bogus"],
+            &["engagement", "show"],
+            &["engagement", "close", "--help"],
         ] {
             let argv = argv(words);
             assert!(admit(&argv, &context_for(&argv)).is_none(), "{words:?}");

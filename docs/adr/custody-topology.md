@@ -103,6 +103,7 @@ gives the reason as a type. Nothing is committed and nothing is sent.
 | `lead withdraw`, `defer`, `block`, `duplicate` on a lead with a linked verification record | `worker-recorded-lead` | A disposition on verified records (INV-39). |
 | `lead set` that changes such a lead's class, property or slots | `worker-recorded-lead` | Equal in effect: it makes the records stale (F-22). |
 | `run dispose` | `worker-run-disposition` | Disposing of a run whose effects are unknown releases the conflict keys that block later runs (§7.5). |
+| `engagement close`, `engagement stop` | `worker-engagement-lifecycle` | Operator acts not on the agent's path (§7.1, §7.7): close can accept owed cleanup and unknown effects by name (INV-19), and stop fences every run of the engagement. bn-2vqc found both accepted from the worker. |
 | `serve` | `worker-nested-broker` | The broker does not start a broker for a client. |
 
 The broker's admission step refuses the command-line cases before it starts

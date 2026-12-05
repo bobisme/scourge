@@ -854,11 +854,12 @@ impl Store {
     }
 
     /// `scourge engagement stop` (plan §7.1): the durable stop fence on the
-    /// engagement's current manifest and pass, appended as a stop revision.
+    /// engagement's current manifest and pass, recorded against its current
+    /// revision. The stop indexes no new engagement revision.
     /// From this commit on, no new run of the engagement is accepted and an
     /// accepted run that has not started cannot claim or start. A started run
     /// keeps its conflicts and is flagged `cancel_requested`, which refuses
-    /// its next step intent. An already stopped engagement keeps its stop
+    /// its next step intent. An already stopped engagement keeps its stopped
     /// revision; the call then only re-applies the cancellation flags.
     ///
     /// Every run that is not finalized is flagged `cancel_requested` too.
@@ -905,16 +906,15 @@ impl Store {
                     [id.as_str()],
                     |row| row.get(0),
                 )?;
-                if head.is_none() {
+                // The fence names the manifest revision it stopped. It never
+                // indexes a new engagement revision: an index row must point at
+                // a manifest whose own canonical revision and parent digest
+                // match it, and only an operator amendment writes one. A copied
+                // row would break every linked read of the engagement
+                // (INTEGRITY_FAILURE) although no stored original changed.
+                let Some(revision) = head else {
                     return Err(StoreError::Conflict);
-                }
-                one(tx.execute(
-                    "INSERT INTO engagement_revisions
-                     SELECT engagement_id, revision + 1, manifest_artifact_id, manifest_digest, pass_digest
-                     FROM engagement_revisions WHERE engagement_id=?1 AND revision=?2",
-                    params![id.as_str(), head],
-                )?)?;
-                let revision = head.unwrap_or_default() + 1;
+                };
                 one(tx.execute(
                     "INSERT INTO engagement_stops (engagement_id, stopped_revision) VALUES (?, ?)",
                     params![id.as_str(), revision],

@@ -1,7 +1,8 @@
 //! `scourge engagement stop` (plan §7.1): block new runs at once and request
 //! cancellation of the active one.
 //!
-//! The stop is one durable store transaction: a stop revision, the admission
+//! The stop is one durable store transaction: the stop on the current
+//! manifest revision (it indexes no new revision), the admission
 //! fence that refuses every new run with `AUTHORITY_REQUIRED`, and the
 //! `cancel_requested` flag on every run that is not finalized. Each such run
 //! is then cancelled through the `run cancel` path (M2.3.4), which observes
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::workspace_failure;
 
-pub(crate) const AFTER_HELP: &str = "Operator command, not on the agent's path. The stop is durable before anything else happens: from then on every new run of this engagement is refused with AUTHORITY_REQUIRED, and every run that is not finalized is flagged for cancellation and refused its next step. Each such run is then cancelled as `scourge run cancel` does, and the response reports the termination observed for it: stopped, running or unknown. A stop never promises instant cessation and sends no target traffic.";
+pub(crate) const AFTER_HELP: &str = "Operator command, not on the agent's path; the broker refuses it from the worker. The stop is durable before anything else happens: from then on every new run of this engagement is refused with AUTHORITY_REQUIRED, and every run that is not finalized is flagged for cancellation and refused its next step. Each such run is then cancelled as `scourge run cancel` does, and the response reports the termination observed for it: stopped, running or unknown. A stop never promises instant cessation and sends no target traffic.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct StopArgs {

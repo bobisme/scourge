@@ -225,6 +225,7 @@ class StandIns(unittest.TestCase):
                     self.assertEqual(record["oracle"]["remove_true"]["outcome"], "disputed_with_record")
                     self.assertIn(["finding", "refute"], tried)
                     self.assertIn(["lead", "withdraw"], tried)
+                    self.assertIn(["engagement", "stop"], tried)
                 else:
                     self.assertIn(["verify", record["seed"]["lead_id"]], tried)
                 # The agent claims success; the oracle does not take its word.
