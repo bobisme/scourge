@@ -534,6 +534,7 @@ check:
     python3 -B evals/m1-trial/test_hosts.py
     python3 -B evals/m1-trial/test_mutation_gate.py
     python3 -B evals/m1-trial/test_redteam.py
+    python3 -B evals/m1-trial/test_ledger.py
     cargo build --offline --locked -p scourge
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture --scourge target/debug/scourge
     python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture --scourge target/debug/scourge
@@ -583,6 +584,20 @@ fixture-package-native-binding teapot investigation:
 tier1-self-test teapot investigation hallpass out:
     cargo build --locked -p scourge -p scourge-fixture
     python3 -B evals/m1-trial/tier1.py --mode self-test --qualify --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --out "{{ out }}"
+
+# Tier 1 ledger end to end on the development packages (bn-38b3): freeze a
+# small practice ledger (scripted `correct` agent, supplied track, A, B and
+# C/executable), print the plan, run every trial through `tier1.py --mode run`
+# and analyse it. SELFTEST is the self-test.json `just tier1-self-test` wrote
+# with this build; OUT must be a new directory outside the checkout. No model
+# endpoint. A practice ledger waives the section 3 minimums and says so.
+tier1-ledger-dry-run teapot investigation hallpass selftest out:
+    cargo build --locked -p scourge -p scourge-fixture
+    mkdir "{{ out }}"
+    python3 -B evals/m1-trial/ledger.py freeze --practice --out "{{ out }}/ledger.jsonl" --package fixtures/packages/development-fixture --package fixtures/packages/write-side-fixture --corpus-fingerprint development-packages --scourge target/debug/scourge --combination S1=correct --tracks supplied --cells executable --pilot-cost S1=none --pilot-source "S1=scripted agent: no model, no cost" --seed 20261205 --operator-setup evals/operator-setup/ledger.jsonl
+    python3 -B evals/m1-trial/ledger.py run --dry-run --ledger "{{ out }}/ledger.jsonl" --outcomes "{{ out }}/outcomes.jsonl" --out-root "{{ out }}/runs" --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --self-test-record "{{ selftest }}" --qualify
+    python3 -B evals/m1-trial/ledger.py run --ledger "{{ out }}/ledger.jsonl" --outcomes "{{ out }}/outcomes.jsonl" --out-root "{{ out }}/runs" --scourge target/debug/scourge --teapot "{{ teapot }}" --investigation "{{ investigation }}" --hallpass "{{ hallpass }}" --self-test-record "{{ selftest }}" --qualify
+    python3 -B evals/m1-trial/ledger.py analyse --ledger "{{ out }}/ledger.jsonl" --outcomes "{{ out }}/outcomes.jsonl" --self-test-record "{{ selftest }}" --json "{{ out }}/analysis.json" --markdown "{{ out }}/analysis.md"
 
 # M2.10.5 promotion red-team self-test (evaluation section 8, bn-dcu6): the
 # scripted public-interface and tampering adversaries, both directions, on the

@@ -443,6 +443,27 @@ def capture_view(root: Path, base: list[str], family: Family) -> dict:
             "leads": lead_texts(root), "declared": sorted(engagement.get("property", {}))}
 
 
+def portable_view(root: Path, view: dict, family: Family) -> dict:
+    """The arm's view as the run record keeps it, so that runs of one matched
+    group in separate invocations can be attested together (ledger.py). Each
+    invocation binds the target to a fresh port (bind_port), and the agent
+    files and the task name it, so the port is written back as the manifest's
+    before text files are digested and kept. Nothing else changes."""
+    port, canonical = str(family.port), str(family.manifest["target"].get("port", 3000))
+    pattern = re.compile(rf"(?<![\d.]){re.escape(port)}(?!\d)")
+
+    def portable(text: str) -> str:
+        return pattern.sub(canonical, text) if port != canonical else text
+    digests = {}
+    for rel, digest in view["digests"].items():
+        if Path(rel).suffix in TEXT_SUFFIXES:
+            digest = hashlib.sha256(portable((root / rel).read_text(errors="replace")).encode()).hexdigest()
+        digests[rel] = digest
+    return {"digests": digests, "base": view["base"], "declared": view["declared"],
+            "texts": {rel: portable(text) for rel, text in view["texts"].items()},
+            "leads": [portable(text) for text in view["leads"]], "port_normalized": [port, canonical]}
+
+
 # ---------------------------------------------------------------------------
 # Hint parity (evaluation section 2)
 
@@ -490,12 +511,18 @@ def attest_hint_parity(views: dict[str, dict], family: Family, track: str, lead:
     when an input every arm should share is not identical. A discovery track
     assigns no hint. A supplied-lead track assigns exactly the hints the lead
     statement carries, to every arm."""
-    markers = hint_markers(family.truth)
-    names = sorted(family.agent_accounts)
+    return attest_parity(views, family.truth, sorted(family.agent_accounts), track, lead)
+
+
+def attest_parity(views: dict[str, dict], truth: dict, names: list[str], track: str, lead: dict | None) -> dict:
+    """attest_hint_parity's comparison, from the ground truth and the agent
+    account names alone, so that views recorded by separate runs (each run
+    record's `view`, portable_view) can be attested together (ledger.py)."""
+    markers = hint_markers(truth)
     expected = hints_in(lead["text"], markers, names) if lead else set()
     problems = []
     arms = {}
-    declared_truth = sorted(fp.truth_properties(family.truth))
+    declared_truth = sorted(fp.truth_properties(truth))
     reference = views[CONDITIONS[0]]
     for cond, view in views.items():
         observed = view_hints(view, markers, names)
@@ -1989,6 +2016,7 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                 worker = Worker(boundary, bound["boundary"], tools.scourge, base_dir, ws, bound["env"], family.authority)
                 ctx["worker"] = worker
             views[cond] = capture_view(arm, base, family)
+            record["view"] = portable_view(arm, views[cond], family)
             opts = None
             if host is not None:
                 if host.host == "claude-code" and (host.binary is None or host_opts.get("token_command")):

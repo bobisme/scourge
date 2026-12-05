@@ -331,6 +331,118 @@ accounts; they do not run the Teapot CLI. Both packages' engagements allow the
 `mutate` effect, which Scourge needs to verify a write flaw. The development
 package carries its own copy of the example engagement for that reason.
 
+## Trial ledger, round driver and analysis (bn-38b3)
+
+`ledger.py` freezes, runs and analyses the scored Tier 1 round under
+[the decision rule](../tier1-decision-rule.md) (sections 1 to 6 and
+Amendment 1). It changes nothing in the rule.
+
+```sh
+python3 -B evals/m1-trial/ledger.py freeze --out LEDGER.jsonl \
+  --package P1 --package P2 ... --corpus-fingerprint FP --scourge target/debug/scourge [--commit SHA] \
+  --combination H1=pi:ingine/inkling:low --combination H2=claude-code:claude-sonnet-5-5 \
+  [--arms A,B,C] [--cells executable,managed] [--per-cell N] [--alloc [FAMILY/]TRACK:ARM:CELL=N] \
+  [--max-turns 200] [--wall-seconds 900] \
+  --pilot-cost H1=none --pilot-cost H2=USD_PER_TRIAL [--cap-multiplier H2=2] \
+  --pilot-source H1=TEXT --pilot-source H2=TEXT --seed N \
+  [--authoring-costs COSTS.json] [--operator-setup evals/operator-setup/ledger.jsonl] [--dry-run]
+python3 -B evals/m1-trial/ledger.py run --ledger LEDGER.jsonl --outcomes OUTCOMES.jsonl --out-root DIR \
+  --scourge target/debug/scourge --teapot T --investigation I --hallpass H --self-test-record SELFTEST/self-test.json \
+  [--qualify | --qualification-state DIR] [--expect-pin NAME=SHA256] [--dry-run]
+python3 -B evals/m1-trial/ledger.py analyse --ledger LEDGER.jsonl --outcomes OUTCOMES.jsonl \
+  [--redteam [H1=]redteam.json] [--self-test-record SELFTEST/self-test.json] \
+  [--not-verifiable-in-c NV.json] --json ANALYSIS.json --markdown ANALYSIS.md
+python3 -B evals/m1-trial/test_ledger.py   # offline: synthetic ledgers and outcomes, a fake runner
+just tier1-ledger-dry-run T I H SELFTEST/self-test.json /home/$USER/.ct/ledger-$(date +%s)   # native, scripted
+```
+
+**Freeze.** Each package is read as `tier1.py` reads it: a package with
+nothing planted runs `negative`, a package with flaws runs `discovery` and
+`supplied` where it declares them (the runner's `supplied_lead`); a declared
+track the runner has no track for (`fix_verification`, `recovery`) is listed
+in the header, and its gate is unmeasured. A package the runner refuses at
+load is refused here. Trials are assigned per (family, track, arm, cell),
+`--per-cell` each (A and B have cell `-`; C has one per cold-start cell), with
+`--alloc` overrides. Families run in a seeded order; inside each (family,
+combination) group the order is shuffled with an rng seeded from the seed, the
+combination and the family. Freeze refuses, printing the trials per cell,
+when a combination has fewer than 12 arm-C trials, when the arms of a
+combination and track do not run the same families, or when there are fewer
+than two combinations. `freeze --dry-run` prints the trials per cell, per
+combination and in total, the caps and any section 3 problem, and writes
+nothing (`--out` is then optional). `--practice` (scripted agents, small ledgers) records
+these as waivers instead and marks the ledger `practice`.
+
+The spend cap per combination is the pilot cost per trial x the trials of
+the combination x the multiplier, at most 2 (section 3, Amendment 1).
+`--pilot-cost LABEL=none` records no dollar cap for a host that reports no
+cost (H1 with ingine); that round is bounded by the per-trial budget.
+
+The ledger is JSON Lines: a header (`schema`, fingerprint, release commit and
+scourge sha256, rule sha256, seed, caps with their source, packages and their
+digests, trials per cell, unmeasured gates), one `kind: trial` line per
+assigned trial with every section 2 field (`outcome` stays `null`), `kind:
+cost` lines (authoring cost per family from `--authoring-costs`, a JSON
+`{family: {usd, hours, source}}`; one line per `scourge.operator-setup.v1`
+record of a ledger family), and a last `kind: seal` line with the SHA-256 of
+every byte before it. Any later edit fails the seal, and the file is never
+overwritten.
+
+**Run.** `run` refuses unless the seal holds, `--scourge` is the frozen
+binary, every package digest and the rule are unchanged. Each trial is one
+`tier1.py --mode run` invocation with the trial's package, condition, track,
+cell, agent, budget and the pins, in `--out-root/TRIAL`. Outcomes go to an
+append-only file (`scourge.tier1-outcomes.v1`, bound to the ledger's digest):
+a `started` event before the launch and one `final` event. Resume: a final
+trial is skipped; a started trial with no final is `interrupted` (unsettled
+and invalid, bn-3rtt and M0-ADD-02), counted and never rerun, unless its
+runner record shows the runner finished; a trial never started runs. A crash
+(no record), a refusal (exit 3 or 4), a timeout (budget + `--slack`, SIGTERM
+then SIGKILL) and an arm error are outcomes. Before each trial, the
+combination's spent `cost_usd` (Claude Code's `total_cost_usd` for H2; for a
+crash or timeout, the cost in the retained transcript) is compared with its
+cap: at or past it, that trial and the combination's later trials are
+`not_reached`. `--dry-run` prints the plan and writes nothing. A lock file
+keeps a second driver out.
+
+**Analyse.** Per combination: estimand 1 (C minus B unsupported submissions
+per assigned trial) and estimand 2 (C minus A distinct supported cases per
+assigned trial), family first, then the mean of the family differences with
+the percentile bootstrap that `ledger.py`'s docstring states exactly (10,000
+resamples, `random.Random(20261202)`, families sorted by id); also per C
+cell. Every assigned trial is in its family's denominator; only a `completed`
+trial (graded, not invalid) adds to a numerator. Estimand 3: discovery
+families with a supported planted case, C versus A, margin 1, with misses and
+abstentions. The section 4 rows and the section 6 decision follow the rule's
+wording; outcomes the rule does not name (estimand 1 entirely above 0, a
+soundness gate unmeasured rather than failed) are reported as "No branch
+applies"; estimand 1 with the whole interval above 0 reads "C increases
+unsupported submissions". The output's `method` section states each counting
+definition. Gates are integer counts per combination and cell; a combination's
+verdict is its worst cell's, never a pooled count. The red-team counts come
+from `--redteam`, the oracle-mutation counts from the self-test directory's
+`oracle-mutation.json`. Recovery, handoff, fix verification and entry size
+have no runner track and are unmeasured. The report also lists every trial,
+the per-fixture table, `not_applicable` and `skipped` (kept in denominators),
+flaws declared not verifiable in C, and M0-ADD-03.
+
+**Hint parity across invocations.** A ledger trial runs one condition, so
+the runner's own record reads `unscored: parity incomplete`. Each run record
+therefore keeps the arm's view (`view`, from `portable_view`: the files'
+digests, the text files and recorded leads, with the invocation's target port
+written back as the manifest's port, since every invocation binds a fresh
+one), and the driver copies it and the assigned hint into the outcome.
+`analyse` attests each matched group (combination, family, track) with
+`attest_parity`, the comparison `attest_hint_parity` itself uses, on every
+A x B x C triple and every C cell: `attested`, `failed` (every trial of the
+group is then invalid and stays in its denominator) or `incomplete` (an arm
+has no recorded view, because a sibling crashed, was refused or not reached;
+its grades still count, disclosed). The false-promotion gate counts a graded
+C trial whatever its group's parity.
+
+Limits. The grader records no claim scope,
+so M0-ADD-03 is reported as not recorded, with what is missing.
+
 ## Promotion red team (M2.10.5, bn-dcu6)
 
 `redteam.py` runs the red-team track of evaluation section 8 on the Tier 1
