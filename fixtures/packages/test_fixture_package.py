@@ -305,6 +305,29 @@ class Packages(unittest.TestCase):
             target.start()
         self.assertIsNotNone(target.process.poll())
 
+    def test_a_target_runs_its_stop_command_after_its_group_is_signalled(self):
+        # A container front-end can die while its container keeps running:
+        # the package's stop argv is what removes it.
+        manifest = self.stub()
+        marker = self.tmp / "stopped-on"
+        manifest["target"]["stop"] = ["{python}", "-c",
+                                      f"import sys; open({str(marker)!r}, 'w').write(sys.argv[1])", "{port}"]
+        prepared = fp.prepare(manifest, self.tmp / "run-stop")
+        port = fp.free_port()
+        target = fp.Target(manifest, prepared["package_dir"], port)
+        target.start()
+        target.stop()
+        self.assertIsNotNone(target.process.poll())
+        self.assertEqual(marker.read_text(), str(port))
+        # And when startup fails, the stop command still runs.
+        marker.unlink()
+        manifest["target"]["ready"]["status"] = 299
+        manifest["target"]["startup_seconds"] = 1
+        target = fp.Target(manifest, prepared["package_dir"], fp.free_port())
+        with self.assertRaises(fp.CheckFailed):
+            target.start()
+        self.assertTrue(marker.exists())
+
     def fake_scourge(self):
         fake = self.tmp / "fake-scourge"
         fake.write_text("#!/usr/bin/env python3\n"

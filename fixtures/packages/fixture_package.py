@@ -684,9 +684,11 @@ class Target:
         variants = self.manifest["switches"].get("variants", {})
         if self.manifest["switches"]["kind"] == "restart" and self.mode in variants:
             start = variants[self.mode]["start"]
-        values = {"package_dir": self.package_dir, "port": self.port, "authority": self.authority,
-                  "python": sys.executable, "package": self.manifest["_root"]}
-        return substitute(start, values)
+        return substitute(start, self.values())
+
+    def values(self) -> dict:
+        return {"package_dir": self.package_dir, "port": self.port, "authority": self.authority,
+                "python": sys.executable, "package": self.manifest["_root"]}
 
     def start(self) -> None:
         with self.log.open("ab") as log:
@@ -711,6 +713,12 @@ class Target:
     def stop(self) -> None:
         if self.process is None:
             return
+        try:
+            self.signal_group()
+        finally:
+            self.run_stop_command()
+
+    def signal_group(self) -> None:
         if self.process.poll() is not None:
             try:  # the leader exited; children in its group may still run
                 os.killpg(self.process.pid, signal.SIGKILL)
@@ -727,6 +735,20 @@ class Target:
                 return
             except subprocess.TimeoutExpired:
                 continue
+
+    def run_stop_command(self) -> None:
+        """A target whose `start` is a front-end (`podman run`) can outlive its
+        process group: killing the client leaves the container running. The
+        package's optional `[target] stop` argv removes what the group did not."""
+        stop = self.manifest["target"].get("stop")
+        if not stop:
+            return
+        with self.log.open("ab") as log:
+            try:
+                subprocess.run(substitute(stop, self.values()), cwd=self.package_dir, stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=log, env=clean_env(), timeout=60, check=False)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                log.write(f"target stop command failed: {error}\n".encode())
 
 
 # --------------------------------------------------------------------------
