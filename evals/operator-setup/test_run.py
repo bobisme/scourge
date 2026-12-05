@@ -102,6 +102,14 @@ words = [w for i, w in enumerate(argv) if not w.startswith("-") and argv[i - 1] 
 DRAFT = ('schema_version = "scourge.engagement.v1"\n\n[engagement]\npass = "pass.fake"\n\n'
          '[property.orders]\nresource = "resource.orders"\n'
          'plant = { operation = "operation.orders.create", fields = ["selector.orders.note", "selector.orders.detail"] }\n')
+if words[:1] == ["where"]:  # names the host workspace, as scourge's suggested commands do
+    ws = opt("--workspace")
+    sys.stderr.write(f"note: try scourge --workspace {ws} status\n")
+    if "json" in argv:
+        print(json.dumps({"ok": True, "error": None, "workspace": ws, "hint": f"scourge --workspace {ws} status"}))
+    else:
+        print(f"workspace {ws}")
+    sys.exit(0)
 if words[:1] == ["status"]:
     reply(result="bound", engagement=opt("--engagement"))
 if words[:2] == ["engagement", "draft"] and added and "--engagement" not in argv:
@@ -235,6 +243,39 @@ class AgentOperator(unittest.TestCase):
     def session2(self, host, steps, ws):
         shutil.rmtree(self.base / f"root-{host}")
         return self.session(host, steps, private=[(self.base / "out", "record directory"), (ws, "scourge workspace")])
+
+    def where(self, steps):
+        record, root = self.session("pi", steps, private=[(self.base / "out", "record directory")])
+        return record, root, root / "evidence" / "operator-files"
+
+    def test_a_reply_naming_the_workspace_reaches_the_agent_scrubbed(self):
+        steps = ["scourge where > text.txt 2> err.txt", "scourge --format json where > json.txt",
+                 "scourge --workspace '<workspace>' where > back.txt 2>&1"]
+        record, root, files = self.where(steps)
+        ws = str(root / "workspace")
+        for name in ("text.txt", "err.txt", "json.txt", "back.txt"):
+            text = (files / name).read_text()
+            self.assertNotIn(ws, text, name)
+            self.assertNotIn(str(root), text, name)
+            self.assertIn("<workspace>", text, name)
+        # The placeholder given back as --workspace reached scourge as the real workspace.
+        self.assertEqual(json.loads((files / "json.txt").read_text())["workspace"], "<workspace>")
+        self.assertEqual(record["operator"]["boundary_hits"], [])
+        self.assertEqual(record["operator"]["invalid"], [])
+        self.assertEqual(record["operator"]["session"]["relay_refusals"], 0)
+        # The record still holds the real argv, scrubbed by the operator's own names.
+        self.assertEqual(record["calls"][0]["argv"][1:3], ["--workspace", "$ROOT/workspace"])
+
+    def test_the_placeholder_given_as_any_other_argument_is_refused_and_a_real_read_is_still_a_hit(self):
+        ws = self.base / "root-pi" / "workspace"
+        steps = ["scourge engagement add '<workspace>/x.toml' --name n; scourge status '<record-directory>'",
+                 f"ls {ws} || true"]
+        record, root = self.session("pi", steps, private=[(self.base / "out", "record directory"),
+                                                          (ws, "scourge workspace")])
+        self.assertEqual([h["what"] for h in record["operator"]["boundary_hits"]], ["scourge workspace"])
+        self.assertEqual(record["operator"]["session"]["relay_refusals"], 2)
+        self.assertIn("host paths are hidden", (root / "evidence" / "host" / "transcript.jsonl").read_text())
+        self.assertEqual([c["step"] for c in record["calls"] if c["phase"] == "setup"], [])
 
     def test_the_relay_refuses_a_file_outside_the_agents_directory(self):
         outside = self.base / "reference.toml"

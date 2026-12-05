@@ -282,6 +282,7 @@ sys.stderr.write(reply.get("stderr", ""))
 sys.exit(int(reply.get("exit", 125)))
 """
 
+WORKSPACE_PLACEHOLDER = "<workspace>"
 GLOBAL_VALUE_OPTIONS = {"--workspace", "--engagement", "--format"}
 
 
@@ -318,7 +319,9 @@ class Relay:
     connection, run as `scourge ARGV` against the bound workspace in the
     agent's working directory. Calls are served one at a time, in order."""
 
-    def __init__(self, op: Operator, sock: Path, workdir: Path, timeout: int = RELAY_TIMEOUT):
+    def __init__(self, op: Operator, sock: Path, workdir: Path, timeout: int = RELAY_TIMEOUT,
+                 hidden: tuple = ()):
+        self.hidden = hidden  # further (host path, placeholder) pairs the agent must not be handed
         self.added: dict[str, str] = {}  # engagement name -> the TOML the agent added under it
         self.log: list[dict] = []
         relay = self
@@ -344,6 +347,27 @@ class Relay:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
+    def scrub_reply(self, text: str) -> str:
+        """Host paths outside the agent's directory become stable placeholders.
+        The set is the runner's own: the bound workspace, the runner's root
+        (state, home, tmp, package run), the instruments, and what the caller
+        names as hidden (record directory, credential and package sources). A
+        path is replaced as written, resolved, and JSON-escaped."""
+        root, work = str(self.op.root), str(self.workdir)
+        pairs = [(self.op.workspace, WORKSPACE_PLACEHOLDER), *self.hidden,
+                 (self.op.scourge, "<scourge>"), (self.op.teapot, "<teapot>"),
+                 (self.op.investigation, "<investigation>"), *self.op.names]
+        forms: list[tuple[str, str]] = []
+        for path, name in pairs:
+            for form in {str(path), str(Path(path).resolve())}:
+                forms += [(form, name), (json.dumps(form)[1:-1], name)]
+        for form, name in sorted(set(forms), key=lambda f: -len(f[0])):
+            if form and form != "/":
+                text = text.replace(form, name)
+        # Whatever else lies under the runner's root, except the agent's own directory.
+        return re.sub(rf"{re.escape(root)}(?!/operator(?![\w.-]))[^\s'\"<>]*", "<host>", text) \
+            if work.startswith(root) else text.replace(root, "<host>")
+
     def outside(self, argv: list[str], cwd: Path) -> str | None:
         """An argument naming an existing path outside the agent's directory
         (other than the bound workspace): scourge would read it host-side."""
@@ -363,6 +387,35 @@ class Relay:
         return None
 
     def call(self, argv: list[str], cwd: Path) -> dict:
+        reply = self.serve(argv, cwd)
+        return {**reply, "stdout": self.scrub_reply(reply["stdout"]), "stderr": self.scrub_reply(reply["stderr"])}
+
+    def placeholders(self) -> set[str]:
+        return {WORKSPACE_PLACEHOLDER, "<host>", "<scourge>", "<teapot>", "<investigation>",
+                *(name for _, name in (*self.hidden, *self.op.names))}
+
+    def unplaceholder(self, argv: list[str]) -> tuple[list[str], str | None]:
+        """The workspace placeholder as the value of `--workspace` maps back to
+        the bound workspace (scourge prints it in suggested commands); a
+        placeholder anywhere else names no path, and the call is refused."""
+        mapped, expect, names = [], False, self.placeholders()
+        for word in argv:
+            if (expect and word == WORKSPACE_PLACEHOLDER) or word == f"--workspace={WORKSPACE_PLACEHOLDER}":
+                word = str(self.op.workspace) if expect else f"--workspace={self.op.workspace}"
+            elif any(name in word for name in names):
+                return argv, word
+            expect = word == "--workspace"
+            mapped.append(word)
+        return mapped, None
+
+    def serve(self, argv: list[str], cwd: Path) -> dict:
+        argv, stale = self.unplaceholder(argv)
+        if stale is not None:
+            self.log.append({"argv": [self.op.scrub(w) for w in argv], "exit": 125, "refused": "placeholder"})
+            return {"stdout": "", "stderr": "scourge relay: host paths are hidden from you, so a placeholder like "
+                                          f"{stale!r} names nothing you can use; scourge already works on your "
+                                          "workspace, so leave --workspace out and give only files in your working "
+                                          "directory\n", "exit": 125}
         foreign = self.outside(argv, cwd)
         if foreign is not None:
             self.log.append({"argv": [self.op.scrub(w) for w in argv], "exit": 125, "refused": "path outside"})
@@ -519,7 +572,8 @@ def agent_setup(op: Operator, spec: hosts.AgentSpec, reference: dict, root: Path
             "--ro-bind", str(shim), f"{hosts.AGENT_BIN}/scourge"]
     token = None
     first = len(op.calls)
-    relay = Relay(op, sock, workdir)
+    relay = Relay(op, sock, workdir, hidden=tuple((path, f"<{label.replace(' ', '-')}>") for path, label in private
+                                      if path != op.workspace))
     began = time.monotonic()
     try:
         if spec.host == "claude-code" and (spec.binary is None or token_command):
