@@ -479,6 +479,25 @@ Options:
 
       --engagement <ID>
           Select an engagement within the workspace
+
+Property stanza: one [property.LABEL] table per record class the engagement tests. LABEL is lowercase letters, digits and '_', starting with a letter. Every value except readers, writers and policy is a registered reference that the compiled registry or the operator registry ([registry] in the runtime file) resolves; an operator registry resource NAME registers exactly the names below (a '-' in NAME stays in references and becomes '_' in LABEL).
+  resource  the record class: "resource.NAME"
+  read      the GET that reads one record by its ID: "operation.NAME.read"
+  plant     how the verifier creates a record carrying a canary: { operation = "operation.NAME.create", id_from = "selector.NAME.response.id", fields = [...] }. id_from names where the create response holds the new ID. fields lists every registered canary field, "selector.NAME.FIELD", each once.
+  write     optional, only where the registry declares a write: { operation = "operation.NAME.write", fields = [...] } with the same fields as plant
+  remove    the delete that cleans up a planted record: "operation.NAME.delete"
+  readers   who may read a record: "owner", "group" (principals sharing one of the owner's groups), "authenticated" or "public". Unset is valid but admits no policy.
+  writers   who may change a record, with the same values. Requires write.
+  policy    the access rule in plain prose, with no requests or commands
+Example:
+  [property.notes]
+  resource = "resource.notes"
+  read = "operation.notes.read"
+  plant = { operation = "operation.notes.create", id_from = "selector.notes.response.id", fields = ["selector.notes.title"] }
+  remove = "operation.notes.delete"
+  readers = "owner"
+  policy = "Note owners may read their own notes."
+scourge engagement check --plan names any reference the registry does not resolve.
 ```
 
 ### `scourge engagement show`
@@ -534,6 +553,8 @@ Options:
           Select an engagement within the workspace
 
 When the workspace already holds an operator-bound verifier runtime (for example the demo's), the engagement shares it if it names the same instrument project, pass and target version and only verifier sessions that runtime holds, with the operator's owner principal unchanged. Otherwise it is added without one, and verifier_runtime names the item that differs and the repair. The engagement file never supplies sockets, executables or credentials.
+
+scourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy.
 ```
 
 ### `scourge engagement check`
@@ -565,6 +586,8 @@ Examples:
   scourge engagement check --plan
 
 Operator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established.
+
+scourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy.
 ```
 
 ### `scourge engagement draft`
@@ -598,7 +621,26 @@ Options:
 Example:
   scourge engagement draft --from-teapot > draft.toml
 
-Reads the Teapot project bound to the selected engagement: its site map and parameter inventory only, never its authorization results or findings. Sends no traffic. Writes one property per resource shape with readers and writers unset and no target_version, so the draft is partial: set them, then add it with scourge engagement add. The text form is the TOML itself; --format json also lists the missing stanzas.
+Reads the Teapot project bound to the selected engagement: its site map and parameter inventory only, never its authorization results or findings. Sends no traffic. When the engagement's verifier runtime pins an operator registry ([registry] in the runtime file), writes one property for each registry resource whose routes the site map shows, with every reference and field the registry names; a registry resource with no captured route gets no property and is listed in unused_resources. Without a registry, writes one property per resource shape (a collection with an item route such as /notes/{id} or /notes/{id}.json). Either way readers and writers are unset and there is no target_version, so the draft is partial: set them, then add it with scourge engagement add. The text form is the TOML itself; --format json also lists the missing stanzas.
+
+Property stanza: one [property.LABEL] table per record class the engagement tests. LABEL is lowercase letters, digits and '_', starting with a letter. Every value except readers, writers and policy is a registered reference that the compiled registry or the operator registry ([registry] in the runtime file) resolves; an operator registry resource NAME registers exactly the names below (a '-' in NAME stays in references and becomes '_' in LABEL).
+  resource  the record class: "resource.NAME"
+  read      the GET that reads one record by its ID: "operation.NAME.read"
+  plant     how the verifier creates a record carrying a canary: { operation = "operation.NAME.create", id_from = "selector.NAME.response.id", fields = [...] }. id_from names where the create response holds the new ID. fields lists every registered canary field, "selector.NAME.FIELD", each once.
+  write     optional, only where the registry declares a write: { operation = "operation.NAME.write", fields = [...] } with the same fields as plant
+  remove    the delete that cleans up a planted record: "operation.NAME.delete"
+  readers   who may read a record: "owner", "group" (principals sharing one of the owner's groups), "authenticated" or "public". Unset is valid but admits no policy.
+  writers   who may change a record, with the same values. Requires write.
+  policy    the access rule in plain prose, with no requests or commands
+Example:
+  [property.notes]
+  resource = "resource.notes"
+  read = "operation.notes.read"
+  plant = { operation = "operation.notes.create", id_from = "selector.notes.response.id", fields = ["selector.notes.title"] }
+  remove = "operation.notes.delete"
+  readers = "owner"
+  policy = "Note owners may read their own notes."
+scourge engagement check --plan names any reference the registry does not resolve.
 ```
 
 ### `scourge engagement stop`

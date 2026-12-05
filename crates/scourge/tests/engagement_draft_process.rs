@@ -13,8 +13,17 @@ use std::{
 };
 
 use scourge_core::{
-    engagement::EngagementDraft,
-    workspace::{self, Authority, TeapotProjectAuthority},
+    canonical::Sha256Digest,
+    engagement::{EngagementDraft, PassPin},
+    operator_registry::{OperatorRegistry, ResourceDecl},
+    rounds::TargetOrigin,
+    teapot::BoundEngine,
+    wire::{Artifact, Custody, EnvironmentKind, TargetIsolation},
+    workspace::{
+        self, Authority, InvestigationAuthority, ManifestArtifactKind, ManifestArtifactPin,
+        ManifestAuthority, PassAuthority, TeapotProjectAuthority, TrustedPrincipalSlot,
+        VerifierRuntimeAuthority,
+    },
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -34,6 +43,12 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_registry(None)
+    }
+
+    /// The same capture, with an operator registry pinned in a verifier
+    /// runtime bound to the engagement when `registry` is given.
+    fn with_registry(registry: Option<OperatorRegistry>) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         let state = temporary.path().join("state");
@@ -128,22 +143,26 @@ exit 77
         );
         fs::write(&wrapper, source).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let teapot = TeapotProjectAuthority {
+            executable: wrapper.clone(),
+            project,
+            home,
+            config_home: None,
+            data_home: None,
+            state_home: None,
+            cache_home: None,
+            runtime_dir: None,
+            wrapper: true,
+        };
+        let verifier_runtime = registry
+            .map(|registry| {
+                let runtime = runtime(root, teapot.clone(), registry);
+                [("demo".to_owned(), runtime)].into()
+            })
+            .unwrap_or_default();
         let authority = Authority {
-            teapot_projects: [(
-                "project.teapot.development".to_owned(),
-                TeapotProjectAuthority {
-                    executable: wrapper.clone(),
-                    project,
-                    home,
-                    config_home: None,
-                    data_home: None,
-                    state_home: None,
-                    cache_home: None,
-                    runtime_dir: None,
-                    wrapper: true,
-                },
-            )]
-            .into(),
+            teapot_projects: [("project.teapot.development".to_owned(), teapot)].into(),
+            verifier_runtime,
             ..Authority::default()
         };
         workspace::init(&workspace, &state, "demo", ENGAGEMENT, authority).unwrap();
@@ -273,6 +292,204 @@ fn draft_reads_only_the_site_map_and_inventory_sends_nothing_and_is_deterministi
     assert!(status.success());
     world.sink.set_nonblocking(false).unwrap();
     assert!(world.sink.accept().is_ok());
+}
+
+/// A verifier runtime for the fixture engagement whose Teapot is the
+/// draft's wrapper and which pins `registry`. Nothing it names is started.
+fn runtime(
+    root: &std::path::Path,
+    teapot: TeapotProjectAuthority,
+    registry: OperatorRegistry,
+) -> VerifierRuntimeAuthority {
+    let draft = EngagementDraft::parse_toml(ENGAGEMENT).unwrap();
+    let reference = draft.settings().pass_ref.clone();
+    let manifest = draft
+        .accept(PassPin {
+            reference: &reference,
+            digest: &Sha256Digest::of(b"pass"),
+        })
+        .unwrap();
+    VerifierRuntimeAuthority {
+        manifest: ManifestAuthority {
+            revision: manifest.revision(),
+            digest: manifest.digest().clone(),
+            canonical_bytes: manifest.canonical_bytes().to_vec(),
+            artifact: ManifestArtifactPin {
+                kind: ManifestArtifactKind::EngagementManifest,
+                reference: Artifact {
+                    artifact_id: "art_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+                    digest: manifest.digest().clone(),
+                },
+                revision: manifest.revision(),
+                size_bytes: manifest.canonical_bytes().len(),
+                source_id: "src_12345678-1234-4234-8234-123456789abc".parse().unwrap(),
+            },
+        },
+        pass: PassAuthority {
+            path: root.join("pass"),
+            digest: manifest.pass_digest().clone(),
+        },
+        teapot,
+        engine: BoundEngine {
+            instance: "engine".parse().unwrap(),
+            project_id: "project".parse().unwrap(),
+            enforced: true,
+            policy_locked: true,
+        },
+        investigation: InvestigationAuthority {
+            executable: root.join("no investigation"),
+            case_root: root.join("no evidence"),
+            workspace_root: root.join("no evidence/workspace"),
+            import_root: root.join("no import"),
+            scratch_root: root.join("scratch"),
+        },
+        target: manifest.target_version().clone(),
+        origin: TargetOrigin::parse("http://127.0.0.1:1").unwrap(),
+        paired_origin: None,
+        credential_sources: Vec::new(),
+        environment_kind: EnvironmentKind::Simulated,
+        custody: Custody::Shared,
+        target_isolation: TargetIsolation::SeparatePrincipalsUnconfined,
+        registry: Some(registry),
+        principal_slots: [(
+            "owner".parse().unwrap(),
+            TrustedPrincipalSlot {
+                principal: "alice".parse().unwrap(),
+                provenance: "operator".parse().unwrap(),
+            },
+        )]
+        .into(),
+        hallpass: None,
+        exploration: None,
+    }
+}
+
+// bn-2m7h: with an operator registry bound, the draft names the registry's
+// resources whose routes the capture shows, not the heuristic's shapes, and
+// what it writes is an engagement `engagement add` accepts once the operator
+// sets the version and the rules.
+#[test]
+fn a_bound_registry_drafts_its_captured_resources_and_add_accepts_them() {
+    let decls: BTreeMap<String, ResourceDecl> = serde_json::from_value(serde_json::json!({
+        "purchases": {
+            "fields": {"memo": "note", "remarks": "detail"},
+            "read": {"method": "GET", "path": "/app/api/orders/{id}"},
+            "create": {"method": "POST", "path": "/app/api/orders", "body": "json"},
+            "delete": {"method": "DELETE", "path": "/app/api/orders/{id}"},
+            "write": {"method": "PATCH", "path": "/app/api/orders/{id}",
+                      "fields": {"memo": "note", "remarks": "detail"}}
+        },
+        "ghosts": {
+            "fields": {"memo": "note"},
+            "read": {"method": "GET", "path": "/app/api/ghosts/{id}"},
+            "create": {"method": "POST", "path": "/app/api/ghosts"},
+            "delete": {"method": "DELETE", "path": "/app/api/ghosts/{id}"}
+        }
+    }))
+    .unwrap();
+    let registry = OperatorRegistry::from_decls(None, decls).unwrap();
+    let world = World::with_registry(Some(registry));
+    let (output, value) = world.json(&["engagement", "draft", "--from-teapot"]);
+    assert!(output.status.success(), "{value:#}");
+    let draft = &value["draft"];
+    assert_eq!(draft["from_registry"], true);
+    assert_eq!(draft["properties"], serde_json::json!(["purchases"]));
+    assert_eq!(
+        draft["unused_resources"],
+        serde_json::json!(["resource.ghosts"])
+    );
+    assert_eq!(draft["uncaptured"], serde_json::json!([]));
+    // `GET /app/api/me` and the three invoice endpoints.
+    assert_eq!(draft["unused_endpoints"], 4);
+    assert_eq!(
+        draft["sources"],
+        serde_json::json!(["teapot:sitemap", "teapot:params", "operator-registry"])
+    );
+    assert_eq!(
+        draft["missing"],
+        serde_json::json!(["engagement.target_version"])
+    );
+    let toml = draft["toml"].as_str().unwrap();
+    assert!(toml.contains(
+        r#"plant = { operation = "operation.purchases.create", id_from = "selector.purchases.response.id", fields = ["selector.purchases.memo", "selector.purchases.remarks"] }"#
+    ), "{toml}");
+    assert!(toml.contains(r#"write = { operation = "operation.purchases.write""#));
+
+    let edited = toml
+        .replace(
+            "audience = \"internal\"",
+            "audience = \"internal\"\ntarget_version = \"version.fixture.v1\"",
+        )
+        .replace(
+            "policy = ",
+            "readers = \"owner\"\nwriters = \"owner\"\npolicy = ",
+        );
+    let file = world.temporary.path().join("drafted.toml");
+    fs::write(&file, edited).unwrap();
+    let (output, value) = world.json(&[
+        "engagement",
+        "add",
+        file.to_str().unwrap(),
+        "--name",
+        "drafted",
+    ]);
+    assert!(output.status.success(), "{value:#}");
+    assert_eq!(value["result"], "bound", "{value:#}");
+    assert!(
+        value["engagements"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("drafted"))
+    );
+    world.assert_sink_untouched();
+}
+
+#[test]
+fn engagement_help_describes_every_property_key_with_an_example() {
+    for words in [
+        &["help", "engagement"][..],
+        &["engagement", "draft", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scourge"))
+            .env_clear()
+            .args(words)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for key in [
+            "\n  resource ",
+            "\n  read ",
+            "\n  plant ",
+            "id_from",
+            "\n  write ",
+            "\n  remove ",
+            "\n  readers ",
+            "\n  writers ",
+            "\n  policy ",
+            "\"owner\", \"group\"",
+            "[property.notes]",
+        ] {
+            assert!(help.contains(key), "{words:?} lacks {key:?}:\n{help}");
+        }
+        // The example in the help is itself a valid property stanza.
+        let example = help
+            .rsplit("Example:\n")
+            .next()
+            .and_then(|tail| tail.split("\nscourge engagement check").next())
+            .unwrap()
+            .lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base = std::str::from_utf8(ENGAGEMENT).unwrap();
+        let start = base.find("[property.orders]").unwrap();
+        let declaration = format!("{}{example}\n", &base[..start]);
+        EngagementDraft::parse_toml(declaration.as_bytes())
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
 }
 
 #[test]

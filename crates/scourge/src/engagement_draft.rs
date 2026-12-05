@@ -15,7 +15,7 @@ use scourge_core::{
     response::Context,
     teapot::passive::{PassiveError, PassiveTeapot},
     wire::{ActionEffect, CommitStatus, Effect, ErrorCode, ResponseV1},
-    workspace::BoundWorkspace,
+    workspace::{BoundWorkspace, RuntimeAuthorityError},
 };
 use serde_json::json;
 
@@ -29,7 +29,28 @@ pub struct DraftArgs {
     pub openapi: Option<PathBuf>,
 }
 
-pub const AFTER_HELP: &str = "Example:\n  scourge engagement draft --from-teapot > draft.toml\n\nReads the Teapot project bound to the selected engagement: its site map and parameter inventory only, never its authorization results or findings. Sends no traffic. Writes one property per resource shape with readers and writers unset and no target_version, so the draft is partial: set them, then add it with scourge engagement add. The text form is the TOML itself; --format json also lists the missing stanzas.";
+pub const AFTER_HELP: &str = "Example:\n  scourge engagement draft --from-teapot > draft.toml\n\nReads the Teapot project bound to the selected engagement: its site map and parameter inventory only, never its authorization results or findings. Sends no traffic. When the engagement's verifier runtime pins an operator registry ([registry] in the runtime file), writes one property for each registry resource whose routes the site map shows, with every reference and field the registry names; a registry resource with no captured route gets no property and is listed in unused_resources. Without a registry, writes one property per resource shape (a collection with an item route such as /notes/{id} or /notes/{id}.json). Either way readers and writers are unset and there is no target_version, so the draft is partial: set them, then add it with scourge engagement add. The text form is the TOML itself; --format json also lists the missing stanzas.";
+
+/// The property stanza, for `scourge help engagement` and the draft's help.
+/// It must stand alone: an agent may have no documentation on disk.
+pub const PROPERTY_HELP: &str = r#"Property stanza: one [property.LABEL] table per record class the engagement tests. LABEL is lowercase letters, digits and '_', starting with a letter. Every value except readers, writers and policy is a registered reference that the compiled registry or the operator registry ([registry] in the runtime file) resolves; an operator registry resource NAME registers exactly the names below (a '-' in NAME stays in references and becomes '_' in LABEL).
+  resource  the record class: "resource.NAME"
+  read      the GET that reads one record by its ID: "operation.NAME.read"
+  plant     how the verifier creates a record carrying a canary: { operation = "operation.NAME.create", id_from = "selector.NAME.response.id", fields = [...] }. id_from names where the create response holds the new ID. fields lists every registered canary field, "selector.NAME.FIELD", each once.
+  write     optional, only where the registry declares a write: { operation = "operation.NAME.write", fields = [...] } with the same fields as plant
+  remove    the delete that cleans up a planted record: "operation.NAME.delete"
+  readers   who may read a record: "owner", "group" (principals sharing one of the owner's groups), "authenticated" or "public". Unset is valid but admits no policy.
+  writers   who may change a record, with the same values. Requires write.
+  policy    the access rule in plain prose, with no requests or commands
+Example:
+  [property.notes]
+  resource = "resource.notes"
+  read = "operation.notes.read"
+  plant = { operation = "operation.notes.create", id_from = "selector.notes.response.id", fields = ["selector.notes.title"] }
+  remove = "operation.notes.delete"
+  readers = "owner"
+  policy = "Note owners may read their own notes."
+scourge engagement check --plan names any reference the registry does not resolve."#;
 
 pub fn dispatch(
     mut context: Context,
@@ -61,6 +82,26 @@ pub fn dispatch(
         Ok(value) => value,
         Err((code, message)) => return fail(&context, code, message),
     };
+    // The operator registry pinned in the engagement's verifier runtime, if
+    // one is bound. A binding with registry entries that no longer resolves
+    // is refused rather than drafted around by the heuristic.
+    let registry = match workspace.resolve_verifier_runtime(name) {
+        Ok(runtime) => runtime.registry.as_ref(),
+        Err(RuntimeAuthorityError::Conflict)
+            if workspace
+                .authority
+                .verifier_runtime
+                .get(name)
+                .is_some_and(|binding| binding.registry.is_some()) =>
+        {
+            return fail(
+                &context,
+                ErrorCode::IntegrityFailure,
+                "The engagement's verifier runtime, which pins an operator registry, conflicts with the workspace.",
+            );
+        }
+        Err(_) => None,
+    };
     let reader = match crate::lead::passive_reader(workspace, &base) {
         Ok(reader) => reader,
         Err(code) => {
@@ -78,7 +119,14 @@ pub fn dispatch(
     if let Some(openapi) = openapi {
         inventory.merge(openapi);
     }
-    let draft = engagement_draft::draft(&base, &inventory);
+    let draft = engagement_draft::draft_with(&base, &inventory, registry);
+    let mut sources = vec!["teapot:sitemap", "teapot:params"];
+    if args.openapi.is_some() {
+        sources.push("openapi");
+    }
+    if draft.from_registry {
+        sources.push("operator-registry");
+    }
     let mut response = context.success("engagement-drafted");
     response.extensions.insert(
         "draft".into(),
@@ -90,11 +138,11 @@ pub fn dispatch(
             "properties": draft.properties,
             "missing": draft.missing,
             "unset_rules": draft.unset_rules,
-            "sources": if args.openapi.is_some() {
-                json!(["teapot:sitemap", "teapot:params", "openapi"])
-            } else {
-                json!(["teapot:sitemap", "teapot:params"])
-            },
+            "sources": sources,
+            "from_registry": draft.from_registry,
+            "unused_resources": draft.unused_resources,
+            "uncaptured": draft.uncaptured,
+            "unused_endpoints": draft.unused_endpoints,
             "target_traffic": false,
             "toml": draft.toml,
         }),

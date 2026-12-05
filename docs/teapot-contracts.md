@@ -251,6 +251,9 @@ documents as read-only and answers without an engine:
   requests carried that field. Only names of letters, digits, `_` and `-`
   are queried.
 
+The operator registry pinned in the engagement's verifier runtime, when
+there is one, comes from the workspace binding, not from Teapot; it decides
+which captured routes become properties (README, "Draft the properties").
 A reply with a `backlog`, `more`, `folded` or `filter_cut` value is refused
 rather than drafted from part of the capture. Counts, statuses, sessions
 and shape keys are dropped. The draft never invokes `findings`, `leads`,

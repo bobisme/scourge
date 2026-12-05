@@ -549,8 +549,9 @@ table of the runtime file, or in a file the table names. Both must sit outside
 the workspace. An entry `purchases` registers `resource.purchases`,
 `operation.purchases.read|create|delete`, `selector.purchases.response.id` and
 `selector.purchases.<field>`. The engagement refers to them by those names, as
-it does for the compiled ones, and `engagement draft` produces the same names
-from a capture of the routes.
+it does for the compiled ones, and `engagement draft` writes a property with
+those names for each entry whose routes the capture shows (see "Draft the
+properties" below).
 
 ```toml
 [registry]
@@ -735,6 +736,69 @@ method), `...write.fields` (a write with no canary field for a selector),
 `...read.path`, `...fields.note`. Size limits stay: at most 32 resources, four
 fields, eight constants and four alternate reads per resource, templates of at
 most 256 bytes.
+
+#### Draft the properties
+
+An engagement names what it tests in one `[property.LABEL]` table per record
+class. `LABEL` is lowercase letters, digits and `_`, starting with a letter.
+Every value except `readers`, `writers` and `policy` is a registered
+reference; a registry entry `NAME` registers exactly the ones below (a `-` in
+`NAME` stays in references and becomes `_` in `LABEL`).
+
+| Key | Meaning |
+|---|---|
+| `resource` | The record class: `"resource.NAME"`. |
+| `read` | The `GET` that reads one record by its ID: `"operation.NAME.read"`, or an alternate read `"operation.NAME.read.ALT"`. |
+| `plant` | How the verifier creates a record that carries a canary: `{ operation = "operation.NAME.create", id_from = "selector.NAME.response.id", fields = [...] }`. `id_from` names where the create response holds the new ID. `fields` lists every registered canary field, `"selector.NAME.FIELD"`, once each. |
+| `write` | Optional, only where the registry declares a write: `{ operation = "operation.NAME.write", fields = [...] }`, with the same fields as `plant`. |
+| `remove` | The delete that cleans up a planted record: `"operation.NAME.delete"`. |
+| `readers` | Who may read a record: `"owner"`, `"group"` (principals sharing one of the owner's groups), `"authenticated"` or `"public"`. Unset is valid but admits no policy. |
+| `writers` | Who may change a record, with the same values. Requires `write`. |
+| `policy` | The access rule in plain prose, with no requests or commands. |
+
+```toml
+[property.notes]
+resource = "resource.notes"
+read = "operation.notes.read"
+plant = { operation = "operation.notes.create", id_from = "selector.notes.response.id", fields = ["selector.notes.title"] }
+remove = "operation.notes.delete"
+readers = "owner"
+policy = "Note owners may read their own notes."
+```
+
+`scourge help engagement` prints the same description, so an agent with no
+documents on disk can write a property.
+
+`scourge engagement draft --from-teapot` writes these tables from the
+instrument's capture. It reads the Teapot site map and parameter inventory,
+sends no traffic, and leaves `readers`, `writers` and `target_version` unset.
+
+- With an operator registry pinned in the engagement's verifier runtime, it
+  writes one property for each registry resource that has a captured route.
+  A route is captured when a site-map node has its method and its path
+  matches the route's template segment by segment. The template's query is
+  ignored, and its `{id}`, `{id%}` and `{nonce}` match a templated segment
+  (`/notes/{noteId}`), the same text around a placeholder (`/docs/{x}.json`
+  for `/docs/{id}.json`), or a literal value the capture saw
+  (`/posts/hello-world-x1y2`, `/files/by-name/x.txt`). With
+  `create.key_slashes`, a whole-segment `{id}` matches several segments. The
+  property takes every reference and field from the registry: the read, the
+  create with `selector.NAME.response.id`, the delete, the write when the
+  entry declares one, and all registered fields, so fields nested in the body
+  (`/post/body`) are drafted too. A resource with no captured route gets no
+  property and is listed in `unused_resources` (and in the TOML header). A
+  property's route that the capture never saw is still filled from the
+  registry and listed in `uncaptured`. Captured endpoints that no registry
+  route accounts for are counted in `unused_endpoints`.
+- Without a registry, it groups the capture by shape: a collection path with
+  an item route (`/notes/{id}` or `/notes/{id}.json`) that is read, written
+  or removed, and a `POST` to the collection that plants. It names references
+  by the compiled registry's convention and takes fields from top-level JSON
+  body fields only. A nested field such as `$.post.body` has no selector
+  spelling, so it is left out and `plant.fields` is listed as missing. A
+  read that is a suffix route (`/notes/{id}/view`), routes under different
+  prefixes, and items the capture never templated are not shapes; bind a
+  registry to draft them.
 
 ## Not in this build
 

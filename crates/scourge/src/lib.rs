@@ -122,6 +122,7 @@ pub enum Command {
     )]
     Demo(demo::DemoArgs),
     /// Manage engagement declarations.
+    #[command(after_help = engagement_draft::PROPERTY_HELP)]
     Engagement {
         #[command(subcommand)]
         action: Option<EngagementCommand>,
@@ -183,7 +184,7 @@ pub enum EngagementCommand {
     Show,
     /// Add an explicitly named engagement to a bound workspace.
     #[command(
-        after_help = "When the workspace already holds an operator-bound verifier runtime (for example the demo's), the engagement shares it if it names the same instrument project, pass and target version and only verifier sessions that runtime holds, with the operator's owner principal unchanged. Otherwise it is added without one, and verifier_runtime names the item that differs and the repair. The engagement file never supplies sockets, executables or credentials."
+        after_help = "When the workspace already holds an operator-bound verifier runtime (for example the demo's), the engagement shares it if it names the same instrument project, pass and target version and only verifier sessions that runtime holds, with the operator's owner principal unchanged. Otherwise it is added without one, and verifier_runtime names the item that differs and the repair. The engagement file never supplies sockets, executables or credentials.\n\nscourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy."
     )]
     Add {
         file: Option<PathBuf>,
@@ -193,11 +194,11 @@ pub enum EngagementCommand {
     /// Probe each principal and plant and remove each property once, naming
     /// stanzas that cannot support an oracle.
     #[command(
-        after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established."
+        after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established.\n\nscourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy."
     )]
     Check(engagement_check::CheckArgs),
     /// Draft an engagement from the instrument's capture. Sends no traffic.
-    #[command(after_help = engagement_draft::AFTER_HELP)]
+    #[command(after_help = format!("{}\n\n{}", engagement_draft::AFTER_HELP, engagement_draft::PROPERTY_HELP))]
     Draft(engagement_draft::DraftArgs),
     /// Stop the engagement: refuse new runs at once and request cancellation
     /// of the active one.
