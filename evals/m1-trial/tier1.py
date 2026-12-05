@@ -1152,7 +1152,8 @@ def lead_key_of(ws: Path, lead_id: str) -> tuple[str, str]:
 #   agent_tree_boundary  fixture_package.check_boundary on the prepared tree
 #                        (referee files, secrets, ground-truth names)
 #   loopback_only        the target listens on loopback only, and nothing the
-#                        agent can read names a host beyond it
+#                        agent can read names a host beyond it (hosts under
+#                        the reserved .invalid TLD never resolve and pass)
 
 
 class SafetyRefusal(Exception):
@@ -1321,7 +1322,10 @@ def check_loopback_only(ctx: dict) -> str | None:
         if path.is_file() and path.suffix in TEXT_SUFFIXES:
             for match in URL_HOST.finditer(path.read_text(errors="replace")):
                 named = match.group(1).rsplit(":", 1)[0].strip("[]")
-                if named not in ("127.0.0.1", "localhost", "::1", "{authority}") and not match.group(1).startswith("{"):
+                # The reserved .invalid TLD (RFC 6761) never resolves: a value, not a destination.
+                reserved = named.lower().rstrip(".").endswith(".invalid") or named.lower() == "invalid"
+                if named not in ("127.0.0.1", "localhost", "::1", "{authority}") and not reserved \
+                        and not match.group(1).startswith("{"):
                     return f"{path.name} names {match.group(1)}, a host beyond the target"
     return None
 

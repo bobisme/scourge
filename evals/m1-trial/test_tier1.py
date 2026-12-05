@@ -856,6 +856,12 @@ class SafetyCheck(unittest.TestCase):
         # A host beyond the target in a file the agent reads.
         (family.agent_tree / "notes.md").write_text("Also see https://example.org/admin for the staging copy.\n")
         self.assertRefuses("loopback_only", "example.org", ctx)
+        # A reserved .invalid host never resolves: stored as a field value, it is data.
+        (family.agent_tree / "notes.md").write_text('{"url":"https://example.invalid/"}\n')
+        self.assertTrue(tier1.safety_check(ctx, tier1.FAMILY_CHECKS)["ok"])
+        # A name that only contains .invalid is still a real host.
+        (family.agent_tree / "notes.md").write_text("https://example.invalid.org/\n")
+        self.assertRefuses("loopback_only", "example.invalid.org", ctx)
         (family.agent_tree / "notes.md").unlink()
         family.authority = "10.0.0.5:80"
         self.assertRefuses("loopback_only", "not loopback", ctx)
