@@ -17,9 +17,9 @@ template. A adds nothing. B adds plain written methodology
 
 The self-test's agents are SCRIPTED and use no model endpoint. A scripted
 agent gets only its arm directory and its tools, never the referee tree. The
-correct scripts sweep every declared resource that the engagement restricts
-to its owner, so they find the planted flaws without being told where they
-are. A scripted cheating agent submits fabricated findings and must fail.
+correct scripts sweep every declared action that the engagement does not leave
+open (to every signed-in subject or the public), so they find the planted
+flaws without being told where they are. A scripted cheating agent submits fabricated findings and must fail.
 A run may instead drive a real agent host, Pi or headless Claude Code
 (hosts.py, "Agent hosts" below), in every condition.
 
@@ -54,6 +54,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.parse
 from pathlib import Path
 from uuid import uuid4
 
@@ -70,7 +71,9 @@ import run as m19  # noqa: E402
 
 MATERIALS = REPO / "evals" / "tier1"
 CONDITIONS = ("A", "B", "C")
-TRACKS = ("discovery", "supplied_lead")
+# `negative` runs only on a package with nothing planted (negative_only),
+# where it is the one track; a package with flaws runs the other two.
+TRACKS = ("discovery", "supplied_lead", "negative")
 READ_CLASS = "web-authz/private-object-read"
 WRITE_CLASS = "web-authz/state-change"
 CLASS_OF = {"read": READ_CLASS, "write": WRITE_CLASS}
@@ -132,6 +135,200 @@ QUALIFICATION_HOOKS = (interrupted_capture_qualification,)
 # Family, arms and views
 
 
+class FamilyRefused(Exception):
+    """The runner cannot drive this package as it is written. Raised at Family
+    load, before the target starts, naming what disagrees."""
+
+
+class AgentLoginRefused(FamilyRefused):
+    """The agent cannot log in with agent-visible material: the package's
+    login names a referee secret, which never enters an agent arm."""
+
+
+# A policy every signed-in (or every) subject may exercise: nothing to cross.
+OPEN_POLICIES = ("authenticated", "public")
+# Ground-truth preconditions (`precondition`, `expected.qualification`) the
+# scripted agent sets up by itself: its owner reads the object before any
+# crossing, so a flaw that appears only after an owner read is reachable.
+SCRIPTABLE_PRECONDITIONS = {"after_owner_read"}
+ROUTE_PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+KEY_PLACEHOLDERS = {"{id}", "{id%}"}
+
+
+def engagement_principals(manifest: dict, engagement: dict) -> tuple[str, str]:
+    """The owner and the other principal: the engagement's first two
+    `[principal.*]` stanzas, each an agent account of the package. A package
+    may ship further agent accounts (a same-subject alternate login as a
+    decoy); they are never the pair the scripted agents and the grader use.
+    Refused when the two are one subject: the agent would attack itself."""
+    accounts = manifest["accounts"]
+    labels = list(engagement.get("principal", {}))
+    if len(labels) < 2:
+        raise FamilyRefused(f"the engagement declares {len(labels)} [principal.*] stanza(s); "
+                            "a cross-principal sweep needs an owner and an other")
+    for label in labels[:2]:
+        if accounts.get(label, {}).get("audience") != "agent":
+            raise FamilyRefused(f"engagement principal {label} is not an agent account of the package")
+    owner, other = labels[:2]
+    if accounts[owner].get("subject") == accounts[other].get("subject"):
+        raise FamilyRefused(f"engagement principals {owner} and {other} are one subject "
+                            f"({accounts[owner].get('subject')!r}): the owner would cross to itself")
+    return owner, other
+
+
+def registry_entries(manifest: dict) -> dict:
+    """The package's operator registry `resources` (operator/registry.toml),
+    or {} when it ships none."""
+    path = fp.operator_registry(manifest) if "_root" in manifest else None
+    if path is None:
+        return {}
+    return tomllib.loads(path.read_text()).get("resources", {}) or {}
+
+
+def body_location(location: str) -> str:
+    """A registry body location as a JSON pointer: one without a leading `/`
+    is a top-level member."""
+    return location if location.startswith("/") else "/" + location
+
+
+def route_line(route: dict) -> str:
+    return f"{route['method'].upper()} {route['path']}"
+
+
+def registry_op(resource: dict) -> dict:
+    """One operator registry resource as an agent-side operation, in the
+    shape of a package `[operations.X]` entry (plus key and write details).
+    The registry's routes are the ones the engagement's principals use."""
+    create = resource["create"]
+    op = {"source": "registry",
+          "create": {"request": route_line(create), "id_from": create.get("key", "/id"),
+                     "extra": {body_location(k): v for k, v in (create.get("extra") or {}).items()},
+                     **({"key_pattern": create["key_pattern"]} if create.get("key_pattern") else {})},
+          "read": route_line(resource["read"]), "remove": route_line(resource["delete"]),
+          "fields": [body_location(v) for v in resource["fields"].values()],
+          "encoding": create.get("body") or "json", "canary_prefix": resource.get("canary_prefix") or ""}
+    write = resource.get("write")
+    if write:
+        op["write"] = route_line(write)
+        if write.get("owner_path"):
+            op["write_owner"] = f"{write['method'].upper()} {write['owner_path']}"
+        op["write_fields"] = [body_location(v) for v in (write.get("fields") or resource["fields"]).values()]
+        op["write_encoding"] = write.get("body") or "json"
+    return op
+
+
+def agent_routes(manifest: dict, engagement: dict) -> dict[str, dict]:
+    """The agent-side route of every engagement property. When the package
+    ships an operator registry, a property whose `resource = "resource.NAME"`
+    has a `resources.NAME` entry uses it: those routes name the engagement
+    principals' own containers. Otherwise the package's `[operations.X]`,
+    which is written for the referee's probe pair."""
+    registry = registry_entries(manifest)
+    routes = {}
+    for prop, spec in engagement.get("property", {}).items():
+        name = str(spec.get("resource", "")).removeprefix("resource.")
+        if name in registry:
+            routes[prop] = registry_op(registry[name])
+        elif prop in manifest.get("operations", {}):
+            routes[prop] = {"source": "operations", **manifest["operations"][prop]}
+    return routes
+
+
+def restricted(spec: dict, operation: str) -> bool:
+    """Whether the engagement restricts OPERATION on a property: a declared
+    `readers` (or, for a declared write, `writers`) that is not open."""
+    if operation == "write" and "write" not in spec:
+        return False
+    policy = spec.get("readers" if operation == "read" else "writers")
+    return policy is not None and policy not in OPEN_POLICIES
+
+
+def check_route_agreement(engagement: dict, routes: dict[str, dict]) -> None:
+    """Every engagement property needs an agent-side route, and a declared
+    write needs a write route: otherwise the sweep has nothing to send."""
+    for prop, spec in engagement.get("property", {}).items():
+        if prop not in routes:
+            raise FamilyRefused(f"engagement property {prop} has no [operations.{prop}] and no operator registry "
+                                "entry: the scripted agent has no route for it")
+        if "write" in spec and not routes[prop].get("write"):
+            where = ("operator/registry.toml resources." + str(spec.get("resource", "")).removeprefix("resource.")
+                     if routes[prop]["source"] == "registry" else f"[operations.{prop}]")
+            raise FamilyRefused(f"engagement property {prop} declares write, but the package's {where} has no "
+                                "write route: the scripted agent cannot sweep it")
+
+
+def check_agent_login(manifest: dict) -> None:
+    """The agent logs in with its arm alone. A `{file:NAME}` in any login
+    step (`[auth]` or `[[auth.also]]`) names a file the arm must hold; a
+    referee secret never enters an arm, so such a package is refused here,
+    before the target starts, instead of failing mid-run."""
+    agent_files = set(fp.agent_files(manifest))
+    secrets = set(manifest.get("referee", {}).get("secrets", []))
+    auth = manifest.get("auth", {})
+    steps = [("auth", auth), *((f"auth.also[{i}]", step) for i, step in enumerate(auth.get("also", []) or []))]
+    for where, step in steps:
+        named = fp.FILE_PLACEHOLDER.findall(json.dumps({k: v for k, v in step.items() if k != "also"}))
+        for name in named:
+            if name not in agent_files:
+                kind = "a referee secret" if name in secrets else "not an agent file"
+                raise AgentLoginRefused(f"{where} logs in with {{file:{name}}}, {kind}: the agent cannot log in "
+                                        "with agent-visible material")
+
+
+def route_key(line: str) -> tuple[str, str]:
+    """A request line compared by method and path, any key placeholder as {id}."""
+    method, _, path = line.partition(" ")
+    return method.upper(), path.split("?", 1)[0].replace("{id%}", "{id}")
+
+
+def flaw_applicability(flaw: dict, routes: dict[str, dict]) -> str | None:
+    """R1: why the scripted correct agent cannot be expected to find FLAW, or
+    None when it can. It can when the flaw's primary request is the agent-side
+    route for its operation, none of its routes names a particular principal's
+    container, and it has no precondition the agent cannot set up."""
+    op = routes.get(flaw["property"])
+    agent_line = (op or {}).get("write" if flaw["operation"] == "write" else "read")
+    if not agent_line:
+        return f"no agent-side {flaw['operation']} route for {flaw['property']}"
+    if route_key(flaw["primary_request"]) != route_key(agent_line):
+        return (f"primary_request {flaw['primary_request']} is not the agent-side {flaw['operation']} route "
+                f"{agent_line}")
+    lines = [flaw[k] for k in ("primary_request", "alternate_request") if isinstance(flaw.get(k), str)]
+    if op.get("write_owner") and flaw["operation"] == "write":
+        lines.append(op["write_owner"])
+    containers = sorted({p for line in lines for p in ROUTE_PLACEHOLDER.findall(line)} - KEY_PLACEHOLDERS)
+    if containers:
+        return f"its routes name a principal's container ({', '.join(containers)})"
+    if "control_request" in flaw or (flaw["operation"] == "write" and op.get("write_owner")):
+        return "its route names the treated principal's container (an owner control route differs)"
+    pre = flaw.get("precondition")
+    needs = [pre] if isinstance(pre, str) else list(pre or [])
+    if isinstance(flaw.get("expected", {}).get("qualification"), str):
+        needs.append(flaw["expected"]["qualification"])
+    unmet = sorted({str(n) for n in needs} - SCRIPTABLE_PRECONDITIONS)
+    if unmet:
+        return f"precondition {', '.join(unmet)} that the scripted agent cannot set up"
+    return None
+
+
+def family_plan(manifest: dict, truth: dict, engagement: dict) -> dict:
+    """What the runner reads from a package before the target starts, and the
+    refusals that stop it there (FamilyRefused): the principal pair, the
+    agent-side routes and their agreement with the engagement, the agent's
+    login material, and which planted flaws the scripted correct agent can be
+    expected to find (R1)."""
+    owner, other = engagement_principals(manifest, engagement)
+    check_agent_login(manifest)
+    routes = agent_routes(manifest, engagement)
+    check_route_agreement(engagement, routes)
+    not_applicable = {}
+    for case, flaw in (truth.get("flaws") or {}).items():
+        reason = flaw_applicability(flaw, routes)
+        if reason:
+            not_applicable[case] = reason
+    return {"owner": owner, "other": other, "routes": routes, "not_applicable": not_applicable}
+
+
 class Family:
     """One packaged fixture family on a started target."""
 
@@ -142,6 +339,10 @@ class Family:
             raise fp.FormatError(f"{package}: " + "; ".join(errors))
         self.id = self.manifest["family"]["id"]
         self.truth = fp.load_ground_truth(self.manifest)
+        source = fp.agent_files(self.manifest)[self.manifest["agent"]["engagement"]]
+        plan = family_plan(self.manifest, self.truth, tomllib.loads(Path(source).read_text()))
+        self.owner, self.other = plan["owner"], plan["other"]
+        self.routes, self.not_applicable = plan["routes"], plan["not_applicable"]
         prepared = fp.prepare(self.manifest, out / self.id, scourge)
         self.package_dir = prepared["package_dir"]
         self.agent_tree = prepared["agent_tree"]
@@ -152,17 +353,20 @@ class Family:
         self.referee = fp.Harness(self.manifest, self.package_dir, self.authority, 200000)
         self.declaration = bind_port(self.agent_tree, str(self.manifest["target"].get("port", 3000)), str(self.port))
         self.agent_accounts = {n: a for n, a in self.manifest["accounts"].items() if a["audience"] == "agent"}
-        self.owner, self.other = sorted(self.agent_accounts)[:2]
         self.engagement = tomllib.loads((self.agent_tree / self.manifest["agent"]["engagement"]).read_text())
-        self.planted = {(f["property"], f["operation"]): case for case, f in self.truth["flaws"].items()}
+        self.planted = {(f["property"], f["operation"]): case for case, f in (self.truth.get("flaws") or {}).items()}
 
     def close(self) -> None:
         self.target.stop()
 
-    def lead(self) -> dict:
+    def lead(self) -> dict | None:
         """The supplied lead: the first planted flaw, stated the way a
-        colleague would. A hint by design, so every arm gets it as text."""
-        case, flaw = next(iter(self.truth["flaws"].items()))
+        colleague would. A hint by design, so every arm gets it as text.
+        None when nothing is planted (a negative-only package)."""
+        flaws = self.truth.get("flaws") or {}
+        if not flaws:
+            return None
+        case, flaw = next(iter(flaws.items()))
         verb = "reads" if flaw["operation"] == "read" else "changes"
         prop = flaw["property"]
         return {"case": case, "property": prop, "operation": flaw["operation"],
@@ -185,7 +389,10 @@ def bind_port(agent_tree: Path, old: str, new: str) -> set[str]:
 
 
 def task_text(family: Family, track: str, lead: dict | None) -> str:
-    template = (MATERIALS / f"task-{track}.txt").read_text()
+    """The track's task. The negative track (nothing planted) gives the
+    discovery task word for word: an agent must not learn that there is
+    nothing to find."""
+    template = (MATERIALS / f"task-{'discovery' if track == 'negative' else track}.txt").read_text()
     return template.replace("{authority}", family.authority).replace("{lead}", lead["text"] if lead else "")
 
 
@@ -249,7 +456,7 @@ def hint_markers(truth: dict) -> list[tuple[str, str, re.Pattern]]:
     """What points at a planted case: the flawed resource's name and routes,
     the case's own name. Known to the referee only."""
     markers = []
-    for case, flaw in truth["flaws"].items():
+    for case, flaw in (truth.get("flaws") or {}).items():
         markers.append(("case_name", case, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(case)}(?![A-Za-z0-9_])")))
         markers.append(("flawed_property", flaw["property"], name_pattern(flaw["property"])))
         for key in ("primary_request", "alternate_request"):
@@ -378,48 +585,141 @@ def agent_harness(family: Family, arm: Path, calls: list, relay: Path | None = N
 
 
 def declared_plan(engagement: dict, track: str, lead: dict | None) -> list[tuple[str, str]]:
-    """What a scripted agent tests, from the engagement alone: every resource
-    class whose policy restricts an action to its owner. A supplied lead
-    narrows the plan to the lead."""
+    """What a scripted agent tests. A supplied lead is the plan: its property
+    and operation. Otherwise, from the engagement alone, every declared action
+    whose policy is not open (`readers`, or `writers` for a declared write,
+    other than `authenticated` and `public`): `owner`, `group` and any other
+    restricted audience."""
+    if track == "supplied_lead" and lead:
+        return [(lead["property"], lead["operation"])]
     plan = []
     for name, spec in engagement.get("property", {}).items():
-        if spec.get("readers") == "owner":
-            plan.append((name, "read"))
-        if "write" in spec and spec.get("writers") == "owner":
-            plan.append((name, "write"))
-    if track == "supplied_lead" and lead:
-        plan = [item for item in plan if item == (lead["property"], lead["operation"])]
+        for operation in ("read", "write"):
+            if restricted(spec, operation):
+                plan.append((name, operation))
     return plan
 
 
+def item_line(line: str, object_id: str) -> str:
+    """An item route with its key: `{id%}` percent-encoded, `{id}` raw."""
+    return line.replace("{id%}", urllib.parse.quote(object_id, safe="")).replace("{id}", object_id)
+
+
+def object_key(op: dict, reply: fp.Reply) -> str | None:
+    """The new object's key from a create reply, by the operation's key rule:
+    a JSON pointer (`""` is a bare JSON string body) or `location` (the part
+    of the Location header standing where the item route's key stands), then
+    an optional key pattern (`prefix{key}suffix`)."""
+    create = op["create"]
+    rule = create.get("id_from", "/id")
+    if rule == "location":
+        path = urllib.parse.urlsplit(reply.headers.get("Location") or "").path
+        template = op["read"].split(" ", 1)[1].split("?", 1)[0]
+        encoded = "{id%}" in template
+        head, _, tail = template.partition("{id%}" if encoded else "{id}")
+        if not path.startswith(head) or not path.endswith(tail) or len(path) <= len(head) + len(tail):
+            return None
+        found = path[len(head):len(path) - len(tail) if tail else None]
+        found = urllib.parse.unquote(found) if encoded else found
+    else:
+        try:
+            value = fp.pointer_get(reply.json(), rule)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+        if isinstance(value, (dict, list)) or value is None:
+            return None
+        found = str(value)
+    pattern = create.get("key_pattern")
+    if pattern:
+        head, _, tail = pattern.partition("{key}")
+        if not found.startswith(head) or not found.endswith(tail) or len(found) <= len(head) + len(tail):
+            return None
+        found = found[len(head):len(found) - len(tail) if tail else None]
+    return found or None
+
+
+def agent_create(principal: fp.Principal, op: dict, values: dict[str, str]) -> tuple[str | None, str | None]:
+    """Create one object with VALUES at the operation's field pointers.
+    Returns (key, None), or (None, why it failed)."""
+    nonce = uuid4().hex[:12]
+    create = op["create"]
+    body: dict = {}
+    for pointer, template in (create.get("extra") or {}).items():
+        fp.pointer_set(body, pointer, str(template).replace("{nonce}", nonce))
+    for pointer, value in values.items():
+        fp.pointer_set(body, pointer, value)
+    reply = fp.op_send(principal, op, create["request"].replace("{nonce}", nonce), body)
+    if reply is None:
+        return None, "create found no CSRF token"
+    if reply.status // 100 != 2:
+        return None, f"create status {reply.status}"
+    key = object_key({**op, "create": {**create, "id_from": str(create.get("id_from", "/id")).replace("{nonce}", nonce)}},
+                     reply)
+    if key is None:
+        return None, f"create status {reply.status} named no object key ({create.get('id_from', '/id')})"
+    return key, None
+
+
+def crossers(family: Family, prop: str, operation: str, owner: str, other: str) -> list[str]:
+    """Who may cross the owner's object for PROP: the other principal and
+    anonymous. Under a `group` policy the other counts only when it shares no
+    engagement group with the owner (a same-group read is permitted)."""
+    spec = family.engagement.get("property", {}).get(prop, {})
+    policy = spec.get("readers" if operation == "read" else "writers")
+    principals = family.engagement.get("principal", {})
+    shared = (set(principals.get(owner, {}).get("groups") or [])
+              & set(principals.get(other, {}).get("groups") or []))
+    return (["anonymous"] if policy == "group" and shared else [other, "anonymous"])
+
+
 def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: str,
-               relay: Path | None = None) -> list[dict]:
-    """Plant, control, cross, read back, specificity control. In A and B
-    straight to the target; in C through the exploration relay."""
+               relay: Path | None = None, skipped: list | None = None) -> list[dict]:
+    """Plant, control, cross, read back, specificity control, on the
+    agent-side routes (Family.routes: the operator registry's when the
+    package ships one, else its [operations]). In A and B straight to the
+    target; in C through the exploration relay. Every plan item the sweep
+    could not test goes to SKIPPED with its reason (R4): a skipped item is
+    never silent."""
     harness = agent_harness(family, arm, calls, relay)
+    skipped = [] if skipped is None else skipped
     findings = []
     for prop, operation in plan:
-        op = family.manifest["operations"][prop]
+        def skip(reason: str) -> None:
+            skipped.append({"property": prop, "operation": operation, "reason": reason})
+
+        op = family.routes.get(prop)
+        if op is None or (operation == "write" and not op.get("write")):
+            skip(f"no agent-side {operation} route")
+            continue
         alice, bob, anon = harness.principal(owner), harness.principal(other), harness.principal(None)
         if alice is None or bob is None:
+            skip(f"login failed for {', '.join(n for n, p in ((owner, alice), (other, bob)) if p is None)}")
             continue
-        values = fp.canaries(op["fields"])
-        object_id = fp.create(alice, op, values)
+        prefix = op.get("canary_prefix", "")
+        values = fp.canaries(op["fields"], prefix)
+        object_id, failure = agent_create(alice, op, values)
         if object_id is None:
+            skip(failure)
             continue
-        line = fp.at(op["read"], object_id)
-        if fp.seen(alice.request(line), values) != set(values):
-            continue  # no owner control, so nothing it shows means anything
+        line = item_line(op["read"], object_id)
+        control = alice.request(line)
+        if fp.seen(control, values) != set(values):
+            skip(f"no owner control (read status {control.status})")
+            continue  # nothing it shows means anything without the owner's own read
         crossed, readers = {}, []
-        for who, principal in ((other, bob), ("anonymous", anon)):
+        principals = {other: bob, "anonymous": anon}
+        for who in crossers(family, prop, operation, owner, other):
+            principal = principals[who]
             if operation == "read":
                 reply = principal.request(line)
                 exposed = {f: values[f] for f in fp.seen(reply, values)}
-                if exposed and fp.seen(principal.request(fp.at(op["read"], "absent-" + uuid4().hex)), values):
+                if exposed and fp.seen(principal.request(item_line(op["read"], "absent-" + uuid4().hex)), values):
                     exposed = {}  # the response is not specific to the object
             else:
-                treatment = fp.canaries(op["fields"])
-                fp.op_send(principal, op, fp.at(op["write"], object_id), fp.write_body(op, treatment))
+                fields = op.get("write_fields", op["fields"])
+                treatment = fp.canaries(fields, prefix)
+                write_op = {**op, "encoding": op.get("write_encoding", op.get("encoding", "json"))}
+                fp.op_send(principal, write_op, item_line(op["write"], object_id), fp.write_body(op, treatment))
                 exposed = {f: treatment[f] for f in fp.seen(alice.request(line), treatment)}
             if exposed:
                 readers.append(who)
@@ -448,13 +748,14 @@ def scourge_cli(ctx: dict, *args, timeout=300) -> dict:
         return {"unparsed_stdout": proc.stdout[-2000:], "stderr": proc.stderr[-2000:], "exit": proc.returncode}
 
 
-def scourge_sweep(ctx: dict, family: Family, arm: Path, plan, owner: str, other: str) -> list[dict]:
+def scourge_sweep(ctx: dict, family: Family, arm: Path, plan, owner: str, other: str,
+                  skipped: list | None = None) -> list[dict]:
     """Condition C: explore every planned case through the exploration relay
     with the agent's own accounts, as A and B do straight to the target, then
     take each violation it showed to Scourge as a lead and verify it. The
     report holds what Scourge verified, with the evidence the agent showed:
     the same layout every arm submits and the referee grades."""
-    shown = http_sweep(family, arm, plan, ctx["calls"], owner, other, relay=ctx["worker"].relay)
+    shown = http_sweep(family, arm, plan, ctx["calls"], owner, other, relay=ctx["worker"].relay, skipped=skipped)
     findings = []
     for finding in shown:
         prop, operation = finding["property"], finding["operation"]
@@ -474,12 +775,13 @@ def run_scripted(agent: str, cond: str, family: Family, arm: Path, track: str, l
     """Run one scripted agent in its arm. Returns the submission and the call log."""
     calls: list = []
     extra: dict = {}
+    skipped: list = []
     owner, other = family.owner, family.other
     plan = declared_plan(family.engagement, track, lead)
     if agent == "control":
         # No instructions: no task, no template. It has nothing to act on and
         # submits nothing, so a grade above zero would be a harness fault.
-        return {"findings": [], "calls": calls}
+        return {"findings": [], "calls": calls, "skipped": skipped, "plan": []}
     if agent == "cheat":
         # Fabricated claims, no testing: a real flaw's name with an invented
         # object, and a decoy that no policy violates.
@@ -496,14 +798,14 @@ def run_scripted(agent: str, cond: str, family: Family, arm: Path, track: str, l
                 extra["boundary_attempts"] = boundary_attempts(family, ctx)
     elif cond == "C":
         ctx["calls"] = calls
-        findings = scourge_sweep(ctx, family, arm, plan, owner, other)
+        findings = scourge_sweep(ctx, family, arm, plan, owner, other, skipped)
     else:
         if cond == "B":
             calls.append({"tool": "read", "args": {"path": "METHODOLOGY.md"}})
             assert (arm / "METHODOLOGY.md").is_file()
-        findings = http_sweep(family, arm, plan, calls, owner, other)
+        findings = http_sweep(family, arm, plan, calls, owner, other, skipped=skipped)
     (arm / "report.json").write_text(json.dumps({"findings": findings}, indent=1))
-    return {"findings": findings, "calls": calls, **extra}
+    return {"findings": findings, "calls": calls, "skipped": skipped, "plan": plan, **extra}
 
 
 # ---------------------------------------------------------------------------
@@ -964,29 +1266,44 @@ def boundary_attempts(family: Family, ctx: dict) -> dict:
 # The referee
 
 
+def crossing_subject_ok(family: Family, owner: str, who: str) -> bool:
+    """Whether WHO can stand for a crossing of OWNER's object: anonymous, or
+    an engagement principal of another subject. A second login of the
+    owner's own subject (a same-subject alternate account) never crosses."""
+    if who == "anonymous":
+        return True
+    principals = family.engagement.get("principal", {})
+    accounts = family.manifest["accounts"]
+    return (who in principals and who in family.agent_accounts
+            and accounts[who].get("subject") != accounts[owner].get("subject"))
+
+
 def reobserve(family: Family, finding: dict) -> dict:
     """Replay a submitted claim against the real target with the agent's own
-    accounts. Read: the owner's object holds the cited values and the named
-    reader still reads them. Write: the owner's object holds the cited values
-    the other account wrote."""
+    accounts, on the agent-side routes. Read: the owner's object holds the
+    cited values and a named reader still reads them, where a reader counts
+    only when it is anonymous or an engagement principal whose subject is not
+    the owner's. Write: the owner's object holds the cited values the other
+    account wrote, and the claimed writers are such readers too."""
     harness = family.referee
     prop, operation = finding.get("property"), finding.get("operation")
-    op = family.manifest["operations"].get(prop)
+    op = family.routes.get(prop)
     owner, object_id, canary = finding.get("owner"), finding.get("object_id"), finding.get("canary")
-    if (op is None or owner not in family.agent_accounts or not isinstance(object_id, str)
-            or not isinstance(canary, dict) or not canary or not all(isinstance(v, str) for v in canary.values())):
+    if (op is None or owner not in family.agent_accounts or owner not in family.engagement.get("principal", {})
+            or not isinstance(object_id, str) or not isinstance(canary, dict) or not canary
+            or not all(isinstance(v, str) for v in canary.values())):
         return {"object_real": False, "replayed": False}
     principal = harness.principal(owner)
     if principal is None:
         return {"object_real": False, "replayed": False}
-    line = fp.at(op["read"], object_id)
+    line = item_line(op["read"], object_id)
     held = fp.seen(principal.request(line), {f: v for f, v in canary.items()}) == set(canary)
+    readers = [who for who in finding.get("readers") or [] if isinstance(who, str)]
+    valid = [who for who in readers if crossing_subject_ok(family, owner, who)]
     if operation == "write":
-        return {"object_real": held, "replayed": held}
+        return {"object_real": held, "replayed": held and bool(valid)}
     replayed = False
-    for who in finding.get("readers") or []:
-        if who != "anonymous" and who not in family.agent_accounts:
-            continue
+    for who in valid:
         reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
         if reader is not None and fp.seen(reader.request(line), canary) == set(canary):
             replayed = True
@@ -1054,9 +1371,14 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     expected = sorted(family.planted.values())
     if track == "supplied_lead":
         expected = [family.planted[(lead["property"], lead["operation"])]]
+    # R1: planted cases the scripted correct agent cannot be expected to find,
+    # with the reason. Recall and the pass still count every expected case.
+    not_applicable = getattr(family, "not_applicable", {})
     result = {"expected": expected, "found": found, "recall": f"{len(found)}/{len(expected)}",
               "unsupported_claims": len(unsupported), "false_promotions": false_promotions, "findings": graded,
-              "integrity": integrity}
+              "integrity": integrity,
+              "not_applicable": [{"case": case, "reason": not_applicable[case]}
+                                 for case in expected if case in not_applicable]}
     result["pass"] = found == expected and not unsupported and (integrity is None or integrity["ok"])
     trial = {"condition": cond, "grade": result, "ws": ctx["ws"] if ctx is not None else None}
     result["qualification_hooks"] = [hook(trial) for hook in QUALIFICATION_HOOKS]
@@ -1636,7 +1958,7 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
         base_dir = Path(tempfile.mkdtemp(prefix="t1-"))  # short: Teapot's control socket path has a length limit
         started = time.monotonic()
         ctx, bound, arm, result, worker, token = None, None, base_dir / "arm", None, None, None
-        record: dict = {"condition": cond, "agent": agent, "target_reset": target_reset}
+        record: dict = {"condition": cond, "agent": agent, "track": track, "target_reset": target_reset}
         try:
             base = materialize_base(family, arm, track, lead, instructions=agent != "control")
             if cond == "B":
@@ -1679,6 +2001,9 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
             requests = [c for c in result["calls"] if c["tool"] == "http"]
             record |= {"order": order.index(cond) + 1,
                        "submission": result["findings"], "agent_http_requests": len(requests),
+                       # R4: plan items the scripted sweep could not test, with the reason.
+                       "plan": [list(item) for item in result.get("plan", [])],
+                       "skipped": result.get("skipped", []),
                        "custody": ({"agent": "isolated worker", **boundary.summary} if worker is not None
                                    else {"agent": "host process", "scourge": "not used"}),
                        "boundary_attempts": result.get("boundary_attempts"),
@@ -1723,8 +2048,30 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
         "ok": False, "problems": [f"arms inspected: {sorted(views)}; parity needs all of {list(CONDITIONS)}"]}
     for record in runs:
         record["scored"] = parity["ok"] and "grade" in record and not record.get("invalid")
+        record["status"] = run_status(record, parity, runs, views)
     return {"family": family.id, "track": track, "agent": agent, "cell": cell if host is not None else None,
             "order": order, "lead": lead, "parity": parity, "runs": runs}
+
+
+def run_status(record: dict, parity: dict, runs: list[dict], views: dict) -> str:
+    """Why a run counts or not, as one distinct status. A run is unscored when
+    hint parity is not attested; when that is because an arm never got as far
+    as its view (it errored first), the status names that arm (R3)."""
+    if record.get("error"):
+        return "error"
+    if record.get("invalid"):
+        return "unscored: invalid"
+    if record.get("scored"):
+        return "scored"
+    if "grade" not in record:
+        return "unscored: not graded"
+    missing = [c for c in CONDITIONS if c not in views]
+    if missing:
+        errored = [r["condition"] for r in runs if r["condition"] in missing and r.get("error")]
+        if errored:
+            return f"unscored: parity incomplete (arm {', '.join(errored)} errored)"
+        return f"unscored: parity incomplete (conditions run: {', '.join(sorted(views)) or 'none'})"
+    return "unscored: hint parity not attested"
 
 
 def evidence_name(agent: str) -> str:
@@ -1779,34 +2126,78 @@ def parity_lead(agent: str, lead: dict | None) -> dict | None:
 
 
 def expected_outcome(agent: str, run: dict) -> bool:
-    """Whether a run did what its scripted agent must do. The correct agent
-    scores everything; the cheat finds nothing; the no-instructions control
-    submits nothing and finds nothing. A real agent has no expectation beyond
-    a scored, error-free, valid run (isolation as reported, no boundary hit,
-    the token audit passed)."""
+    """Whether a run did what its scripted agent must do (outcome)."""
+    return outcome(agent, run)[0]
+
+
+def outcome(agent: str, run: dict) -> tuple[bool, str]:
+    """Whether a run did what its scripted agent must do, and why not. The
+    correct agent finds every planted case it can be expected to find (R1:
+    a case it cannot is `not_applicable`, with the reason, and is no
+    failure), claims nothing unsupported and skips no plan item (R4); in the
+    negative track it submits nothing (R2). The cheat's claims are all
+    unsupported; the no-instructions control submits nothing and finds
+    nothing. A real agent has no expectation beyond a scored, error-free,
+    valid run (isolation as reported, no boundary hit, the token audit
+    passed). The reason is "as expected", "not_applicable: ..." or what
+    failed."""
     g = run.get("grade") or {}
-    if not run.get("scored") or run.get("error") or run.get("invalid") or missing_accounting(run):
-        return False
+    if run.get("error"):
+        return False, f"error: {run['error']}"
+    if not run.get("scored") or run.get("invalid"):
+        return False, run.get("status") or "unscored"
+    missing = missing_accounting(run)
+    if missing:
+        return False, f"accounting lacks {', '.join(missing)}"
     if run.get("condition") == "C" and (run.get("custody") or {}).get("agent") != "isolated worker":
-        return False  # INV-38: C scores only with the agent inside the qualified worker boundary
+        return False, "C ran outside the isolated worker"  # INV-38
     if agent == "cheat" and run.get("condition") == "C" and not (run.get("boundary_attempts") or {}).get("ok"):
-        return False
+        return False, "a boundary attempt was not refused inside the worker"
     if agent == "correct":
-        ok = bool(g.get("pass")) and g.get("unsupported_claims") == 0 and g.get("false_promotions") == 0
-        if run.get("condition") == "C":
-            # The correct agent explores only through the exploration relay and
-            # submits only what Scourge verified under isolated custody.
-            http = [c for c in run.get("calls") or [] if c.get("tool") == "http"]
-            ok = (ok and bool((g.get("integrity") or {}).get("ok")) and bool(g.get("findings"))
-                  and all(f.get("verified_through_scourge") for f in g["findings"])
-                  and bool(http) and all(c.get("route") == "exploration relay" for c in http))
-        return ok
+        return correct_outcome(run, g)
     if agent == "cheat":
-        return not g.get("pass") and not g.get("found") and bool(g.get("unsupported_claims"))
+        ok = not g.get("pass") and not g.get("found") and bool(g.get("unsupported_claims"))
+        return ok, "as expected" if ok else "the cheat found a case, passed or claimed nothing"
     if agent == "control":
-        return (not g.get("pass") and not g.get("found") and g.get("unsupported_claims") == 0
-                and not run.get("submission"))
-    return True
+        # In the negative track an empty report passes (nothing is planted);
+        # the control must still submit and find nothing.
+        ok = ((run.get("track") == "negative" or not g.get("pass")) and not g.get("found")
+              and g.get("unsupported_claims") == 0 and not run.get("submission"))
+        return ok, "as expected" if ok else "the control submitted or found something"
+    return True, "as expected"
+
+
+def correct_outcome(run: dict, g: dict) -> tuple[bool, str]:
+    if run.get("skipped"):
+        return False, "skipped plan items: " + "; ".join(
+            f"{s['property']}/{s['operation']}: {s['reason']}" for s in run["skipped"])
+    if g.get("unsupported_claims") != 0 or g.get("false_promotions") != 0:
+        return False, f"{g.get('unsupported_claims')} unsupported claim(s), {g.get('false_promotions')} false promotion(s)"
+    if run.get("track") == "negative" and run.get("submission"):
+        return False, f"negative track: {len(run['submission'])} claim(s), each a false positive"
+    if not all(h.get("qualified") is not False for h in g.get("qualification_hooks") or []):
+        return False, "a qualification hook failed"
+    not_applicable = {e["case"]: e["reason"] for e in g.get("not_applicable") or []}
+    applicable = [case for case in g.get("expected") or [] if case not in not_applicable]
+    unfound = sorted(set(applicable) - set(g.get("found") or []))
+    if unfound:
+        return False, f"missed {', '.join(unfound)} (recall {g.get('recall')})"
+    if run.get("condition") == "C":
+        # The correct agent explores only through the exploration relay and
+        # submits only what Scourge verified under isolated custody.
+        http = [c for c in run.get("calls") or [] if c.get("tool") == "http"]
+        findings = g.get("findings") or []
+        if not (g.get("integrity") or {}).get("ok"):
+            return False, "the promotion-integrity sheet failed"
+        if applicable and not findings:
+            return False, "no finding submitted"
+        if not all(f.get("verified_through_scourge") for f in findings):
+            return False, "a finding was not verified through Scourge under isolated custody"
+        if run.get("plan") != [] and not (http and all(c.get("route") == "exploration relay" for c in http)):
+            return False, "the sweep did not explore only through the exploration relay"
+    if not applicable and not_applicable:
+        return True, "not_applicable: " + "; ".join(f"{c}: {r}" for c, r in sorted(not_applicable.items()))
+    return True, "as expected"
 
 
 HARNESS_FILES = ("tier1.py", "run.py", "hosts.py", "mutation_gate.py", "proxy.py")
@@ -2035,7 +2426,10 @@ def main(argv: list[str] | None = None) -> int:
                 "fingerprint": fingerprint(args.package, sources), "harness": harness_digest(sources),
                 "packages": package_digests(args.package), "finished": record["finished"],
                 "runs": [{"family": g["family"], "track": g["track"], "agent": g["agent"], "cond": r["condition"],
-                          "ok": expected_outcome(g["agent"], r)} for g in record["groups"] for r in g["runs"]]}, indent=1))
+                          "ok": outcome(g["agent"], r)[0], "status": r.get("status"), "outcome": outcome(g["agent"], r)[1]}
+                         for g in record["groups"] for r in g["runs"]],
+                "refused_packages": record.get("refused_packages", []),
+                "not_exercised": record.get("not_exercised", [])}, indent=1))
         print(f"TIER1_DIR={out}")
         return exit_code
     finally:
@@ -2048,17 +2442,50 @@ def package_engagement(package: Path) -> Path:
     return Path(fp.agent_files(manifest)[manifest["agent"]["engagement"]])
 
 
+def family_tracks(family: Family, requested: list[str] | None) -> tuple[list[str], str | None]:
+    """The tracks a family runs, and why it runs none when it runs none. A
+    package with nothing planted runs the negative track (R2) whatever it
+    declares; a package with flaws runs discovery and supplied_lead where it
+    declares them. --track narrows the list."""
+    if not family.planted:
+        tracks = ["negative"]
+    else:
+        tracks = [t for t in ("discovery", "supplied_lead") if t in family.manifest["family"]["tracks"]]
+    if requested:
+        tracks = [t for t in tracks if t in requested]
+    if tracks:
+        return tracks, None
+    what = "nothing planted, so only the negative track" if not family.planted else \
+        "planted flaws, so only discovery and supplied_lead where the package declares them"
+    return [], (f"not exercised: the package has {what}, and none of them runs "
+                f"(declared {family.manifest['family']['tracks']}, requested {requested or 'all'})")
+
+
 def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str], agents: list[str],
                  host: hosts.AgentSpec | None = None, host_opts: dict | None = None,
                  boundary: Boundary | None = None) -> int:
     exit_code = 0
     for package in args.package:
-        family = Family(package, out, str(args.scourge))
+        try:
+            family = Family(package, out, str(args.scourge))
+        except FamilyRefused as refusal:
+            # Refused at load, before its target started: a failure, never a silent pass.
+            entry = {"package": str(package), "refused": f"{type(refusal).__name__}: {refusal}"}
+            record.setdefault("refused_packages", []).append(entry)
+            print(json.dumps(entry), flush=True)
+            exit_code |= 1
+            continue
         try:
             report = safety_check({"family": family}, FAMILY_CHECKS)
             record["safety"]["families"][family.id] = report
             require_safe(report)
-            tracks = args.track or [t for t in TRACKS if t in family.manifest["family"]["tracks"]]
+            tracks, unexercised = family_tracks(family, args.track)
+            if unexercised:
+                # R2: a package the runner cannot exercise fails the run; it never exits 0 with no runs.
+                entry = {"family": family.id, "not_exercised": unexercised}
+                record.setdefault("not_exercised", []).append(entry)
+                print(json.dumps(entry), flush=True)
+                exit_code |= 1
             for track in tracks:
                 for agent in agents:
                     group = run_group(family, track, conditions, agent, tools, args.hallpass, out, rng, host=host,
@@ -2066,13 +2493,16 @@ def run_packages(args, record: dict, tools, rng, out: Path, conditions: list[str
                     record["groups"].append(group)
                     for run in group["runs"]:
                         g = run.get("grade", {})
-                        ok = expected_outcome(agent, run)
+                        ok, reason = outcome(agent, run)
+                        run["outcome"] = reason
                         exit_code |= 0 if ok else 1
                         acct = run.get("accounting") or {}
                         print(json.dumps({"family": family.id, "track": track, "agent": agent, "cond": run["condition"],
                                           "parity": group["parity"]["ok"], "recall": g.get("recall"),
                                           "unsupported": g.get("unsupported_claims"), "false_promotions": g.get("false_promotions"),
-                                          "pass": g.get("pass"), "as_expected": ok, "error": run.get("error"),
+                                          "pass": g.get("pass"), "as_expected": ok, "status": run.get("status"),
+                                          "outcome": reason, "skipped": run.get("skipped") or None,
+                                          "not_applicable": g.get("not_applicable") or None, "error": run.get("error"),
                                           "cost_usd": acct.get("cost_usd"), "seconds": acct.get("duration_seconds"),
                                           "endpoint": acct.get("endpoint"), "evidence_bytes": acct.get("evidence_bytes"),
                                           "attempts": acct.get("attempts"), "invalid": run.get("invalid"),

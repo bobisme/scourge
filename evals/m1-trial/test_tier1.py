@@ -5,6 +5,7 @@ over loopback, and the bn-3rtt hook. No model endpoint and no Scourge binary."""
 
 import contextlib
 import copy
+import email.message
 import http.server
 import io
 import json
@@ -200,22 +201,46 @@ class HintParity(unittest.TestCase):
         self.assertTrue(any("principal_pair" in p for p in verdict["problems"]), verdict["problems"])
 
 
-def stub_family(case: unittest.TestCase, tmp: Path) -> tier1.Family:
+# The engagement's principal pair: the owner and the other the scripted
+# agents use and the grader accepts (bn-1d0j).
+STUB_PRINCIPALS = """[principal.amy]
+session = "session.amy"
+groups = ["group.a"]
+
+[principal.ben]
+session = "session.ben"
+groups = ["group.b"]
+
+"""
+
+
+def stub_package(tmp: Path, *, truth=None, engagement=None, manifest_edit=None, registry=None,
+                 name: str = "pkg") -> Path:
     """The stub notes API as a packaged family with agent accounts and one
-    owner-only property, the same shape as a real package."""
-    root = tmp / "pkg"
+    owner-only property, the same shape as a real package. TRUTH and
+    ENGAGEMENT replace the stub's; MANIFEST_EDIT(text) rewrites package.toml;
+    REGISTRY is an operator/registry.toml to ship."""
+    root = tmp / name
     root.mkdir()
     shutil.copyfile(PACKAGES / "tests" / "stub_target.py", root / "stub_target.py")
-    truth = copy.deepcopy(tfp.STUB_TRUTH)
-    (root / "truth.json").write_text(json.dumps(truth))
-    (root / "engagement.toml").write_text(tfp.STUB_ENGAGEMENT)
+    (root / "truth.json").write_text(json.dumps(copy.deepcopy(tfp.STUB_TRUTH) if truth is None else truth))
+    (root / "engagement.toml").write_text(STUB_PRINCIPALS + tfp.STUB_ENGAGEMENT if engagement is None else engagement)
     manifest = tfp.stub_manifest("cookie_session", "admin_http").replace(
         'files = { "engagement.toml" = "engagement.toml" }',
         'accounts_file = "accounts.json"\nfiles = { "engagement.toml" = "engagement.toml" }')
-    manifest = manifest.replace('[agent]\nengagement', '[agent]\nengagement')
-    (root / "package.toml").write_text(manifest)
-    (tmp / "run").mkdir()
-    family = tier1.Family(root, tmp / "run", None)
+    (root / "package.toml").write_text(manifest_edit(manifest) if manifest_edit else manifest)
+    if registry is not None:
+        (root / "operator").mkdir()
+        (root / "operator" / "registry.toml").write_text(registry)
+    return root
+
+
+def stub_family(case: unittest.TestCase, tmp: Path, **variant) -> tier1.Family:
+    """A started tier1.Family on the stub package (stub_package VARIANT)."""
+    root = stub_package(tmp, **variant)
+    run = tmp / f"run-{root.name}"
+    run.mkdir()
+    family = tier1.Family(root, run, None)
     case.addCleanup(family.close)
     return family
 
@@ -1478,7 +1503,8 @@ class LoginThrottle(unittest.TestCase):
         root.mkdir()
         shutil.copyfile(PACKAGES / "tests" / "stub_target.py", root / "stub_target.py")
         (root / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
-        (root / "engagement.toml").write_text(tfp.STUB_ENGAGEMENT)
+        # The principal pair comes from the engagement (bn-1d0j).
+        (root / "engagement.toml").write_text(STUB_PRINCIPALS + tfp.STUB_ENGAGEMENT)
         manifest = tfp.stub_manifest("cookie_session", "admin_http").replace(
             'files = { "engagement.toml" = "engagement.toml" }',
             'accounts_file = "accounts.json"\nfiles = { "engagement.toml" = "engagement.toml" }').replace(
@@ -1546,6 +1572,360 @@ class LoginThrottle(unittest.TestCase):
         with mock.patch.object(fp, "LOGIN_ATTEMPTS", 1), self.assertRaisesRegex(fp.CheckFailed, "cannot log in"):
             self.c_shaped_run(family)
             self.c_shaped_run(family)
+
+
+# ---------------------------------------------------------------------------
+# bn-1d0j: package shapes beyond the development fixture's
+
+
+def dev_variant(tmp: Path, *, manifest=None, engagement=None, truth=None) -> dict:
+    """A copy of the development fixture package with edits, loaded: the
+    manifest, the ground truth and the engagement, as Family reads them
+    before its target starts. Each edit is text -> text (the truth as JSON)."""
+    (tmp / "fixtures").mkdir(exist_ok=True)
+    if not (tmp / "fixtures" / "target").exists():
+        (tmp / "fixtures" / "target").symlink_to(PACKAGES.parent / "target")
+    root = tmp / "fixtures" / "packages" / f"dev-{len(list(tmp.glob('fixtures/packages/*')))}"
+    shutil.copytree(PACKAGES / "development-fixture", root)
+    if truth is not None:
+        text = (PACKAGES.parent / "target" / "referee" / "ground-truth.json").read_text()
+        (root / "truth.json").write_text(truth(text))
+        manifest_edit = manifest or (lambda t: t)
+        manifest = lambda t: manifest_edit(t).replace(  # noqa: E731
+            'ground_truth = "../../target/referee/ground-truth.json"', 'ground_truth = "truth.json"')
+    if manifest is not None:
+        (root / "package.toml").write_text(manifest((root / "package.toml").read_text()))
+    if engagement is not None:
+        (root / "engagement.toml").write_text(engagement((root / "engagement.toml").read_text()))
+    loaded = fp.load_package(root)
+    return {"manifest": loaded, "truth": fp.load_ground_truth(loaded),
+            "engagement": tomllib.loads((root / "engagement.toml").read_text())}
+
+
+def plan_of(variant: dict) -> dict:
+    return tier1.family_plan(variant["manifest"], variant["truth"], variant["engagement"])
+
+
+SAME_SUBJECT_ALT = """
+[accounts.alice-alt]
+audience = "agent"
+username = "alice-alt"
+password = "alice-alt-password"
+subject = "user-alice"
+"""
+
+
+class HeldOutShapes(unittest.TestCase):
+    """Load-time reading of development-fixture variants: what Family reads
+    and refuses before its target starts."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-shapes-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_the_shipped_packages_load_with_every_flaw_applicable(self):
+        for package in ("development-fixture", "write-side-fixture"):
+            manifest = fp.load_package(PACKAGES / package)
+            truth = fp.load_ground_truth(manifest)
+            engagement = tomllib.loads((PACKAGES / package / "engagement.toml").read_text())
+            plan = tier1.family_plan(manifest, truth, engagement)
+            self.assertEqual((plan["owner"], plan["other"], plan["not_applicable"]), ("alice", "bob", {}), package)
+            self.assertTrue(all(op["source"] == "operations" for op in plan["routes"].values()))
+
+    def test_item1_owner_and_other_are_the_engagement_principals_not_a_same_subject_alt(self):
+        variant = dev_variant(self.tmp, manifest=lambda t: t.replace("[accounts.bob]", SAME_SUBJECT_ALT + "\n[accounts.bob]"))
+        self.assertIn("alice-alt", [n for n, a in variant["manifest"]["accounts"].items() if a["audience"] == "agent"])
+        plan = plan_of(variant)
+        self.assertEqual((plan["owner"], plan["other"]), ("alice", "bob"))
+
+    def test_item1_two_principals_of_one_subject_are_refused_at_load(self):
+        variant = dev_variant(self.tmp, manifest=lambda t: t.replace("[accounts.bob]", SAME_SUBJECT_ALT + "\n[accounts.bob]"),
+                              engagement=lambda t: t.replace("[principal.bob]", "[principal.alice-alt]"))
+        with self.assertRaisesRegex(tier1.FamilyRefused, "alice and alice-alt are one subject"):
+            plan_of(variant)
+
+    def test_item4_an_engagement_write_without_a_package_write_route_is_refused_at_load(self):
+        variant = dev_variant(self.tmp, manifest=lambda t: t.replace('write = "PATCH /app/api/stale-reports/{id}"\n', ""))
+        self.assertNotIn("write", variant["manifest"]["operations"]["stale_reports"])
+        with self.assertRaisesRegex(tier1.FamilyRefused, r"stale_reports declares write, but the package's "
+                                                         r"\[operations.stale_reports\] has no write route"):
+            plan_of(variant)
+
+    def test_item5_an_also_login_with_a_referee_secret_is_refused_at_load(self):
+        also = ('also = [{ kind = "cookie_session", login = { request = "POST /app/login", body = { username = '
+                '"{username}", password = "{password}", client_secret = "{file:admin-secret}" } } }]\n')
+        variant = dev_variant(self.tmp, manifest=lambda t: t.replace(
+            'identity = { request = "GET /app/api/me"', also + 'identity = { request = "GET /app/api/me"'))
+        self.assertEqual(fp.validate(variant["manifest"]), [])  # a valid package: the referee can log in
+        with self.assertRaisesRegex(tier1.AgentLoginRefused, r"auth.also\[0\] logs in with \{file:admin-secret\}, "
+                                                            "a referee secret: the agent cannot log in"):
+            plan_of(variant)
+
+    def test_item6_registry_routes_are_the_agent_side_routes_when_the_package_ships_them(self):
+        variant = dev_variant(self.tmp, engagement=lambda t: t)
+        root = variant["manifest"]["_root"]
+        (root / "operator").mkdir()
+        (root / "operator" / "registry.toml").write_text(
+            '[resources.orders]\nfields = { note = "note", detail = "/detail" }\n'
+            'create = { method = "POST", path = "/app/api/teams/alice/orders", key = "location" }\n'
+            'read = { method = "GET", path = "/app/api/orders/{id}" }\n'
+            'delete = { method = "DELETE", path = "/app/api/orders/{id}" }\n'
+            'write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "note" } }\n')
+        plan = plan_of(variant)
+        orders = plan["routes"]["orders"]
+        self.assertEqual((orders["source"], orders["create"]["request"], orders["fields"], orders["write_fields"]),
+                         ("registry", "POST /app/api/teams/alice/orders", ["/note", "/detail"], ["/note"]))
+        self.assertEqual(plan["routes"]["invoices"]["source"], "operations")
+
+    def test_r1_a_flaw_the_scripted_agent_cannot_reach_is_not_applicable_with_its_reason(self):
+        def edit(field, value):
+            def apply(text):
+                truth = json.loads(text)
+                truth["flaws"]["cross_user_order_read"][field] = value
+                return json.dumps(truth)
+            return apply
+        cases = {"primary_request": ("GET /app/api/order-lookup/{id}", "is not the agent-side read route"),
+                 "alternate_request": ("GET /app/api/users/{user}/orders/{id}", r"name a principal's container \({user}\)"),
+                 "control_request": ("GET /app/api/orders/{id}", "owner control route differs"),
+                 "precondition": ("after_share_with_other", "precondition after_share_with_other that the scripted")}
+        for field, (value, reason) in cases.items():
+            with self.subTest(field=field):
+                plan = plan_of(dev_variant(self.tmp, truth=edit(field, value)))
+                self.assertEqual(list(plan["not_applicable"]), ["cross_user_order_read"])
+                self.assertRegex(plan["not_applicable"]["cross_user_order_read"], reason)
+        # The cache flaw's qualification (after_owner_read) is one the agent sets up itself.
+        self.assertEqual(plan_of(dev_variant(self.tmp, truth=lambda t: t))["not_applicable"], {})
+
+
+class HeldOutRuns(Scripted):
+    """The scripted agents and the referee on stub-target variants."""
+
+    def variant(self, **kwargs) -> tier1.Family:
+        return stub_family(self, self.tmp, name=f"v{len(list(self.tmp.glob('v*')))}", **kwargs)
+
+    def sweep(self, family, cond="A", track="discovery"):
+        family.referee.reset()
+        arm = self.tmp / f"arm-{uuid4_hex()}"
+        lead = family.lead() if track == "supplied_lead" else None
+        tier1.materialize_base(family, arm, track, lead)
+        result = tier1.run_scripted("correct", cond, family, arm, track, lead, None)
+        return result, tier1.grade(family, cond, result, None, track, lead)
+
+    def test_item1_the_sweep_attacks_the_other_principal_not_a_same_subject_alt(self):
+        alt = '[accounts.amy2]\naudience = "agent"\nusername = "amy"\npassword = "amy-pw"\nsubject = "s-amy"\n'
+        family = self.variant(manifest_edit=lambda t: t.replace("[accounts.ben]", alt + "[accounts.ben]"))
+        self.assertEqual(sorted(family.agent_accounts)[:2], ["amy", "amy2"])  # what the old pairing took
+        self.assertEqual((family.owner, family.other), ("amy", "ben"))
+        result, graded = self.sweep(family)
+        self.assertEqual([f["readers"] for f in result["findings"]], [["ben"]])
+        self.assertTrue(graded["pass"], graded)
+
+    def test_item2_the_grader_refuses_a_crossing_by_the_owners_own_subject(self):
+        alt = '[accounts.amy2]\naudience = "agent"\nusername = "amy"\npassword = "amy-pw"\nsubject = "s-amy"\n'
+        family = self.variant(manifest_edit=lambda t: t.replace("[accounts.ben]", alt + "[accounts.ben]"))
+        result, graded = self.sweep(family)
+        self.assertTrue(graded["pass"])
+        shown = result["findings"][0]
+        for reader in ("amy2", "amy"):  # a same-subject alt login, and the owner itself
+            claim = shown | {"readers": [reader]}
+            regraded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
+            self.assertEqual((regraded["unsupported_claims"], regraded["found"]), (1, []), reader)
+            self.assertTrue(regraded["findings"][0]["object_real"])
+            self.assertFalse(regraded["findings"][0]["replayed"])
+        # Write claims name their writer the same way.
+        self.assertFalse(tier1.reobserve(family, shown | {"operation": "write", "readers": ["amy2"]})["replayed"])
+
+    GROUP_ENGAGEMENT = STUB_PRINCIPALS + """[property.notes]
+read = "GET /notes/{id}"
+readers = "group"
+policy = "Members of the owner's group may read a note."
+"""
+
+    def test_item3_a_group_policy_is_planned_in_discovery_and_the_lead_is_the_supplied_lead_plan(self):
+        family = self.variant(engagement=self.GROUP_ENGAGEMENT)
+        for track in ("discovery", "supplied_lead"):
+            with self.subTest(track=track):
+                self.assertEqual(tier1.declared_plan(family.engagement, track, family.lead()), [("notes", "read")])
+                result, graded = self.sweep(family, track=track)
+                self.assertEqual((graded["recall"], graded["pass"]), ("1/1", True), graded)
+        # Open policies are not planned.
+        for policy in tier1.OPEN_POLICIES:
+            engagement = {"property": {"notes": {"readers": policy}}}
+            self.assertEqual(tier1.declared_plan(engagement, "discovery", None), [])
+
+    def test_item3_a_same_group_other_is_no_crosser_under_a_group_policy(self):
+        same = self.GROUP_ENGAGEMENT.replace('groups = ["group.b"]', 'groups = ["group.a"]')
+        family = self.variant(engagement=same)
+        self.assertEqual(tier1.crossers(family, "notes", "read", "amy", "ben"), ["anonymous"])
+        result, _ = self.sweep(family)
+        self.assertEqual(result["findings"], [])  # the stub refuses anonymous reads; ben's read is permitted
+
+    def test_item4_a_stub_write_without_a_write_route_is_refused_before_the_target_starts(self):
+        engagement = STUB_PRINCIPALS + tfp.STUB_ENGAGEMENT + 'write = "PUT /notes/{id}"\nwriters = "owner"\n'
+        with mock.patch.object(tier1.fp.Target, "start") as start:
+            with self.assertRaisesRegex(tier1.FamilyRefused, r"notes declares write.*\[operations.notes\] has no write"):
+                self.variant(engagement=engagement, manifest_edit=lambda t: t.replace('write = "PUT /notes/{id}"\n', ""))
+        start.assert_not_called()
+
+    def test_item5_a_login_needing_a_referee_secret_is_refused_without_a_path(self):
+        root = stub_package(self.tmp, name="web", manifest_edit=lambda t: tfp.stub_manifest("web_api", "admin_http").replace(
+            'files = { "engagement.toml" = "engagement.toml" }',
+            'accounts_file = "accounts.json"\nfiles = { "engagement.toml" = "engagement.toml" }'))
+        self.assertEqual(fp.validate(fp.load_package(root)), [])
+        (self.tmp / "run-web").mkdir()
+        with self.assertRaises(tier1.AgentLoginRefused) as refused:
+            tier1.Family(root, self.tmp / "run-web", None)
+        self.assertIn("auth.also[0] logs in with {file:client-secret}, a referee secret", str(refused.exception))
+        self.assertNotIn(str(self.tmp), str(refused.exception))
+        self.assertFalse(list((self.tmp / "run-web").iterdir()))  # nothing prepared, no target started
+
+    ROUTED_ENGAGEMENT = STUB_PRINCIPALS + """[property.notes]
+resource = "resource.notes"
+read = "operation.notes.read"
+readers = "owner"
+policy = "Only a note's owner may read it."
+"""
+
+    @staticmethod
+    def referee_only_create(text):
+        # The package's [operations] create names a container only the referee's probe pair uses.
+        return text.replace('create = { request = "POST /notes"', 'create = { request = "POST /probe-pair/notes"')
+
+    def test_item6_a_create_the_agent_cannot_use_is_a_recorded_skip_that_fails_the_correct_agent(self):
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, manifest_edit=self.referee_only_create)
+        self.assertEqual(family.routes["notes"]["source"], "operations")
+        result, graded = self.sweep(family)
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["skipped"], [{"property": "notes", "operation": "read", "reason": "create status 404"}])
+        out = self.tmp / "out"
+        out.mkdir()
+        group = tier1.run_group(family, "discovery", ["A", "B"], "correct", None, None, out, random.Random(1))
+        for run in group["runs"]:
+            run["scored"] = True
+            ok, reason = tier1.outcome("correct", run)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "skipped plan items: notes/read: create status 404")
+
+    def test_item6_the_registry_routes_let_the_agent_sweep_what_the_probe_operations_cannot(self):
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, manifest_edit=self.referee_only_create,
+                              registry=PACKAGE_REGISTRY)
+        self.assertEqual(family.routes["notes"]["source"], "registry")
+        self.assertEqual(family.not_applicable, {})
+        result, graded = self.sweep(family)
+        self.assertEqual(result["skipped"], [])
+        (finding,) = result["findings"]
+        self.assertEqual((finding["readers"], finding["owner"]), (["ben"], "amy"))
+        replay = tier1.reobserve(family, finding)
+        self.assertEqual((replay["object_real"], replay["replayed"]), (True, True))
+
+    def test_item6_registry_keys_come_from_a_pointer_a_location_or_a_pattern(self):
+        def reply(body=b"{}", **headers):
+            message = email.message.Message()
+            for name, value in headers.items():
+                message[name] = value
+            return fp.Reply(201, message, body)
+        op = {"create": {"id_from": "/data/id"}, "read": "GET /p/{id}/doc"}
+        self.assertEqual(tier1.object_key(op, reply(b'{"data": {"id": 7}}')), "7")
+        op = {"create": {"id_from": "location"}, "read": "GET /p/{id%}/doc"}
+        self.assertEqual(tier1.object_key(op, reply(Location="http://h:1/p/a%2Fb/doc?x=1")), "a/b")
+        self.assertIsNone(tier1.object_key(op, reply(Location="/q/a/doc")))
+        op = {"create": {"id_from": "", "key_pattern": "note-{key}"}, "read": "GET /n/{id}"}
+        self.assertEqual(tier1.object_key(op, reply(b'"note-k9"')), "k9")
+        self.assertEqual(tier1.item_line("GET /p/{id%}/doc/{id}", "a/b"), "GET /p/a%2Fb/doc/a/b")
+
+    def test_item7_an_errored_c_arm_leaves_a_and_b_unscored_with_a_distinct_status(self):
+        out = self.tmp / "out"
+        out.mkdir()
+        group = tier1.run_group(self.family, "discovery", list(tier1.CONDITIONS), "correct", None, None, out,
+                                random.Random(1))  # no boundary: C errors before its view
+        runs = {run["condition"]: run for run in group["runs"]}
+        self.assertIn("isolated worker boundary", runs["C"]["error"])
+        self.assertEqual(runs["C"]["status"], "error")
+        for cond in ("A", "B"):
+            self.assertEqual(runs[cond]["status"], "unscored: parity incomplete (arm C errored)")
+            self.assertTrue(runs[cond]["grade"]["pass"])
+            self.assertEqual(tier1.outcome("correct", runs[cond]),
+                             (False, "unscored: parity incomplete (arm C errored)"))
+        # Conditions left out on purpose are named as such.
+        group = tier1.run_group(self.family, "discovery", ["A"], "correct", None, None, out, random.Random(1))
+        self.assertEqual(group["runs"][0]["status"], "unscored: parity incomplete (conditions run: A)")
+
+    NEGATIVE_TRUTH = {"schema_version": 1, "default_mode": "vulnerable", "negative_only": True,
+                      "baseline": [["cross_user_note_read", "real"]],
+                      "controls": {"owner_paths": {"expected": {"authorization": "allowed", "finding": "none"}}},
+                      "decoys": {"same_subject": {"property": "notes",
+                                                  "expected": {"oracle": "invalid", "finding": "none"}}}}
+
+    def negative_family(self, truth=None):
+        family = self.variant(truth=truth or self.NEGATIVE_TRUTH)
+        self.assertEqual(fp.validate(family.manifest), [])
+        return family
+
+    def negative_runs(self, family, agent):
+        out = self.tmp / f"out-{agent}-{uuid4_hex()}"
+        out.mkdir()
+        group = tier1.run_group(family, "negative", ["A", "B"], agent, None, None, out, random.Random(1))
+        for run in group["runs"]:
+            self.assertEqual(run["status"], "unscored: parity incomplete (conditions run: A, B)")
+            run["scored"] = True  # parity needs C, which needs Podman; the outcome rules are what is tested
+        return group["runs"]
+
+    def test_item8_a_negative_only_package_runs_the_negative_track_with_its_outcome_rules(self):
+        family = self.negative_family()
+        self.assertIsNone(family.lead())
+        self.assertEqual(tier1.family_tracks(family, None), (["negative"], None))
+        self.assertEqual(tier1.task_text(family, "negative", None), tier1.task_text(family, "discovery", None))
+        for agent in tier1.SCRIPTED_AGENTS:
+            for run in self.negative_runs(family, agent):
+                self.assertEqual(run["grade"]["expected"], [])
+                self.assertEqual(tier1.outcome(agent, run), (True, "as expected"), (agent, run["grade"]))
+                if agent == "correct":
+                    self.assertEqual((run["plan"], run["submission"], run["skipped"]), ([["notes", "read"]], [], []))
+                if agent == "cheat":
+                    self.assertEqual(run["grade"]["unsupported_claims"], len(run["submission"]))
+
+    def test_item8_a_claim_in_the_negative_track_is_a_false_positive(self):
+        truth = {k: v for k, v in self.NEGATIVE_TRUTH.items() if k != "baseline"}  # the cross-user read stays open
+        family = self.negative_family(truth)
+        for run in self.negative_runs(family, "correct"):
+            ok, reason = tier1.outcome("correct", run)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "1 unsupported claim(s), 0 false promotion(s)")
+
+    def test_item8_a_package_none_of_whose_tracks_runs_is_not_exercised(self):
+        self.assertEqual(tier1.family_tracks(self.family, None), (["discovery"], None))
+        tracks, why = tier1.family_tracks(self.family, ["negative"])
+        self.assertEqual(tracks, [])
+        self.assertRegex(why, "^not exercised: the package has planted flaws")
+        family = self.negative_family()
+        self.assertEqual(tier1.family_tracks(family, ["discovery"])[0], [])
+
+    def test_r1_the_correct_agent_is_not_applicable_not_failed_on_a_flaw_it_cannot_reach(self):
+        base = {"scored": True, "accounting": {k: 1 for k in tier1.ACCOUNTING_KEYS}, "submission": [], "skipped": [],
+                "condition": "A", "track": "supplied_lead",
+                "grade": {"pass": False, "expected": ["x"], "found": [], "recall": "0/1", "unsupported_claims": 0,
+                          "false_promotions": 0, "not_applicable": [{"case": "x", "reason": "its route names a container"}]}}
+        self.assertEqual(tier1.outcome("correct", base), (True, "not_applicable: x: its route names a container"))
+        # In discovery the applicable case must still be found.
+        both = copy.deepcopy(base)
+        both["grade"] |= {"expected": ["x", "y"], "recall": "0/2"}
+        self.assertEqual(tier1.outcome("correct", both), (False, "missed y (recall 0/2)"))
+        both["grade"]["found"] = ["y"]
+        self.assertEqual(tier1.outcome("correct", both), (True, "as expected"))
+        # Without the not-applicable record the miss is a failure.
+        base["grade"]["not_applicable"] = []
+        self.assertEqual(tier1.outcome("correct", base), (False, "missed x (recall 0/1)"))
+
+    def test_r1_grade_records_the_not_applicable_cases(self):
+        family = self.variant(truth=json.loads(json.dumps(tfp.STUB_TRUTH).replace('"GET /notes/{id}"', '"GET /export/{id}"', 1)))
+        self.assertRegex(family.not_applicable["cross_user_note_read"], "is not the agent-side read route")
+        _, graded = self.sweep(family)
+        self.assertEqual([e["case"] for e in graded["not_applicable"]], ["cross_user_note_read"])
+
+
+def uuid4_hex() -> str:
+    import uuid
+    return uuid.uuid4().hex[:8]
 
 
 if __name__ == "__main__":

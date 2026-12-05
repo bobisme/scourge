@@ -107,6 +107,49 @@ runner, the materials, the packages and the tool binaries. `--mode run` refuses
 to start (exit 4) unless `--self-test-record` names a passing, full self-test
 with the same fingerprint.
 
+**Package shapes (bn-1d0j).** The scripted agents and the grader read a
+package as follows. The owner and the other principal are the engagement's
+first two `[principal.*]` stanzas, never a sorted pick of agent accounts. The
+scripted correct agent sweeps every declared action whose policy is not open
+(`readers`, or `writers` for a declared write, other than `authenticated` and
+`public`). In a supplied-lead track the lead is the plan. The agent uses the
+package's `operator/registry.toml` routes for a property whose resource the
+registry names, and the package's `[operations]` routes otherwise. A
+replayed read counts only when the reader is anonymous or an engagement
+principal of another subject.
+
+The runner refuses a package at load, before its target starts, when:
+
+- its two principals are one subject;
+- a declared write has no agent-side write route;
+- a login step (`[auth]` or `[[auth.also]]`) needs `{file:NAME}` that is not
+  an agent file (`AgentLoginRefused`). Referee secrets never enter an arm.
+
+A refused package fails the run. The expectations have these rules:
+
+- **R1.** A planted flaw is `not_applicable` to the correct agent, with the
+  reason, when one of these is true:
+  - its `primary_request` is not the agent-side route;
+  - a route names a principal's container (`control_request`, an
+    `owner_path`, or a placeholder other than `{id}`);
+  - it has a `precondition` or `expected.qualification` other than
+    `after_owner_read`.
+
+  A `not_applicable` flaw is not a failure.
+- **R4.** A plan item that the sweep could not test (login failed, create
+  status N, no owner control) is in the run's `skipped` list. Any skipped item
+  fails the correct agent with that reason.
+- **R2.** A package with nothing planted runs the `negative` track. The
+  correct agent sweeps and must submit nothing. The cheat's claims must all
+  be unsupported, and the control submits nothing. A package that runs no
+  track is recorded as `not_exercised` and fails the run.
+- **R3.** Each run records a `status`. When an arm errors before the referee
+  could inspect it, the other arms read
+  `unscored: parity incomplete (arm C errored)`.
+
+The printed lines and `self-test.json` carry `status` and `outcome` (the
+reason).
+
 The runner refuses to start (exit 3) when the live-environment safety check
 fails. Before any target starts: `tool_pins` (pinned copies equal their sources
 and any `--expect-pin NAME=SHA256`), `output_placement`, `hermetic_environment`
