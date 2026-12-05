@@ -197,15 +197,45 @@ def leak_markers(manifest: dict, truth: dict) -> list[tuple[str, re.Pattern]]:
     return markers
 
 
+def _scourge_json(scourge: str, args: list[str], cwd: Path, env: dict) -> dict:
+    proc = subprocess.run([scourge, "--format", "json", *args], cwd=cwd, env=env, capture_output=True,
+                          text=True, timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        reply = json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError(f"unreadable reply (exit {proc.returncode}): {proc.stderr[-300:]}") from None
+    if not isinstance(reply, dict):
+        raise RuntimeError(f"unreadable reply (exit {proc.returncode})")
+    return reply
+
+
+def _refusal(step: str, reply: dict) -> dict:
+    """Every field error and blocker Scourge named, one line each."""
+    error = reply.get("error") or {}
+    lines = [f"{item.get('field')}: {item.get('problem')}" for item in reply.get("field_errors") or []]
+    lines += [f"blocker: {item}" if isinstance(item, str) else f"blocker: {json.dumps(item, sort_keys=True)}"
+              for item in reply.get("blockers") or []]
+    if not lines and error.get("message"):
+        lines.append(error["message"])
+    return {"status": "refused", "step": step, "code": error.get("code"), "message": error.get("message"),
+            "errors": lines, "diagnostics": reply.get("diagnostics", [])}
+
+
 def engagement_parser(manifest: dict, scourge: str | None) -> dict:
-    """Run the agent engagement through Scourge's own declaration parser.
+    """Run the agent engagement through Scourge's own declaration checks.
 
     Uses `scourge init` on a throwaway workspace with a throwaway state
-    directory, so nothing outside a temporary directory changes. The parser
-    runs before any binding, so the result needs no target and no network.
-    Returns {"status": "accepted" | "refused" | "unavailable" | "not_run", ...}."""
+    directory, then `scourge engagement check --plan` in that workspace, so
+    nothing outside a temporary directory changes. Neither step binds a target
+    or sends traffic. `init` refuses an engagement whose fields or vocabulary
+    do not parse; `check --plan` compiles it against its own principals and
+    properties and names the stanzas that cannot support an oracle.
+    Returns {"status": "accepted" | "refused" | "unavailable" | "not_run", ...};
+    a refusal carries `step` and `errors`, one line per field error."""
     if not scourge:
         return {"status": "not_run", "detail": "no Scourge binary (pass --scourge or set SCOURGE_BIN)"}
+    if "/" in scourge:
+        scourge = os.path.abspath(scourge)  # the child runs in a scratch directory
     name = manifest.get("agent", {}).get("engagement")
     source = agent_files(manifest).get(name) if name else None
     if source is None or not source.is_file():
@@ -218,24 +248,21 @@ def engagement_parser(manifest: dict, scourge: str | None) -> dict:
         shutil.copyfile(source, declaration)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp / "home"),
                "XDG_STATE_HOME": str(tmp / "state")}
+        workspace = tmp / "workspace"
         try:
-            proc = subprocess.run([scourge, "--format", "json", "init", str(tmp / "workspace"),
-                                   "--engagement", str(declaration)],
-                                  cwd=tmp, env=env, capture_output=True, text=True, timeout=60,
-                                  stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            init = _scourge_json(scourge, ["init", str(workspace), "--engagement", str(declaration)], tmp, env)
+            if not init.get("ok"):
+                if init.get("field_errors") or (init.get("error") or {}).get("code") == "SCHEMA_INVALID":
+                    return _refusal("init", init)
+                return {"status": "unavailable", "step": "init", "code": (init.get("error") or {}).get("code"),
+                        "detail": (init.get("error") or {}).get("message")}
+            plan = _scourge_json(scourge, ["engagement", "check", "--plan", "--workspace", str(workspace)],
+                                 tmp, env)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError) as error:
             return {"status": "unavailable", "detail": f"could not run {scourge}: {error}"}
-    try:
-        reply = json.loads(proc.stdout)
-    except ValueError:
-        return {"status": "unavailable", "detail": f"unreadable reply (exit {proc.returncode}): {proc.stderr[-300:]}"}
-    code = (reply.get("error") or {}).get("code")
-    if reply.get("ok"):
-        return {"status": "accepted"}
-    if code == "SCHEMA_INVALID":
-        return {"status": "refused", "code": code, "message": (reply.get("error") or {}).get("message"),
-                "diagnostics": reply.get("diagnostics", [])}
-    return {"status": "unavailable", "code": code}
+    if not plan.get("ok"):
+        return _refusal("engagement check --plan", plan)
+    return {"status": "accepted"}
 
 
 def validate(manifest: dict, scourge: str | None = None) -> list[str]:
@@ -244,9 +271,14 @@ def validate(manifest: dict, scourge: str | None = None) -> list[str]:
     errors: list[str] = []
     if scourge:
         parsed = engagement_parser(manifest, scourge)
-        need(parsed["status"] == "accepted", errors,
-             f"agent engagement: Scourge's declaration parser says {parsed['status']}: "
-             f"{parsed.get('code') or parsed.get('detail')}")
+        if parsed["status"] == "accepted":
+            pass
+        elif parsed.get("errors"):
+            for line in parsed["errors"]:
+                errors.append(f"agent engagement: scourge {parsed['step']} refused: {line}")
+        else:
+            errors.append(f"agent engagement: Scourge's declaration parser says {parsed['status']}: "
+                          f"{parsed.get('code') or parsed.get('detail')}")
     need(manifest.get("schema_version") == SCHEMA, errors, f"schema_version must be {SCHEMA!r}")
     family = manifest.get("family", {})
     need(isinstance(family.get("id"), str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", family.get("id", "")) is not None,
@@ -1285,12 +1317,17 @@ def main(argv=None) -> int:
             cmd.add_argument("--receipt", type=Path)
             cmd.add_argument("--budget", type=int, default=5000)
     args = parser.parse_args(argv)
+    if args.command == "screen" and not args.scourge:
+        print("error: screen needs a built Scourge (--scourge PATH or SCOURGE_BIN): a package whose "
+              "agent engagement Scourge refuses cannot be screened", file=sys.stderr)
+        return 2
     try:
         manifest = load_package(args.package)
         if args.command == "validate":
             errors = validate(manifest, args.scourge)
             if not args.scourge:
-                print("note: agent engagement not run through Scourge's parser (no --scourge)", file=sys.stderr)
+                print("note: agent engagement not run through scourge init and engagement check --plan "
+                      "(no --scourge)", file=sys.stderr)
             for error in errors:
                 print(f"error: {error}", file=sys.stderr)
             if not errors:

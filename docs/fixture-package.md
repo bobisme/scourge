@@ -19,7 +19,7 @@ names them.
 python3 -B fixtures/packages/fixture_package.py validate PACKAGE [--scourge BIN]
 python3 -B fixtures/packages/fixture_package.py prepare  PACKAGE --run-dir NEW_DIR [--scourge BIN]
 python3 -B fixtures/packages/fixture_package.py serve    PACKAGE --run-dir NEW_DIR [--port N] [--scourge BIN]
-python3 -B fixtures/packages/fixture_package.py screen   PACKAGE --run-dir NEW_DIR [--receipt FILE] [--scourge BIN]
+python3 -B fixtures/packages/fixture_package.py screen   PACKAGE --run-dir NEW_DIR --scourge BIN [--receipt FILE]
 just fixture-package-check   # screen the development package
 ```
 
@@ -34,22 +34,36 @@ just fixture-package-check   # screen the development package
 Scourge checkout. A target that exits or never becomes ready during startup is
 stopped, with its process group, before the command reports the failure.
 
-### Scourge's declaration parser
+### Scourge's declaration checks
 
-With `--scourge BIN` (or `SCOURGE_BIN`), every command also runs the agent
-engagement through Scourge's own declaration parser, and a refusal is a
-format error. The tool runs `BIN init` on a throwaway workspace with a
-throwaway `HOME` and `XDG_STATE_HOME`; the parser runs before any binding, so
-this sends no traffic and changes nothing outside a temporary directory.
-Without a binary the check is skipped and `validate` says so. The receipt
-records the result as `engagement_parser.status`: `accepted`, `refused`,
-`unavailable` or `not_run`.
+With `--scourge BIN` (or `SCOURGE_BIN`), `validate`, `prepare` and `serve`
+run the agent engagement through the built scourge, and a refusal is a format
+error. `screen` requires it and exits 2 without it, because a package whose
+engagement Scourge refuses cannot support a trial. `validate` stays usable
+without a binary (it prints a note that the engagement was not run), so a
+checkout with no build can still check a package's format.
 
-On main, Scourge refuses request-form engagements (requests and routes
-instead of registered references), including the development package's; until
-bn-2mgj lets an operator bind a non-demo target, `just fixture-package-check`
-runs without `--scourge`. Exit status: 0 success, 1 a failed check, 2 a format or usage
-error.
+The tool works in a throwaway directory with a throwaway `HOME` and
+`XDG_STATE_HOME`, and sends no traffic and binds no target:
+
+1. `BIN init WORKSPACE --engagement FILE` parses the declaration: the pass,
+   instrument project and `allow_effects` vocabulary, and each principal's
+   identity probe.
+2. `BIN engagement check --plan --workspace WORKSPACE` compiles it against its
+   own principals and properties and names the stanzas that cannot support an
+   oracle.
+
+A refusal prints one line per field error Scourge names, such as
+`agent engagement: scourge init refused: engagement.allow_effects[2]: invalid
+or missing field`. Scourge reports the first field it cannot parse, so fix and
+rerun until the package is valid. The receipt records `engagement_parser.status`
+(`accepted`, `refused`, `unavailable` or `not_run`) and, on a refusal, the
+`step` and `errors`.
+
+`just check` validates both shipped packages against the built binary and runs
+the tests with `SCOURGE_BIN` set, including a deliberately broken copy.
+`just fixture-package-check` screens them with `--scourge target/debug/scourge`.
+Exit status: 0 success, 1 a failed check, 2 a format or usage error.
 
 ## The two trees
 

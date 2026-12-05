@@ -110,15 +110,17 @@ fixture-check:
 
 # Screen the development fixture from its scourge.fixture-package.v1 package:
 # accounts, functional checks and the canary probe in every variant, then the
-# referee catalog. See docs/fixture-package.md. Needs Cargo and loopback.
+# referee catalog. The agent engagement must pass the built scourge's init and
+# engagement check --plan. See docs/fixture-package.md. Needs Cargo and loopback.
 fixture-package-check:
     #!/usr/bin/env bash
     set -euo pipefail
+    cargo build --offline --locked -p scourge
     run="$(mktemp -d "${TMPDIR:-/tmp}/scourge-fixture-package.XXXXXXXX")/run"
-    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/development-fixture --run-dir "$run"
+    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/development-fixture --run-dir "$run" --scourge target/debug/scourge
     echo "receipt: $run/receipt.json"
     run="$(mktemp -d "${TMPDIR:-/tmp}/scourge-fixture-package.XXXXXXXX")/run"
-    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/write-side-fixture --run-dir "$run"
+    python3 -B fixtures/packages/fixture_package.py screen fixtures/packages/write-side-fixture --run-dir "$run" --scourge target/debug/scourge
     echo "receipt: $run/receipt.json"
 
 # Exercise each oracle guide's shell workflow with strict command and reply
@@ -531,9 +533,10 @@ check:
     python3 -B evals/m1-trial/test_tier1.py
     python3 -B evals/m1-trial/test_hosts.py
     python3 -B evals/m1-trial/test_mutation_gate.py
-    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture
-    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture
-    python3 -B fixtures/packages/test_fixture_package.py
+    cargo build --offline --locked -p scourge
+    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/development-fixture --scourge target/debug/scourge
+    python3 -B fixtures/packages/fixture_package.py validate fixtures/packages/write-side-fixture --scourge target/debug/scourge
+    SCOURGE_BIN=target/debug/scourge python3 -B fixtures/packages/test_fixture_package.py
     python3 -B evals/operator-setup/test_run.py
     python3 -B evals/pilot/test_pilot.py
     python3 -B evals/pilot/pilot.py check

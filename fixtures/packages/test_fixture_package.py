@@ -281,22 +281,77 @@ class Packages(unittest.TestCase):
             target.start()
         self.assertIsNotNone(target.process.poll())
 
-    def test_engagement_must_pass_scourges_parser(self):
+    def fake_scourge(self):
         fake = self.tmp / "fake-scourge"
         fake.write_text("#!/usr/bin/env python3\n"
                         "import json, sys\n"
-                        "text = open(sys.argv[sys.argv.index('--engagement') + 1]).read()\n"
-                        "ok = 'refuse-me' not in text\n"
-                        "print(json.dumps({'ok': ok, 'error': None if ok else {'code': 'SCHEMA_INVALID', 'message': 'no'},"
-                        " 'diagnostics': []}))\n")
+                        "a = sys.argv\n"
+                        "if 'init' in a:\n"
+                        "    text = open(a[a.index('--engagement') + 1]).read()\n"
+                        "    ok = 'refuse-me' not in text\n"
+                        "    if ok:\n"
+                        "        import os; os.makedirs(a[a.index('init') + 1]); open(a[a.index('init') + 1] + '/seen.toml', 'w').write(text)\n"
+                        "    print(json.dumps({'ok': ok, 'error': None if ok else {'code': 'SCHEMA_INVALID', 'message': 'no'},"
+                        " 'field_errors': [] if ok else [{'field': 'engagement.pass', 'problem': 'bad'},"
+                        " {'field': 'principal.alice.identity_probe', 'problem': 'worse'}], 'diagnostics': []}))\n"
+                        "else:\n"
+                        "    assert 'check' in a and '--plan' in a and '--workspace' in a, a\n"
+                        "    print(json.dumps({'ok': 'plan-fail' not in open(a[a.index('--workspace') + 1] + '/seen.toml').read(),"
+                        " 'error': {'code': 'PLAN', 'message': 'plan'}, 'blockers': ['stanza property.notes'], 'field_errors': []}))\n")
         fake.chmod(0o755)
+        return fake
+
+    def test_engagement_must_pass_scourges_parser(self):
+        fake = self.fake_scourge()
         manifest = self.stub()
         self.assertEqual(fp.validate(manifest, str(fake)), [])
         self.assertEqual(fp.engagement_parser(manifest, str(fake))["status"], "accepted")
         (manifest["_root"] / "engagement.toml").write_text(STUB_ENGAGEMENT + "# refuse-me\n")
-        self.assertIn("parser says refused: SCHEMA_INVALID", self.errors_with(manifest, str(fake)))
+        report = self.errors_with(manifest, str(fake))
+        # every field error is reported on its own line, not only the first
+        self.assertIn("scourge init refused: engagement.pass: bad", report)
+        self.assertIn("scourge init refused: principal.alice.identity_probe: worse", report)
         self.assertEqual(fp.engagement_parser(manifest, None)["status"], "not_run")
         self.assertEqual(fp.engagement_parser(manifest, str(self.tmp / "missing"))["status"], "unavailable")
+
+    def test_engagement_check_plan_runs_after_init(self):
+        fake = self.fake_scourge()
+        manifest = self.stub()
+        (manifest["_root"] / "engagement.toml").write_text(STUB_ENGAGEMENT + "# plan-fail\n")
+        parsed = fp.engagement_parser(manifest, str(fake))
+        self.assertEqual(parsed["status"], "refused")
+        self.assertEqual(parsed["step"], "engagement check --plan")
+        self.assertIn("blocker: stanza property.notes", parsed["errors"])
+
+    def test_screen_requires_a_built_scourge(self):
+        with mock.patch.dict(fp.os.environ, {}, clear=False):
+            fp.os.environ.pop("SCOURGE_BIN", None)
+            with mock.patch("sys.stderr"):
+                self.assertEqual(fp.main(["screen", str(HERE / "development-fixture"),
+                                          "--run-dir", str(self.tmp / "never")]), 2)
+        self.assertFalse((self.tmp / "never").exists())
+
+    REAL_SCOURGE = fp.os.environ.get("SCOURGE_BIN")
+
+    @unittest.skipUnless(REAL_SCOURGE, "needs a built scourge (SCOURGE_BIN); just check sets it")
+    def test_shipped_packages_pass_the_real_scourge(self):
+        for name in ("development-fixture", "write-side-fixture"):
+            manifest = fp.load_package(HERE / name)
+            self.assertEqual(fp.validate(manifest, self.REAL_SCOURGE), [], name)
+            self.assertEqual(fp.engagement_parser(manifest, self.REAL_SCOURGE)["status"], "accepted")
+
+    @unittest.skipUnless(REAL_SCOURGE, "needs a built scourge (SCOURGE_BIN); just check sets it")
+    def test_a_broken_copy_is_refused_field_by_field_by_the_real_scourge(self):
+        copy_dir = self.tmp / "broken-copy"
+        shutil.copytree(HERE / "write-side-fixture", copy_dir)
+        engagement = (copy_dir / "engagement.toml").read_text()
+        broken = engagement.replace('"mutate"', '"mutates"', 1)
+        self.assertNotEqual(broken, engagement)
+        (copy_dir / "engagement.toml").write_text(broken)
+        manifest = fp.load_package(copy_dir)
+        self.assertEqual(fp.validate(manifest), [], "the static checks alone do not see the broken engagement")
+        report = self.errors_with(manifest, self.REAL_SCOURGE)
+        self.assertIn("scourge init refused: engagement.allow_effects[2]", report)
 
     # -- bn-28h0: negative-only ground truth, pointer setter, canary prefix, control_request
 
