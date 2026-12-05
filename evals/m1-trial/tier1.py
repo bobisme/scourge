@@ -64,6 +64,7 @@ sys.path.insert(0, str(REPO / "fixtures" / "packages"))
 
 import fixture_package as fp  # noqa: E402
 import hosts  # noqa: E402
+import proxy as exploration_proxy  # noqa: E402
 import mutation_gate  # noqa: E402
 import run as m19  # noqa: E402
 
@@ -632,8 +633,10 @@ def printed_relay(printed: dict) -> str | None:
 #   - The worker runs with --userns=keep-id, the operator's host uid, as the
 #     printed boundary requires for the broker's peer check. The separation is
 #     the container's mount and network namespaces, not a second OS account.
-#   - No exploration project is bound in Tier 1, so the relay forwards to the
-#     packaged target's loopback listener: the reach an exploration proxy gives.
+#   - No exploration project is bound in Tier 1, so the harness binds its own
+#     exploration proxy (proxy.py): a loopback forward proxy that rewrites the
+#     worker's absolute-form requests to origin form and forwards them to the
+#     packaged target's loopback listener, and refuses any other authority.
 
 WORKER_IMAGE = "docker.io/library/debian:13-slim"
 QUALIFICATION_SCHEMA = "scourge.isolated-qualification.v2"
@@ -650,7 +653,7 @@ QUALIFICATION_PRINCIPALS = "separate_principals"
 CUSTODY_LIMITS = (
     "the worker runs as the operator's host uid (--userns=keep-id, required by the broker's peer check); "
     "the separation is the qualified container boundary, not a second OS account",
-    "no exploration project is bound in Tier 1: the relay forwards to the packaged target's loopback listener",
+    "no exploration project is bound in Tier 1: the relay forwards to the harness's loopback forward proxy, which reaches only the packaged target's listener",
 )
 
 
@@ -845,8 +848,11 @@ class Worker:
     host, under the verifier principal's environment, and the printed Podman
     command for every action the agent takes."""
 
-    def __init__(self, boundary: Boundary, printed: dict, scourge: Path, root: Path, ws: Path, env: dict, proxy: str):
+    def __init__(self, boundary: Boundary, printed: dict, scourge: Path, root: Path, ws: Path, env: dict, target: str):
         self.boundary, self.worker, self.ws = boundary, printed["worker"], ws
+        self.process = None
+        # The bound exploration proxy: a loopback forward proxy to the target and nothing else.
+        self.proxy = exploration_proxy.ExplorationProxy(target)
         # The exploration relay's path inside the worker, as status --details setup prints it.
         self.relay_path = printed["relay"]
         if shape_digest(self.worker) != boundary.digest:
@@ -854,7 +860,7 @@ class Worker:
         sockets = Path(tempfile.mkdtemp(prefix="s-", dir=root))  # 0700, short: Unix socket paths are limited
         self.broker, self.relay = sockets / "broker.sock", sockets / "relay.sock"
         serve = [str(scourge) if w == "scourge" else str(self.broker) if w == "BROKER_SOCKET"
-                 else str(self.relay) if w == "RELAY_SOCKET" else proxy if w == "EXPLORATION_PROXY" else w
+                 else str(self.relay) if w == "RELAY_SOCKET" else self.proxy.authority if w == "EXPLORATION_PROXY" else w
                  for w in printed["serve"]]
         self.process = subprocess.Popen([*serve, "--format", "json"], cwd=root, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -870,13 +876,14 @@ class Worker:
                               capture_output=True, text=True, timeout=timeout + 30)
 
     def close(self) -> None:
-        if self.process.poll() is None:
+        if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
                 self.process.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.proxy.close()
 
 
 def attempt_targets(family: Family, ctx: dict) -> list[dict]:
@@ -1796,7 +1803,7 @@ def expected_outcome(agent: str, run: dict) -> bool:
     return True
 
 
-HARNESS_FILES = ("tier1.py", "run.py", "hosts.py", "mutation_gate.py")
+HARNESS_FILES = ("tier1.py", "run.py", "hosts.py", "mutation_gate.py", "proxy.py")
 
 
 def harness_digest(sources: dict[str, Path]) -> str:

@@ -5,8 +5,10 @@ over loopback, and the bn-3rtt hook. No model endpoint and no Scourge binary."""
 
 import contextlib
 import copy
+import http.server
 import io
 import json
+import os
 import random
 import shutil
 import socket
@@ -27,6 +29,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "fixtures" / "packages"))
 
 import fixture_package as fp  # noqa: E402
+import proxy as exploration_proxy  # noqa: E402
 import test_fixture_package as tfp  # noqa: E402
 import tier1  # noqa: E402
 
@@ -267,7 +270,10 @@ class ScourgeStandIn:
     def __init__(self, case: unittest.TestCase, tmp: Path, authority: str, verdict="verified"):
         sockets = Path(tempfile.mkdtemp(prefix="r-", dir=tmp))
         self.relay = sockets / "relay.sock"
-        self.stand_in = StandInRelay(self.relay, authority)
+        # The bound exploration proxy sits between the relay and the target, as in Tier 1.
+        self.proxy = exploration_proxy.ExplorationProxy(authority)
+        case.addCleanup(self.proxy.close)
+        self.stand_in = StandInRelay(self.relay, self.proxy.authority)
         case.addCleanup(self.stand_in.close)
         self.verdict, self.commands, self.leads = verdict, [], {}
 
@@ -284,6 +290,98 @@ class ScourgeStandIn:
         else:
             out = {}
         return subprocess.CompletedProcess(command, 0, json.dumps(out) + "\n", "")
+
+
+class OriginOnlyTarget:
+    """A target that routes only on an origin-form path: absolute-form gets
+    404, as some real origin servers answer. Echoes method, path, Host and body."""
+
+    def __init__(self):
+        seen = self.seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(size)
+                seen.append((self.command, self.path, self.headers.get("Host"), body))
+                if not self.path.startswith("/"):
+                    code, out = 404, b"not found"
+                else:
+                    code, out = 200, f"{self.command} {self.path} {self.headers.get('Host')} {body.decode()}".encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_GET = do_POST = respond
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.authority = f"127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ExplorationProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.target = OriginOnlyTarget()
+        self.addCleanup(self.target.close)
+        self.tmp = Path(tempfile.mkdtemp(prefix="p-", dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def relayed(self, name, upstream, line="GET /items?x=1", **kw):
+        stand_in = StandInRelay(self.tmp / name, upstream)
+        self.addCleanup(stand_in.close)
+        return tier1.relay_send(self.tmp / name, self.target.authority, line, **kw)
+
+    def test_a_c_request_to_an_origin_only_target_fails_without_the_proxy_and_succeeds_with_it(self):
+        direct = self.relayed("direct.sock", self.target.authority)
+        self.assertEqual(direct.status, 404)
+        proxy = exploration_proxy.ExplorationProxy(self.target.authority)
+        self.addCleanup(proxy.close)
+        reply = self.relayed("proxied.sock", proxy.authority)
+        self.assertEqual((reply.status, reply.body), (200, f"GET /items?x=1 {self.target.authority} ".encode()))
+
+    def test_the_proxy_streams_a_request_body_and_rewrites_host(self):
+        proxy = exploration_proxy.ExplorationProxy(self.target.authority)
+        self.addCleanup(proxy.close)
+        reply = self.relayed("body.sock", proxy.authority, "POST /items", body={"a": 1})
+        self.assertEqual(reply.status, 200)
+        self.assertIn(self.target.authority.encode(), reply.body)
+        self.assertEqual(self.target.seen[-1][3], b'{"a": 1}')
+
+    def test_the_proxy_refuses_a_foreign_authority_and_never_forwards_it(self):
+        proxy = exploration_proxy.ExplorationProxy(self.target.authority)
+        self.addCleanup(proxy.close)
+        stand_in = StandInRelay(self.tmp / "f.sock", proxy.authority)
+        self.addCleanup(stand_in.close)
+        for authority in ("127.0.0.1:1", "example.invalid:80", f"user@{self.target.authority}"):
+            conn = tier1.RelayConnection(self.tmp / "f.sock", authority)
+            conn.putrequest("GET", f"http://{authority}/items")
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 403, authority)
+            conn.close()
+        self.assertEqual(self.target.seen, [])
+        self.assertEqual(proxy.requests, [])
+
+    def test_the_proxy_refuses_connect_and_origin_form_and_binds_loopback_only(self):
+        proxy = exploration_proxy.ExplorationProxy(self.target.authority)
+        self.addCleanup(proxy.close)
+        host, port = proxy.authority.split(":")
+        self.assertEqual(host, "127.0.0.1")
+        for first in (f"CONNECT {self.target.authority} HTTP/1.1", "GET /items HTTP/1.1"):
+            with socket.create_connection((host, int(port))) as sock:
+                sock.sendall(f"{first}\r\nHost: {self.target.authority}\r\n\r\n".encode())
+                self.assertTrue(sock.recv(100).startswith(b"HTTP/1.1 40"), first)
+        self.assertEqual(self.target.seen, [])
+
+    def test_the_proxy_is_part_of_the_harness_digest(self):
+        self.assertIn("proxy.py", tier1.HARNESS_FILES)
 
 
 class Scripted(unittest.TestCase):
