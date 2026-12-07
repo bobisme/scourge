@@ -725,6 +725,40 @@ fields = { note = "/text" }
   no read. `verify --plan` lists the reads as `confirm_reads` of `C` and its
   request bound counts them; `engagement check --plan` lists one per
   property.
+- A delete key, for a target that reads an object by its server ID but
+  deletes it only by name or path (a DELETE by ID answers `200` and deletes
+  nothing). `delete.key` is a second selector into the create response, with
+  the grammar of `create.key`: a JSON pointer (`""` for a bare JSON string) or
+  `"location"` (matched against the `delete` template), the plant's
+  `{nonce}`, and its own `delete.key_pattern` and `delete.key_slashes`:
+
+  ```toml
+  read   = { method = "GET", path = "/items/{id}/content" }
+  create = { method = "POST", path = "/api/items", key = "/items/upload-{nonce}.txt/item/id", extra = { name = "upload-{nonce}.txt" } }
+  delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/items/upload-{nonce}.txt/item/name" }
+  ```
+
+  At each plant the verifier reads both values from the create response and
+  records the delete key with the planted object, in the same write as the
+  object key. The removal fills `{id}` in the `delete` route with the
+  recorded delete key; every other route, the confirming owner read of a
+  `200` removal included, takes the object key. A delete key may also hold
+  `.` and `~` inside a segment (`report.txt`), never a `.` or `..` segment.
+  A plant whose response does not name a usable delete key establishes no
+  ownership, so no removal is sent by the object key in its place. Recovery,
+  `run show` and `engagement close` list the recorded value as `delete_key`
+  beside `object_id` and never read it from the target again; the store
+  refuses to add, change or drop it once the object key is recorded.
+  `engagement check --plan` and `verify --plan` name the delete key on the
+  removal (`delete_key` of the `C` dispatch; `by delete key ...` in text);
+  request counts do not change. Without `delete.key` the delete takes the
+  object key as before. Registry load refuses, with `SCHEMA_INVALID` naming
+  `delete.key` or `delete.key_pattern`: a key that is not a pointer or
+  `location`, a `{nonce}` the create does not send, an unknown placeholder,
+  an invalid pattern, and `key_pattern` or `key_slashes` without `key`. A
+  resource without a `create` is refused as before. The delete key is part
+  of the registry route, not the engagement: `engagement draft` writes the
+  same `remove = "operation.NAME.delete"`.
 - `write.owner_path` is the route of the owner's control write; `write.path`
   is the route of the treatment writes (the other principal and the anonymous
   one). Both are item templates, so each can name a different container.

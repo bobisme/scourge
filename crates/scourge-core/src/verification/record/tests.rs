@@ -830,6 +830,7 @@ fn completed_cleanup(
         },
         plant_request_digest: Sha256Digest::of(format!("plant-{object_id}").as_bytes()),
         object_id: Some(object_id.parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: Some(12),
         cleanup_request_digest: Some(Sha256Digest::of(format!("cleanup-{object_id}").as_bytes())),

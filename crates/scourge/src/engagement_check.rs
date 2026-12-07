@@ -228,9 +228,13 @@ fn write_plan_text(plan: &Value, stream: &mut impl Write) -> io::Result<()> {
             }
             _ => "",
         };
+        let delete_key = dispatch["delete_key"]
+            .as_str()
+            .map(|key| format!("  by delete key {key}"))
+            .unwrap_or_default();
         writeln!(
             stream,
-            "{}  {}  {}  {}  as {}{condition}",
+            "{}  {}  {}  {}  as {}{delete_key}{condition}",
             field("stanza"),
             field("flow"),
             field("operation"),
@@ -400,5 +404,32 @@ mod tests {
         assert_eq!(value["event"], "engagement-check-plan");
         assert_eq!(value["plan"]["effects"], json!(["observe", "plant"]));
         assert_eq!(value["plan"]["unusable"], json!([]));
+    }
+
+    #[test]
+    fn text_plan_names_a_removal_by_delete_key() {
+        let plan = json!({
+            "effects": ["observe", "plant"],
+            "compiled_required_requests": 6,
+            "dispatches": [{
+                "stanza": "property.files",
+                "flow": "C",
+                "operation": "operation.files.delete",
+                "effect": "plant",
+                "principal": "alice",
+                "only_if": "creation_established",
+                "delete_key": "/file/name",
+            }],
+            "unusable": [],
+        });
+        let mut stream = Vec::new();
+        write_plan_text(&plan, &mut stream).unwrap();
+        let text = String::from_utf8(stream).unwrap();
+        assert!(
+            text.contains(
+                "property.files  C  operation.files.delete  plant  as alice  by delete key /file/name  only if the plant's response establishes creation"
+            ),
+            "{text}"
+        );
     }
 }

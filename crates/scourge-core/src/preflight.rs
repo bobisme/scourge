@@ -326,6 +326,10 @@ pub struct RegisteredExecutionPlan {
     pub macro_name: WireText,
     pub macro_session: SessionName,
     pub expected_macro_requests: u64,
+    /// The delete key rule the removal's route takes its value from, when the
+    /// operator resource declares one (bn-2pvh): the create response
+    /// selector. `None` deletes by the object key.
+    pub delete_key: Option<String>,
 }
 
 /// One compiled dispatch, in execution order within a round.
@@ -1245,6 +1249,11 @@ pub fn registered_execution_plan(
             .collect(),
         requests_per_round,
         required_requests,
+        delete_key: operations
+            .shape
+            .delete_key
+            .as_ref()
+            .map(|delete| delete.key.clone()),
         macro_name: operations.macro_name,
         macro_session: operations.owner_session,
         expected_macro_requests: 1,

@@ -551,6 +551,85 @@ write = { method = "PUT", path = "/notes/{id}", fields = { note = "/note/text" }
         self.assertEqual(sent[1][3], {"note": {"text": "n"}})
         self.assertEqual(sent[3][3], {"note": {"text": "m"}})
 
+    def capture_by_name(self, delete_line):
+        """capture_package against a stand-in Teapot for a target that reads
+        an item by server ID and deletes it only by name (bn-2pvh): the
+        create answers {"item": {"id": "o-1", "name": "/drive/report.txt"}}."""
+        registry = Path(tempfile.mkdtemp(prefix="osu-test-")) / "registry.toml"
+        self.addCleanup(shutil.rmtree, registry.parent)
+        registry.write_text(
+            '[resources.items]\nfields = { title = "/title" }\n'
+            'read = { method = "GET", path = "/items/{id}/content" }\n'
+            'create = { method = "POST", path = "/api/items", key = "/item/id" }\n' + delete_line + "\n")
+        sent = []
+
+        def explore(argv, args, strict=True):
+            op.capture["calls"] += 1
+            if args[:2] == ["flows", "show"]:
+                return {"flow": {"response_body": json.dumps({"item": {"id": "o-1", "name": "/drive/report.txt"}})}}
+            sent.append((args[2], args[3].removeprefix("http://t")))
+            return {"sent": {"flow": str(len(sent)), "status": 200}}
+
+        op = SimpleNamespace(capture={"calls": 0, "failures": 0, "ms": 0}, explore=explore)
+        manifest = {"auth": {"identity": {"request": "GET /me"}}}
+        run.capture_package(op, ["teapot"], manifest, "t", "amy", registry)
+        return op.capture, sent
+
+    def test_the_capture_deletes_by_the_registry_delete_key(self):
+        """bn-2pvh: a registry delete key names the value the delete route
+        takes; every other route keeps the object key."""
+        line = ('delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/item/name", '
+                'key_pattern = "/drive/{key}" }')
+        capture, sent = self.capture_by_name(line)
+        self.assertEqual(capture["failures"], 0)
+        self.assertEqual(sent, [("GET", "/me"), ("POST", "/api/items"), ("GET", "/items/o-1/content"),
+                                ("DELETE", "/api/items/root:/report.txt:")])
+        # Without one the delete takes the object key, as before.
+        _, sent = self.capture_by_name('delete = { method = "DELETE", path = "/api/items/root:/{id}:" }')
+        self.assertEqual(sent[-1], ("DELETE", "/api/items/root:/o-1:"))
+        # A response that does not name it sends no removal by the wrong key.
+        capture, sent = self.capture_by_name(
+            'delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/item/path" }')
+        self.assertEqual(capture["failures"], 1)
+        self.assertNotIn("DELETE", [method for method, _ in sent])
+
+    def test_the_capture_reads_both_keys_under_the_create_nonce(self):
+        """bn-2pvh: a target that names the new item by the client's
+        `upload-{nonce}.txt` and answers under that name. The capture sends
+        one nonce in the create path and body and reads the object key and
+        the delete key under it, so it reads by ID and removes by name."""
+        registry = Path(tempfile.mkdtemp(prefix="osu-test-")) / "registry.toml"
+        self.addCleanup(shutil.rmtree, registry.parent)
+        registry.write_text(
+            '[resources.items]\nfields = { title = "/title" }\n'
+            'read = { method = "GET", path = "/items/{id}/content" }\n'
+            'create = { method = "POST", path = "/api/items/{nonce}", key = "/items/upload-{nonce}.txt/item/id", '
+            'extra = { name = "upload-{nonce}.txt" } }\n'
+            'delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/items/upload-{nonce}.txt/item/name" }\n')
+        sent, created = [], {}
+
+        def explore(argv, args, strict=True):
+            op.capture["calls"] += 1
+            if args[:2] == ["flows", "show"]:
+                name = created["name"]
+                return {"flow": {"response_body": json.dumps({"items": {name: {"item": {"id": "o-1", "name": name}}}})}}
+            method, path = args[2], args[3].removeprefix("http://t")
+            body = json.loads(args[args.index("--body") + 1]) if "--body" in args else None
+            if method == "POST":
+                created.update(path=path, name=body["name"])
+            sent.append((method, path))
+            return {"sent": {"flow": str(len(sent)), "status": 200}}
+
+        op = SimpleNamespace(capture={"calls": 0, "failures": 0, "ms": 0}, explore=explore)
+        run.capture_package(op, ["teapot"], {"auth": {"identity": {"request": "GET /me"}}}, "t", "amy", registry)
+        self.assertEqual(op.capture["failures"], 0)
+        name = created["name"]
+        nonce = name.removeprefix("upload-").removesuffix(".txt")
+        self.assertRegex(nonce, r"^[0-9a-f]{32}$")
+        self.assertEqual(created["path"], f"/api/items/{nonce}")
+        self.assertEqual(sent, [("GET", "/me"), ("POST", f"/api/items/{nonce}"), ("GET", "/items/o-1/content"),
+                                ("DELETE", f"/api/items/root:/{name}:")])
+
     def test_without_a_registry_the_capture_replays_the_operations(self):
         capture, sent = self.capture_against_stub(None)
         self.assertEqual(capture["source"], "operations")

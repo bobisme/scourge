@@ -2024,6 +2024,7 @@ mod cleanup_binding_tests {
             plant_step: 3,
             plant_request_digest: Sha256Digest::of(b"plant"),
             object_id: Some("object".parse().unwrap()),
+            delete_key: None,
             ownership: CleanupOwnership::Established,
             cleanup_step: Some(12),
             cleanup_request_digest: Some(Sha256Digest::of(digest)),

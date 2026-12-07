@@ -1227,6 +1227,13 @@ fn project_recipe(experiment: &mut Value, plan: &RegisteredExecutionPlan) {
                     entry["confirm_reads"] = json!(dispatch.confirm_reads);
                     entry["confirm_reads_only_if"] = json!("removal_unconfirmed");
                 }
+                // The removal's route takes the delete key the plant's
+                // response names, not the object key (bn-2pvh).
+                if dispatch.flow == "C"
+                    && let Some(key) = &plan.delete_key
+                {
+                    entry["delete_key"] = json!(key);
+                }
                 entry
             })
             .collect::<Vec<_>>()
@@ -1944,22 +1951,33 @@ mod tests {
             macro_name: "test".parse().unwrap(),
             macro_session: "alice_verify".parse().unwrap(),
             expected_macro_requests: 1,
+            delete_key: None,
         };
         let mut experiment = json!({});
         project_recipe(&mut experiment, &plan);
-        assert_eq!(
-            experiment,
-            json!({
-                "rounds": 2,
-                "flows_per_round": ["P1", "C"],
-                "dispatches_per_round": [
-                    {"flow": "P1", "actions": 1},
-                    {"flow": "C", "actions": 2, "confirm_reads": 2, "confirm_reads_only_if": "removal_unconfirmed"},
-                ],
-                "actions_per_round": 5,
-                "compiled_requests_per_round": 15,
-                "compiled_required_requests": 30,
-            })
-        );
+        let expected = json!({
+            "rounds": 2,
+            "flows_per_round": ["P1", "C"],
+            "dispatches_per_round": [
+                {"flow": "P1", "actions": 1},
+                {"flow": "C", "actions": 2, "confirm_reads": 2, "confirm_reads_only_if": "removal_unconfirmed"},
+            ],
+            "actions_per_round": 5,
+            "compiled_requests_per_round": 15,
+            "compiled_required_requests": 30,
+        });
+        assert_eq!(experiment, expected);
+
+        // bn-2pvh: a declared delete key is named on the removal step, and
+        // every count stays the same.
+        let keyed = RegisteredExecutionPlan {
+            delete_key: Some("/item/name".to_owned()),
+            ..plan
+        };
+        let mut experiment = json!({});
+        project_recipe(&mut experiment, &keyed);
+        let mut named = expected;
+        named["dispatches_per_round"][1]["delete_key"] = json!("/item/name");
+        assert_eq!(experiment, named);
     }
 }

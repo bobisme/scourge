@@ -746,12 +746,15 @@ def bind_package(op: Operator, manifest: dict, harness: "fp.Harness", reference:
             "verifier_accounts": verifier_accounts}
 
 
-def body_for(op_spec: dict, value: str) -> dict:
+def body_for(op_spec: dict, value: str, nonce: str | None = None) -> dict:
+    """The request body: VALUE in every field, then the constants, with
+    `{nonce}` put in as NONCE (a fresh one when none is given)."""
+    nonce = nonce or secrets.token_hex(8)
     body: dict = {}
     for pointer in op_spec.get("fields", []):
         fp.pointer_set(body, pointer, value)
     for pointer, constant in (op_spec.get("create", {}).get("extra") or {}).items():
-        fp.pointer_set(body, pointer, str(constant).replace("{nonce}", secrets.token_hex(8)))
+        fp.pointer_set(body, pointer, str(constant).replace("{nonce}", nonce))
     return body
 
 
@@ -768,7 +771,9 @@ def registry_specs(registry: Path) -> tuple[str | None, list[tuple[str, dict]]]:
     """The operator registry as capture specs: the identity request line and,
     per resource, the create, read, write and delete the operator browses on
     the registry's own routes. Its fields name body locations; `create.extra`,
-    `create.body` and `create.key` are the registry's request grammar."""
+    `create.body` and `create.key` are the registry's request grammar, and a
+    `delete.key` (with its `key_pattern`) is where the create response names
+    the value the delete route takes in place of the object key (bn-2pvh)."""
     entries = tomllib.loads(registry.read_text())
     identity = entries.get("identity", {}).get("path")
     specs = []
@@ -780,6 +785,10 @@ def registry_specs(registry: Path) -> tuple[str | None, list[tuple[str, dict]]]:
                 "encoding": create.get("body", "json"),
                 "read": f"{resource['read']['method']} {resource['read']['path']}",
                 "remove": f"{resource['delete']['method']} {resource['delete']['path']}"}
+        if "key" in resource["delete"]:
+            spec["delete_from"] = resource["delete"]["key"]
+            if "key_pattern" in resource["delete"]:
+                spec["delete_pattern"] = resource["delete"]["key_pattern"]
         write = resource.get("write")
         if write:
             spec["write"] = f"{write['method']} {write['path']}"
@@ -831,22 +840,54 @@ def capture_package(op: Operator, teapot: list[str], manifest: dict, authority: 
     for _, spec in operations:
         encoding, csrf = spec.get("encoding", "json"), spec.get("csrf")
         create = spec["create"]
-        sent = send(create["request"], body_for(spec, "n"), encoding, csrf)
+        # One nonce per create, put in wherever the registry names it: the
+        # create path, its constants, and the key and delete key pointers the
+        # response is read under (bn-2pvh), as the verifier's plant does.
+        nonce = secrets.token_hex(16)
+        sent = send(create["request"].replace("{nonce}", nonce), body_for(spec, "n", nonce), encoding, csrf)
         if sent is None:
             continue
         shown = op.explore(teapot, ["flows", "show", str(sent["flow"]), "--part", "response"], strict=False)
         try:
-            object_id = fp.pointer_get(json.loads(shown["flow"]["response_body"]), create.get("id_from", "/id"))
+            document = json.loads(shown["flow"]["response_body"])
+            object_id = fp.pointer_get(document, create.get("id_from", "/id").replace("{nonce}", nonce))
         except (TypeError, KeyError, IndexError, ValueError):
             op.capture["failures"] += 1
             continue
         object_id = str(object_id)
+        removal = delete_key(spec, document, object_id, nonce)
         send(at(spec["read"], object_id))
         if "write" in spec:
             body = body_for({"fields": spec.get("write_fields", spec.get("fields", [])),
                              "create": {"extra": spec.get("write_extra")}}, "m")
             send(at(spec["write"], object_id), body, spec.get("write_encoding", encoding), csrf)
-        send(at(spec["remove"], object_id), None, encoding, csrf)
+        if removal is None:
+            op.capture["failures"] += 1
+            continue
+        send(at(spec["remove"], removal), None, encoding, csrf)
+
+
+def delete_key(spec: dict, document, object_id: str, nonce: str = "") -> str | None:
+    """The value the delete route takes: the object key, or with a registry
+    `delete.key` (bn-2pvh) the value the create response names there, less
+    its `key_pattern` text. None when the response names no such value: the
+    capture then sends no removal rather than one by the wrong key."""
+    if "delete_from" not in spec:
+        return object_id
+    try:
+        value = fp.pointer_get(document, spec["delete_from"].replace("{nonce}", nonce))
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    value = str(value)
+    pattern = spec.get("delete_pattern")
+    if pattern:
+        head, _, tail = pattern.partition("{key}")
+        if not (value.startswith(head) and value.endswith(tail)) or len(value) <= len(head) + len(tail):
+            return None
+        value = value[len(head):len(value) - len(tail)]
+    return value or None
 
 
 def at(line: str, object_id: str) -> str:

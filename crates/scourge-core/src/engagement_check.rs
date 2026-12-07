@@ -31,9 +31,9 @@ use crate::{
     request::Invocation,
     rounds::{
         CanaryMint, OsEntropy, PlantCreate, RequestAction, RoundError, TargetOrigin,
-        combine_effect, confirmed_removal_outcome, identity_subject_at, item_url, plant_canaries,
-        plant_key, plant_ownership, plant_response_id, removal_needs_confirmation, removal_outcome,
-        teapot_dispatch, teapot_read,
+        combine_effect, confirmed_removal_outcome, delete_url, identity_subject_at, item_url,
+        plant_canaries, plant_delete_key, plant_key, plant_ownership, plant_response_id,
+        removal_needs_confirmation, removal_outcome, teapot_dispatch, teapot_read,
     },
     store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
     teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
@@ -351,7 +351,7 @@ impl CheckPlan {
                 "effect": ActionEffect::Plant,
                 "actions": 1,
             }));
-            dispatches.push(json!({
+            let mut remove = json!({
                 "flow": "C",
                 "stanza": property.stanza,
                 "principal": property.owner,
@@ -359,7 +359,13 @@ impl CheckPlan {
                 "effect": ActionEffect::Plant,
                 "actions": 1,
                 "only_if": "creation_established",
-            }));
+            });
+            // The delete route takes the delete key the create response
+            // names, not the object key (bn-2pvh). The count is unchanged.
+            if let Some(delete) = &property.shape.delete_key {
+                remove["delete_key"] = json!(delete.key);
+            }
+            dispatches.push(remove);
             dispatches.push(json!({
                 "flow": "C",
                 "stanza": property.stanza,
@@ -472,6 +478,10 @@ pub struct PropertyOutcome {
     /// Present only when the plant's response established creation. The
     /// registry admits only `[A-Za-z0-9_-]{1,256}`.
     pub object_id: Option<String>,
+    /// The recorded value the removal's delete route took in place of the
+    /// object key, when the resource declares a delete key (bn-2pvh).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_key: Option<String>,
     /// Absent when no removal was sent.
     pub remove: Option<RemoveOutcome>,
 }
@@ -781,6 +791,9 @@ where
             },
         };
         effects = merge(effects, reply.effect);
+        // A declared delete key the response does not name leaves creation
+        // unestablished: no removal could reach the object (bn-2pvh).
+        let delete_key = plant_delete_key(shape, reply.body.as_deref(), io.head());
         let (ownership, id) = plant_ownership(
             shape,
             reply.effect,
@@ -789,10 +802,14 @@ where
                 plant_key(shape, reply.body.as_deref(), io.head())
             } else {
                 reply.body.as_deref().and_then(plant_response_id)
-            },
+            }
+            .filter(|_| delete_key.is_ok()),
         );
         obligation.ownership = ownership;
         obligation.object_id = id.clone();
+        // Recorded with the object key, in the same write: the removal below
+        // and any recovery use this value and never derive it again.
+        obligation.delete_key = delete_key.ok().flatten().filter(|_| id.is_some());
         if ownership == CleanupOwnership::NotCreated {
             obligation.outcome = CleanupObjectOutcome::NotRequired;
         }
@@ -805,13 +822,20 @@ where
             plant_status: reply.status,
             ownership,
             object_id: id.clone(),
+            delete_key: obligation.delete_key.clone(),
             remove: None,
         };
         match (ownership, id) {
             (CleanupOwnership::Established, Some(id)) => {
-                let remove = item_url(origin, &property.shape.delete, &id)
-                    .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
-                    .map_err(|_: RoundError| ());
+                // The delete route takes the recorded delete key when the
+                // resource declares one; the confirming read below always
+                // takes the object key.
+                let remove = match &obligation.delete_key {
+                    Some(key) => delete_url(origin, &property.shape.delete, key),
+                    None => item_url(origin, &property.shape.delete, &id),
+                }
+                .map(|url| RequestAction::send(Method::Delete, url, property.session.clone()))
+                .map_err(|_: RoundError| ());
                 // The named object is in flight before its remove is sent.
                 obligation.outcome = CleanupObjectOutcome::InFlight;
                 store

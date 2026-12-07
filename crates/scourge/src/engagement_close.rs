@@ -124,14 +124,20 @@ pub(crate) fn execute(
 }
 
 fn item(obligation: &CleanupObligation) -> Value {
-    json!({
+    let mut item = json!({
         "name": obligation.name(),
         "kind": "cleanup",
         "run_id": obligation.run_id,
         "object_id": obligation.object_id,
         "ownership": obligation.ownership,
         "outcome": obligation.outcome,
-    })
+    });
+    // The recorded value the delete route takes, when the resource declares
+    // a delete key (bn-2pvh): what an operator removes the object by.
+    if let Some(key) = &obligation.delete_key {
+        item["delete_key"] = json!(key);
+    }
+    item
 }
 
 fn effects_item(run: &RunId) -> Value {

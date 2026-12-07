@@ -157,6 +157,28 @@ pub struct Extended {
     /// Further writes of the same object, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alt_writes: BTreeMap<String, Write>,
+    /// Where the create response names the value the delete route takes in
+    /// place of the object key, for a target that reads an object by one
+    /// value (a server ID) and deletes it only by another (a name or path).
+    /// Absent: the delete takes the object key, as every other route does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_key: Option<DeleteKey>,
+}
+
+/// The delete key rule of an operator resource: a second selector into the
+/// create response, with the object key's grammar (a JSON pointer, `""` for a
+/// bare JSON string, or `location`; `{nonce}`; a key pattern; slashes). The
+/// value it names at a plant is recorded with the planted object and fills
+/// the delete route; every read, including the removal's confirming read,
+/// still takes the object key.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteKey {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_slashes: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -165,7 +187,8 @@ fn is_false(value: &bool) -> bool {
 
 /// One declared route as the operator wrote it. Fields beyond `method` and
 /// `path` are checked per role: a read, delete or alternate read sends no
-/// body, and only a create names a key.
+/// body, and only a create names a key, except that a delete may name its
+/// own delete key (`key`, `key_pattern`, `key_slashes`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteDecl {
@@ -336,6 +359,7 @@ impl OperatorRegistry {
                         .collect()
                 })
                 .unwrap_or_default(),
+            delete_key: ext.and_then(|ext| ext.delete_key.clone()),
             lenient: true,
         })
     }
@@ -582,6 +606,9 @@ impl OperatorRegistry {
                 "must hold {key} once, between at most 64 characters of letters, digits and '_.~:/-'",
             ));
         }
+        if let Some(delete) = &ext.delete_key {
+            check_delete_key(delete, resource, ext, at)?;
+        }
         if ext.alt_reads.len() > MAX_ALT_READS {
             return Err(refuse(
                 ErrorCode::SchemaInvalid,
@@ -742,6 +769,47 @@ struct CreateSignature<'a> {
     extra: &'a BTreeMap<String, String>,
     prefix: Option<&'a str>,
     fields: &'a BTreeMap<String, String>,
+}
+
+/// The delete key rule, under the object key's rules: a JSON pointer (or
+/// `location`) that may name `{nonce}` only when the create sends it, and a
+/// valid key pattern.
+fn check_delete_key(
+    delete: &DeleteKey,
+    resource: &Resource,
+    ext: &Extended,
+    at: &dyn Fn(&str) -> String,
+) -> Result<(), EntryRefusal> {
+    check_placeholders(&delete.key, &at("delete.key"))?;
+    if delete.key != KEY_LOCATION
+        && !valid_pointer(&delete.key.replace(NONCE, NONCE_STAND_IN), true)
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("delete.key"),
+            "must be a JSON pointer into the create response such as /item/name (empty for a bare JSON string) or location",
+        ));
+    }
+    if delete.key.contains(NONCE)
+        && !resource.create.path.contains(NONCE)
+        && !ext.extra.values().any(|value| value.contains(NONCE))
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("delete.key"),
+            "names {nonce}, but neither create.path nor a create.extra value sends it",
+        ));
+    }
+    if let Some(pattern) = &delete.key_pattern
+        && !valid_key_pattern(pattern)
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("delete.key_pattern"),
+            "must hold {key} once, between at most 64 characters of letters, digits and '_.~:/-'",
+        ));
+    }
+    Ok(())
 }
 
 /// One registered write (the main one or an alternate): its method, its
@@ -1099,6 +1167,26 @@ pub fn valid_key(key: &str, slashes: bool) -> bool {
         }
 }
 
+/// Whether `key` is a usable delete key: as [`valid_key`], and a segment may
+/// also hold `.` and `~` (a name such as `report.txt`), but never be `.` or
+/// `..`, so the value cannot climb out of the delete route.
+pub fn valid_delete_key(key: &str, slashes: bool) -> bool {
+    let segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            })
+    };
+    (1..=MAX_KEY).contains(&key.len())
+        && if slashes {
+            key.split('/').all(segment)
+        } else {
+            segment(key)
+        }
+}
+
 /// The key `value` holds under `pattern`: the text between the pattern's
 /// literal head and tail.
 pub fn key_from_pattern(pattern: &str, value: &str) -> Option<String> {
@@ -1191,6 +1279,37 @@ pub fn extract_key_of(
         document,
         head,
     )
+}
+
+/// A declared delete key the create response does not name, or names with a
+/// value that cannot stand in the delete route (bn-2pvh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeleteKeyMissing;
+
+/// The delete key a create response names under an entry's delete key rule:
+/// `Ok(None)` when the entry declares none (the delete takes the object key),
+/// `Ok(Some(value))` when the response names a valid delete key, and `Err`
+/// when the entry declares one and the response names none, or one that
+/// cannot stand in a route.
+pub fn extract_delete_key_of(
+    shape: &Shape,
+    document: Option<&serde_json::Value>,
+    head: Option<&str>,
+) -> Result<Option<String>, DeleteKeyMissing> {
+    let Some(rule) = &shape.delete_key else {
+        return Ok(None);
+    };
+    extract_key_by(
+        &rule.key,
+        &shape.delete,
+        rule.key_slashes,
+        rule.key_pattern.as_deref(),
+        document,
+        head,
+    )
+    .filter(|value| valid_delete_key(value, rule.key_slashes))
+    .map(Some)
+    .ok_or(DeleteKeyMissing)
 }
 
 fn extract_key_by(
@@ -1394,6 +1513,10 @@ pub struct Shape {
     pub key_slashes: bool,
     /// Further writes of the same object, by name.
     pub alt_writes: Vec<(String, WriteShape)>,
+    /// The delete key rule: where the create response names the value the
+    /// delete route takes in place of the object key. `None` deletes by the
+    /// object key.
+    pub delete_key: Option<DeleteKey>,
     /// Set for an operator entry: the create response may carry members
     /// besides the key. The compiled fixture's response is exactly `{"id"}`.
     pub lenient: bool,
@@ -1463,6 +1586,7 @@ impl Shape {
                 fields,
             }),
             alt_reads: Vec::new(),
+            delete_key: None,
             lenient: false,
         }
     }
@@ -1472,17 +1596,25 @@ impl Shape {
     pub fn uses_nonce(&self) -> bool {
         self.collection.contains(NONCE)
             || self.key.contains(NONCE)
+            || self
+                .delete_key
+                .as_ref()
+                .is_some_and(|delete| delete.key.contains(NONCE))
             || self.extra.iter().any(|(_, value)| value.contains(NONCE))
     }
 
     /// The create of one plant: this shape with `nonce` put in wherever the
-    /// create path, an `extra` value or the key pointer names `{nonce}`, the
+    /// create path, an `extra` value, the key pointer or the delete key
+    /// pointer names `{nonce}`, the
     /// same value in each. The nonce is plain key text (hexadecimal digits),
     /// so it changes no path's or pointer's shape.
     pub fn with_nonce(&self, nonce: &str) -> Self {
         let mut shape = self.clone();
         shape.collection = put_nonce(&shape.collection, nonce);
         shape.key = put_nonce(&shape.key, nonce);
+        if let Some(delete) = &mut shape.delete_key {
+            delete.key = put_nonce(&delete.key, nonce);
+        }
         for (_, value) in &mut shape.extra {
             *value = put_nonce(value, nonce);
         }
@@ -1527,7 +1659,39 @@ fn split_decl(
         Ok(())
     };
     bodyless(&decl.read, "read")?;
-    bodyless(&decl.delete, "delete")?;
+    // A delete sends no body, but it may name its own key rule: where the
+    // create response names the value its route takes (bn-2pvh).
+    let delete_key = match &decl.delete.key {
+        Some(key) => Some(DeleteKey {
+            key: key.clone(),
+            key_pattern: decl.delete.key_pattern.clone(),
+            key_slashes: decl.delete.key_slashes.unwrap_or(false),
+        }),
+        None => {
+            for (present, field) in [
+                (decl.delete.key_pattern.is_some(), "key_pattern"),
+                (decl.delete.key_slashes.is_some(), "key_slashes"),
+            ] {
+                if present {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        at(&format!("delete.{field}")),
+                        "is accepted on a delete only with its delete key, delete.key",
+                    ));
+                }
+            }
+            None
+        }
+    };
+    bodyless(
+        &RouteDecl {
+            key: None,
+            key_pattern: None,
+            key_slashes: None,
+            ..decl.delete.clone()
+        },
+        "delete",
+    )?;
     for (alt, route) in &decl.alt_reads {
         bodyless(route, &format!("alt_reads.{}", shown(alt)))?;
     }
@@ -1626,6 +1790,7 @@ fn split_decl(
         || decl.create.key_pattern.is_some()
         || decl.create.key_slashes.is_some()
         || decl.create.path.contains(NONCE)
+        || delete_key.is_some()
         || decl.fields.values().any(|field| field.starts_with('/'));
     let ext = Extended {
         body,
@@ -1637,6 +1802,7 @@ fn split_decl(
         key_pattern: decl.create.key_pattern,
         key_slashes: decl.create.key_slashes.unwrap_or(false),
         alt_writes,
+        delete_key,
     };
     let resource = Resource {
         fields: decl.fields,
@@ -2616,5 +2782,165 @@ fields = { note = "/text" }
         assert_eq!(alt, "audit");
         assert_eq!(audit.route(true), "/api/audit/{id}");
         assert_eq!(audit.route(false), "/api/audit/{id}");
+    }
+
+    // -- Delete key (bn-2pvh) ------------------------------------------------
+
+    /// A target that reads an item by server ID and deletes it only by name.
+    const BY_NAME: &str = r#"
+fields = { note = "/memo" }
+read = { method = "GET", path = "/items/{id}/content" }
+create = { method = "POST", path = "/api/items", key = "/items/upload-{nonce}.txt/item/id", extra = { name = "upload-{nonce}.txt" } }
+delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/items/upload-{nonce}.txt/item/name" }
+"#;
+
+    #[test]
+    fn a_delete_key_is_a_second_create_response_selector_for_the_delete_route() {
+        let registry = extended(BY_NAME).unwrap();
+        assert!(registry.intact());
+        let shape = registry.shape("notes").unwrap();
+        let rule = shape.delete_key.as_ref().unwrap();
+        assert_eq!(rule.key, "/items/upload-{nonce}.txt/item/name");
+        assert!(shape.uses_nonce());
+        // Every route but the delete keeps the object key.
+        assert_eq!(shape.item, "/items/{id}/content");
+        assert_eq!(shape.delete, "/api/items/root:/{id}:");
+        let planted = shape.with_nonce("ab12");
+        assert_eq!(
+            planted.delete_key.as_ref().unwrap().key,
+            "/items/upload-ab12.txt/item/name"
+        );
+        let reply =
+            doc(r#"{"items":{"upload-ab12.txt":{"item":{"id":"o-7","name":"upload-ab12.txt"}}}}"#);
+        assert_eq!(
+            extract_key_of(&planted, Some(&reply), None),
+            Some("o-7".to_owned())
+        );
+        assert_eq!(
+            extract_delete_key_of(&planted, Some(&reply), None),
+            Ok(Some("upload-ab12.txt".to_owned()))
+        );
+        assert_eq!(
+            expand(&planted.delete, "upload-ab12.txt"),
+            "/api/items/root:/upload-ab12.txt:"
+        );
+        // Declared but not named, or not a usable route value: refused, never
+        // replaced by the object key.
+        assert_eq!(
+            extract_delete_key_of(&shape.with_nonce("ffff"), Some(&reply), None),
+            Err(DeleteKeyMissing)
+        );
+        let climbing = doc(r#"{"items":{"upload-ab12.txt":{"item":{"id":"o-7","name":".."}}}}"#);
+        assert_eq!(
+            extract_delete_key_of(&planted, Some(&climbing), None),
+            Err(DeleteKeyMissing)
+        );
+        // No delete key: the delete takes the object key, as before.
+        let plain = extended(UPSERT).unwrap().shape("notes").unwrap();
+        assert!(plain.delete_key.is_none());
+        assert_eq!(extract_delete_key_of(&plain, Some(&reply), None), Ok(None));
+        // A key pattern captures the delete key as it captures the object key.
+        let patterned = extended(&BY_NAME.replace(
+            "key = \"/items/upload-{nonce}.txt/item/name\"",
+            "key = \"/items/upload-{nonce}.txt/item/path\", key_pattern = \"/drive/root:/{key}\"",
+        ))
+        .unwrap()
+        .shape("notes")
+        .unwrap()
+        .with_nonce("ab12");
+        let reply = doc(
+            r#"{"items":{"upload-ab12.txt":{"item":{"id":"o-7","path":"/drive/root:/upload-ab12.txt"}}}}"#,
+        );
+        assert_eq!(
+            extract_delete_key_of(&patterned, Some(&reply), None),
+            Ok(Some("upload-ab12.txt".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_delete_key_is_part_of_the_pinned_entry_and_absent_one_changes_no_digest() {
+        let keyed = extended(BY_NAME).unwrap();
+        let plain =
+            extended(&BY_NAME.replace(", key = \"/items/upload-{nonce}.txt/item/name\" }", " }"))
+                .unwrap();
+        assert_ne!(keyed.digest, plain.digest);
+        assert_ne!(
+            keyed.digest,
+            extended(&BY_NAME.replace("/item/name\" }", "/item/path\" }"))
+                .unwrap()
+                .digest
+        );
+        // An entry with no delete key serializes, and so pins, as before.
+        assert!(
+            !serde_json::to_string(&plain.extended["notes"])
+                .unwrap()
+                .contains("delete_key")
+        );
+    }
+
+    #[test]
+    fn a_delete_key_is_refused_at_load_naming_its_field() {
+        let cases: [(String, &str); 6] = [
+            (
+                BY_NAME.replace(
+                    "key = \"/items/upload-{nonce}.txt/item/name\"",
+                    "key = \"item/name\"",
+                ),
+                "resources.notes.delete.key",
+            ),
+            (
+                BY_NAME.replace("/item/name\" }", "/item//name\" }"),
+                "resources.notes.delete.key",
+            ),
+            (
+                BY_NAME.replace("/item/name\" }", "/item/{id}\" }"),
+                "resources.notes.delete.key",
+            ),
+            (
+                UPSERT
+                    .replace(
+                        "\"DELETE\", path = \"/api/items/{id}\" }",
+                        "\"DELETE\", path = \"/api/items/{id}\", key = \"/x-{nonce}\" }",
+                    )
+                    .replace(
+                        ", extra = { name = \"n-{nonce}\", kind = \"{nonce}-{nonce}\" }",
+                        "",
+                    )
+                    .replace("key = \"/items/n-{nonce}/item/id\"", "key = \"/item/id\""),
+                "resources.notes.delete.key",
+            ),
+            (
+                BY_NAME.replace(
+                    "/item/name\" }",
+                    "/item/name\", key_pattern = \"no-slot\" }",
+                ),
+                "resources.notes.delete.key_pattern",
+            ),
+            (
+                UPSERT.replace(
+                    "\"DELETE\", path = \"/api/items/{id}\" }",
+                    "\"DELETE\", path = \"/api/items/{id}\", key_pattern = \"x-{key}\" }",
+                ),
+                "resources.notes.delete.key_pattern",
+            ),
+        ];
+        for (text, field) in cases {
+            let refused = extended(&text).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::SchemaInvalid, "{text}");
+            assert_eq!(refused.field, field, "{text}");
+        }
+        // A delete still sends no body.
+        let refused =
+            extended(&BY_NAME.replace("/item/name\" }", "/item/name\", body = \"json\" }"))
+                .unwrap_err();
+        assert_eq!(refused.field, "resources.notes.delete.body");
+        // A resource always has a create: one that declares a delete key and
+        // no create is refused before any route is read.
+        let no_create = BY_NAME
+            .lines()
+            .filter(|line| !line.starts_with("create"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(toml::from_str::<ResourceDecl>(&no_create).is_err());
     }
 }

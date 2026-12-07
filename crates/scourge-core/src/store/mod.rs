@@ -75,6 +75,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("023_run_acquisition_failures.sql"),
     include_str!("024_sealed_capture.sql"),
     include_str!("025_confirmed_removal.sql"),
+    include_str!("026_delete_key.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -4430,13 +4431,31 @@ fn cleanup_bound_to_step(db: &Connection, run: &RunId, cleanup: &RunCleanup) -> 
         .filter(|flow| flow.step.as_str().starts_with(prefix))))
 }
 
+/// The schema that added the recorded delete key (migration 26, bn-2pvh).
+pub(super) const DELETE_KEY_SCHEMA_VERSION: usize = 26;
+
 fn cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<RunCleanup>> {
-    let mut query = db.prepare(
+    cleanup_objects_at(db, run, MIGRATIONS.len())
+}
+
+/// A run's verify objects in a store at `schema_version`: a store from
+/// before the delete key has none recorded.
+pub(super) fn cleanup_objects_at(
+    db: &Connection,
+    run: &RunId,
+    schema_version: usize,
+) -> Result<Vec<RunCleanup>> {
+    let delete_key = if schema_version >= DELETE_KEY_SCHEMA_VERSION {
+        "delete_key"
+    } else {
+        "NULL"
+    };
+    let mut query = db.prepare(&format!(
         "SELECT round, object, plant_step, plant_request_digest, object_id, ownership,
                 cleanup_step, cleanup_request_digest, flow_id_floor, instrument_reference,
-                effects, response_status, flow_refs, outcome
-         FROM run_cleanup WHERE run_id=?1 ORDER BY CAST(round AS INTEGER), object DESC",
-    )?;
+                effects, response_status, flow_refs, outcome, {delete_key}
+         FROM run_cleanup WHERE run_id=?1 ORDER BY CAST(round AS INTEGER), object DESC"
+    ))?;
     query
         .query_map([run.as_str()], cleanup_row)?
         .map(|row| row?.try_into())
@@ -4452,7 +4471,7 @@ fn cleanup_object(
     db.query_row(
         "SELECT round, object, plant_step, plant_request_digest, object_id, ownership,
                 cleanup_step, cleanup_request_digest, flow_id_floor, instrument_reference,
-                effects, response_status, flow_refs, outcome
+                effects, response_status, flow_refs, outcome, delete_key
          FROM run_cleanup WHERE run_id=?1 AND round=?2 AND object=?3",
         params![run.as_str(), round.to_string(), tag(object)?],
         cleanup_row,
@@ -4477,6 +4496,7 @@ type CleanupRow = (
     Option<String>,
     String,
     String,
+    Option<String>,
 );
 
 fn cleanup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CleanupRow> {
@@ -4495,6 +4515,7 @@ fn cleanup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CleanupRow> {
         row.get(11)?,
         row.get(12)?,
         row.get(13)?,
+        row.get(14)?,
     ))
 }
 
@@ -4509,6 +4530,11 @@ impl TryFrom<CleanupRow> for RunCleanup {
             plant_request_digest: row.3.try_into().map_err(|_| StoreError::Decode)?,
             object_id: row
                 .4
+                .map(WireText::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Decode)?,
+            delete_key: row
+                .14
                 .map(WireText::try_from)
                 .transpose()
                 .map_err(|_| StoreError::Decode)?,
@@ -4571,12 +4597,13 @@ fn put_cleanup(tx: &Transaction<'_>, run: &RunId, cleanup: &RunCleanup) -> Resul
         cleanup.response_status.map(|value| value.to_string()),
         json(&cleanup.flows)?,
         tag(cleanup.outcome)?,
+        cleanup.delete_key.as_ref().map(WireText::as_str),
     ];
     if stored {
         return one(tx.execute(
             "UPDATE run_cleanup SET object_id=?6, ownership=?7, cleanup_step=?8,
                  cleanup_request_digest=?9, flow_id_floor=?10, instrument_reference=?11,
-                 effects=?12, response_status=?13, flow_refs=?14, outcome=?15
+                 effects=?12, response_status=?13, flow_refs=?14, outcome=?15, delete_key=?16
              WHERE run_id=?1 AND round=?2 AND object=?3
                AND plant_step=?4 AND plant_request_digest=?5",
             values,
@@ -4585,8 +4612,8 @@ fn put_cleanup(tx: &Transaction<'_>, run: &RunId, cleanup: &RunCleanup) -> Resul
     one(tx.execute(
         "INSERT INTO run_cleanup (run_id, round, object, plant_step, plant_request_digest,
              object_id, ownership, cleanup_step, cleanup_request_digest, flow_id_floor,
-             instrument_reference, effects, response_status, flow_refs, outcome)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             instrument_reference, effects, response_status, flow_refs, outcome, delete_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         values,
     )?)
 }
@@ -4626,6 +4653,8 @@ fn cleanup_transition(before: &RunCleanup, after: &RunCleanup) -> bool {
         && before.plant_step == after.plant_step
         && before.plant_request_digest == after.plant_request_digest
         && (before.object_id.is_none() || before.object_id == after.object_id)
+        // The delete key is recorded with the object key and never after.
+        && (before.object_id.is_none() || before.delete_key == after.delete_key)
         && ownership
         && (before.cleanup_step.is_none() || before.cleanup_step == after.cleanup_step)
         && (before.cleanup_request_digest.is_none()
@@ -4645,6 +4674,11 @@ fn cleanup_record_coherent(cleanup: &RunCleanup) -> bool {
     let intent = cleanup.cleanup_step.is_some() && cleanup.cleanup_request_digest.is_some();
     if cleanup.cleanup_step.is_some() != cleanup.cleanup_request_digest.is_some()
         || (cleanup.ownership == CleanupOwnership::Established) != cleanup.object_id.is_some()
+        || cleanup.delete_key.is_some() && cleanup.object_id.is_none()
+        || cleanup
+            .delete_key
+            .as_ref()
+            .is_some_and(|key| !crate::operator_registry::valid_delete_key(key.as_str(), true))
         || cleanup.ownership != CleanupOwnership::Established && intent
         || cleanup.effects == Some(Effect::Observed) && cleanup.instrument_reference.is_none()
     {
@@ -4751,6 +4785,7 @@ fn cleanup_same_except_originals(before: &RunCleanup, after: &RunCleanup) -> boo
         && before.plant_step == after.plant_step
         && before.plant_request_digest == after.plant_request_digest
         && before.object_id == after.object_id
+        && before.delete_key == after.delete_key
         && before.ownership == after.ownership
         && before.cleanup_step == after.cleanup_step
         && before.cleanup_request_digest == after.cleanup_request_digest

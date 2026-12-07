@@ -12,8 +12,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 use super::{
-    ENGAGEMENT_CHECK_COMMAND, Result, Store, StoreError, advance, cleanup_objects, exists, json,
-    load_run, one, tag, tag_value,
+    DELETE_KEY_SCHEMA_VERSION, ENGAGEMENT_CHECK_COMMAND, MIGRATIONS, Result, Store, StoreError,
+    advance, cleanup_objects_at, exists, json, load_run, one, tag, tag_value,
 };
 use crate::{
     domain::{CleanupObjectOutcome, CleanupOwnership},
@@ -35,6 +35,9 @@ pub struct CheckCleanup {
     pub property: Label,
     /// Present only when the plant's response established creation.
     pub object_id: Option<String>,
+    /// The value the delete route takes in place of the object key, when the
+    /// resource declares a delete key (bn-2pvh). Recorded with `object_id`.
+    pub delete_key: Option<String>,
     pub ownership: CleanupOwnership,
     pub outcome: CleanupObjectOutcome,
 }
@@ -45,6 +48,7 @@ impl CheckCleanup {
         Self {
             property,
             object_id: None,
+            delete_key: None,
             ownership: CleanupOwnership::Pending,
             outcome: CleanupObjectOutcome::Owed,
         }
@@ -58,7 +62,14 @@ impl CheckCleanup {
             (None, Ownership::Established) | (Some(_), _) => false,
             (None, _) => true,
         };
+        let delete_key = match &self.delete_key {
+            Some(key) => {
+                self.object_id.is_some() && crate::operator_registry::valid_delete_key(key, true)
+            }
+            None => true,
+        };
         object_id
+            && delete_key
             && match self.ownership {
                 Ownership::Pending | Ownership::Unknown => self.outcome == Outcome::Owed,
                 Ownership::NotCreated => self.outcome == Outcome::NotRequired,
@@ -69,7 +80,8 @@ impl CheckCleanup {
     fn follows(&self, before: &Self) -> bool {
         use CleanupObjectOutcome as Outcome;
         use CleanupOwnership as Ownership;
-        let object_id = before.object_id.is_none() || before.object_id == self.object_id;
+        let object_id = before.object_id.is_none()
+            || (before.object_id == self.object_id && before.delete_key == self.delete_key);
         let ownership = before.ownership == self.ownership
             || (before.ownership == Ownership::Pending
                 && matches!(
@@ -103,6 +115,10 @@ pub struct CleanupObligation {
     pub object: String,
     /// Present only when the plant's own response established creation.
     pub object_id: Option<String>,
+    /// The recorded value the delete route takes in place of `object_id`,
+    /// when the resource declares a delete key (bn-2pvh). An operator who
+    /// removes the object by hand deletes by this value.
+    pub delete_key: Option<String>,
     pub ownership: CleanupOwnership,
     pub outcome: CleanupObjectOutcome,
 }
@@ -178,18 +194,21 @@ impl Store {
             cleanup.object_id.as_deref(),
             tag(cleanup.ownership)?,
             tag(cleanup.outcome)?,
+            cleanup.delete_key.as_deref(),
         ];
         match stored {
             None if *cleanup == CheckCleanup::intent(cleanup.property.clone()) => {
                 one(tx.execute(
-                    "INSERT INTO run_check_cleanup (run_id, property, object_id, ownership, outcome)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO run_check_cleanup
+                         (run_id, property, object_id, ownership, outcome, delete_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     values,
                 )?)?;
             }
             Some(stored) if cleanup.follows(&stored) => {
                 one(tx.execute(
-                    "UPDATE run_check_cleanup SET object_id=?3, ownership=?4, outcome=?5
+                    "UPDATE run_check_cleanup SET object_id=?3, ownership=?4, outcome=?5,
+                         delete_key=?6
                      WHERE run_id=?1 AND property=?2",
                     values,
                 )?)?;
@@ -208,7 +227,7 @@ impl Store {
 
     /// Every cleanup obligation a run recorded, verify's and the check's.
     pub fn run_obligations(&self, run: &RunId) -> Result<Vec<CleanupObligation>> {
-        run_obligations(&self.db, run, SCHEMA_VERSION)
+        run_obligations(&self.db, run, MIGRATIONS.len())
     }
 
     /// Every cleanup obligation recorded by the engagement's runs.
@@ -332,16 +351,23 @@ pub(super) fn durable_check_summary(db: &Connection, run: &RunId) -> Result<Clea
     Ok(check_cleanup_summary(&check_cleanup_objects(db, run)?))
 }
 
-type CheckRow = (String, Option<String>, String, String);
+type CheckRow = (String, Option<String>, String, String, Option<String>);
 
 fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn decode_check(row: CheckRow) -> Result<CheckCleanup> {
     let decoded = CheckCleanup {
         property: row.0.parse().map_err(|_| StoreError::Decode)?,
         object_id: row.1,
+        delete_key: row.4,
         ownership: tag_value(&row.2)?,
         outcome: tag_value(&row.3)?,
     };
@@ -357,7 +383,7 @@ fn check_cleanup_object(
     property: &Label,
 ) -> Result<Option<CheckCleanup>> {
     db.query_row(
-        "SELECT property, object_id, ownership, outcome FROM run_check_cleanup
+        "SELECT property, object_id, ownership, outcome, delete_key FROM run_check_cleanup
          WHERE run_id=?1 AND property=?2",
         params![run.as_str(), property.as_str()],
         check_row,
@@ -368,10 +394,25 @@ fn check_cleanup_object(
 }
 
 fn check_cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<CheckCleanup>> {
-    let mut query = db.prepare(
-        "SELECT property, object_id, ownership, outcome FROM run_check_cleanup
-         WHERE run_id=?1 ORDER BY property",
-    )?;
+    check_cleanup_objects_at(db, run, MIGRATIONS.len())
+}
+
+/// A check's plants in a store at `schema_version`: a store from before the
+/// delete key has none recorded.
+fn check_cleanup_objects_at(
+    db: &Connection,
+    run: &RunId,
+    schema_version: usize,
+) -> Result<Vec<CheckCleanup>> {
+    let delete_key = if schema_version >= DELETE_KEY_SCHEMA_VERSION {
+        "delete_key"
+    } else {
+        "NULL"
+    };
+    let mut query = db.prepare(&format!(
+        "SELECT property, object_id, ownership, outcome, {delete_key} FROM run_check_cleanup
+         WHERE run_id=?1 ORDER BY property"
+    ))?;
     query
         .query_map([run.as_str()], check_row)?
         .map(|row| decode_check(row?))
@@ -387,22 +428,24 @@ pub(super) fn run_obligations(
 ) -> Result<Vec<CleanupObligation>> {
     let mut obligations = Vec::new();
     if schema_version >= RUN_CLEANUP_SCHEMA_VERSION {
-        for object in cleanup_objects(db, run)? {
+        for object in cleanup_objects_at(db, run, schema_version)? {
             obligations.push(CleanupObligation {
                 run_id: run.clone(),
                 object: format!("round.{}.{}", object.round, tag(object.object)?),
                 object_id: object.object_id.map(|id| id.as_str().to_owned()),
+                delete_key: object.delete_key.map(|key| key.as_str().to_owned()),
                 ownership: object.ownership,
                 outcome: object.outcome,
             });
         }
     }
     if schema_version >= SCHEMA_VERSION {
-        for object in check_cleanup_objects(db, run)? {
+        for object in check_cleanup_objects_at(db, run, schema_version)? {
             obligations.push(CleanupObligation {
                 run_id: run.clone(),
                 object: format!("property.{}", object.property.as_str()),
                 object_id: object.object_id,
+                delete_key: object.delete_key,
                 ownership: object.ownership,
                 outcome: object.outcome,
             });
@@ -422,7 +465,7 @@ fn engagement_obligations(
         .collect::<Result<Vec<_>>>()?;
     let mut obligations = Vec::new();
     for run in &runs {
-        obligations.extend(run_obligations(db, run, SCHEMA_VERSION)?);
+        obligations.extend(run_obligations(db, run, MIGRATIONS.len())?);
     }
     Ok(obligations)
 }

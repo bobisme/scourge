@@ -2041,6 +2041,7 @@ mod provenance_tests {
             run_id: "R-check".parse().unwrap(),
             object: "property.orders".into(),
             object_id: Some("o-1".into()),
+            delete_key: None,
             ownership: CleanupOwnership::Established,
             outcome,
         }

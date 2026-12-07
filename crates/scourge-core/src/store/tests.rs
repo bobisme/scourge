@@ -48,6 +48,7 @@ fn cleanup_outcome_is_durable_without_erasing_an_oracle_result() {
         plant_step: 3,
         plant_request_digest: plant_digest,
         object_id: Some("run-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -375,6 +376,7 @@ fn cleanup_transition_settles_known_noncreation_and_preserves_inflight_evidence(
         plant_step: 3,
         plant_request_digest: Sha256Digest::of(b"plant intent"),
         object_id: None,
+        delete_key: None,
         ownership: CleanupOwnership::Pending,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -399,6 +401,7 @@ fn cleanup_transition_settles_known_noncreation_and_preserves_inflight_evidence(
         plant_step: 15,
         plant_request_digest: Sha256Digest::of(b"second plant intent"),
         object_id: Some("created-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -462,6 +465,7 @@ fn cleanup_sql_identity_and_original_enrichment_are_monotonic() {
         plant_step: 3,
         plant_request_digest: Sha256Digest::of(b"plant intent"),
         object_id: Some("created-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -866,6 +870,7 @@ fn cleanup_rows_cannot_be_replaced_or_deleted_across_reopen() {
         plant_step: 3,
         plant_request_digest: Sha256Digest::of(b"plant primary"),
         object_id: Some("primary-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: Some(12),
         cleanup_request_digest: Some(Sha256Digest::of(b"remove primary")),
@@ -1011,6 +1016,7 @@ fn cleanup_step_growth_is_scoped_to_the_objects_durable_boundary() {
         plant_step: 3,
         plant_request_digest: Sha256Digest::of(b"plant primary"),
         object_id: Some("primary-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: Some(12),
         cleanup_request_digest: Some(cleanup_digest.clone()),
@@ -1223,6 +1229,7 @@ fn a_flowless_unknown_cleanup_can_bind_only_its_exact_recovered_flow() {
             plant_step: 3,
             plant_request_digest: Sha256Digest::of(b"plant primary"),
             object_id: Some("primary-object".parse().unwrap()),
+            delete_key: None,
             ownership: CleanupOwnership::Established,
             cleanup_step: Some(12),
             cleanup_request_digest: Some(Sha256Digest::of(b"remove primary")),
@@ -1307,6 +1314,7 @@ fn reopened_inflight_cleanup_requires_a_flow_strictly_above_its_floor() {
             plant_step: 3,
             plant_request_digest: Sha256Digest::of(b"plant primary"),
             object_id: Some("primary-object".parse().unwrap()),
+            delete_key: None,
             ownership: CleanupOwnership::Established,
             cleanup_step: Some(12),
             cleanup_request_digest: Some(Sha256Digest::of(b"remove primary")),
@@ -1455,6 +1463,7 @@ fn pending_cleanup() -> RunCleanup {
         plant_step: 3,
         plant_request_digest: Sha256Digest::of(b"plant"),
         object_id: None,
+        delete_key: None,
         ownership: CleanupOwnership::Pending,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -2840,11 +2849,11 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "run_check_cleanup",
-            "run_id property object_id ownership outcome",
+            "run_id property object_id ownership outcome delete_key",
         ),
         (
             "run_cleanup",
-            "run_id round object plant_step plant_request_digest object_id ownership cleanup_step cleanup_request_digest flow_id_floor instrument_reference effects response_status flow_refs outcome",
+            "run_id round object plant_step plant_request_digest object_id ownership cleanup_step cleanup_request_digest flow_id_floor instrument_reference effects response_status flow_refs outcome delete_key",
         ),
         ("run_conflict_sets", "run_id set_digest claim_kind"),
         ("run_conflicts", "conflict_key run_id"),
@@ -5414,4 +5423,108 @@ fn migration_v25_keeps_cleanup_rows_and_their_triggers() {
         )
         .unwrap();
     assert_eq!(stale, 0);
+}
+
+/// Migration 26 records an operator resource's delete key with its object
+/// (bn-2pvh). A store from before it reads with no delete key, every row
+/// survives with none, and the key is present only with the object key and
+/// fixed once the object key is recorded.
+#[test]
+fn migration_v26_adds_a_delete_key_fixed_with_the_object_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("v25.sqlite3");
+    let mut db = Connection::open(&path).unwrap();
+    register_store_functions(&db).unwrap();
+    let transaction = db.transaction().unwrap();
+    for migration in &MIGRATIONS[..25] {
+        transaction.execute_batch(migration).unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO engagements (id, head_sequence, head_digest) VALUES ('legacy', 0, NULL)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO runs (id, engagement_id, request_key, experiment_digest, state, flags,
+                 effects, oracle_result, reproduction, cleanup)
+             VALUES ('R-legacy', 'legacy', 'rk_legacy', ?1, 'finalized', '[]',
+                 'none', 'invalid', 'not_attempted', 'unknown')",
+            [Sha256Digest::of(b"legacy experiment").as_str()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO run_cleanup (run_id, round, object, plant_step, plant_request_digest,
+                 object_id, ownership, cleanup_step, cleanup_request_digest, flow_id_floor,
+                 instrument_reference, effects, response_status, flow_refs, outcome)
+             VALUES ('R-legacy', '1', 'primary', '3', ?1, 'o-1', 'established', NULL, NULL,
+                 NULL, NULL, NULL, NULL, '[]', 'owed')",
+            [Sha256Digest::of(b"legacy plant").as_str()],
+        )
+        .unwrap();
+    let run: RunId = "R-legacy".parse().unwrap();
+    // A reader of the older store sees the object with no delete key.
+    let before = super::obligations::run_obligations(&transaction, &run, 25).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].object_id.as_deref(), Some("o-1"));
+    assert_eq!(before[0].delete_key, None);
+    transaction.execute_batch(MIGRATIONS[25]).unwrap();
+    assert_eq!(
+        super::obligations::run_obligations(&transaction, &run, 26).unwrap(),
+        before
+    );
+    // An object recorded without a delete key never gains one later.
+    assert!(
+        transaction
+            .execute(
+                "UPDATE run_cleanup SET delete_key='o-1.txt' WHERE run_id='R-legacy'",
+                [],
+            )
+            .is_err()
+    );
+    // A delete key needs the object key, and a climbing value is refused.
+    for (object_id, ownership, key) in [
+        (None, "pending", "file-1.txt"),
+        (Some("o-2"), "established", ".."),
+        (Some("o-2"), "established", "a//b"),
+        (Some("o-2"), "established", "a b"),
+    ] {
+        assert!(
+            transaction
+                .execute(
+                    "INSERT INTO run_cleanup (run_id, round, object, plant_step,
+                         plant_request_digest, object_id, ownership, flow_refs, outcome,
+                         delete_key)
+                     VALUES ('R-legacy', '1', 'control', '4', ?1, ?2, ?3, '[]', 'owed', ?4)",
+                    rusqlite::params![
+                        Sha256Digest::of(b"legacy control").as_str(),
+                        object_id,
+                        ownership,
+                        key
+                    ],
+                )
+                .is_err(),
+            "{key}"
+        );
+    }
+    transaction
+        .execute(
+            "INSERT INTO run_cleanup (run_id, round, object, plant_step, plant_request_digest,
+                 object_id, ownership, flow_refs, outcome, delete_key)
+             VALUES ('R-legacy', '1', 'control', '4', ?1, 'o-2', 'established', '[]', 'owed',
+                 'file-2.txt')",
+            [Sha256Digest::of(b"legacy control").as_str()],
+        )
+        .unwrap();
+    let after = super::obligations::run_obligations(&transaction, &run, 26).unwrap();
+    assert_eq!(after[1].delete_key.as_deref(), Some("file-2.txt"));
+    // Fixed once recorded: never changed or dropped.
+    for sql in [
+        "UPDATE run_cleanup SET delete_key='file-9.txt' WHERE object='control'",
+        "UPDATE run_cleanup SET delete_key=NULL WHERE object='control'",
+    ] {
+        assert!(transaction.execute(sql, []).is_err(), "{sql}");
+    }
 }

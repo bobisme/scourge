@@ -489,6 +489,13 @@ fn registry_stanzas(registry: &OperatorRegistry, inventory: &Inventory) -> Draft
     for (name, resource) in &registry.resources {
         let ext = registry.extended.get(name);
         let slashes = ext.is_some_and(|ext| ext.key_slashes);
+        // A delete key (bn-2pvh) is part of the registry route, not the
+        // engagement: the remove stanza is the same, and its route is matched
+        // with the delete key's own slash rule.
+        let delete_slashes = match ext.and_then(|ext| ext.delete_key.as_ref()) {
+            Some(delete) => delete.key_slashes,
+            None => slashes,
+        };
         let write = ext.and_then(|ext| ext.write.as_ref());
         let mut routes = vec![
             ("read", &resource.read.method, &resource.read.path),
@@ -515,6 +522,11 @@ fn registry_stanzas(registry: &OperatorRegistry, inventory: &Inventory) -> Draft
         }
         let mut seen = BTreeSet::new();
         for (role, method, template) in routes {
+            let slashes = if role == "remove" {
+                delete_slashes
+            } else {
+                slashes
+            };
             for key in inventory.endpoints.keys().filter(|(path, captured)| {
                 captured.eq_ignore_ascii_case(method) && route_matches(template, path, slashes)
             }) {
@@ -1306,6 +1318,39 @@ mod tests {
         assert_eq!(notes.remove.as_str(), "operation.notes.delete");
         assert_eq!(notes.plant.id_from.as_str(), "selector.notes.response.id");
         assert!(notes.write.is_none());
+    }
+
+    // bn-2pvh: a delete key is part of the registry's delete route, not the
+    // engagement. The draft carries the remove stanza over unchanged, and a
+    // delete captured by name (with a dot) still counts as the remove route.
+    #[test]
+    fn registry_draft_carries_a_delete_keyed_route_over_unchanged() {
+        let registry = operator(
+            r#"
+            [items]
+            fields = { title = "/item/title" }
+            read = { method = "GET", path = "/items/{id}/content" }
+            create = { method = "POST", path = "/api/items", key = "/item/id" }
+            delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/item/name" }
+            "#,
+        );
+        assert!(registry.extended["items"].delete_key.is_some());
+        let mut inventory = Inventory::default();
+        inventory.add("POST", "/api/items", ["title"]);
+        inventory.add("GET", "/items/{id}/content", []);
+        inventory.add("DELETE", "/api/items/root:/report.txt:", []);
+        let base = EngagementDraft::parse_toml(BASE).unwrap();
+        let drafted = draft_with(&base, &inventory, Some(&registry));
+        assert!(drafted.from_registry);
+        assert_eq!(drafted.properties, ["items"]);
+        assert!(drafted.uncaptured.is_empty(), "{:?}", drafted.uncaptured);
+        assert!(drafted.well_formed, "{}", drafted.toml);
+        assert!(!drafted.toml.contains("item/name"), "{}", drafted.toml);
+        let parsed = accepted(&drafted, &registry);
+        let items = &parsed.properties()[&"items".parse().unwrap()];
+        assert_eq!(items.remove.as_str(), "operation.items.delete");
+        assert_eq!(items.read.as_str(), "operation.items.read");
+        assert_eq!(items.plant.id_from.as_str(), "selector.items.response.id");
     }
 
     // G2: create, read and delete live under three different prefixes, and

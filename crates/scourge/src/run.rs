@@ -713,14 +713,20 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
                 .cleanup
                 .iter()
                 .map(|obligation| {
-                    json!({
+                    let mut item = json!({
                         "name": obligation.name(),
                         "object": obligation.object,
                         "object_id": obligation.object_id,
                         "ownership": obligation.ownership,
                         "outcome": obligation.outcome,
                         "unresolved": obligation.unresolved(),
-                    })
+                    });
+                    // The recorded value the delete route takes, when the
+                    // resource declares a delete key (bn-2pvh).
+                    if let Some(key) = &obligation.delete_key {
+                        item["delete_key"] = json!(key);
+                    }
+                    item
                 })
                 .collect(),
         ),
@@ -948,6 +954,7 @@ mod tests {
                 run_id: recovery.acceptance.run.id.clone(),
                 object: "property.orders".to_owned(),
                 object_id: Some("o-1".to_owned()),
+                delete_key: None,
                 ownership: scourge_core::domain::CleanupOwnership::Established,
                 outcome: scourge_core::domain::CleanupObjectOutcome::InFlight,
             });
@@ -963,6 +970,16 @@ mod tests {
                 "unresolved": true,
             }])
         );
+
+        // bn-2pvh: an object planted under a declared delete key shows the
+        // recorded value an operator removes it by.
+        recovery.cleanup[0].delete_key = Some("upload-1.txt".to_owned());
+        let response = show_response(&Context::for_command("run show"), &recovery);
+        assert_eq!(
+            response.extensions["cleanup"][0]["delete_key"],
+            "upload-1.txt"
+        );
+        assert_eq!(response.extensions["cleanup"][0]["object_id"], "o-1");
     }
 
     #[test]

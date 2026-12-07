@@ -3502,6 +3502,7 @@ fn persist_partial_cleanup_flow(store: &mut Store, run: &RunId) {
         plant_step: plant.number,
         plant_request_digest: plant_digest,
         object_id: Some("partial-cleanup-object".parse().unwrap()),
+        delete_key: None,
         ownership: CleanupOwnership::Established,
         cleanup_step: None,
         cleanup_request_digest: None,

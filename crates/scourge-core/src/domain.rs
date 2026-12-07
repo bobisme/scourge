@@ -293,6 +293,11 @@ pub struct RunCleanup {
     pub plant_step: u64,
     pub plant_request_digest: Sha256Digest,
     pub object_id: Option<WireText>,
+    /// The value the delete route takes in place of the object key, when the
+    /// resource declares a delete key (bn-2pvh). Recorded with `object_id`
+    /// and never changed after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_key: Option<WireText>,
     pub ownership: CleanupOwnership,
     pub cleanup_step: Option<u64>,
     pub cleanup_request_digest: Option<Sha256Digest>,

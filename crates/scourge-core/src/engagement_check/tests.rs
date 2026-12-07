@@ -1320,3 +1320,354 @@ fn the_live_check_sends_to_the_operator_routes() {
                 && url.starts_with(&format!("{ORIGIN}/edge/v2/purchases/")))
     );
 }
+
+// -- Delete key (bn-2pvh) ----------------------------------------------------
+
+/// The orders resource served by a target that reads a purchase only by its
+/// server ID and deletes it only by name, as `purchases`. With `delete_key`
+/// the registry names the create response's `name` as the delete key.
+fn by_name_entries(delete_key: bool) -> crate::operator_registry::OperatorRegistry {
+    let delete = if delete_key {
+        r#"delete = { method = "DELETE", path = "/edge/v2/drive/root:/{id}:", key = "/purchase/name" }"#
+    } else {
+        r#"delete = { method = "DELETE", path = "/edge/v2/drive/root:/{id}:" }"#
+    };
+    let text = format!(
+        r#"
+fields = {{ note = "memo", detail = "remarks" }}
+read = {{ method = "GET", path = "/edge/v2/purchases/{{id}}" }}
+create = {{ method = "POST", path = "/edge/v2/purchases", key = "/purchase/id" }}
+{delete}
+"#
+    );
+    let decl: crate::operator_registry::ResourceDecl = toml::from_str(&text).unwrap();
+    crate::operator_registry::OperatorRegistry::from_decls(
+        Some(crate::operator_registry::IdentityDecl {
+            path: "/edge/v2/whoami".to_owned(),
+            subject: None,
+        }),
+        [("purchases".to_owned(), decl)].into(),
+    )
+    .unwrap()
+}
+
+/// The by-name target in front of the scripted development fixture: a
+/// purchase is created as `{"purchase": {"id": ID, "name": NAME}}`, a DELETE
+/// by name removes it and answers 200, a DELETE by ID answers 200 and removes
+/// nothing, and a read takes the ID only. `crash_at_delete` kills the check
+/// at the purchase's removal, before it is sent.
+struct ByNameTarget {
+    inner: FakeTarget,
+    /// Server ID by name, of the purchases that still exist.
+    live: BTreeMap<String, String>,
+    next: u64,
+    crash_at_delete: bool,
+}
+
+impl ByNameTarget {
+    fn new(store: PathBuf) -> Self {
+        let mut inner = FakeTarget::new(store);
+        inner.identity = "/edge/v2/whoami";
+        Self {
+            inner,
+            live: BTreeMap::new(),
+            next: 0,
+            crash_at_delete: false,
+        }
+    }
+
+    fn removals(&self) -> Vec<String> {
+        self.inner
+            .sends
+            .iter()
+            .filter(|(method, url, _, _)| *method == Method::Delete && url.contains("/drive/"))
+            .map(|(_, url, _, _)| url.strip_prefix(ORIGIN).unwrap().to_owned())
+            .collect()
+    }
+}
+
+impl CheckIo for ByNameTarget {
+    fn send(&mut self, action: &RequestAction) -> CheckReply {
+        let url = action.url().unwrap().as_str().to_owned();
+        let path = url.strip_prefix(ORIGIN).unwrap().to_owned();
+        let method = action.method();
+        let mine = path.starts_with("/edge/v2/purchases") || path.starts_with("/edge/v2/drive/");
+        if !mine {
+            return self.inner.send(action);
+        }
+        self.inner.sends.push((
+            method,
+            url,
+            action.session().unwrap().as_str().to_owned(),
+            action.body().map(str::to_owned),
+        ));
+        let reply = |status: u16, body: String| CheckReply {
+            effect: Effect::Observed,
+            status: Some(status),
+            body: Some(body.into_bytes()),
+        };
+        match method {
+            Method::Post => {
+                self.next += 1;
+                let (id, name) = (
+                    format!("p-{}", self.next),
+                    format!("receipt-{}.txt", self.next),
+                );
+                self.live.insert(name.clone(), id.clone());
+                reply(
+                    201,
+                    json!({"purchase": {"id": id, "name": name}}).to_string(),
+                )
+            }
+            Method::Delete => {
+                if self.crash_at_delete {
+                    panic!("killed between the plant and its removal");
+                }
+                let key = path
+                    .strip_prefix("/edge/v2/drive/root:/")
+                    .and_then(|rest| rest.strip_suffix(':'))
+                    .unwrap();
+                self.live.remove(key);
+                reply(200, String::new())
+            }
+            Method::Get => {
+                let id = path.strip_prefix("/edge/v2/purchases/").unwrap();
+                if self.live.values().any(|live| live == id) {
+                    reply(200, r#"{"memo":"still here"}"#.to_owned())
+                } else {
+                    reply(404, String::new())
+                }
+            }
+            _ => CheckReply::unknown(),
+        }
+    }
+}
+
+fn run_by_name(
+    harness: &mut Harness,
+    manifest: &ManifestRevision,
+    plan: &CheckPlan,
+    target: &mut ByNameTarget,
+) -> Result<CheckReport, CheckFailure> {
+    let origin = TargetOrigin::parse(ORIGIN).unwrap();
+    execute(
+        &mut harness.store,
+        &harness.scope,
+        plan,
+        Target {
+            manifest,
+            origin: &origin,
+            emit: |_: &CheckPlan| {},
+            gate: || Ok(()),
+        },
+        target,
+    )
+}
+
+fn orders(report: &CheckReport) -> &PropertyOutcome {
+    report
+        .properties
+        .iter()
+        .find(|outcome| outcome.stanza == "property.orders")
+        .unwrap()
+}
+
+#[test]
+fn without_a_delete_key_a_target_that_deletes_by_name_leaves_the_check_unknown() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = by_name_entries(false);
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = ByNameTarget::new(harness.path.clone());
+    let report = run_by_name(&mut harness, &manifest, &plan, &mut target).unwrap();
+    let orders = orders(&report);
+    // The DELETE by server ID answered 200 and deleted nothing; the owner's
+    // confirming read by ID still found the purchase.
+    assert_eq!(target.removals(), ["/edge/v2/drive/root:/p-1:"]);
+    assert_eq!(target.live.len(), 1);
+    assert_eq!(orders.delete_key, None);
+    let remove = orders.remove.as_ref().unwrap();
+    assert_eq!(remove.status, Some(200));
+    assert_eq!(remove.confirm.as_ref().unwrap().status, Some(200));
+    assert_eq!(remove.outcome, CleanupObjectOutcome::Unknown);
+    assert_eq!(report.cleanup, Cleanup::Unknown);
+    assert_eq!(report.error_code(), Some(ErrorCode::EffectUnknown));
+}
+
+#[test]
+fn with_a_delete_key_the_live_check_removes_by_name_and_confirms_by_the_object_key() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = by_name_entries(true);
+    let plan = operator_plan(&manifest, Some(&entries));
+    // The plan names the delete key on the removal; the counts are those of
+    // the same plan with no delete key.
+    let unkeyed = operator_plan(&manifest, Some(&by_name_entries(false)));
+    assert_eq!(plan.sends(), unkeyed.sends());
+    let json = plan.to_json();
+    assert_eq!(json["sends"], unkeyed.to_json()["sends"]);
+    let removals = json["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|dispatch| dispatch["flow"] == "C" && dispatch["only_if"] == "creation_established")
+        .collect::<Vec<_>>();
+    assert_eq!(removals.len(), 12);
+    for dispatch in removals {
+        if dispatch["stanza"] == "property.orders" {
+            assert_eq!(dispatch["delete_key"], "/purchase/name");
+        } else {
+            assert!(dispatch.get("delete_key").is_none(), "{dispatch}");
+        }
+    }
+
+    let mut target = ByNameTarget::new(harness.path.clone());
+    let report = run_by_name(&mut harness, &manifest, &plan, &mut target).unwrap();
+    let orders = orders(&report);
+    assert_eq!(orders.object_id.as_deref(), Some("p-1"));
+    assert_eq!(orders.delete_key.as_deref(), Some("receipt-1.txt"));
+    assert_eq!(target.removals(), ["/edge/v2/drive/root:/receipt-1.txt:"]);
+    assert!(target.live.is_empty());
+    // The confirming read is the very next send, by server ID, and it
+    // answered 404: the removal is complete.
+    let delete = target
+        .inner
+        .sends
+        .iter()
+        .position(|(method, url, _, _)| *method == Method::Delete && url.contains("/drive/"))
+        .unwrap();
+    let (method, url, session, _) = &target.inner.sends[delete + 1];
+    assert_eq!(*method, Method::Get);
+    assert_eq!(url, &format!("{ORIGIN}/edge/v2/purchases/p-1"));
+    assert_eq!(session, "alice_verify");
+    let remove = orders.remove.as_ref().unwrap();
+    assert_eq!(remove.status, Some(200));
+    assert_eq!(
+        remove.confirm,
+        Some(ConfirmOutcome {
+            effect: Effect::Observed,
+            status: Some(404),
+        })
+    );
+    assert_eq!(remove.outcome, CleanupObjectOutcome::Complete);
+    assert_eq!(report.cleanup, Cleanup::Complete);
+    assert_eq!(report.error_code(), None);
+    assert_eq!(
+        report.to_json()["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outcome| outcome["stanza"] == "property.orders")
+            .unwrap()["delete_key"],
+        "receipt-1.txt"
+    );
+    // The value is recorded with the planted object.
+    let obligations = harness
+        .store
+        .run_obligations(&report.acceptance.run.id)
+        .unwrap();
+    let recorded = obligations
+        .iter()
+        .find(|item| item.object == "property.orders")
+        .unwrap();
+    assert_eq!(recorded.object_id.as_deref(), Some("p-1"));
+    assert_eq!(recorded.delete_key.as_deref(), Some("receipt-1.txt"));
+    assert_eq!(recorded.outcome, CleanupObjectOutcome::Complete);
+}
+
+#[test]
+fn a_plant_whose_response_names_no_delete_key_establishes_nothing_and_removes_nothing() {
+    struct Nameless(ByNameTarget);
+    impl CheckIo for Nameless {
+        fn send(&mut self, action: &RequestAction) -> CheckReply {
+            let mut reply = self.0.send(action);
+            if action.method() == Method::Post
+                && action
+                    .url()
+                    .unwrap()
+                    .as_str()
+                    .ends_with("/edge/v2/purchases")
+            {
+                reply.body = Some(br#"{"purchase":{"id":"p-1"}}"#.to_vec());
+            }
+            reply
+        }
+    }
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = by_name_entries(true);
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = Nameless(ByNameTarget::new(harness.path.clone()));
+    let origin = TargetOrigin::parse(ORIGIN).unwrap();
+    let report = execute(
+        &mut harness.store,
+        &harness.scope,
+        &plan,
+        Target {
+            manifest: &manifest,
+            origin: &origin,
+            emit: |_: &CheckPlan| {},
+            gate: || Ok(()),
+        },
+        &mut target,
+    )
+    .unwrap();
+    let orders = orders(&report);
+    // Never a removal by the object key in its place.
+    assert!(target.0.removals().is_empty());
+    assert_eq!(orders.ownership, CleanupOwnership::Unknown);
+    assert_eq!(orders.object_id, None);
+    assert!(orders.remove.is_none());
+    assert_eq!(report.error_code(), Some(ErrorCode::EffectUnknown));
+}
+
+#[test]
+fn a_check_killed_between_plant_and_removal_keeps_the_recorded_delete_key_for_recovery() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = by_name_entries(true);
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = ByNameTarget::new(harness.path.clone());
+    target.crash_at_delete = true;
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_by_name(&mut harness, &manifest, &plan, &mut target)
+    }));
+    assert!(killed.is_err(), "the check died at the removal");
+    assert_eq!(target.live.len(), 1);
+    let Harness {
+        _directory,
+        path,
+        store,
+        scope,
+    } = harness;
+    drop(store);
+    // A fresh process: the obligation names the object and the recorded
+    // delete key, from the store alone.
+    let store = Store::open(&path).unwrap();
+    let obligations = store.engagement_obligations(&scope.engagement).unwrap();
+    let orders = obligations
+        .iter()
+        .find(|item| item.object == "property.orders")
+        .unwrap();
+    assert_eq!(orders.object_id.as_deref(), Some("p-1"));
+    assert_eq!(orders.delete_key.as_deref(), Some("receipt-1.txt"));
+    assert_eq!(orders.outcome, CleanupObjectOutcome::InFlight);
+    assert!(orders.unresolved());
+    let recovery = crate::store::read::ReadStore::open(&path)
+        .unwrap()
+        .recover(
+            &scope,
+            crate::store::read::RecoverySelector::Run(&orders.run_id),
+        )
+        .unwrap();
+    assert_eq!(recovery.cleanup, obligations);
+    // The recorded value is never rewritten or dropped.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for sql in [
+        "UPDATE run_check_cleanup SET delete_key='receipt-9.txt' WHERE property='orders'",
+        "UPDATE run_check_cleanup SET delete_key=NULL WHERE property='orders'",
+        "UPDATE run_check_cleanup SET object_id=NULL, ownership='pending', outcome='owed' WHERE property='orders'",
+    ] {
+        assert!(db.execute(sql, []).is_err(), "{sql}");
+    }
+}

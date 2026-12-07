@@ -3122,6 +3122,7 @@ fn plant_object<I: RoundIo>(
         plant_step,
         plant_request_digest,
         object_id: None,
+        delete_key: None,
         ownership: CleanupOwnership::Pending,
         cleanup_step: None,
         cleanup_request_digest: None,
@@ -3148,15 +3149,28 @@ fn plant_object<I: RoundIo>(
         }
     };
     let action = execution.actions.first().ok_or(RoundError::Wire)?;
-    // The plant's own shape: its key pointer may name the plant's nonce.
+    // The plant's own shape: its key pointer may name the plant's nonce. A
+    // declared delete key the response does not name leaves creation
+    // unestablished: no removal could reach the object (bn-2pvh).
+    let delete_key = delete_key_for(&execution.flows, shape);
     match plant_ownership(
         shape,
         action.effect,
         action.status,
-        object_id_for(&execution.flows, shape).ok(),
+        object_id_for(&execution.flows, shape)
+            .ok()
+            .filter(|_| delete_key.is_ok()),
     ) {
         (CleanupOwnership::Established, Some(id)) => {
             cleanup.object_id = Some(id.clone().try_into().map_err(|_| RoundError::Wire)?);
+            // Recorded with the object key, in the same write, so a removal
+            // and any recovery use this value and never derive it again.
+            cleanup.delete_key = delete_key
+                .ok()
+                .flatten()
+                .map(WireText::try_from)
+                .transpose()
+                .map_err(|_| RoundError::Wire)?;
             cleanup.ownership = CleanupOwnership::Established;
             store.record_cleanup(run, &cleanup)?;
             Ok((Some(id), execution.flows, action.status))
@@ -3253,11 +3267,27 @@ fn cleanup_objects<I: RoundIo>(
             actions: Vec::new(),
         });
     }
+    // The removal fills the delete route from the value recorded with the
+    // plant: the delete key when the resource declares one (bn-2pvh), else
+    // the object key. The confirming read always takes the object key.
+    let recorded = store.recover_cleanup(run)?;
     let actions = eligible
         .iter()
         .map(|(object, id)| {
+            let stored = recorded
+                .iter()
+                .find(|item| item.round == round && item.object == *object)
+                .ok_or(RoundError::Store(StoreError::SelectorNotFound))?;
+            if stored.object_id.as_ref().map(WireText::as_str) != Some(*id) {
+                return Err(RoundError::Store(StoreError::Conflict));
+            }
+            let removal = match (&operations.shape.delete_key, &stored.delete_key) {
+                (None, None) => item_url(origin, &operations.shape.delete, id)?,
+                (Some(_), Some(key)) => delete_url(origin, &operations.shape.delete, key.as_str())?,
+                _ => return Err(RoundError::Store(StoreError::Conflict)),
+            };
             Ok(RequestAction::cleanup(
-                item_url(origin, &operations.shape.delete, id)?,
+                removal,
                 operations.owner_session.clone(),
                 *object,
                 item_url(origin, &operations.read_path, id)?,
@@ -3946,6 +3976,20 @@ pub(crate) fn item_url(
     origin.join(&operator_registry::expand(template, id))
 }
 
+/// A delete route with a recorded delete key put in (bn-2pvh). A delete key
+/// may hold `.` and `~` inside a segment (a file name), never a `.` or `..`
+/// segment.
+pub(crate) fn delete_url(
+    origin: &TargetOrigin,
+    template: &str,
+    key: &str,
+) -> Result<WireText, RoundError> {
+    if !operator_registry::valid_delete_key(key, true) {
+        return Err(RoundError::ObjectNotEstablished);
+    }
+    origin.join(&operator_registry::expand(template, key))
+}
+
 /// The create request of `shape`: the compiled one for a classic shape, so
 /// its bytes never change, and the shaped one otherwise.
 pub(crate) fn plant_action(
@@ -4063,6 +4107,34 @@ fn object_id_for(
     let flow = terminal_flow(flows).ok_or(RoundError::ObjectNotEstablished)?;
     plant_key(shape, complete_body(flows), flow.response_head.as_deref())
         .ok_or(RoundError::ObjectNotEstablished)
+}
+
+/// The delete key the plant step's terminal flow names under `shape`:
+/// `Ok(None)` when the shape declares none, `Err` when it declares one the
+/// response does not name (bn-2pvh).
+fn delete_key_for(
+    flows: &[AcquiredFlow],
+    shape: &operator_registry::Shape,
+) -> Result<Option<String>, operator_registry::DeleteKeyMissing> {
+    if shape.delete_key.is_none() {
+        return Ok(None);
+    }
+    let flow = terminal_flow(flows).ok_or(operator_registry::DeleteKeyMissing)?;
+    plant_delete_key(shape, complete_body(flows), flow.response_head.as_deref())
+}
+
+/// The delete key a plant response names under an operator entry's delete
+/// key rule, read as strictly as the object key.
+pub(crate) fn plant_delete_key(
+    shape: &operator_registry::Shape,
+    body: Option<&[u8]>,
+    head: Option<&str>,
+) -> Result<Option<String>, operator_registry::DeleteKeyMissing> {
+    if shape.delete_key.is_none() {
+        return Ok(None);
+    }
+    let document = body.and_then(|body| crate::wire::from_slice::<serde_json::Value>(body).ok());
+    operator_registry::extract_delete_key_of(shape, document.as_ref(), head)
 }
 
 /// The key a plant response names under an operator entry's rule. The body
@@ -4822,10 +4894,31 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         /// body and answers `{"items": {NAME: {"item": {"id": ID}}}}`: the
         /// object each name has (bn-ce96).
         upserts: Option<BTreeMap<String, String>>,
+        /// A target that reads an object only by its server ID and deletes
+        /// it only by name (bn-2pvh): a create answers
+        /// `{"file": {"id": ID, "name": NAME}}`, a DELETE whose last segment
+        /// (less a trailing `:`) is a name removes that object, and one by
+        /// ID removes nothing. The object each name has.
+        by_name: Option<BTreeMap<String, String>>,
+        /// The process dies at the first removal, before it is sent.
+        crash_at_delete: bool,
     }
 
     impl FakeIo {
         fn response(&mut self, action: &RequestAction) -> Vec<u8> {
+            if action.method == Method::Post
+                && let Some(names) = self.by_name.as_mut()
+            {
+                self.next_object += 1;
+                let id = format!("object-{}", self.next_object);
+                let name = format!("file-{}.txt", self.next_object);
+                let fields: BTreeMap<String, String> =
+                    serde_json::from_str(action.body.as_deref().unwrap()).unwrap();
+                self.objects.insert(id.clone(), fields);
+                names.insert(name.clone(), id.clone());
+                return serde_json::to_vec(&serde_json::json!({"file": {"id": id, "name": name}}))
+                    .unwrap();
+            }
             if action.method == Method::Post
                 && let Some(upserts) = self.upserts.as_mut()
             {
@@ -4891,6 +4984,16 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
 
         fn dispatch(&mut self, action: &RequestAction) -> Result<DispatchReceipt, RoundError> {
             if action.method == Method::Delete {
+                if self.crash_at_delete {
+                    self.requests.push(action.clone());
+                    panic!("killed between the plant and its removal");
+                }
+                if let Some(names) = &self.by_name {
+                    let segment = action.url.rsplit('/').next().unwrap();
+                    if let Some(id) = names.get(segment.trim_end_matches(':')) {
+                        self.objects.remove(id);
+                    }
+                }
                 self.deletes += 1;
                 if self.drop_delete == Some(self.deletes) {
                     let object = action.url.rsplit('/').next().unwrap();
@@ -6720,6 +6823,199 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             store.recover_run(&run.id).unwrap().cleanup,
             Cleanup::Complete
         );
+    }
+
+    // -- Delete key (bn-2pvh) ---------------------------------------------
+
+    /// A target that reads a file by server ID and deletes it only by name:
+    /// the delete key names the create response's `name`.
+    const BY_NAME: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/orders/{id}" }
+create = { method = "POST", path = "/app/api/files", key = "/file/id" }
+delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/name" }
+"#;
+
+    /// The same target registered with no delete key: every route, the
+    /// delete included, takes the server ID.
+    fn by_id_only() -> String {
+        BY_NAME.replace(", key = \"/file/name\" }", " }")
+    }
+
+    /// One round against the by-name target, every removal answered 200.
+    fn by_name_round(
+        entry: &str,
+        crash_at_delete: bool,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        RunId,
+        RegisteredOperations,
+        FakeIo,
+        Option<Vec<AcquiredRound>>,
+    ) {
+        let (manifest, experiment) = fixture();
+        let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        operations.shape = shape_of(entry);
+        operations.collection = operations.shape.collection.clone();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let (dir, path, mut store, run) = open_run(&manifest, &experiment);
+        let mut io = FakeIo {
+            by_name: Some(BTreeMap::new()),
+            delete_statuses: vec![200, 200],
+            crash_at_delete,
+            ..FakeIo::default()
+        };
+        let rounds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acquire_rounds(
+                &mut ExecutionStore::fixture(&mut store),
+                &run.id,
+                &operations,
+                &origin,
+                1,
+                &mut CanaryMint::new(CounterEntropy { next: 500 }),
+                &mut io,
+                &mut AcquisitionState::default(),
+            )
+            .unwrap()
+        }))
+        .ok();
+        drop(store);
+        (dir, path, run.id, operations, io, rounds)
+    }
+
+    #[test]
+    fn without_a_delete_key_a_target_that_deletes_by_name_leaves_cleanup_unknown() {
+        let (_dir, path, run, _, io, rounds) = by_name_round(&by_id_only(), false);
+        let rounds = rounds.unwrap();
+        // DELETE by server ID answered 200 and removed nothing; the owner
+        // read by ID still finds each object (today's behaviour).
+        let deletes = io
+            .requests
+            .iter()
+            .filter(|action| action.method == Method::Delete)
+            .map(|action| action.url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            deletes,
+            [
+                "http://127.0.0.1:3000/app/api/drive/root:/object-1:",
+                "http://127.0.0.1:3000/app/api/drive/root:/object-2:"
+            ]
+        );
+        assert_eq!(io.objects.len(), 2);
+        for cleanup in &rounds[0].cleanup {
+            assert_eq!(cleanup.outcome, CleanupObjectOutcome::Unknown);
+            assert_eq!(cleanup.delete_key, None);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.recover_run(&run).unwrap().cleanup, Cleanup::Unknown);
+    }
+
+    #[test]
+    fn round_cleanup_deletes_by_the_recorded_delete_key_and_confirms_by_the_object_key() {
+        let (_dir, path, run, operations, io, rounds) = by_name_round(BY_NAME, false);
+        let rounds = rounds.unwrap();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        // Each removal took the name its plant's response named, and its
+        // confirming read the server ID, as the owner, right after it.
+        let names = io.by_name.as_ref().unwrap();
+        assert_eq!(names.len(), 2);
+        let pairs = io
+            .requests
+            .windows(2)
+            .filter(|pair| pair[0].method == Method::Delete)
+            .collect::<Vec<_>>();
+        assert_eq!(pairs.len(), 2);
+        for (pair, cleanup) in pairs.iter().zip(&rounds[0].cleanup) {
+            let id = cleanup.object_id.as_ref().unwrap().as_str();
+            let name = cleanup.delete_key.as_ref().unwrap().as_str();
+            assert_eq!(names[name], id);
+            assert_eq!(
+                pair[0].url,
+                format!("http://127.0.0.1:3000/app/api/drive/root:/{name}:")
+            );
+            assert!(pair[1].confirming);
+            assert_eq!(pair[1].method, Method::Get);
+            assert_eq!(pair[1].session, pair[0].session);
+            assert_eq!(
+                pair[1].url,
+                item_url(&origin, &operations.read_path, id)
+                    .unwrap()
+                    .as_str()
+            );
+            assert_eq!(cleanup.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(cleanup.response_status, Some(200));
+        }
+        assert!(io.objects.is_empty());
+        // The value is durable with the object, and the run's cleanup is done.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.recover_run(&run).unwrap().cleanup, Cleanup::Complete);
+        assert_eq!(store.recover_cleanup(&run).unwrap(), rounds[0].cleanup);
+        assert_eq!(
+            store
+                .run_obligations(&run)
+                .unwrap()
+                .iter()
+                .map(|obligation| obligation.delete_key.clone().unwrap())
+                .collect::<BTreeSet<_>>(),
+            names.keys().cloned().collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn a_crash_between_plant_and_removal_keeps_the_recorded_delete_key_for_recovery() {
+        let (_dir, path, run, _, io, rounds) = by_name_round(BY_NAME, true);
+        assert!(rounds.is_none(), "the process died at the removal");
+        // The one removal that reached the send used the recorded name.
+        let names = io.by_name.as_ref().unwrap();
+        let removal = io.requests.last().unwrap();
+        assert_eq!(removal.method, Method::Delete);
+        assert_eq!(io.objects.len(), 2);
+        // Recovery reads both objects' recorded values from the store alone:
+        // the target is never asked again.
+        let mut store = Store::open(&path).unwrap();
+        let cleanup = store.recover_cleanup(&run).unwrap();
+        assert_eq!(cleanup.len(), 2);
+        for item in &cleanup {
+            assert_eq!(item.ownership, CleanupOwnership::Established);
+            let name = item.delete_key.as_ref().unwrap().as_str();
+            assert_eq!(names[name], item.object_id.as_ref().unwrap().as_str());
+        }
+        let first = cleanup[0].delete_key.as_ref().unwrap().as_str();
+        assert_eq!(
+            removal.url,
+            format!("http://127.0.0.1:3000/app/api/drive/root:/{first}:")
+        );
+        let obligations = store.run_obligations(&run).unwrap();
+        assert!(obligations.iter().all(|item| item.unresolved()));
+        assert_eq!(
+            obligations
+                .iter()
+                .map(|item| item.delete_key.clone())
+                .collect::<Vec<_>>(),
+            cleanup
+                .iter()
+                .map(|item| item.delete_key.as_ref().map(|key| key.as_str().to_owned()))
+                .collect::<Vec<_>>()
+        );
+        // The recorded value cannot be changed or dropped afterwards.
+        for changed in [Some("file-9.txt"), None] {
+            let mut tampered = cleanup[1].clone();
+            tampered.delete_key = changed.map(|key| key.parse().unwrap());
+            assert!(
+                ExecutionStore::fixture(&mut store)
+                    .record_cleanup(&run, &tampered)
+                    .is_err()
+            );
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            "UPDATE run_cleanup SET delete_key='file-9.txt' WHERE object='control'",
+            "UPDATE run_cleanup SET delete_key=NULL WHERE object='control'",
+        ] {
+            assert!(db.execute(sql, []).is_err(), "{sql}");
+        }
     }
 
     #[test]
