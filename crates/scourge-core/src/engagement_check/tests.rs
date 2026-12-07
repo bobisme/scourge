@@ -139,6 +139,10 @@ struct FakeTarget {
     plant: Box<dyn Fn(&str) -> CheckReply>,
     sends: Vec<(Method, String, String, Option<String>)>,
     identity: &'static str,
+    /// What a DELETE answers. The development fixture answers 204.
+    delete_status: u16,
+    /// What an owner read of a removed object answers.
+    read_status: u16,
 }
 
 impl FakeTarget {
@@ -154,6 +158,8 @@ impl FakeTarget {
             }),
             sends: Vec::new(),
             identity: "/app/api/me",
+            delete_status: 204,
+            read_status: 404,
         }
     }
 
@@ -212,8 +218,13 @@ impl CheckIo for FakeTarget {
             }
             Method::Delete => CheckReply {
                 effect: Effect::Observed,
-                status: Some(204),
+                status: Some(self.delete_status),
                 body: Some(Vec::new()),
+            },
+            Method::Get => CheckReply {
+                effect: Effect::Observed,
+                status: Some(self.read_status),
+                body: Some(br#"{"note":"still here"}"#.to_vec()),
             },
             _ => CheckReply::unknown(),
         }
@@ -246,10 +257,13 @@ fn development_fixture_plan_resolves_every_stanza_in_the_verify_plan_form() {
     let json = plan.to_json();
     assert_eq!(json["effects"], json!(["observe", "plant"]));
     assert_eq!(json["target_traffic"], true);
-    assert_eq!(json["sends"], 2 + 2 * 12);
-    assert_eq!(json["compiled_required_requests"], 3 * (2 + 2 * 12));
+    // Each property: a plant, its removal, and the one owner read that
+    // confirms a removal answered with a 2xx other than 204 (bn-3e9a).
+    assert_eq!(json["sends"], 2 + 3 * 12);
+    assert_eq!(json["compiled_required_requests"], 3 * (2 + 3 * 12));
     let dispatches = json["dispatches"].as_array().unwrap();
-    assert_eq!(dispatches.len(), 2 + 2 * 12);
+    assert_eq!(dispatches.len(), 2 + 3 * 12);
+    assert_eq!(json["sends"], json!(dispatches.len()));
     assert!(dispatches.iter().all(|dispatch| dispatch["actions"] == 1));
     assert!(dispatches.iter().any(|dispatch| {
         dispatch["flow"] == "C"
@@ -257,12 +271,17 @@ fn development_fixture_plan_resolves_every_stanza_in_the_verify_plan_form() {
             && dispatch["operation"] == "operation.orders.delete"
             && dispatch["only_if"] == "creation_established"
     }));
-    assert!(
-        json["summary"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("creates and removes one orders object as alice"))
-    );
+    assert!(dispatches.iter().any(|dispatch| {
+        dispatch["flow"] == "C"
+            && dispatch["stanza"] == "property.orders"
+            && dispatch["principal"] == "alice"
+            && dispatch["operation"] == "operation.orders.read"
+            && dispatch["effect"] == "observe"
+            && dispatch["only_if"] == "removal_unconfirmed"
+    }));
+    assert!(json["summary"].as_array().unwrap().contains(&json!(
+        "creates and removes one orders object as alice, and reads it once as alice if the removal answers a 2xx other than 204"
+    )));
 }
 
 #[test]
@@ -430,6 +449,126 @@ fn development_fixture_check_passes_probing_planting_and_removing_each_once() {
     assert_eq!((listed, shown), (Effect::Observed, Effect::Observed));
     assert_eq!(attention, crate::store::entry::RunAttention::default());
     assert!(!unknown_first);
+}
+
+/// A removal the target answers with a 2xx other than 204 is observed, not
+/// trusted (bn-3e9a): one owner read of the object's read route follows it,
+/// and only a 404 or 410 there completes the removal.
+fn run_with_removal(delete_status: u16, read_status: u16) -> (FakeTarget, CheckPlan, CheckReport) {
+    let mut harness = Harness::new();
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let mut target = FakeTarget::new(harness.path.clone());
+    target.delete_status = delete_status;
+    target.read_status = read_status;
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    (target, plan, report)
+}
+
+/// The sends after each property's DELETE: the owner reads of the removed
+/// object, by the property's read route.
+fn confirming_reads(target: &FakeTarget, plan: &CheckPlan, report: &CheckReport) -> usize {
+    let mut reads = 0;
+    for property in &plan.properties {
+        let id = report
+            .properties
+            .iter()
+            .find(|outcome| outcome.stanza == property.stanza)
+            .and_then(|outcome| outcome.object_id.clone())
+            .unwrap();
+        let removal = format!("{ORIGIN}{}/{id}", property.collection);
+        let read = crate::rounds::item_url(
+            &TargetOrigin::parse(ORIGIN).unwrap(),
+            &property.read_path,
+            &id,
+        )
+        .unwrap();
+        let delete = target
+            .sends
+            .iter()
+            .position(|(method, url, _, _)| *method == Method::Delete && *url == removal)
+            .unwrap();
+        let after = target.sends[delete + 1..]
+            .iter()
+            .filter(|(method, url, _, _)| *method == Method::Get && url == read.as_str())
+            .collect::<Vec<_>>();
+        if let Some((_, url, session, body)) = after.first() {
+            assert_eq!(after.len(), 1, "{}", property.stanza);
+            // The very next send, as the owner that planted it.
+            assert_eq!(&target.sends[delete + 1].1, url);
+            assert_eq!(session, "alice_verify");
+            assert_eq!(*body, None);
+            reads += 1;
+        }
+    }
+    reads
+}
+
+#[test]
+fn a_removal_answered_200_is_confirmed_by_one_owner_read_that_answers_404() {
+    for gone in [404, 410] {
+        let (target, plan, report) = run_with_removal(200, gone);
+        assert_eq!(confirming_reads(&target, &plan, &report), 12);
+        assert_eq!(target.sends.len(), 2 + 3 * 12);
+        assert_eq!(target.sends.len() as u64, plan.sends());
+        for outcome in &report.properties {
+            let remove = outcome.remove.as_ref().unwrap();
+            assert_eq!(remove.status, Some(200));
+            assert_eq!(remove.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(
+                remove.confirm,
+                Some(ConfirmOutcome {
+                    effect: Effect::Observed,
+                    status: Some(gone),
+                })
+            );
+        }
+        assert_eq!(report.cleanup, Cleanup::Complete);
+        assert_eq!(report.run.cleanup, Cleanup::Complete);
+        assert_eq!(report.error_code(), None);
+        assert_eq!(
+            report.to_json()["properties"][0]["remove"]["confirm"]["status"],
+            gone
+        );
+    }
+}
+
+#[test]
+fn a_removal_answered_200_whose_object_still_reads_stays_unknown() {
+    let (target, plan, report) = run_with_removal(200, 200);
+    assert_eq!(confirming_reads(&target, &plan, &report), 12);
+    for outcome in &report.properties {
+        let remove = outcome.remove.as_ref().unwrap();
+        assert_eq!(remove.outcome, CleanupObjectOutcome::Unknown);
+        assert_eq!(remove.confirm.as_ref().unwrap().status, Some(200));
+    }
+    assert_eq!(report.cleanup, Cleanup::Unknown);
+    assert_eq!(report.error_code(), Some(ErrorCode::EffectUnknown));
+}
+
+#[test]
+fn a_204_removal_and_a_refused_removal_send_no_confirming_read() {
+    for status in [204, 403, 500] {
+        let (target, plan, report) = run_with_removal(status, 404);
+        assert_eq!(confirming_reads(&target, &plan, &report), 0, "{status}");
+        assert_eq!(target.sends.len(), 2 + 2 * 12, "{status}");
+        assert!(
+            report.properties.iter().all(|outcome| outcome
+                .remove
+                .as_ref()
+                .unwrap()
+                .confirm
+                .is_none())
+        );
+        assert_eq!(
+            report.cleanup,
+            if status == 204 {
+                Cleanup::Complete
+            } else {
+                Cleanup::Failed
+            }
+        );
+    }
 }
 
 #[test]

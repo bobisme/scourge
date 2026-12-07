@@ -335,6 +335,9 @@ pub struct PlannedDispatch {
     pub principal: PlannedPrincipal,
     pub session: SessionName,
     pub actions: u64,
+    /// The confirming reads the step may add after its removals (bn-3e9a):
+    /// one owner read per removal answered with a 2xx other than `204`.
+    pub confirm_reads: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1237,6 +1240,7 @@ pub fn registered_execution_plan(
                 },
                 session: operations.session(spec.principal).clone(),
                 actions: spec.actions,
+                confirm_reads: spec.confirm_reads,
             })
             .collect(),
         requests_per_round,

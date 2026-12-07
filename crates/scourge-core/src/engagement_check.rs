@@ -10,7 +10,10 @@
 //! verifier's cleanup uses (INV-40). Each plant's cleanup obligation is
 //! durable before the plant is sent, and names the object in flight before
 //! its remove is sent, so a killed check leaves the objects it may own on
-//! record for recovery and engagement close (INV-19). Request shapes, Teapot
+//! record for recovery and engagement close (INV-19). A removal answered with
+//! a 2xx other than `204` is observed rather than trusted: one owner read of
+//! the object's read route follows it, and only a `404` or `410` there
+//! completes the removal (bn-3e9a). Request shapes, Teapot
 //! dispatch, flow readback, canary minting and the creation and removal rules
 //! are the verifier's own (`rounds`), never a second implementation.
 
@@ -28,8 +31,9 @@ use crate::{
     request::Invocation,
     rounds::{
         CanaryMint, OsEntropy, PlantCreate, RequestAction, RoundError, TargetOrigin,
-        combine_effect, identity_subject_at, item_url, plant_canaries, plant_key, plant_ownership,
-        plant_response_id, removal_outcome, teapot_dispatch, teapot_read,
+        combine_effect, confirmed_removal_outcome, identity_subject_at, item_url, plant_canaries,
+        plant_key, plant_ownership, plant_response_id, removal_needs_confirmation, removal_outcome,
+        teapot_dispatch, teapot_read,
     },
     store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
     teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
@@ -164,10 +168,14 @@ pub struct PlannedProperty {
     pub owner: Label,
     pub plant: String,
     pub remove: String,
+    /// The read operation that confirms a removal answered with a 2xx other
+    /// than `204`.
+    pub read: String,
     session: SessionName,
     collection: String,
     fields: Vec<FieldSpec>,
     shape: crate::operator_registry::Shape,
+    read_path: String,
 }
 
 /// Everything the check will send, resolved before anything is sent.
@@ -261,6 +269,7 @@ impl CheckPlan {
                     collection,
                     fields,
                     shape,
+                    read_path,
                 }) => {
                     let Some((owner, session)) = owner
                         .as_ref()
@@ -278,10 +287,12 @@ impl CheckPlan {
                         owner,
                         plant: property.plant.operation.as_str().to_owned(),
                         remove: property.remove.as_str().to_owned(),
+                        read: property.read.as_str().to_owned(),
                         session,
                         collection,
                         fields,
                         shape,
+                        read_path,
                     });
                 }
             }
@@ -297,10 +308,11 @@ impl CheckPlan {
         }
     }
 
-    /// The effect classes, in the form `verify --plan` prints them.
+    /// The effect classes, in the form `verify --plan` prints them. A
+    /// property's confirming read observes.
     pub fn effects(&self) -> Vec<ActionEffect> {
         let mut effects = Vec::new();
-        if !self.probes.is_empty() {
+        if !self.probes.is_empty() || !self.properties.is_empty() {
             effects.push(ActionEffect::Observe);
         }
         if !self.properties.is_empty() {
@@ -310,9 +322,10 @@ impl CheckPlan {
     }
 
     /// Sends, counting a removal that will be sent only if creation is
-    /// established.
+    /// established and the read that will be sent only if that removal is
+    /// answered with a 2xx other than `204`.
     pub fn sends(&self) -> u64 {
-        self.probes.len() as u64 + 2 * self.properties.len() as u64
+        self.probes.len() as u64 + 3 * self.properties.len() as u64
     }
 
     /// The plan as printed before anything is sent: the `verify --plan`
@@ -347,15 +360,24 @@ impl CheckPlan {
                 "actions": 1,
                 "only_if": "creation_established",
             }));
+            dispatches.push(json!({
+                "flow": "C",
+                "stanza": property.stanza,
+                "principal": property.owner,
+                "operation": property.read,
+                "effect": ActionEffect::Observe,
+                "actions": 1,
+                "only_if": "removal_unconfirmed",
+            }));
         }
         let summary = self
             .properties
             .iter()
             .map(|property| {
                 format!(
-                    "creates and removes one {} object as {}",
+                    "creates and removes one {} object as {owner}, and reads it once as {owner} if the removal answers a 2xx other than 204",
                     property.property.as_str(),
-                    property.owner.as_str()
+                    owner = property.owner.as_str()
                 )
             })
             .chain(
@@ -428,6 +450,17 @@ pub struct RemoveOutcome {
     pub effect: Effect,
     pub status: Option<u16>,
     pub outcome: CleanupObjectOutcome,
+    /// The owner read that followed a removal answered with a 2xx other than
+    /// `204`. Absent when none was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<ConfirmOutcome>,
+}
+
+/// What the confirming read of a removed object established.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConfirmOutcome {
+    pub effect: Effect,
+    pub status: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -795,6 +828,32 @@ where
                 effects = merge(effects, reply.effect);
                 obligation.outcome =
                     removal_outcome(reply.effect, reply.status, reply.body.is_some());
+                // A 2xx other than 204 is observed, not trusted: exactly one
+                // owner read of the object's read route, sent once and never
+                // repeated. The object stays in flight until it answers.
+                let mut confirm = None;
+                if removal_needs_confirmation(reply.effect, reply.status, reply.body.is_some()) {
+                    let read = item_url(origin, &property.read_path, &id)
+                        .map(|url| RequestAction::send(Method::Get, url, property.session.clone()));
+                    let answer = match &read {
+                        Ok(action) => io.send(action),
+                        Err(_) => CheckReply {
+                            effect: Effect::None,
+                            status: None,
+                            body: None,
+                        },
+                    };
+                    effects = merge(effects, answer.effect);
+                    obligation.outcome = confirmed_removal_outcome(
+                        answer.effect,
+                        answer.status,
+                        answer.body.is_some(),
+                    );
+                    confirm = Some(ConfirmOutcome {
+                        effect: answer.effect,
+                        status: answer.status,
+                    });
+                }
                 store
                     .record_check_cleanup(&acceptance.run.id, &obligation)
                     .map_err(|error| record_failure(error, effects))?;
@@ -802,6 +861,7 @@ where
                     effect: reply.effect,
                     status: reply.status,
                     outcome: obligation.outcome,
+                    confirm,
                 });
             }
             (ownership, _) => unusable.push(StanzaFinding::new(

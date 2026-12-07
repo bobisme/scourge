@@ -1056,7 +1056,9 @@ def check_record_cap(scourge_bin, workspace, leads, seen, investigation, evidenc
                  f"(exit {code}): {json.dumps(verdict)[:800]}")
         k = finding["true_rounds"]
         rows = run_records(workspace, run["id"])
-        per_round = 12 if claim_class.endswith("state-change") else 13
+        # The planned inputs per round count each removal's confirming read
+        # (bn-3e9a); a 204 removal sends none, so a record cites fewer.
+        per_round = 13 if claim_class.endswith("state-change") else 15
         if [(part, of) for _, _, part, of, _, _ in rows] != [(1, 4), (2, 4), (3, 4), (4, 4)] \
                 or [sequence - rows[0][1] for _, sequence, *_ in rows] != [0, 1, 2, 3] \
                 or [item["record_id"] for item in listed] != [row[0] for row in rows]:

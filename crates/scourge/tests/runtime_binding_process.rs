@@ -388,10 +388,12 @@ fn a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records() {
         leads.push((class, added["lead"]["id"].as_str().unwrap().to_owned()));
     }
     for (class, id) in &leads {
+        // Each round's actions plus the confirming reads its removals may
+        // add (bn-3e9a).
         let per_round = if class.ends_with("state-change") {
-            12
-        } else {
             13
+        } else {
+            15
         };
         for profile in ["controlled", "intermittent"] {
             for (rounds, records) in [("3", 1), ("4", 2), ("10", 4)] {

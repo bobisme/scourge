@@ -877,7 +877,9 @@ the script writes and the pinned Hallpass bound through the optional
 a verifier can be held at `cancel-window@round.1.P`. One line per case and one
 `scourge.budget-check.v1` summary. Outside `just check`.
 
-* **Budget.** A run whose compiled request count (35 per round, 70 by default)
+* **Budget.** A run whose compiled request count (41 per round, 82 by default,
+  since bn-3e9a counts the two confirming reads of a round's removals; 35 and
+  70 when this check was recorded)
   exceeds what the pass allows is refused `BUDGET_REFUSED` (exit 8) at
   admission, before any target request: Teapot's flows, Hallpass's ledger and
   the counters are unchanged. The refusal is committed as a declared run with

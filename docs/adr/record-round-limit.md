@@ -22,8 +22,16 @@ What a record cites:
 
 | Part | Inputs | Source |
 |---|---|---|
-| Each round, `web.private-object-read.v1` | 13 | One retained original per dispatched action: I1, I2, P, P2, F0–F4, I3, I4, and C with two DELETEs. Identity probes cite the originals of their own flows. |
-| Each round, `web.forbidden-state-change.v1` | 12 | I1, I2, P, W2, R2, W1, R1, W3, R3, I3, I4, C. |
+| Each round, `web.private-object-read.v1` | 15 | One retained original per dispatched action: I1, I2, P, P2, F0–F4, I3, I4, and C with two DELETEs and up to two confirming reads. Identity probes cite the originals of their own flows. |
+| Each round, `web.forbidden-state-change.v1` | 13 | I1, I2, P, W2, R2, W1, R1, W3, R3, I3, I4, C with its DELETE and up to one confirming read. |
+
+Since bn-3e9a a removal answered with a 2xx other than `204` is followed by
+one owner read in the same `C` step, and that read's original is cited like
+any other. The table counts those reads, so the bound holds for any target;
+a `204` removal sends none and its record cites fewer inputs. The limit is
+still 3 rounds for both oracles: (64 − 18) / 15 = 3 and (64 − 18) / 13 = 3.
+The measurements below predate the change; the fixture answers `204`, so its
+records cite the same inputs as before.
 | Fixed, per record | 18 at most | The experiment (1), the edit-surface observations at start and end (2), and up to 15 Teapot accounting readings: job list, pass and macro dry run before the run, then pass and job list after it, each between two engine version reads. Readings that Investigation retains as one artifact count once. |
 
 Measured on the native pins (`just record-cap-check`), the 3-round records
@@ -81,7 +89,7 @@ cite:
 3. **A larger input limit.** The pinned build has no such limit to raise. It
    needs a new pin and an upstream request.
 4. **Fewer fixed inputs.** If the accounting readings were bundled into one
-   artifact, the fixed inputs would be 4. That gives (64 − 4) / 13 = 4
+   artifact, the fixed inputs would be 4. That gives (64 − 4) / 15 = 4
    rounds, which does not help a run of 10 or 80 rounds.
 
 ## Decision 3: how linked records are built (bn-2a1o)

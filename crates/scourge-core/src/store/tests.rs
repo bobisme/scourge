@@ -157,6 +157,42 @@ fn cleanup_outcome_is_durable_without_erasing_an_oracle_result() {
     ];
     assert!(store.record_cleanup(&run.id, &false_complete).is_err());
 
+    // A removal answered 200 completes only through its confirming read's
+    // complete terminal flow after the removal's own (bn-3e9a).
+    let read = |object: &str, flow_id, completeness| Flow {
+        step: format!("C.{object}.read.request").parse().unwrap(),
+        flow_id,
+        original: None,
+        completeness,
+        decoder: None,
+    };
+    false_complete.response_status = Some(200);
+    for flows in [
+        vec![complete_primary.clone()],
+        vec![read("primary", Some(78), Completeness::Complete)],
+        vec![
+            complete_primary.clone(),
+            read("control", Some(78), Completeness::Complete),
+        ],
+        vec![
+            complete_primary.clone(),
+            read("primary", Some(78), Completeness::Partial),
+        ],
+        vec![
+            complete_primary.clone(),
+            read("primary", None, Completeness::Missing),
+        ],
+    ] {
+        false_complete.flows = flows;
+        assert!(store.record_cleanup(&run.id, &false_complete).is_err());
+    }
+    false_complete.response_status = Some(204);
+    false_complete.flows = vec![
+        complete_primary.clone(),
+        read("primary", Some(78), Completeness::Complete),
+    ];
+    assert!(store.record_cleanup(&run.id, &false_complete).is_err());
+
     let complete_primary_array = [complete_primary.clone()];
     let flow_json = json(&complete_primary_array).unwrap();
     let sibling_flow_json = json(&[Flow {
@@ -5309,4 +5345,73 @@ fn lead_scoped_event_reads_search_the_lead_event_index() {
             "{plan:#?}"
         );
     }
+}
+
+/// Migration 25 rebuilds `run_cleanup` to admit a removal confirmed by its
+/// owner read (bn-3e9a): every row and every trigger survives the rebuild.
+#[test]
+fn migration_v25_keeps_cleanup_rows_and_their_triggers() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("v24.sqlite3");
+    let mut db = Connection::open(&path).unwrap();
+    register_store_functions(&db).unwrap();
+    let transaction = db.transaction().unwrap();
+    for migration in &MIGRATIONS[..24] {
+        transaction.execute_batch(migration).unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO engagements (id, head_sequence, head_digest) VALUES ('legacy', 0, NULL)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO runs (id, engagement_id, request_key, experiment_digest, state, flags,
+                 effects, oracle_result, reproduction, cleanup)
+             VALUES ('run_legacy', 'legacy', 'rk_legacy', ?1, 'finalized', '[]',
+                 'none', 'invalid', 'not_attempted', 'unknown')",
+            [Sha256Digest::of(b"legacy experiment").as_str()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO run_cleanup (run_id, round, object, plant_step, plant_request_digest,
+                 object_id, ownership, cleanup_step, cleanup_request_digest, flow_id_floor,
+                 instrument_reference, effects, response_status, flow_refs, outcome)
+             VALUES ('run_legacy', '1', 'primary', '3', ?1, NULL, 'pending', NULL, NULL, NULL,
+                 NULL, NULL, NULL, '[]', 'owed')",
+            [Sha256Digest::of(b"legacy plant").as_str()],
+        )
+        .unwrap();
+    let triggers = |db: &rusqlite::Transaction<'_>| {
+        db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = triggers(&transaction);
+    transaction.execute_batch(MIGRATIONS[24]).unwrap();
+    assert_eq!(triggers(&transaction), before);
+    let (rows, table): (i64, String) = transaction
+        .query_row(
+            "SELECT (SELECT count(*) FROM run_cleanup WHERE run_id='run_legacy' AND outcome='owed'),
+                    (SELECT sql FROM sqlite_schema WHERE name='run_cleanup')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(table.contains("C.primary.read.request"));
+    // No trigger still names the table the rebuild dropped.
+    let stale: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%run_cleanup_before_confirm%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0);
 }

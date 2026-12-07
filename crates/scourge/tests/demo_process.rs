@@ -1811,7 +1811,9 @@ fn engagement_check_passes_on_the_development_fixture_and_leaves_no_object() {
         printed["plan"]["effects"],
         serde_json::json!(["observe", "plant"])
     );
-    assert_eq!(printed["plan"]["sends"], 2 + 2 * 12);
+    // Each property: plant, removal, and the owner read that would confirm a
+    // removal answered with a 2xx other than 204 (bn-3e9a).
+    assert_eq!(printed["plan"]["sends"], 2 + 3 * 12);
     let checked: Value = scourge_core::wire::from_slice(&out.stdout).unwrap();
     assert_eq!(checked["result"], "passed", "{checked}");
     assert_eq!(checked["effects"], "observed");

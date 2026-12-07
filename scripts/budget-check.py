@@ -77,9 +77,11 @@ SCHEMA = "scourge.budget-check.v1"
 require = matrix.require
 RowFailure = matrix.RowFailure
 PAUSE_POINT = f"{cancel.PAUSE}@{cancel.PLANT}"
-# One compiled round is 35 requests (verify --plan); the default is two rounds.
-ONE_ROUND = 35
-TWO_ROUNDS = 70
+# One compiled round is 41 requests (verify --plan): 35 for its dispatches and
+# 6 for the two owner reads that confirm a removal answered with a 2xx other
+# than 204 (bn-3e9a). The default is two rounds.
+ONE_ROUND = 41
+TWO_ROUNDS = 82
 
 
 class Lane:
@@ -319,7 +321,7 @@ def unattributed(accounting: dict) -> None:
 
 
 def budget_exhausted(lane: Lane) -> str:
-    # 60 units: below a default two-round run (70 requests), above one round.
+    # 60 units: below a default two-round run (82 requests), above one round.
     bound = lane.bind(ceiling=60)
     lead = bound.lead()
     plan = bound.ok("verify", lead, "--plan")["experiment"]

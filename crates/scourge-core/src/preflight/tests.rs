@@ -473,10 +473,12 @@ impl PreflightServices for FakeServices {
         assert!(sessions.contains(&plan.macro_session));
         assert_eq!(plan.macro_name.as_str(), "create-order");
         assert_eq!(plan.expected_macro_requests, 1);
-        assert_eq!(plan.requests_per_round, 35);
+        // 35 for the dispatches and 6 for the two confirming reads a round's
+        // removals may add (bn-3e9a).
+        assert_eq!(plan.requests_per_round, 41);
         assert_eq!(
             plan.required_requests,
-            35_u64.checked_mul(plan.round_count).unwrap()
+            41_u64.checked_mul(plan.round_count).unwrap()
         );
         assert_eq!(binding.pass_digest, &pass_digest());
         if let Some((path, scope, key)) = &self.durable {
@@ -612,8 +614,8 @@ fn success_declares_before_adapters_and_links_exact_evidence_readback() {
 
     assert!(prepared.holds_locks());
     assert_eq!(prepared.execution_plan().round_count, 1);
-    assert_eq!(prepared.execution_plan().requests_per_round, 35);
-    assert_eq!(prepared.execution_plan().required_requests, 35);
+    assert_eq!(prepared.execution_plan().requests_per_round, 41);
+    assert_eq!(prepared.execution_plan().required_requests, 41);
     assert_eq!(
         services.calls.lock().unwrap().as_slice(),
         ["admit", "record", "read"]
@@ -1204,7 +1206,7 @@ fn only_validated_preflight_plans_can_gain_execution_eligibility() {
     let fixture = Fixture::new();
     let mut forged_experiment = fixture.run();
     forged_experiment.experiment_digest = Sha256Digest::of(b"unvalidated experiment");
-    let bad_rounds = verify_input(&fixture.claim.lead, MAX_SAFE_INTEGER / 35 + 1);
+    let bad_rounds = verify_input(&fixture.claim.lead, MAX_SAFE_INTEGER / 41 + 1);
     let overflow = fixture.run();
     let mut writer = fixture.store.borrow_mut();
     let keys = BTreeSet::from(["resource:unvalidated".to_owned()]);
@@ -1451,8 +1453,8 @@ fn compiled_budget_binds_n_rounds_and_refuses_zero_or_overflow_before_admission(
     )
     .unwrap();
     assert_eq!(prepared.execution_plan().round_count, 3);
-    assert_eq!(prepared.execution_plan().requests_per_round, 35);
-    assert_eq!(prepared.execution_plan().required_requests, 105);
+    assert_eq!(prepared.execution_plan().requests_per_round, 41);
+    assert_eq!(prepared.execution_plan().required_requests, 123);
     let passive = registered_execution_plan(prepared.experiment(), &fixture.engagement, 3).unwrap();
     assert_eq!(&passive, prepared.execution_plan());
     assert_eq!(
@@ -1466,10 +1468,11 @@ fn compiled_budget_binds_n_rounds_and_refuses_zero_or_overflow_before_admission(
         ]
     );
     assert_eq!(passive.dispatches.last().unwrap().actions, 2);
+    assert_eq!(passive.dispatches.last().unwrap().confirm_reads, 2);
     drop(prepared);
 
-    let max_admitted_rounds = crate::json_input::MAX_SAFE_INTEGER / 35;
-    assert_eq!(max_admitted_rounds, 257_348_550_135_456);
+    let max_admitted_rounds = crate::json_input::MAX_SAFE_INTEGER / 41;
+    assert_eq!(max_admitted_rounds, 219_687_786_700_999);
     let fixture = Fixture::new();
     let run = fixture.run();
     let services = fake_for(&fixture, &run);
@@ -1486,14 +1489,14 @@ fn compiled_budget_binds_n_rounds_and_refuses_zero_or_overflow_before_admission(
     assert_eq!(prepared.execution_plan().round_count, max_admitted_rounds);
     assert_eq!(
         prepared.execution_plan().required_requests,
-        max_admitted_rounds * 35
+        max_admitted_rounds * 41
     );
     assert_eq!(
         prepared.execution_plan().required_requests,
-        9_007_199_254_740_960
+        9_007_199_254_740_959
     );
     assert!(prepared.execution_plan().required_requests <= crate::json_input::MAX_SAFE_INTEGER);
-    assert!(prepared.execution_plan().required_requests + 35 > crate::json_input::MAX_SAFE_INTEGER);
+    assert!(prepared.execution_plan().required_requests + 41 > crate::json_input::MAX_SAFE_INTEGER);
     for round_count in [0, crate::json_input::MAX_SAFE_INTEGER + 1, u64::MAX] {
         let error =
             registered_execution_plan(prepared.experiment(), &fixture.engagement, round_count)

@@ -1215,18 +1215,26 @@ fn project_recipe(experiment: &mut Value, plan: &RegisteredExecutionPlan) {
             .map(|dispatch| dispatch.flow)
             .collect::<Vec<_>>()
     );
+    // A removal answered with a 2xx other than 204 is confirmed by one owner
+    // read (bn-3e9a): the step lists those reads, and the per-round action
+    // total and compiled bound count them.
     experiment["dispatches_per_round"] = json!(
         dispatches
             .iter()
-            .map(|dispatch| json!({
-                "flow": dispatch.flow, "actions": dispatch.actions,
-            }))
+            .map(|dispatch| {
+                let mut entry = json!({"flow": dispatch.flow, "actions": dispatch.actions});
+                if dispatch.confirm_reads > 0 {
+                    entry["confirm_reads"] = json!(dispatch.confirm_reads);
+                    entry["confirm_reads_only_if"] = json!("removal_unconfirmed");
+                }
+                entry
+            })
             .collect::<Vec<_>>()
     );
     experiment["actions_per_round"] = json!(
         dispatches
             .iter()
-            .map(|dispatch| dispatch.actions)
+            .map(|dispatch| dispatch.actions + dispatch.confirm_reads)
             .sum::<u64>()
     );
     experiment["compiled_requests_per_round"] = json!(plan.requests_per_round);
@@ -1921,16 +1929,18 @@ mod tests {
                     principal: PlannedPrincipal::Owner,
                     session: "alice_verify".parse().unwrap(),
                     actions: 1,
+                    confirm_reads: 0,
                 },
                 PlannedDispatch {
                     flow: "C",
                     principal: PlannedPrincipal::Owner,
                     session: "alice_verify".parse().unwrap(),
                     actions: 2,
+                    confirm_reads: 2,
                 },
             ],
-            requests_per_round: 9,
-            required_requests: 18,
+            requests_per_round: 15,
+            required_requests: 30,
             macro_name: "test".parse().unwrap(),
             macro_session: "alice_verify".parse().unwrap(),
             expected_macro_requests: 1,
@@ -1942,10 +1952,13 @@ mod tests {
             json!({
                 "rounds": 2,
                 "flows_per_round": ["P1", "C"],
-                "dispatches_per_round": [{"flow": "P1", "actions": 1}, {"flow": "C", "actions": 2}],
-                "actions_per_round": 3,
-                "compiled_requests_per_round": 9,
-                "compiled_required_requests": 18,
+                "dispatches_per_round": [
+                    {"flow": "P1", "actions": 1},
+                    {"flow": "C", "actions": 2, "confirm_reads": 2, "confirm_reads_only_if": "removal_unconfirmed"},
+                ],
+                "actions_per_round": 5,
+                "compiled_requests_per_round": 15,
+                "compiled_required_requests": 30,
             })
         );
     }

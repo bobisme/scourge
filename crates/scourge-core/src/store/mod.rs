@@ -74,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("022_lead_event_index.sql"),
     include_str!("023_run_acquisition_failures.sql"),
     include_str!("024_sealed_capture.sql"),
+    include_str!("025_confirmed_removal.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -4327,16 +4328,31 @@ fn cleanup_step_growth_allowed(
     Ok(true)
 }
 
+/// The object a cleanup flow belongs to: its removal's flows
+/// (`C.OBJECT.ROLE`) and its confirming read's (`C.OBJECT.read.ROLE`,
+/// bn-3e9a).
 fn cleanup_flow_role(flow: &crate::wire::Flow) -> Option<CleanupObjectRole> {
-    match flow.step.as_str() {
-        "C.primary.request" | "C.primary.redirect" | "C.primary.login" | "C.primary.retry" => {
-            Some(CleanupObjectRole::Primary)
-        }
-        "C.control.request" | "C.control.redirect" | "C.control.login" | "C.control.retry" => {
-            Some(CleanupObjectRole::Control)
-        }
+    let rest = flow.step.as_str().strip_prefix("C.")?;
+    let (object, role) = rest.split_once('.')?;
+    let role = role.strip_prefix("read.").unwrap_or(role);
+    if !matches!(role, "request" | "redirect" | "login" | "retry") {
+        return None;
+    }
+    match object {
+        "primary" => Some(CleanupObjectRole::Primary),
+        "control" => Some(CleanupObjectRole::Control),
         _ => None,
     }
+}
+
+/// Whether a cleanup flow is a confirming read's.
+fn confirming_flow(flow: &crate::wire::Flow) -> bool {
+    flow.step
+        .as_str()
+        .split('.')
+        .nth(2)
+        .is_some_and(|segment| segment == "read")
+        && cleanup_flow_role(flow).is_some()
 }
 
 fn keyed_cleanup_authority(
@@ -4675,23 +4691,39 @@ fn cleanup_record_coherent(cleanup: &RunCleanup) -> bool {
         (CleanupOwnership::Established, CleanupObjectOutcome::Owed) => no_result,
         (CleanupOwnership::Established, CleanupObjectOutcome::InFlight) => intent,
         (CleanupOwnership::Established, CleanupObjectOutcome::Complete) => {
+            let removal = cleanup
+                .instrument_reference
+                .as_ref()
+                .and_then(cleanup_flow_reference);
+            let terminal = |flow: &crate::wire::Flow| {
+                matches!(
+                    flow.step.as_str().rsplit('.').next(),
+                    Some("request" | "retry")
+                ) && flow.completeness == crate::wire::Completeness::Complete
+                    && flow.flow_id.is_some()
+            };
+            let removed = cleanup.flows.iter().position(confirming_flow);
             intent
-                && cleanup.instrument_reference.is_some()
+                && removal.is_some()
                 && cleanup.effects == Some(Effect::Observed)
-                && cleanup.response_status == Some(204)
-                && cleanup.flows.last().is_some_and(|flow| {
-                    matches!(
-                        flow.step.as_str().rsplit('.').next(),
-                        Some("request" | "retry")
-                    ) && flow.completeness == crate::wire::Completeness::Complete
-                        && flow.flow_id.is_some_and(|flow_id| {
-                            cleanup
-                                .instrument_reference
-                                .as_ref()
-                                .and_then(cleanup_flow_reference)
-                                == Some(flow_id)
-                        })
-                })
+                && match (cleanup.response_status, removed) {
+                    // The removal's own 204 is its last, complete flow.
+                    (Some(204), None) => cleanup
+                        .flows
+                        .last()
+                        .is_some_and(|flow| terminal(flow) && flow.flow_id == removal),
+                    // Another 2xx is confirmed by the owner read that follows
+                    // the removal's complete terminal flow (bn-3e9a).
+                    (Some(status), Some(read)) if (200..300).contains(&status) => {
+                        read > 0
+                            && cleanup.flows[read - 1].flow_id == removal
+                            && terminal(&cleanup.flows[read - 1])
+                            && !confirming_flow(&cleanup.flows[read - 1])
+                            && cleanup.flows[read..].iter().all(confirming_flow)
+                            && cleanup.flows.last().is_some_and(terminal)
+                    }
+                    _ => false,
+                }
         }
         (CleanupOwnership::Established, CleanupObjectOutcome::Failed) => {
             intent

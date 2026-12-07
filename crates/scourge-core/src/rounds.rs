@@ -820,6 +820,14 @@ pub(crate) struct RequestAction {
     body: Option<String>,
     #[serde(skip)]
     cleanup_object: Option<CleanupObjectRole>,
+    /// A removal's confirming read: the owner `GET` of the object's read
+    /// route, sent only when the removal is answered with a 2xx other than
+    /// `204` (bn-3e9a). Its own request is bound when it is sent.
+    #[serde(skip)]
+    confirm: Option<String>,
+    /// This action is a removal's confirming read.
+    #[serde(skip)]
+    confirming: bool,
 }
 
 /// Exact effectful action retained inside Investigation for refusal recovery.
@@ -884,13 +892,38 @@ impl RequestAction {
             headers: Vec::new(),
             body: None,
             cleanup_object: None,
+            confirm: None,
+            confirming: false,
         }
     }
 
-    fn cleanup(url: WireText, session: SessionName, object: CleanupObjectRole) -> Self {
+    fn cleanup(
+        url: WireText,
+        session: SessionName,
+        object: CleanupObjectRole,
+        confirm: WireText,
+    ) -> Self {
         let mut action = Self::send(Method::Delete, url, session);
         action.cleanup_object = Some(object);
+        action.confirm = Some(confirm.as_str().to_owned());
         action
+    }
+
+    /// The confirming read of this removal: the same owner session and
+    /// object, `GET` of the object's read route.
+    fn confirmation(&self) -> Option<Self> {
+        let url = self.confirm.as_ref()?;
+        Some(Self {
+            kind: "send",
+            method: Method::Get,
+            url: url.clone(),
+            session: self.session.clone(),
+            headers: Vec::new(),
+            body: None,
+            cleanup_object: self.cleanup_object,
+            confirm: None,
+            confirming: true,
+        })
     }
 
     pub(crate) fn plant(
@@ -932,6 +965,8 @@ impl RequestAction {
             headers: vec![format!("Content-Type: {}", body.content_type())],
             body: Some(encoded),
             cleanup_object: None,
+            confirm: None,
+            confirming: false,
         })
     }
 
@@ -953,6 +988,8 @@ impl RequestAction {
             headers: vec!["Content-Type: application/json".to_owned()],
             body: Some(serde_json::to_string(&body).map_err(|_| RoundError::Wire)?),
             cleanup_object: None,
+            confirm: None,
+            confirming: false,
         })
     }
 
@@ -1487,7 +1524,7 @@ pub(crate) fn refusal_from_authority(
     Some(refusal)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ActionExecution {
     reference: WireText,
     effect: Effect,
@@ -3223,6 +3260,7 @@ fn cleanup_objects<I: RoundIo>(
                 item_url(origin, &operations.shape.delete, id)?,
                 operations.owner_session.clone(),
                 *object,
+                item_url(origin, &operations.read_path, id)?,
             ))
         })
         .collect::<Result<Vec<_>, RoundError>>()?;
@@ -3322,16 +3360,45 @@ fn cleanup_outcome(
     status: Option<u16>,
     flows: &[AcquiredFlow],
 ) -> CleanupObjectOutcome {
-    removal_outcome(
-        effect,
-        status,
-        terminal_flow(flows)
-            .is_some_and(|flow| flow.reference.completeness == Completeness::Complete),
-    )
+    removal_outcome(effect, status, terminal_complete(flows))
+}
+
+fn terminal_complete(flows: &[AcquiredFlow]) -> bool {
+    terminal_flow(flows).is_some_and(|flow| flow.reference.completeness == Completeness::Complete)
+}
+
+/// Whether a removal's answer is confirmed by one owner read before it can
+/// clear the obligation: an observed 2xx other than `204` whose terminal flow
+/// is complete (bn-3e9a). Many targets answer DELETE with `200`; the status
+/// alone says nothing about whether the object is gone.
+pub(crate) fn removal_needs_confirmation(
+    effect: Effect,
+    status: Option<u16>,
+    terminal_complete: bool,
+) -> bool {
+    effect == Effect::Observed
+        && terminal_complete
+        && status.is_some_and(|status| (200..300).contains(&status) && status != 204)
+}
+
+/// The outcome of a removal the owner's confirming read observed: an observed
+/// `404` or `410` with a complete terminal flow shows the object gone.
+/// Anything else, including no observation, leaves the removal unknown; the
+/// read is never repeated.
+pub(crate) fn confirmed_removal_outcome(
+    effect: Effect,
+    status: Option<u16>,
+    terminal_complete: bool,
+) -> CleanupObjectOutcome {
+    match (effect, status) {
+        (Effect::Observed, Some(404 | 410)) if terminal_complete => CleanupObjectOutcome::Complete,
+        _ => CleanupObjectOutcome::Unknown,
+    }
 }
 
 /// One removal's outcome. Only an observed `204` with a complete terminal
-/// flow clears the obligation.
+/// flow clears the obligation by itself; a removal for which
+/// [`removal_needs_confirmation`] holds is settled by its confirming read.
 pub(crate) fn removal_outcome(
     effect: Effect,
     status: Option<u16>,
@@ -3441,9 +3508,20 @@ fn execute_step<I: RoundIo>(
             );
         }};
     }
-    for action in &actions {
+    // A removal answered with a 2xx other than 204 is followed at once by
+    // its confirming read (bn-3e9a). The read is queued here, never planned
+    // again, so a step is the only place it is ever sent.
+    let mut queue = actions
+        .into_iter()
+        .collect::<std::collections::VecDeque<_>>();
+    let mut unconfirmed: Option<ActionExecution> = None;
+    while let Some(action) = queue.pop_front() {
+        let action = &action;
         let object = action.cleanup_object;
-        if let Some(object) = object {
+        let read = if action.confirming { "read." } else { "" };
+        if let Some(object) = object
+            && !action.confirming
+        {
             begin_cleanup_action(store, run, round, object, floor)?;
         }
         let action_start = acquired.len();
@@ -3464,12 +3542,14 @@ fn execute_step<I: RoundIo>(
                     primary_reference = None;
                     if !step.flows.is_empty() {
                         let role = match object {
-                            Some(CleanupObjectRole::Primary) => "C.primary.request",
-                            Some(CleanupObjectRole::Control) => "C.control.request",
+                            Some(CleanupObjectRole::Primary) => "primary",
+                            Some(CleanupObjectRole::Control) => "control",
                             None => fail_step!(RoundError::AdmissionMismatch, object),
                         };
                         let missing = Flow {
-                            step: role.parse().expect("compiled cleanup role"),
+                            step: format!("C.{role}.{read}request")
+                                .parse()
+                                .expect("compiled cleanup role"),
                             flow_id: None,
                             original: None,
                             completeness: Completeness::Missing,
@@ -3513,7 +3593,9 @@ fn execute_step<I: RoundIo>(
         if primary_reference.is_none() {
             primary_reference = Some(action_reference.clone());
         }
-        if let Some(object) = object {
+        if let Some(object) = object
+            && !action.confirming
+        {
             update_cleanup_action(
                 store,
                 run,
@@ -3537,7 +3619,7 @@ fn execute_step<I: RoundIo>(
                     Some(CleanupObjectRole::Control) => "control",
                     None => fail_step!(RoundError::AdmissionMismatch, object),
                 };
-                format!("C.{object}.{}", flow_role(sent.role))
+                format!("C.{object}.{read}{}", flow_role(sent.role))
             } else {
                 format!("{}.{}", contract.as_str(), flow_role(sent.role))
             };
@@ -3636,21 +3718,55 @@ fn execute_step<I: RoundIo>(
             io.after_cleanup_flow_commit(&step)?;
         }
         if let Some(object) = object {
-            update_cleanup_action(
-                store,
-                run,
-                round,
-                object,
-                action_execution.reference.clone(),
+            // The removal's own answer is kept on its object; a confirming
+            // read adds its flows after the removal's and decides the
+            // outcome. Only an observed 404 or 410 shows the object gone.
+            let (removal, flows, outcome) = if action.confirming {
+                let removal = match unconfirmed.take() {
+                    Some(removal) => removal,
+                    None => fail_step!(RoundError::AdmissionMismatch, Some(object)),
+                };
+                let outcome = confirmed_removal_outcome(
+                    action_execution.effect,
+                    action_execution.status,
+                    terminal_complete(&action_execution.flows),
+                );
+                let flows = [removal.flows.as_slice(), action_execution.flows.as_slice()].concat();
+                (removal, flows, Some(outcome))
+            } else if removal_needs_confirmation(
                 action_execution.effect,
                 action_execution.status,
-                &action_execution.flows,
-                cleanup_outcome(
+                terminal_complete(&action_execution.flows),
+            ) && let Some(confirmation) = action.confirmation()
+            {
+                queue.push_front(confirmation);
+                unconfirmed = Some(action_execution.clone());
+                (action_execution.clone(), Vec::new(), None)
+            } else {
+                let outcome = cleanup_outcome(
                     action_execution.effect,
                     action_execution.status,
                     &action_execution.flows,
-                ),
-            )?;
+                );
+                (
+                    action_execution.clone(),
+                    action_execution.flows.clone(),
+                    Some(outcome),
+                )
+            };
+            if let Some(outcome) = outcome {
+                update_cleanup_action(
+                    store,
+                    run,
+                    round,
+                    object,
+                    removal.reference,
+                    removal.effect,
+                    removal.status,
+                    &flows,
+                    outcome,
+                )?;
+            }
         }
         action_executions.push(action_execution);
         // Teapot's session CSRF tracking replaced a token value this send
@@ -4432,7 +4548,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         let change = record_limit(crate::verification::state_change::registry::ORACLE_ID);
         assert_eq!(
             (read.inputs_per_round, read.fixed_inputs, read.max_inputs),
-            (13, 18, 64)
+            (15, 18, 64)
         );
         assert_eq!(
             (
@@ -4440,7 +4556,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 change.fixed_inputs,
                 change.max_inputs
             ),
-            (12, 18, 64)
+            (13, 18, 64)
         );
         for limit in [read, change] {
             assert_eq!(limit.max_rounds, 3);
@@ -4691,6 +4807,8 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         plant_response: Option<Vec<u8>>,
         plant_readback_status: Option<u16>,
         delete_statuses: Vec<u16>,
+        /// Every 2xx removal takes the object away, not only a `204`.
+        delete_gone: bool,
         delete_readback_status: Option<u16>,
         delete_statusless: Option<usize>,
         delete_not_sent: Option<crate::teapot::NotSentReason>,
@@ -4751,7 +4869,12 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             }
             if action.method == Method::Get {
                 let id = action.url.rsplit('/').next().unwrap();
-                return serde_json::to_vec(self.objects.get(id).unwrap()).unwrap();
+                // A removed object reads as a 404 with an empty body.
+                return self
+                    .objects
+                    .get(id)
+                    .map(|object| serde_json::to_vec(object).unwrap())
+                    .unwrap_or_default();
             }
             Vec::new()
         }
@@ -4828,12 +4951,21 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                     .get(self.next_object as usize - 1)
                     .copied()
                     .unwrap_or(201)
+            } else if action.method == Method::Get
+                && !action.url.ends_with("/app/api/me")
+                && !self
+                    .objects
+                    .contains_key(action.url.rsplit('/').next().unwrap())
+            {
+                404
             } else {
                 200
             };
             let statusless =
                 action.method == Method::Delete && self.delete_statusless == Some(self.deletes);
-            if action.method == Method::Delete && status == 204 {
+            if action.method == Method::Delete
+                && (status == 204 || self.delete_gone && (200..300).contains(&status))
+            {
                 let object = action.url.rsplit('/').next().unwrap();
                 self.objects.remove(object);
             }
@@ -6383,6 +6515,211 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
             Cleanup::Partial
         );
         assert_eq!(io.objects.len(), 1);
+        // The 202 was confirmed by one owner read, which found the object
+        // still there (bn-3e9a); the 204 was not.
+        assert_eq!(confirming_reads(&io), [CleanupObjectRole::Primary]);
+        assert_eq!(
+            rounds[0].cleanup[0]
+                .flows
+                .iter()
+                .map(|flow| flow.step.as_str())
+                .collect::<Vec<_>>(),
+            ["C.primary.request", "C.primary.read.request"]
+        );
+    }
+
+    /// The owner reads sent after a removal in a round's cleanup, by the
+    /// object each one read.
+    fn confirming_reads(io: &FakeIo) -> Vec<CleanupObjectRole> {
+        io.requests
+            .windows(2)
+            .filter(|pair| pair[0].method == Method::Delete && pair[1].method == Method::Get)
+            .map(|pair| {
+                assert!(pair[1].confirming);
+                assert_eq!(pair[1].session, pair[0].session);
+                assert_eq!(
+                    pair[1].url.rsplit('/').next(),
+                    pair[0].url.rsplit('/').next()
+                );
+                pair[1].cleanup_object.unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn round_cleanup_confirms_a_200_removal_by_one_owner_read() {
+        let (manifest, experiment) = fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        // The object is gone: the read answers 404 and the removal is complete.
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let mut io = FakeIo {
+            delete_statuses: vec![200, 200],
+            delete_gone: true,
+            ..FakeIo::default()
+        };
+        let mut state = AcquisitionState::default();
+        let rounds = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut CanaryMint::new(CounterEntropy { next: 300 }),
+            &mut io,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            confirming_reads(&io),
+            [CleanupObjectRole::Primary, CleanupObjectRole::Control]
+        );
+        let reads = io
+            .requests
+            .iter()
+            .filter(|action| action.confirming)
+            .collect::<Vec<_>>();
+        for read in &reads {
+            assert_eq!(read.session, operations.owner_session.as_str());
+            assert!(read.url.starts_with("http://127.0.0.1:3000"));
+            let id = read.url.rsplit('/').next().unwrap();
+            assert_eq!(
+                read.url,
+                item_url(&origin, &operations.read_path, id)
+                    .unwrap()
+                    .as_str()
+            );
+        }
+        for (cleanup, object) in rounds[0].cleanup.iter().zip(["primary", "control"]) {
+            assert_eq!(cleanup.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(cleanup.response_status, Some(200));
+            assert_eq!(cleanup.effects, Some(Effect::Observed));
+            assert_eq!(
+                cleanup
+                    .flows
+                    .iter()
+                    .map(|flow| flow.step.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                [
+                    format!("C.{object}.request"),
+                    format!("C.{object}.read.request")
+                ]
+            );
+            // The removal's own flow stays its reference; the read's flow is
+            // its evidence.
+            assert_eq!(
+                cleanup.instrument_reference.as_ref().unwrap().as_str(),
+                format!("flow:{}", cleanup.flows[0].flow_id.unwrap())
+            );
+        }
+        assert!(io.objects.is_empty());
+        assert_eq!(
+            store.recover_run(&run.id).unwrap().cleanup,
+            Cleanup::Complete
+        );
+        // The C step holds both removals and both reads, each original
+        // retained under its own key.
+        let finalized = io.finalize(Completion::Complete).unwrap();
+        let mut rounds = rounds;
+        link_originals(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &mut state,
+            &finalized,
+            0,
+        )
+        .unwrap();
+        refresh_round_cleanup(&store, &run.id, &mut rounds).unwrap();
+        assert!(
+            rounds[0]
+                .cleanup
+                .iter()
+                .flat_map(|cleanup| &cleanup.flows)
+                .all(|flow| flow.original.is_some())
+        );
+        assert_eq!(
+            store.recover_run(&run.id).unwrap().cleanup,
+            Cleanup::Complete
+        );
+        // The round's C observation is still a removal, never a read, and
+        // its cleanup names both objects removed.
+        refresh_round_originals(&mut rounds, &state).unwrap();
+        let observations = crate::verification::record::observations_from_acquired(
+            &run.id,
+            &experiment,
+            &rounds[0],
+        )
+        .unwrap();
+        let c = observations
+            .flows
+            .iter()
+            .find(|flow| flow.flow == crate::verification::FlowId::C)
+            .unwrap();
+        assert_eq!(c.original, rounds[0].cleanup[1].flows[0].original);
+        assert_eq!(c.cleanup.as_ref().unwrap().removed.len(), 2);
+
+        // The object is still there: the read answers 200 and the removal
+        // stays unknown. The read is sent once and never repeated.
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut io = FakeIo {
+            delete_statuses: vec![200, 200],
+            ..FakeIo::default()
+        };
+        let rounds = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut CanaryMint::new(CounterEntropy { next: 300 }),
+            &mut io,
+            &mut AcquisitionState::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            confirming_reads(&io),
+            [CleanupObjectRole::Primary, CleanupObjectRole::Control]
+        );
+        assert_eq!(
+            io.requests
+                .iter()
+                .filter(|action| action.confirming)
+                .count(),
+            2
+        );
+        assert!(
+            rounds[0]
+                .cleanup
+                .iter()
+                .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Unknown
+                    && cleanup.response_status == Some(200)
+                    && cleanup.flows.len() == 2)
+        );
+        assert_eq!(
+            store.recover_run(&run.id).unwrap().cleanup,
+            Cleanup::Unknown
+        );
+
+        // A 204 removal sends no read.
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut io = FakeIo::default();
+        acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            1,
+            &mut CanaryMint::new(CounterEntropy { next: 300 }),
+            &mut io,
+            &mut AcquisitionState::default(),
+        )
+        .unwrap();
+        assert!(confirming_reads(&io).is_empty());
+        assert!(io.requests.iter().all(|action| !action.confirming));
+        assert_eq!(
+            store.recover_run(&run.id).unwrap().cleanup,
+            Cleanup::Complete
+        );
     }
 
     #[test]

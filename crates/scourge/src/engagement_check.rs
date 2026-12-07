@@ -221,10 +221,12 @@ fn write_plan_text(plan: &Value, stream: &mut impl Write) -> io::Result<()> {
     )?;
     for dispatch in plan["dispatches"].as_array().into_iter().flatten() {
         let field = |name: &str| dispatch[name].as_str().unwrap_or("");
-        let condition = if dispatch["only_if"].is_string() {
-            "  only if the plant's response establishes creation"
-        } else {
-            ""
+        let condition = match dispatch["only_if"].as_str() {
+            Some("creation_established") => "  only if the plant's response establishes creation",
+            Some("removal_unconfirmed") => {
+                "  only if the removal answers a 2xx other than 204; 404 or 410 confirms it"
+            }
+            _ => "",
         };
         writeln!(
             stream,
@@ -374,11 +376,14 @@ mod tests {
         let text = String::from_utf8(stream).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines[0], "effects  observe plant");
-        assert_eq!(lines[1], format!("requests  {}", 3 * (2 + 2 * 11)));
+        assert_eq!(lines[1], format!("requests  {}", 3 * (2 + 3 * 11)));
         assert!(lines.contains(&"principal.alice  I  operation.identity.probe  observe  as alice"));
         assert!(lines.contains(&"property.orders  P  operation.orders.create  plant  as alice"));
         assert!(lines.contains(
             &"property.orders  C  operation.orders.delete  plant  as alice  only if the plant's response establishes creation"
+        ));
+        assert!(lines.contains(
+            &"property.orders  C  operation.orders.read  observe  as alice  only if the removal answers a 2xx other than 204; 404 or 410 confirms it"
         ));
         assert_eq!(
             lines.last(),

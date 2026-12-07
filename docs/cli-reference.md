@@ -585,7 +585,7 @@ Options:
 Examples:
   scourge engagement check --plan
 
-Operator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established.
+Operator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established. A removal answered with a 2xx other than 204 is followed by one read of the object as its owner, through the property's read route; only a 404 or 410 there completes it, and anything else leaves cleanup unknown (EFFECT_UNKNOWN). The read is never repeated.
 
 scourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy.
 ```

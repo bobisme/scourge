@@ -1824,7 +1824,11 @@ fn selected_acquired(flows: &[AcquiredFlow]) -> BTreeMap<RoundFlow, (usize, &Acq
     let mut selected = BTreeMap::new();
     for (position, flow) in flows.iter().enumerate() {
         let role = flow.reference.step.as_str().rsplit('.').next();
-        if matches!(role, Some("request" | "retry")) {
+        // A removal's confirming read (`C.OBJECT.read.ROLE`, bn-3e9a) is
+        // cleanup evidence, never the round's C observation.
+        let confirming = flow.contract == RoundFlow::C
+            && flow.reference.step.as_str().split('.').nth(2) == Some("read");
+        if matches!(role, Some("request" | "retry")) && !confirming {
             selected.insert(flow.contract, (position, flow));
         }
     }

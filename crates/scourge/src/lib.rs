@@ -194,7 +194,7 @@ pub enum EngagementCommand {
     /// Probe each principal and plant and remove each property once, naming
     /// stanzas that cannot support an oracle.
     #[command(
-        after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established.\n\nscourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy."
+        after_help = "Examples:\n  scourge engagement check --plan\n\nOperator command, not on the agent's path. The effects are printed to stderr before anything is sent. Without --plan it persists a run, then sends each identity probe and each plant once through the operator's verifier runtime, and removes only objects whose creation the plant's response established. A removal answered with a 2xx other than 204 is followed by one read of the object as its owner, through the property's read route; only a 404 or 410 there completes it, and anything else leaves cleanup unknown (EFFECT_UNKNOWN). The read is never repeated.\n\nscourge help engagement describes the property stanza: resource, read, plant (operation, id_from, fields), write, remove, readers, writers and policy."
     )]
     Check(engagement_check::CheckArgs),
     /// Draft an engagement from the instrument's capture. Sends no traffic.

@@ -715,6 +715,16 @@ fields = { note = "/text" }
   rule cannot use (wrong pattern, a character or segment the rule refuses)
   establishes no ownership: no removal is sent, the object's cleanup stays
   `owed`, and `run show` and `status` list it until the operator accepts it.
+- A removal is observed, not trusted. A `204` with a complete response
+  completes it. Any other 2xx (many targets answer DELETE with `200`) is
+  followed by exactly one read of the object through the property's `read`
+  route, as the owner that planted it, in the same cleanup step: a `404` or
+  `410` there completes the removal and its flow is kept as evidence; any
+  other answer, or none, leaves the cleanup `unknown`. The read is never
+  repeated, also not by recovery. A 4xx or 5xx removal is `failed` and sends
+  no read. `verify --plan` lists the reads as `confirm_reads` of `C` and its
+  request bound counts them; `engagement check --plan` lists one per
+  property.
 - `write.owner_path` is the route of the owner's control write; `write.path`
   is the route of the treatment writes (the other principal and the anonymous
   one). Both are item templates, so each can name a different container.

@@ -139,9 +139,17 @@ fn a_state_change_plan_names_mutate_and_binds_its_own_round() {
             ("C", Owner),
         ]
     );
-    // Eleven authenticated dispatches at three requests each (request,
-    // login, retry) and one anonymous write.
-    assert_eq!(registered.requests_per_round, 34);
+    // The cleanup lists its one confirming read, sent only if the removal is
+    // answered with a 2xx other than 204 (bn-3e9a).
+    assert!(
+        registered
+            .dispatches
+            .iter()
+            .all(|dispatch| dispatch.confirm_reads == u64::from(dispatch.flow == "C"))
+    );
+    // Eleven authenticated dispatches and the confirming read at three
+    // requests each (request, login, retry) and one anonymous write.
+    assert_eq!(registered.requests_per_round, 37);
 }
 
 #[test]

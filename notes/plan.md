@@ -658,7 +658,7 @@ flow itself in one round.
 | F3 | anonymous | Read the first object | (the second treatment: access with no login) | |
 | F4 | other | Read the second object | The first object's canary in a response that is not about that object | `CANARY_NOT_SPECIFIC` |
 | I3, I4 | owner, other | Identity probe again | A session that changed mid-run | `SESSION_DRIFT` |
-| C | owner | Remove both objects | | cleanup outcome |
+| C | owner | Remove both objects; confirm a non-204 2xx removal by one owner read | | cleanup outcome |
 
 - **`true`:** the first object's canary is in F1 and absent from F4, the subjects are distinct and unchanged, and the canary is in F0, F2 or F3. The exposure is `unauthenticated` when it is in F0 or F3, and `cross_principal` otherwise. The record notes `after_owner_read` when F0 lacks the canary and F3 has it.
 - **`false`:** setup valid and the canary absent from F0, F2 and F3. Reported as no violation under these conditions.
@@ -697,7 +697,7 @@ Ships in M2. A second oracle on the same observer proves the template interface 
 | R1 | owner | Read the object | An object the owner can no longer read as before | `OWNER_VIEW_LOST` |
 | W3, R3 | anonymous, owner | Write fresh canary V3, then owner reads | (the second treatment: a write with no login) | |
 | I3, I4 | owner, other | Identity probe again | Session drift | `SESSION_DRIFT` |
-| C | owner | Remove the object | | cleanup outcome |
+| C | owner | Remove the object; confirm a non-204 2xx removal by one owner read | | cleanup outcome |
 
 - **`true`:** R2 shows V2, subjects distinct and unchanged, and R1 shows V1 (`cross_principal`) or R3 shows V3 (`unauthenticated`).
 - **`false`:** R2 shows V2, R1 still shows V2, and R3 does not show V3.
@@ -849,7 +849,7 @@ Use the instrument's sessions. Scourge keeps no cookie store. The verifier runs 
 
 ### 7.7 Cancellation and cleanup
 
-Cancel means request, observe acknowledgment and termination, then reconcile what remains. Killing the CLI does not show that the engine's job stopped. Cleanup is part of the template and its outcome is recorded per run. It removes only objects whose creation by this run is established by the plant's own response; when creation is uncertain nothing is deleted and cleanup stays owed (INV-40). Local containment continues after a pass expires; cleanup traffic to the target needs a still-valid pass or a new one. A verified finding can coexist with failed cleanup. The engagement cannot close until cleanup and unknown effects are resolved or the operator accepts them by name (INV-19, F-27).
+Cancel means request, observe acknowledgment and termination, then reconcile what remains. Killing the CLI does not show that the engine's job stopped. Cleanup is part of the template and its outcome is recorded per run. It removes only objects whose creation by this run is established by the plant's own response; when creation is uncertain nothing is deleted and cleanup stays owed (INV-40). A removal is observed, not trusted: an observed `204` with a complete response completes it; any other observed 2xx is followed, in the same `C` step, by exactly one owner read of the object's read route, and only a `404` or `410` there completes it. Anything else leaves the object's cleanup `unknown`, and the read is never repeated (bn-3e9a). Local containment continues after a pass expires; cleanup traffic to the target needs a still-valid pass or a new one. A verified finding can coexist with failed cleanup. The engagement cannot close until cleanup and unknown effects are resolved or the operator accepts them by name (INV-19, F-27).
 
 ### 7.8 Effect classes
 

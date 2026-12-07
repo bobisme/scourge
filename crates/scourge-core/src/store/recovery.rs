@@ -1900,6 +1900,9 @@ fn original_identity(
         .ok_or(StoreError::Conflict)?;
     let (role, cleanup) = if contract == Some(RoundFlow::C) {
         let (object, role) = suffix.split_once('.').ok_or(StoreError::Conflict)?;
+        // A removal's confirming read keeps its original under the plain
+        // role's key, as `execute_step` attached it (bn-3e9a).
+        let role = role.strip_prefix("read.").unwrap_or(role);
         let object = match object {
             "primary" => CleanupObjectRole::Primary,
             "control" => CleanupObjectRole::Control,

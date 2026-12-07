@@ -235,9 +235,9 @@ impl Recipe {
     /// The input artifacts one round adds to its record. Every dispatched
     /// action retains one original flow, and a round's identity probes cite
     /// the originals of their own flows, so the count is the dispatch
-    /// table's action total.
+    /// table's action total, each removal's confirming read included.
     pub(crate) fn inputs_per_round(self) -> u64 {
-        self.dispatches().iter().map(|spec| spec.actions).sum()
+        self.dispatches().iter().map(DispatchSpec::sends).sum()
     }
 
     /// The exact per-round dispatch table for this recipe.
@@ -254,6 +254,17 @@ pub(crate) struct DispatchSpec {
     pub flow: &'static str,
     pub principal: DispatchPrincipal,
     pub actions: u64,
+    /// The confirming reads the step may add: one owner read after each
+    /// removal answered with a 2xx other than `204` (bn-3e9a). Only `C` has
+    /// any.
+    pub confirm_reads: u64,
+}
+
+impl DispatchSpec {
+    /// Every send the step may make, its confirming reads included.
+    pub(crate) fn sends(&self) -> u64 {
+        self.actions + self.confirm_reads
+    }
 }
 
 /// The exact per-round action cardinality used by both admission and execution.
@@ -264,61 +275,73 @@ pub(crate) const ROUND_DISPATCHES: &[DispatchSpec] = &[
         flow: "I1",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I2",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "P",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "P2",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "F0",
         principal: DispatchPrincipal::Anonymous,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "F1",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "F2",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "F3",
         principal: DispatchPrincipal::Anonymous,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "F4",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I3",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I4",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "C",
         principal: DispatchPrincipal::Owner,
         actions: 2,
+        confirm_reads: 2,
     },
 ];
 
@@ -329,61 +352,73 @@ pub(crate) const STATE_CHANGE_DISPATCHES: &[DispatchSpec] = &[
         flow: "I1",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I2",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "P",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "W2",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "R2",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "W1",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "R1",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "W3",
         principal: DispatchPrincipal::Anonymous,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "R3",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I3",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "I4",
         principal: DispatchPrincipal::Other,
         actions: 1,
+        confirm_reads: 0,
     },
     DispatchSpec {
         flow: "C",
         principal: DispatchPrincipal::Owner,
         actions: 1,
+        confirm_reads: 1,
     },
 ];
 
@@ -646,14 +681,14 @@ impl Registry {
             gaps.push(PropertyGap::UnregisteredOperation);
         }
         debug_assert_eq!(gaps.is_empty(), validate_property(property, spec).is_ok());
-        if gaps.is_empty() {
-            Ok(CheckResource {
+        match spec.read_path(property.read.as_str()) {
+            Some(read_path) if gaps.is_empty() => Ok(CheckResource {
                 collection: spec.collection.clone(),
                 fields: spec.fields.clone(),
                 shape: spec.shape.clone(),
-            })
-        } else {
-            Err(gaps)
+                read_path: read_path.to_owned(),
+            }),
+            _ => Err(gaps),
         }
     }
 }
@@ -777,7 +812,7 @@ impl RegisteredOperations {
                     DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
                     DispatchPrincipal::Anonymous => 1_u64,
                 };
-                total.checked_add(spec.actions.checked_mul(per_action)?)
+                total.checked_add(spec.sends().checked_mul(per_action)?)
             })?;
         per_round
             .checked_mul(round_count)
@@ -812,6 +847,9 @@ pub(crate) struct CheckResource {
     pub collection: String,
     pub fields: Vec<FieldSpec>,
     pub shape: Shape,
+    /// The read route template the property names, through which a removal
+    /// answered with a 2xx other than `204` is confirmed.
+    pub read_path: String,
 }
 
 /// Classify one property against the compiled registry only.
