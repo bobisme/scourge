@@ -570,6 +570,90 @@ write = { method = "PUT", path = "/notes/{id}", fields = { note = "/note/text" }
                          ["engagement", "add", "f"])
 
 
+class EarlyFailure(unittest.TestCase):
+    """bn-2hu0: a failure in the package install or the target start still
+    appends one record (outcome `error`, the step, the redacted exception), stops
+    the target, drops the scratch directory and exits non-zero."""
+
+    def attempt(self, manifest_edit, stop_marker=None):
+        sys.path.insert(0, str(run.REPO / "fixtures" / "packages"))
+        import test_fixture_package as tfp
+        base = Path(tempfile.mkdtemp(prefix="osu-test-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        pkg = base / "pkg"
+        pkg.mkdir()
+        shutil.copyfile(run.REPO / "fixtures" / "packages" / "tests" / "stub_target.py", pkg / "stub_target.py")
+        (pkg / "truth.json").write_text(json.dumps(tfp.STUB_TRUTH))
+        (pkg / "engagement.toml").write_text(tfp.STUB_ENGAGEMENT)
+        (pkg / "package.toml").write_text(manifest_edit(tfp.stub_manifest("cookie_session", "admin_http")))
+        for name in ("scourge", "teapot", "investigation"):
+            tool = base / name
+            tool.write_text("#!/bin/sh\necho stand-in 1\n")
+            tool.chmod(0o755)
+        (base / "work").mkdir()
+        ledger = base / "ledger.jsonl"
+        started = []
+        real = run.fp.Target
+
+        class Recording(real):
+            def start(self):
+                started.append(self)
+                super().start()
+
+        run.fp.Target = Recording
+        self.addCleanup(setattr, run.fp, "Target", real)
+        code = run.main(["--scourge", str(base / "scourge"), "--teapot", str(base / "teapot"),
+                         "--investigation", str(base / "investigation"), "--package", str(pkg),
+                         "--ledger", str(ledger), "--work", str(base / "work")])
+        rows = [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+        return code, rows, started, base
+
+    def check_record(self, row, step, kind):
+        self.assertEqual(run.validate(row), [])
+        self.assertEqual(row["outcome"], "error")
+        self.assertEqual(row["fixture"], "stub-notes")
+        self.assertEqual(row["error"]["step"], step)
+        self.assertEqual(row["error"]["type"], kind)
+        self.assertEqual((row["calls"], row["errors"], row["edits"]), ([], [], []))
+        self.assertNotIn(str(Path.home()), json.dumps(row["error"]))
+
+    def test_a_package_install_that_fails_still_appends_an_error_record(self):
+        code, rows, started, base = self.attempt(lambda m: m.replace(
+            "[target]\n", '[target]\ninstall = ["{python}", "-c", "import sys; sys.exit(1)"]\n', 1))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(rows), 1)
+        self.check_record(rows[0], "prepare", "CalledProcessError")
+        self.assertIn("exit status 1", rows[0]["error"]["text"])
+        self.assertEqual(started, [])
+        self.assertEqual(list((base / "work").iterdir()), [], "the scratch directory is removed")
+
+    def test_a_target_that_never_becomes_ready_appends_an_error_record_and_is_stopped(self):
+        def edit(manifest):
+            return manifest.replace("startup_seconds = 20", "startup_seconds = 1").replace(
+                'ready = { request = "GET /me", status = 401 }', 'ready = { request = "GET /me", status = 299 }')
+
+        code, rows, started, base = self.attempt(edit)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(rows), 1)
+        self.check_record(rows[0], "start", "CheckFailed")
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].process.poll(), "the target was stopped")
+        self.assertEqual(list((base / "work").iterdir()), [])
+
+    def test_an_error_record_names_its_step_and_has_nothing_else(self):
+        row = {"schema": run.SCHEMA, "fixture": "x", "started_at": "t",
+               "release": {"source_commit": "0" * 40, "scourge_sha256": "0" * 64}, "instruments": {},
+               "operator": {"kind": "scripted"}, "capture": {}, "calls": [], "edits": [], "errors": [],
+               "summary": {"setup_calls": 0, "setup_errors": 0, "setup_edits": 0}, "verifier_runtime": None,
+               "check": {}, "outcome": "error", "error": {"step": "prepare", "type": "E", "text": "t"}}
+        self.assertEqual(run.validate(row), [])
+        for mutate in (lambda r: r["error"].update(step="setup"), lambda r: r.pop("error"),
+                       lambda r: r.update(outcome="failed")):
+            bad = copy.deepcopy(row)
+            mutate(bad)
+            self.assertTrue(run.validate(bad))
+
+
 if __name__ == "__main__":
     if not shutil.which("bwrap"):
         sys.exit("bwrap is required for the agent operator checks")

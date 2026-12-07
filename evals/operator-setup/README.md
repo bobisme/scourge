@@ -76,6 +76,11 @@ The ledger has one JSON object per line. Records are appended and never rewritte
 | `summary` | `setup_calls`, `setup_errors`, `setup_edits`, `setup_wall_ms` (from the first setup call to the end of check) and `total_wall_ms` (from the demo start to the stop). |
 | `verifier_runtime` | The `engagement add` status for the final engagement. `bound` means the engagement shares the demo's verifier runtime. |
 | `check` | The final live `engagement check`: `engagement`, `result`, `error`, `unusable` and `cleanup`. |
-| `outcome` | `passed` only if check passed, check named no stanza and the runtime was bound. Otherwise `failed`. A failed attempt is still a record, and it counts in the denominator. |
+| `outcome` | `passed` only if check passed, check named no stanza and the runtime was bound. Otherwise `failed`. A failed attempt is still a record, and it counts in the denominator. `error` when the run stopped before the operator began (see below). |
+| `error` | Only when `outcome` is `error`: `step` (`prepare` or `start`), `type` (the exception class) and `text` (the exception text, with paths redacted as in `argv`, the interpreter as `$PYTHON` and the home directory as `$HOME`). |
+
+### Error records (bn-2hu0)
+
+A package run whose install (`prepare`) or target start (`start`) raises still appends one record, so a fixture with no recorded attempt is a fixture whose attempt failed, not one that was never tried. The record has `outcome` `error` and the `error` object. `calls`, `errors` and `edits` are empty, `check` is all `null` and `operator.requested` names the operator that was asked for. The runner stops the target if it started, removes the scratch directory and exits 1. `validate()` accepts `error` only with that outcome and a step of `prepare` or `start`.
 
 The evaluation sets no threshold for these numbers until Tier 1 data exist (evaluation §7).

@@ -868,12 +868,24 @@ def run_package(args) -> dict:
     op = Operator(args.scourge, args.teapot, args.investigation, root, env=env, names=names)
     began = time.monotonic()
     started_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    prepared = fp.prepare(manifest, root / "package-run")
-    reference_text = (prepared["agent_tree"] / manifest["agent"]["engagement"]).read_text()
-    reference = tomllib.loads(reference_text)
-    port = fp.free_port()
-    target = fp.Target(manifest, prepared["package_dir"], port)
-    target.start()
+    target = None
+    step = "prepare"  # the package install and the agent tree
+    try:
+        prepared = fp.prepare(manifest, root / "package-run")
+        reference_text = (prepared["agent_tree"] / manifest["agent"]["engagement"]).read_text()
+        reference = tomllib.loads(reference_text)
+        port = fp.free_port()
+        target = fp.Target(manifest, prepared["package_dir"], port)
+        step = "start"
+        target.start()
+    except Exception as failure:
+        # No operator ran. Stop what started, drop the scratch, and still leave
+        # one record: a fixture with no recorded attempt is not a measured one.
+        if target is not None:
+            target.stop()
+        record = assemble_error(op, args, manifest["family"]["id"], started_at, began, step, failure)
+        shutil.rmtree(root, ignore_errors=True)
+        return record
     harness = fp.Harness(manifest, prepared["package_dir"], target.authority, 100000)
     check: dict = {"engagement": None, "result": None, "error": None, "unusable": None, "cleanup": None}
     bound, binding, agent, setup_ms = None, None, None, 0
@@ -985,6 +997,21 @@ def assemble(op: Operator, args, fixture: str, started_at: str, began: float, se
     }
 
 
+def assemble_error(op: Operator, args, fixture: str, started_at: str, began: float, step: str,
+                   failure: BaseException) -> dict:
+    """A run that failed before the operator began (`prepare` or `start`): the
+    same record, `outcome` `error`, with the step and the redacted exception."""
+    record = assemble(op, args, fixture, started_at, began, 0,
+                      {"engagement": None, "result": None, "error": None, "unusable": None, "cleanup": None},
+                      None, None)
+    record["operator"]["requested"] = args.operator
+    record["capture"]["package_sha256"] = tree_digest(args.package)
+    record["outcome"] = "error"
+    text = op.scrub(str(failure)).replace(sys.executable, "$PYTHON").replace(str(Path.home()), "$HOME")
+    record["error"] = {"step": step, "type": type(failure).__name__, "text": text}
+    return record
+
+
 def git(*args: str) -> str:
     return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
                           check=True).stdout.strip()
@@ -1000,6 +1027,8 @@ REQUIRED = {
     "operator": dict, "capture": dict, "calls": list, "edits": list, "errors": list,
     "summary": dict, "verifier_runtime": (str, type(None)), "check": dict, "outcome": str,
 }
+OPTIONAL = {"error": dict}  # only on an `error` record (the run stopped before the operator began)
+ERROR_STEPS = ("prepare", "start")
 AGENT_REQUIRED = {"host": str, "agent": str, "endpoint": str, "prompt_sha256": str, "session": dict,
                   "isolation_problems": list, "boundary_hits": list, "token_audit": dict, "invalid": list}
 
@@ -1010,8 +1039,8 @@ def validate(record: dict) -> list[str]:
                 if not isinstance(record.get(key), kind)]
     if problems:
         return problems
-    if set(record) != set(REQUIRED):
-        problems.append(f"unknown fields {sorted(set(record) - set(REQUIRED))}")
+    if set(record) - set(OPTIONAL) != set(REQUIRED):
+        problems.append(f"unknown fields {sorted(set(record) - set(REQUIRED) - set(OPTIONAL))}")
     if record["schema"] != SCHEMA:
         problems.append("wrong schema")
     if record["operator"].get("kind") not in ("scripted", "agent", "human"):
@@ -1031,6 +1060,16 @@ def validate(record: dict) -> list[str]:
         if not 0 <= error.get("call", -1) < len(record["calls"]) or error.get("kind") not in ("exit", "unusable"):
             problems.append(f"errors[{index}]")
     if problems:
+        return problems
+    failure = record.get("error")
+    if (failure is not None) != (record["outcome"] == "error"):
+        return ["error must be present exactly when outcome is error"]
+    if failure is not None:
+        if set(failure) != {"step", "type", "text"} or failure["step"] not in ERROR_STEPS \
+                or not isinstance(failure["type"], str) or not isinstance(failure["text"], str):
+            return ["error: needs step (prepare or start), type and text"]
+        if record["calls"] or record["errors"] or record["edits"]:
+            return ["error: an error record has no calls, errors or edits"]
         return problems
     setup = [c for c in record["calls"] if c["phase"] == "setup"]
     summary = record["summary"]
@@ -1104,6 +1143,8 @@ def main(argv: list[str] | None = None) -> int:
         ledger.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
     shown = {"fixture": record["fixture"], "operator": args.operator, "outcome": record["outcome"],
              **record["summary"], "check": record["check"]}
+    if "error" in record:
+        shown["error"] = record["error"]
     if record["operator"]["kind"] == "agent":
         shown |= {k: record["operator"][k] for k in ("invalid", "token_audit")}
         shown["usage"] = record["operator"]["session"]["usage"]
