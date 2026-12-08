@@ -70,5 +70,45 @@ class Ledger(unittest.TestCase):
         self.assertEqual(pilot.validate_ledger(pilot.read(pilot.LEDGER)), [])
 
 
+class Panel(unittest.TestCase):
+    def build(self, root: Path):
+        for case, answer in (("case-01", "fix"), ("case-02", "close")):
+            for arm in pilot.ARMS:
+                (root / case / arm).mkdir(parents=True)
+                (root / case / arm / "packet.md").write_text(f"evidence for {case} in {arm}\n")
+        (root / "KEY.md").write_text("# Key\n\n## case-01\nDisposition: fix\nThe answer is the secret reason text.\n"
+                                     "\n## case-02\nDisposition: close\n")
+        (root / "README.md").write_text("panel\n")
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="pilot-panel-"))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.build(self.dir)
+
+    def test_the_committed_panel_is_complete_and_clean(self):
+        self.assertEqual(pilot.validate_panel(), [])
+        self.assertGreaterEqual(len(list(pilot.PANEL.glob("case-*"))), 3)
+
+    def test_a_complete_panel_passes(self):
+        self.assertEqual(pilot.validate_panel(self.dir), [])
+
+    def test_each_defect_is_named(self):
+        packet = self.dir / "case-01" / "native" / "packet.md"
+        for text, expected in [
+            ("see /home/someone/work\n", "'/home/'"),
+            ("cookie " + "a1B2c3D4" * 5 + "\n", "token-looking"),
+            ("The answer is the secret reason text.\n", "repeats KEY.md text"),
+            ('{"password": "hunter2"}\n', "password value"),
+            ("the planted flaw\n", "'flaw'"),
+        ]:
+            packet.write_text(text)
+            problems = pilot.validate_panel(self.dir)
+            self.assertTrue(any(expected in p for p in problems), (expected, problems))
+        packet.unlink()
+        self.assertTrue(any("case-01/native: packet.md is missing" in p for p in pilot.validate_panel(self.dir)))
+        (self.dir / "KEY.md").unlink()
+        self.assertIn("KEY.md is missing", pilot.validate_panel(self.dir))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
