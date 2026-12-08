@@ -508,7 +508,7 @@ check:
     bash -n evals/scripts/lib/codex-agent.sh
     bash -n evals/scripts/selftest.sh
     bash -n evals/scripts/test-scripted.sh
-    python3 -c "import ast, pathlib; ast.parse(pathlib.Path('scripts/stack-inventory.py').read_text())"
+    python3 -B -c "import ast, pathlib; ast.parse(pathlib.Path('scripts/stack-inventory.py').read_text())"
     python3 -B scripts/test-candidate-topology.py
     python3 -B scripts/check-baseline-adr.py
     python3 -B scripts/test-baseline-adr.py
@@ -526,7 +526,7 @@ check:
     python3 -B scripts/cli-bench.py --self-test
     just tamper-check
     just tamper-matrix-check
-    python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup', 'evals/pilot') for p in pathlib.Path(root).rglob('*.py')]"
+    python3 -B -c "import ast, pathlib; [ast.parse(p.read_text()) for root in ('fixtures/target', 'fixtures/packages', 'evals/scripts', 'evals/baseline', 'evals/realapp', 'evals/m1-trial', 'evals/operator-setup', 'evals/pilot') for p in pathlib.Path(root).rglob('*.py')]"
     python3 -B evals/baseline/test_evidence_paths.py
     python3 -B evals/baseline/test_ledger_amendments.py
     python3 -B evals/m1-trial/test_run.py

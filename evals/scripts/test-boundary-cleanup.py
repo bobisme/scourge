@@ -38,7 +38,7 @@ else: sys.exit(2)
                 file.write_text("private")
             env = dict(os.environ, PATH=f"{root}:/usr/bin:/bin", TEST_BOUNDARY_ROOT=tmp)
             helper = Path(__file__).resolve().parent / "lib/boundary.py"
-            child = subprocess.Popen([sys.executable, "-I", str(helper), "http://127.0.0.1:1",
+            child = subprocess.Popen([sys.executable, "-I", "-B", str(helper), "http://127.0.0.1:1",
                                       *(str(file) for file in files)], env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:

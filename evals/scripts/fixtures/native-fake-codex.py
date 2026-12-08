@@ -180,7 +180,7 @@ def runtime_security():
 def main(model):
     artifacts = Path("/runtime/artifacts")
     forwarder = subprocess.Popen([
-        sys.executable, "-I", "/opt/adapter/native-responses-forwarder.py"
+        sys.executable, "-I", "-B", "/opt/adapter/native-responses-forwarder.py"
     ])
     deadline = time.monotonic() + 5
     while not Path("/runtime/forwarder.ready").is_file():

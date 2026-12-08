@@ -209,7 +209,7 @@ class GateTests(unittest.TestCase):
 
     def witnessed_lane(self, stdout, expected=(), marker=None):
         output = io.StringIO()
-        argv = [sys.executable, "-c", "import sys; print(sys.argv[1])", "\n".join(stdout)]
+        argv = [sys.executable, "-B", "-c", "import sys; print(sys.argv[1])", "\n".join(stdout)]
         with redirect_stdout(output), redirect_stderr(output):
             success = self.qualification.run_lane("witness", argv, {}, expected, marker)
         return success, output.getvalue()

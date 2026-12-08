@@ -24,7 +24,7 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0] != "/opt/scourge-bin/codex":
         raise SystemExit("expected the exact mounted Codex command")
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    forwarder = subprocess.Popen([sys.executable, "-I", FORWARDER])
+    forwarder = subprocess.Popen([sys.executable, "-I", "-B", FORWARDER])
     completed = None
     try:
         deadline = time.monotonic() + 5

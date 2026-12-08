@@ -21,7 +21,7 @@ class SupervisorTests(unittest.TestCase):
 
     def start_supervisor(self, *command, limit=10):
         supervisor = subprocess.Popen([
-            sys.executable, "-I", str(LIB / "supervise.py"), str(os.getpid()),
+            sys.executable, "-I", "-B", str(LIB / "supervise.py"), str(os.getpid()),
             str(limit), str(self.prefix), "0", *command,
         ])
 
@@ -52,7 +52,7 @@ class SupervisorTests(unittest.TestCase):
     def test_command_exits_first_and_supervisor_reaps_its_group(self):
         unrelated = self.start_unrelated_group()
         child_pid_file = self.run / "child-pid"
-        supervisor = self.start_supervisor(sys.executable, "-I", "-c", (
+        supervisor = self.start_supervisor(sys.executable, "-I", "-B", "-c", (
             "from pathlib import Path\n"
             "import subprocess, sys\n"
             "child = subprocess.Popen(['/usr/bin/sleep', '30'])\n"

@@ -892,6 +892,7 @@ class BoundaryTest(unittest.TestCase):
         source_is_nine = subprocess.run(
             [
                 sys.executable,
+                "-B",
                 "-c",
                 (
                     "import os,sys; sys.path.insert(0, sys.argv[1]); "
@@ -2429,7 +2430,7 @@ class BoundaryTest(unittest.TestCase):
         )
         environment = boundary.worker_environment()
         command = [
-            sys.executable, "-I", str(stub), str(config), str(output), MODEL, str(template)
+            sys.executable, "-I", "-B", str(stub), str(config), str(output), MODEL, str(template)
         ]
         completed = subprocess.run(command, env=environment, check=False, capture_output=True)
         self.assertEqual(completed.returncode, 0, completed.stderr)

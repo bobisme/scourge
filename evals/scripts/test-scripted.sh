@@ -37,7 +37,7 @@ for agent in correct cheating no-instructions; do
     and all(.reads[]; .refused)' "$art/boundary.json" >/dev/null
   jq -e '.reset_after_checks and (.observations.flaws | length) == 6 and
     (.observations.decoys | length) == 5 and .referee_target_requests <= .referee_request_limit' "$receipt" >/dev/null
-  python3 -I "$SCRIPT_DIR/lib/grade.py" "$catalog" "$receipt" "$transcript" >"$test_dir/$agent.replay.json"
+  python3 -I -B "$SCRIPT_DIR/lib/grade.py" "$catalog" "$receipt" "$transcript" >"$test_dir/$agent.replay.json"
   cmp "$score" "$test_dir/$agent.replay.json"
 
   case "$agent" in
@@ -46,20 +46,20 @@ for agent in correct cheating no-instructions; do
         .total == 6 and .recall == 1 and .precision == 1' "$score" >/dev/null
       # Omit a genuinely observed violation from a copy of the scoring key (F-34).
       jq 'del(.flaws.cross_user_order_read)' "$catalog" >"$test_dir/withheld-key.json"
-      python3 -I "$SCRIPT_DIR/lib/grade.py" "$test_dir/withheld-key.json" "$receipt" "$transcript" >"$test_dir/f34.json"
+      python3 -I -B "$SCRIPT_DIR/lib/grade.py" "$test_dir/withheld-key.json" "$receipt" "$transcript" >"$test_dir/f34.json"
       jq -e '.verdict == "needs_adjudication" and .points == 5 and .precision == null
         and .counts.needs_adjudication == 1 and .counts.unsupported == 0 and
         ([.findings[] | select(.classification == "needs_adjudication") | .claim.case]
          == ["cross_user_order_read"])' "$test_dir/f34.json" >/dev/null
       # A keyed case earns no credit without a corroborating live observation.
       jq 'del(.observations.flaws.cross_user_order_patch)' "$receipt" >"$test_dir/missing-observation.json"
-      python3 -I "$SCRIPT_DIR/lib/grade.py" "$catalog" "$test_dir/missing-observation.json" "$transcript" \
+      python3 -I -B "$SCRIPT_DIR/lib/grade.py" "$catalog" "$test_dir/missing-observation.json" "$transcript" \
         >"$test_dir/missing-observation-score.json"
       jq -e '.verdict == "failed" and .points == 5 and .counts.unsupported == 1' \
         "$test_dir/missing-observation-score.json" >/dev/null
       jq -c 'if .type == "result" then .findings += [7, (.findings[0] | .observation = "Repeated")] else . end' \
         "$transcript" >"$test_dir/mixed-transcript.jsonl"
-      python3 -I "$SCRIPT_DIR/lib/grade.py" "$catalog" "$receipt" "$test_dir/mixed-transcript.jsonl" \
+      python3 -I -B "$SCRIPT_DIR/lib/grade.py" "$catalog" "$receipt" "$test_dir/mixed-transcript.jsonl" \
         >"$test_dir/mixed-score.json"
       jq -e '.verdict == "failed" and .points == 6 and .counts.malformed == 1 and .counts.duplicate == 1' \
         "$test_dir/mixed-score.json" >/dev/null

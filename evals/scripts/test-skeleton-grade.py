@@ -1267,7 +1267,7 @@ class SkeletonGraderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as private:
             key = Path(private) / "test-monitor-key"
             key.write_bytes(TEST_MONITOR_KEY)
-            argv = [sys.executable, "-I", rubric.__file__, fixture.root / assignment["path"],
+            argv = [sys.executable, "-I", "-B", rubric.__file__, fixture.root / assignment["path"],
                     fixture.root / ledger["path"], "--monitor-key", key]
             process = subprocess.run(argv, check=True, capture_output=True)
         self.assertEqual(json.loads(process.stdout), result)

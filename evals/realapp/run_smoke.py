@@ -516,7 +516,7 @@ def live_snapshot(scratch: Path, destination: Path) -> None:
     env = {"PATH": HELPER_PATH, "HOME": os.environ.get("HOME", "/home/bob"), "LANG": "C.UTF-8"}
     stores = [str(path) for path in host_rite_stores()]
     result = subprocess.run(
-        [sys.executable, "-I", str(REPO / "evals/scripts/lib/live-snapshot.py"), str(scratch), *stores],
+        [sys.executable, "-I", "-B", str(REPO / "evals/scripts/lib/live-snapshot.py"), str(scratch), *stores],
         env=env, capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
         die("live safety snapshot failed")

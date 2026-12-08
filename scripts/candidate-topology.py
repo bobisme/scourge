@@ -158,7 +158,7 @@ def main():
         hostenv = dict(os.environ, CARGO_NET_OFFLINE='true', CARGO_BUILD_JOBS='2')
         for k in ('CONTAINER_HOST','CONTAINER_CONNECTION','CONTAINER_SSHKEY','DOCKER_HOST'): hostenv.pop(k,None)
         log = (root/'fixture.log').open('w+')
-        fixture = subprocess.Popen(['python3','-I',str(ROOT/'fixtures/target/package.py'),'--package-dir',str(root/'fixture'),'--agent-tree',str(agent),'--port','0','--private-verifiers'],env=hostenv,stdout=subprocess.DEVNULL,stderr=log,start_new_session=True)
+        fixture = subprocess.Popen(['python3','-I','-B',str(ROOT/'fixtures/target/package.py'),'--package-dir',str(root/'fixture'),'--agent-tree',str(agent),'--port','0','--private-verifiers'],env=hostenv,stdout=subprocess.DEVNULL,stderr=log,start_new_session=True)
         started = []; projects = [root/'exploration',root/'verifier']
         def tp(i,*words): return json.loads(run([teapot,'--project',projects[i],'--json',*words],env))
         def interrupt(_sig, _frame): raise KeyboardInterrupt()
