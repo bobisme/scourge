@@ -13,7 +13,7 @@ pub use recovery::{
     CaptureSeal, DisposalRefusal, JobTermination, RecoveryQuery, RunAcquisitionFailure,
     RunCancellation, RunDisposal, RunDisposition, RunReconciliation,
 };
-pub use repair::{ChainFault, IndexRebuild, IndexedRecord, OriginalError, RebuildError};
+pub use repair::{ChainFault, IndexRebuild, IndexedRecord, OriginalError, RebuildError, StopCopy};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

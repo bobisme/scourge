@@ -13,10 +13,17 @@
 //! audit history stay byte for byte as they were. A broken chain or an
 //! original that cannot be read changes nothing and is reported as an
 //! integrity failure; the repair never invents, deletes or completes a record.
+//!
+//! The one other row a repair may remove is the engagement revision that an
+//! `engagement stop` before bn-2vqc indexed by copying the head row (see
+//! [`stop_copy`]). That row named a manifest whose own canonical revision is
+//! the one before it, so every linked read of the engagement failed as an
+//! integrity failure. The repair drops it and moves the stop fence back to the
+//! revision the stop actually fenced, in the same transaction.
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{Result, Store, StoreError, advance, chain_intact, integer, unsigned};
+use super::{Result, Store, StoreError, advance, chain_intact, integer, one, unsigned};
 use crate::{
     canonical::{self, Sha256Digest},
     ids::{ArtifactId, EngagementId, LeadId, RunId, VerificationId},
@@ -168,6 +175,19 @@ pub struct IndexRebuild {
     pub revision: Option<u64>,
     /// How many index rows the repair wrote.
     pub rows_written: usize,
+    /// The copied engagement revision row a pre-bn-2vqc stop left behind,
+    /// if this repair removed one.
+    pub dropped_stop_copy: Option<StopCopy>,
+}
+
+/// An engagement revision row that `engagement stop` before bn-2vqc indexed
+/// as a copy of the head row, and that a repair removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopCopy {
+    /// The removed engagement revision.
+    pub dropped_revision: u64,
+    /// The revision the stop fence now names: the one the copy duplicated.
+    pub fenced_revision: u64,
 }
 
 struct LinkedIntent {
@@ -242,70 +262,97 @@ impl Store {
             sequence: u64::try_from(records.len()).map_err(|_| StoreError::CounterRange)?,
             record_digest: records.last().map(|r| r.record_digest.clone()),
         };
-        if index_matches(&tx, engagement, &derived, &head)? {
+        let copy = stop_copy(&tx, engagement)?;
+        let index_intact = index_matches(&tx, engagement, &derived, &head)?;
+        if index_intact && copy.is_none() {
             return Ok(IndexRebuild {
                 engagement: engagement.clone(),
                 head,
                 records,
                 revision: None,
                 rows_written: 0,
+                dropped_stop_copy: None,
             });
         }
 
-        // The index is immutable by trigger. A rebuild is the one writer
-        // that may replace it, so it lifts exactly those triggers inside
-        // this transaction and restores their stored definitions before
-        // commit. SQLite DDL rolls back with the transaction.
         let mut steps = 0;
         let mut tick = |steps: &mut usize| -> Result<()> {
             *steps += 1;
             step(*steps)
         };
-        for (name, _) in INDEX_TRIGGERS {
-            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
-        }
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-        tx.execute(
-            "UPDATE engagements SET head_sequence=0, head_digest=NULL WHERE id=?",
-            [engagement.as_str()],
-        )?;
-        tick(&mut steps)?;
-        tx.execute(
-            "DELETE FROM verifications WHERE engagement_id=?",
-            [engagement.as_str()],
-        )?;
-        tick(&mut steps)?;
-        for d in &derived {
+        if !index_intact {
+            // The index is immutable by trigger. A rebuild is the one writer
+            // that may replace it, so it lifts exactly those triggers inside
+            // this transaction and restores their stored definitions before
+            // commit. SQLite DDL rolls back with the transaction.
+            for (name, _) in INDEX_TRIGGERS {
+                tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
+            }
             tx.execute(
-                "INSERT INTO verifications (record_id, engagement_id, sequence, run_id, lead_id,
-                     artifact_id, record_digest, intent_id, part_index, part_of)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "UPDATE engagements SET head_sequence=0, head_digest=NULL WHERE id=?",
+                [engagement.as_str()],
+            )?;
+            tick(&mut steps)?;
+            tx.execute(
+                "DELETE FROM verifications WHERE engagement_id=?",
+                [engagement.as_str()],
+            )?;
+            tick(&mut steps)?;
+            for d in &derived {
+                tx.execute(
+                    "INSERT INTO verifications (record_id, engagement_id, sequence, run_id, lead_id,
+                         artifact_id, record_digest, intent_id, part_index, part_of)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        d.row.record_id.as_str(),
+                        engagement.as_str(),
+                        integer(d.row.expected_sequence + 1)?,
+                        d.row.run_id.as_str(),
+                        d.lead_id.as_str(),
+                        d.row.artifact_id.as_str(),
+                        d.row.record_digest.as_str(),
+                        d.row.intent_id,
+                        integer(d.row.part_index)?,
+                        integer(d.row.part_of)?,
+                    ],
+                )?;
+                tick(&mut steps)?;
+            }
+            tx.execute(
+                "UPDATE engagements SET head_sequence=?, head_digest=? WHERE id=?",
                 params![
-                    d.row.record_id.as_str(),
-                    engagement.as_str(),
-                    integer(d.row.expected_sequence + 1)?,
-                    d.row.run_id.as_str(),
-                    d.lead_id.as_str(),
-                    d.row.artifact_id.as_str(),
-                    d.row.record_digest.as_str(),
-                    d.row.intent_id,
-                    integer(d.row.part_index)?,
-                    integer(d.row.part_of)?,
+                    integer(head.sequence)?,
+                    head.record_digest.as_ref().map(|d| d.as_str()),
+                    engagement.as_str()
                 ],
             )?;
             tick(&mut steps)?;
+            for (_, sql) in INDEX_TRIGGERS {
+                tx.execute_batch(sql)?;
+            }
         }
-        tx.execute(
-            "UPDATE engagements SET head_sequence=?, head_digest=? WHERE id=?",
-            params![
-                integer(head.sequence)?,
-                head.record_digest.as_ref().map(|d| d.as_str()),
-                engagement.as_str()
-            ],
-        )?;
-        tick(&mut steps)?;
-        for (_, sql) in INDEX_TRIGGERS {
-            tx.execute_batch(sql)?;
+        if let Some(copy) = copy {
+            // Move the fence back to the revision the stop fenced, then drop
+            // the copy that named it a second time.
+            one(tx.execute(
+                "UPDATE engagement_stops SET stopped_revision=?2
+                 WHERE engagement_id=?1 AND stopped_revision=?3",
+                params![
+                    engagement.as_str(),
+                    integer(copy.fenced_revision)?,
+                    integer(copy.dropped_revision)?
+                ],
+            )?)?;
+            tick(&mut steps)?;
+            one(tx.execute(
+                "DELETE FROM engagement_revisions WHERE engagement_id=? AND revision=?",
+                params![engagement.as_str(), integer(copy.dropped_revision)?],
+            )?)?;
+            tick(&mut steps)?;
+            if stop_copy(&tx, engagement)?.is_some() {
+                return Err(StoreError::Integrity.into());
+            }
         }
         if index_triggers(&tx)?.len() != INDEX_TRIGGERS.len() || !chain_intact(&tx, engagement)? {
             return Err(StoreError::Integrity.into());
@@ -315,9 +362,10 @@ impl Store {
         Ok(IndexRebuild {
             engagement: engagement.clone(),
             head,
-            rows_written: records.len(),
+            rows_written: if index_intact { 0 } else { records.len() },
             records,
             revision: Some(revision),
+            dropped_stop_copy: copy,
         })
     }
 }
@@ -496,4 +544,57 @@ fn index_matches(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(stored == wanted && chain_intact(tx, engagement)?)
+}
+
+/// The engagement revision row that `engagement stop` before bn-2vqc indexed
+/// as a copy of the head, if this engagement still carries one.
+///
+/// That stop inserted row `r = head + 1` with the head row's manifest
+/// artifact, manifest digest and pass digest, and fenced `r`. A row is taken
+/// to be that copy only when all of these hold:
+///
+/// - the stop fence names it, and it is the engagement's latest revision;
+/// - the row before it names the same manifest artifact, manifest digest and
+///   pass digest. A manifest's canonical bytes carry its own revision, so no
+///   operator amendment can index one manifest at two revisions: the row
+///   carries nothing its predecessor does not, and can never be read;
+/// - an `engagement.stop` is in the audit history of this engagement;
+/// - no request key was admitted against it (a stop admits nothing).
+///
+/// Anything else, such as a copy that a later amendment or resume buried
+/// under a newer revision, is left alone and stays visible as an integrity
+/// failure.
+fn stop_copy(db: &Connection, engagement: &EngagementId) -> Result<Option<StopCopy>> {
+    let revision: Option<i64> = db
+        .query_row(
+            "SELECT s.stopped_revision
+             FROM engagement_stops s
+             JOIN engagement_revisions c
+               ON c.engagement_id = s.engagement_id AND c.revision = s.stopped_revision
+             JOIN engagement_revisions p
+               ON p.engagement_id = s.engagement_id AND p.revision = s.stopped_revision - 1
+             WHERE s.engagement_id = ?1
+               AND c.manifest_artifact_id = p.manifest_artifact_id
+               AND c.manifest_digest = p.manifest_digest
+               AND c.pass_digest = p.pass_digest
+               AND c.revision = (SELECT MAX(revision) FROM engagement_revisions
+                                 WHERE engagement_id = ?1)
+               AND EXISTS (SELECT 1 FROM audit_events
+                           WHERE operation = 'engagement.stop' AND subject = ?1)
+               AND NOT EXISTS (SELECT 1 FROM request_keys k
+                               WHERE k.engagement_id = ?1
+                                 AND k.engagement_revision = c.revision)",
+            [engagement.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    revision
+        .map(|revision| {
+            let dropped_revision = unsigned(revision)?;
+            Ok(StopCopy {
+                dropped_revision,
+                fenced_revision: dropped_revision - 1,
+            })
+        })
+        .transpose()
 }

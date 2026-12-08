@@ -1308,7 +1308,7 @@ Options:
 
 Operator command, not on the agent's path. Run it as: scourge repair index --engagement NAME.
 
-Diagnosis is read-only: doctor, status and next only report a broken chain as INTEGRITY_FAILURE. This repair is local and writes: it rebuilds the engagement's verification index and chain head from the completed publication intents and the record originals in the evidence store, checking each digest and each link, in one transaction. A repeat run on an intact index writes nothing. If the chain is broken or an original is missing, nothing changes and the response names the first broken sequence. Runs, unknown effects, cleanup, pending publications and every stored original are never touched. Try it on a copy of the workspace first.
+Diagnosis is read-only: doctor, status and next only report a broken chain as INTEGRITY_FAILURE. This repair is local and writes: it rebuilds the engagement's verification index and chain head from the completed publication intents and the record originals in the evidence store, checking each digest and each link, in one transaction. It also removes the engagement revision row that an engagement stop before bn-2vqc indexed as a copy of the head manifest row (it made every linked read fail with INTEGRITY_FAILURE), and moves the stop fence back to the revision it stopped; the response names it as dropped_stop_copy. A repeat run on an intact index writes nothing. If the chain is broken or an original is missing, nothing changes and the response names the first broken sequence. Runs, unknown effects, cleanup, pending publications and every stored original are never touched. Try it on a copy of the workspace first.
 ```
 
 ### `scourge verify`

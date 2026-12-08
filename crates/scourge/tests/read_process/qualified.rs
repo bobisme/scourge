@@ -376,6 +376,40 @@ fn repair_index_on_native_chain(root: &Path) {
     .unwrap();
     operator(root, &["repair", "index"], None);
     assert_lead_answer(stock(root, &args, None));
+
+    // bn-2jkz: an `engagement stop` before bn-2vqc also indexed a copy of the
+    // head manifest row and fenced it, which broke every linked read. Build
+    // that state on top of a current stop; the repair drops the copy, names
+    // it, and the lead reads again.
+    operator(root, &["engagement", "stop"], None);
+    assert_lead_answer(stock(root, &args, None));
+    raw.execute_batch(
+        "INSERT INTO engagement_revisions
+         SELECT r.engagement_id, r.revision + 1, r.manifest_artifact_id, r.manifest_digest,
+                r.pass_digest
+         FROM engagement_revisions r JOIN engagement_stops s
+           ON s.engagement_id = r.engagement_id AND s.stopped_revision = r.revision;
+         UPDATE engagement_stops SET stopped_revision = stopped_revision + 1;",
+    )
+    .unwrap();
+    stock(root, &args, Some(ErrorCode::IntegrityFailure));
+    let dropped = operator(root, &["repair", "index"], None);
+    assert_eq!(dropped.result.as_ref().unwrap().as_str(), "index-rebuilt");
+    assert_eq!(dropped.extensions["repair"]["changed"], true);
+    assert_eq!(dropped.extensions["repair"]["rows_written"], 0);
+    assert_eq!(
+        dropped.extensions["repair"]["dropped_stop_copy"],
+        serde_json::json!({"dropped_revision": 2, "fenced_revision": 1})
+    );
+    assert_lead_answer(stock(root, &args, None));
+    let again = operator(root, &["repair", "index"], None);
+    assert_eq!(again.result.as_ref().unwrap().as_str(), "index-intact");
+    assert_eq!(
+        again.extensions["repair"]["dropped_stop_copy"],
+        serde_json::Value::Null
+    );
+    // Lift the fence again for the cases that follow.
+    raw.execute("DELETE FROM engagement_stops", []).unwrap();
 }
 
 pub(super) fn passive_reads_stay_local() {

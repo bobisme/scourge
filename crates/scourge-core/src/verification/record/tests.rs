@@ -2744,6 +2744,150 @@ fn close_and_stop_leave_a_verified_finding_readable() {
     assert_eq!(stop.revision, 1, "the stop fences the head revision");
 }
 
+/// bn-2jkz: a workspace that an `engagement stop` before bn-2vqc left with a
+/// copied head row fails every linked read with INTEGRITY_FAILURE. `repair
+/// index` drops exactly that row, moves the fence back to the revision the
+/// stop fenced, and the finding reads as verified on the same record again.
+#[test]
+fn repair_drops_the_revision_a_pre_fix_stop_copied_and_the_report_reads_again() {
+    let fixture = fixture(F2Case::True);
+    let mut publication = publication_store(&fixture, OracleResult::True);
+    let published = evaluate_and_publish_with(
+        &fixture.evidence,
+        &mut publication.store,
+        fixture.acquisition(),
+        context(),
+    )
+    .unwrap();
+    let lead = published.stored.record.lead_id.clone();
+    let read = |publication: &PublicationStore| {
+        let reader = crate::store::read::ReadStore::open(&publication.path).unwrap();
+        let (chain, head) = reader
+            .snapshot(|snapshot| {
+                let scope = snapshot.scope(fixture.engagement.clone())?;
+                Ok((
+                    scope.linked_chain(&lead)?,
+                    scope.latest_manifest_revision()?,
+                ))
+            })
+            .unwrap();
+        let computed = capture_linked_with(&fixture.evidence, &chain, &lead).map(|linked| {
+            crate::verification::status::StatusComputer::compute(
+                &lead,
+                &crate::verification::status::StatusSnapshot::from_capture(Ok(linked)).unwrap(),
+                crate::verification::status::Audience::Internal,
+                &crate::verification::status::RegistrySnapshot::compiled(),
+            )
+        });
+        (computed, head)
+    };
+    let (before, _) = read(&publication);
+    let before = before.unwrap();
+    assert_eq!(before.status, crate::verification::status::Status::Verified);
+
+    // The pre-bn-2vqc stop: the fence and its `engagement.stop` audit event,
+    // plus the copied head row at revision 2 that the fence named.
+    publication
+        .store
+        .stop_engagement(&fixture.engagement)
+        .unwrap();
+    let raw = rusqlite::Connection::open(&publication.path).unwrap();
+    raw.execute(
+        "INSERT INTO engagement_revisions
+         SELECT engagement_id, revision + 1, manifest_artifact_id, manifest_digest, pass_digest
+         FROM engagement_revisions WHERE engagement_id=?1 AND revision=1",
+        [fixture.engagement.as_str()],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE engagement_stops SET stopped_revision=2 WHERE engagement_id=?1",
+        [fixture.engagement.as_str()],
+    )
+    .unwrap();
+    let (broken, head) = read(&publication);
+    assert_eq!(head, Some(2));
+    assert!(
+        matches!(broken, Err(RecordError::InvalidRecord)),
+        "the copied row breaks the linked read: {broken:?}"
+    );
+    assert_eq!(
+        RecordError::InvalidRecord.code(),
+        ErrorCode::IntegrityFailure
+    );
+    let revisions = |raw: &rusqlite::Connection| -> Vec<(i64, String)> {
+        let mut query = raw
+            .prepare(
+                "SELECT revision, manifest_digest FROM engagement_revisions
+                 WHERE engagement_id=? ORDER BY revision",
+            )
+            .unwrap();
+        query
+            .query_map([fixture.engagement.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let original = revisions(&raw)[0].clone();
+
+    let originals = |id: &crate::ids::ArtifactId| {
+        fixture
+            .evidence
+            .bytes
+            .lock()
+            .unwrap()
+            .get(id.as_str())
+            .cloned()
+            .ok_or(crate::store::OriginalError::Missing)
+    };
+    let repaired = publication
+        .store
+        .rebuild_verification_index(&fixture.engagement, originals)
+        .unwrap();
+    assert_eq!(
+        repaired.dropped_stop_copy,
+        Some(crate::store::StopCopy {
+            dropped_revision: 2,
+            fenced_revision: 1,
+        })
+    );
+    assert!(repaired.revision.is_some());
+    assert_eq!(repaired.rows_written, 0, "the record index was intact");
+    assert_eq!(revisions(&raw), vec![original]);
+    let fence: i64 = raw
+        .query_row(
+            "SELECT stopped_revision FROM engagement_stops WHERE engagement_id=?",
+            [fixture.engagement.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fence, 1,
+        "the engagement stays stopped at the revision it fenced"
+    );
+    assert!(matches!(
+        publication.store.ensure_accepting(&fixture.engagement),
+        Err(StoreError::EngagementStopped)
+    ));
+
+    let (after, head) = read(&publication);
+    let after = after.expect("the repaired chain reads again");
+    assert_eq!(head, Some(1));
+    assert_eq!(after.status, crate::verification::status::Status::Verified);
+    assert_eq!(after.status_record, before.status_record);
+    assert_eq!(after.deciding_record, before.deciding_record);
+
+    // Idempotent: a repeat writes nothing.
+    let again = publication
+        .store
+        .rebuild_verification_index(&fixture.engagement, originals)
+        .unwrap();
+    assert_eq!(again.revision, None);
+    assert_eq!(again.dropped_stop_copy, None);
+    assert_eq!(revisions(&raw).len(), 1);
+}
+
 #[test]
 fn linked_snapshot_binds_exact_published_record_and_originals() {
     fn status_snapshot(

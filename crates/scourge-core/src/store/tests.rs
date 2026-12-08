@@ -4945,6 +4945,138 @@ fn interrupted_rebuild_leaves_the_visible_index_and_is_retryable() {
     assert_eq!(index_state(&store.db), want);
 }
 
+/// bn-2jkz: `repair index` drops an engagement revision row only when it is
+/// provably the head copy a pre-bn-2vqc `engagement stop` indexed. The first
+/// case is that shape and is dropped; every near miss keeps every row.
+#[test]
+fn stop_copy_repair_keeps_every_row_it_cannot_prove_was_copied() {
+    const COPY: &str = "INSERT INTO engagement_revisions
+         SELECT engagement_id, 2, manifest_artifact_id, manifest_digest, pass_digest
+         FROM engagement_revisions WHERE engagement_id=?1 AND revision=1";
+    const FENCE_COPY: &str =
+        "UPDATE engagement_stops SET stopped_revision=2 WHERE engagement_id=?1";
+    let good = index_fixture();
+    let revisions = |db: &Connection| table_rows(db, "engagement_revisions", "revision");
+    let fence = |db: &Connection| -> Option<i64> {
+        db.query_row("SELECT stopped_revision FROM engagement_stops", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .unwrap()
+    };
+    for case in [
+        "pre-fix-stop",
+        "current-stop",
+        "unfenced-copy",
+        "buried-copy",
+        "different-manifest",
+        "no-stop-event",
+        "admitted-request",
+    ] {
+        let (_copy, path) = copy_store(&good);
+        if case != "no-stop-event" {
+            Store::open(&path)
+                .unwrap()
+                .stop_engagement(&good.engagement)
+                .unwrap();
+        }
+        let raw = Connection::open(&path).unwrap();
+        let e = good.engagement.as_str();
+        match case {
+            "pre-fix-stop" | "buried-copy" | "admitted-request" => {
+                raw.execute(COPY, [e]).unwrap();
+                raw.execute(FENCE_COPY, [e]).unwrap();
+            }
+            "current-stop" => {}
+            "unfenced-copy" => {
+                raw.execute(COPY, [e]).unwrap();
+            }
+            "different-manifest" => {
+                raw.execute(
+                    "INSERT INTO engagement_revisions
+                     SELECT engagement_id, 2, manifest_artifact_id,
+                            lower(hex(randomblob(32))), pass_digest
+                     FROM engagement_revisions WHERE engagement_id=?1 AND revision=1",
+                    [e],
+                )
+                .unwrap();
+                raw.execute(FENCE_COPY, [e]).unwrap();
+            }
+            "no-stop-event" => {
+                raw.execute(COPY, [e]).unwrap();
+                raw.execute(
+                    "INSERT INTO engagement_stops (engagement_id, stopped_revision) VALUES (?1, 2)",
+                    [e],
+                )
+                .unwrap();
+            }
+            other => panic!("{other}"),
+        }
+        match case {
+            "buried-copy" => {
+                // A later amendment indexes revision 3 above the copy.
+                raw.execute(
+                    "INSERT INTO engagement_revisions
+                     SELECT engagement_id, 3, 'art_amended', lower(hex(randomblob(32))), pass_digest
+                     FROM engagement_revisions WHERE engagement_id=?1 AND revision=1",
+                    [e],
+                )
+                .unwrap();
+            }
+            "admitted-request" => {
+                // A request admitted against revision 2, on a run that holds
+                // no key yet.
+                raw.execute(
+                    "INSERT INTO request_keys (key, engagement_id, binding, command, input,
+                         input_digest, run_id, receipt_revision, engagement_revision)
+                     SELECT 'key-admitted', ?1, 'binding', 'verify', '{}', 'digest', id, 1, 2
+                     FROM runs WHERE engagement_id=?1
+                       AND id NOT IN (SELECT run_id FROM request_keys) LIMIT 1",
+                    [e],
+                )
+                .map(|inserted| assert_eq!(inserted, 1))
+                .unwrap();
+            }
+            _ => {}
+        }
+        let want = (revisions(&raw), fence(&raw));
+        let audit = table_rows(&raw, "audit_events", "revision");
+        let mut store = Store::open(&path).unwrap();
+        let rebuilt = store
+            .rebuild_verification_index(&good.engagement, good.reader())
+            .unwrap();
+        if case == "pre-fix-stop" {
+            assert_eq!(
+                rebuilt.dropped_stop_copy,
+                Some(StopCopy {
+                    dropped_revision: 2,
+                    fenced_revision: 1,
+                })
+            );
+            assert_eq!(rebuilt.rows_written, 0);
+            assert_eq!(revisions(&raw), want.0[..1].to_vec());
+            assert_eq!(fence(&raw), Some(1));
+            let after = table_rows(&raw, "audit_events", "revision");
+            assert_eq!(after[..audit.len()], audit[..]);
+            assert_eq!(after.len(), audit.len() + 1);
+            assert_eq!(after.last().unwrap()[1], "repair.index");
+            let again = store
+                .rebuild_verification_index(&good.engagement, good.reader())
+                .unwrap();
+            assert_eq!((again.revision, again.dropped_stop_copy), (None, None));
+        } else {
+            assert_eq!(rebuilt.dropped_stop_copy, None, "{case}");
+            assert_eq!(rebuilt.revision, None, "{case}");
+            assert_eq!((revisions(&raw), fence(&raw)), want, "{case}");
+            assert_eq!(
+                table_rows(&raw, "audit_events", "revision"),
+                audit,
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn broken_chain_or_missing_original_stays_an_integrity_failure() {
     let good = index_fixture();

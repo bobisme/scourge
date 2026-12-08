@@ -838,7 +838,12 @@ Hallpass reports it expired with its bytes unchanged, and checks the refusal.
 `engagement-stop` holds a live verifier at `cancel-window@round.1.P`, runs
 `engagement stop`, checks that a new verify is refused at once while the stop
 waits, continues the verifier, and checks that it is refused its next step and
-that the stop reports the run `stopped`. The runner prints one line per case
+that the stop reports the run `stopped`. `stop-after-verify` verifies once,
+runs `engagement stop` and a repeated stop, and checks that `report` and
+`show finding:<lead> --depth full` still read the finding as `verified` on the
+same record, with no integrity failure and no new engagement revision: before
+bn-2vqc the stop indexed a copied manifest revision that broke every linked
+read (`scourge repair index` drops that copy, bn-2jkz). The runner prints one line per case
 and one `scourge.pass-check.v1` summary. The fast suite covers each refusal
 with recorded Hallpass replies (`hallpass::tests`), a stand-in Hallpass
 (`tests/pass_process.rs`) and the store
@@ -1019,6 +1024,19 @@ advice type `worker-local-repair`. For the selected engagement it:
    head in one transaction, restoring the index's immutability triggers
    before it commits, and appends one `repair.index` audit event.
 
+In the same transaction it drops the engagement revision row that an
+`engagement stop` before bn-2vqc indexed as a copy of the head row. That row
+named a manifest whose own revision is the one before it, so every linked read
+(`report`, `show --depth full`) failed with `INTEGRITY_FAILURE`. A row is
+dropped only when the stop fence names it, it is the latest revision, the row
+before it names the same manifest artifact, manifest digest and pass digest
+(a manifest's bytes carry its revision, so no amendment can index one manifest
+twice), the engagement has an `engagement.stop` audit event, and no request
+key was admitted against it. The fence moves back to the revision before it,
+and the response names both as `repair.dropped_stop_copy`
+(`dropped_revision`, `fenced_revision`). A copy that a later amendment or
+resume buried under a newer revision is left alone.
+
 The repair is repeatable. On an index that already matches its chain it
 writes nothing (`index-intact`, no new revision). If it stops at any point,
 including a kill, the transaction rolls back and the previously visible index
@@ -1059,11 +1077,17 @@ untouched table, plus the audit history prefix),
 `repeat_rebuild_writes_nothing_and_gives_the_same_index`,
 `interrupted_rebuild_leaves_the_visible_index_and_is_retryable` (an
 interruption after each write statement, and one while reading originals) and
-`broken_chain_or_missing_original_stays_an_integrity_failure`. The process
+`broken_chain_or_missing_original_stays_an_integrity_failure`, and
+`stop_copy_repair_keeps_every_row_it_cannot_prove_was_copied`; in
+`verification::record::tests::`,
+`repair_drops_the_revision_a_pre_fix_stop_copied_and_the_report_reads_again`
+builds the pre-bn-2vqc state and reads the finding again after the repair. The process
 test `read_process::qualified::passive_reads_stay_local` shows the refusal
 without qualified evidence, and the native lane (`just _evidence-read-check`,
 `read_process -- --qualified`) runs `repair index` against the pinned
-Investigation for the rebuild, the repeat and a missing original.
+Investigation for the rebuild, the repeat, a missing original and a
+pre-bn-2vqc stop copy (the lead reads `INTEGRITY_FAILURE` before the repair
+and reads again after it).
 `broker_process` asserts the broker refuses it from a worker.
 
 ## Fixtures

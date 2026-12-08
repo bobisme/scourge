@@ -20,6 +20,11 @@ demo` workspace bound to the pinned Teapot, Investigation and Hallpass:
   AUTHORITY_REQUIRED while the stop still waits, and once the verifier
   continues it is refused its next step and the stop reports the run's job
   observed stopped through the `run cancel` path.
+* stop-after-verify: a verify completes as verified; the operator then runs
+  `engagement stop` (twice). `report` and `show finding:<lead> --depth full`
+  still read the finding as verified on the same record, with no
+  INTEGRITY_FAILURE (bn-2vqc: the old stop indexed a copied manifest
+  revision that broke every linked read).
 
 The runner reuses scripts/crash-matrix.py and scripts/cancel-check.py: their
 pins, instrumented build and fixture. It is a qualification lane, not part of
@@ -249,11 +254,55 @@ def engagement_stop(ctx: Context) -> str:
             f"effects={entry['effects']}")
 
 
+def stop_after_verify(ctx: Context) -> str:
+    verify = verify_argv(ctx)
+    lead = verify[7]
+    require(lead.startswith("L-"), f"verify argv names no lead: {verify}")
+    verified = ctx.ok(verify)
+    require(verified["result"] == "verified", f"verify {verified['result']}")
+    finding = f"finding:{lead}"
+
+    def read(when: str) -> tuple[str, str]:
+        code, shown = ctx.call(ctx.cli("show", finding, "--depth", "full"))
+        require(code == 0, f"show {finding} {when}: exit {code} {shown.get('error')}")
+        found = shown["finding"]
+        require(found is not None and found["status"] == "verified",
+                f"show {finding} {when}: {found}")
+        code, reported = ctx.call(ctx.cli("report"))
+        require(code == 0, f"report {when}: exit {code} {reported.get('error')}")
+        sections = {section["name"]: section for section in reported["report"]["sections"]}
+        require(sections["integrity_failure"]["count"] == 0,
+                f"report {when}: integrity failures {sections['integrity_failure']}")
+        entries = [(section["name"], item) for section in reported["report"]["sections"]
+                   for item in section["findings"] if item["lead_id"] == lead]
+        require(len(entries) == 1 and entries[0][0] == "verified_open"
+                and entries[0][1]["status"] == "verified"
+                and entries[0][1]["status_record"] == found["status_record"],
+                f"report {when}: the lead reads {entries}")
+        return found["status_record"], reported["report"]["snapshot"]["engagement_revision"]
+
+    record, revision = read("before the stop")
+    stopped = ctx.ok(ctx.cli("engagement", "stop"))
+    require(stopped["result"] == "engagement-stopped" and stopped["stop"]["newly_stopped"] is True,
+            f"stop {stopped.get('stop')}")
+    after, after_revision = read("after the stop")
+    again = ctx.ok(ctx.cli("engagement", "stop"))
+    require(again["stop"]["newly_stopped"] is False, f"again {again['stop']}")
+    read("after a repeated stop")
+    require(after == record, f"the stop changed the deciding record {record} -> {after}")
+    require(after_revision == revision == stopped["stop"]["revision"],
+            f"the stop indexed an engagement revision {revision} -> {after_revision}")
+    return (f"verified {record}; stop revision={stopped['stop']['revision']}; report and "
+            f"show {finding} --depth full read verified on the same record after the stop "
+            f"and a repeated stop; engagement revision stays {revision}")
+
+
 CASES = (
     ("changed", changed, None),
     ("revoked", revoked, None),
     ("expired", expired, WINDOW),
     ("engagement-stop", engagement_stop, None),
+    ("stop-after-verify", stop_after_verify, None),
 )
 
 
