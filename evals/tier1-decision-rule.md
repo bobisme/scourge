@@ -195,3 +195,36 @@ interval, margins, gates and the decision for M3 stand as approved on
 2026-12-02.
 
 - [x] Approved by the owner, 2026-12-04, before any scored Tier 1 trial.
+
+## Amendment 2 (preregistered 2026-12-07)
+
+**Status:** binding; approved by the owner on 2026-12-07 (bn-3ec8), after the corpus fingerprint was recorded (M1.10.6)
+and before any scored Tier 1 trial. Under the status note at the top of this rule it is a new
+preregistration with a new date. The Tier 1 report shows §1, Amendment 1 and this amendment side by side.
+
+**Reason.** On 2026-12-06 neither preregistered H1 model was available: the `ingine/inkling` endpoint
+refused every connection (operator-setup pilot, 12 of 12 attempts, `ECONNREFUSED`), and on 2026-12-07
+both the `ingine/inkling` and the `maya/inkling` endpoints on the operator host refused connections. The owner instructed on 2026-12-07 that H1 use the Qwen4
+model served on the operator's port 8004.
+
+**Change to §1.** H1 is:
+
+| Combination | Primary | Fallback |
+| --- | --- | --- |
+| **H1: small open model, operator host** | Pi (`pi --mode json`) with `qwen4-runpod/qwen4-35b-a3b` at thinking level `low`: Qwen4-35B-A3B (an abliterated build, that is, with its refusal training removed), RunPod-hosted, reached through a local tunnel on the operator host | none |
+
+The harness, jail, visibility boundary, budgets and recording are unchanged from §1 and the M1.9
+arrangement. Because H1 now runs a different model from M1.9 r4–r6, no M1.9 result is pooled with or
+compared to this round's H1 cells. An abliterated model is used because it is the open model the owner
+has available; it is disclosed next to every H1 number, and no claim about refusal behaviour is drawn.
+
+**Fallback.** None. If the endpoint is unavailable for a whole round, H1 is not run and is reported as
+not run; inkling is not substituted back without a further amendment.
+
+**Change to §3 (spend cap).** None. The host reports no per-call cost, so the H1 round stays bounded by
+the per-trial budget (Amendment 1).
+
+Nothing else in this rule changes: H2 (Amendment 1), the ledger, allocation, estimands, interval,
+margins, gates and the decision for M3 stand as approved.
+
+- [x] Approved by the owner as drafted, 2026-12-07, before any scored Tier 1 trial.
