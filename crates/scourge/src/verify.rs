@@ -1016,8 +1016,10 @@ fn execution_failure(
         .extensions
         .insert("acquisition_cause".into(), json!(cause));
     match &*failure.error {
-        // The target's create answer is the cause an operator must fix.
-        error @ scourge_core::rounds::RoundError::PlantRefused(_) => {
+        // The target's create answer, or the owner's session the target
+        // ended during the run, is the cause an operator must fix.
+        error @ (scourge_core::rounds::RoundError::PlantRefused(_)
+        | scourge_core::rounds::RoundError::OwnerSessionEnded) => {
             crate::name_cause(response, error)
         }
         _ if reason.is_none() => crate::name_cause(response, cause),

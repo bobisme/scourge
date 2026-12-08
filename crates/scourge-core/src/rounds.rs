@@ -631,6 +631,14 @@ pub enum RoundError {
     ObjectNotEstablished,
     #[error("the target answered the plant with HTTP {0}, so no object was created")]
     PlantRefused(u16),
+    /// The owner's identity probe named a subject in an earlier round and
+    /// names none now: the target ended the owner's session during the run
+    /// (the development fixture's expiring reports end it on the owner's own
+    /// read). No plant is sent under a session that cannot create (bn-2w4w).
+    #[error(
+        "the owner's session ended during the run: its identity probe named no subject, so no further object was planted"
+    )]
+    OwnerSessionEnded,
     #[error("an identity response did not contain the registered subject")]
     IdentityNotEstablished,
     #[error("the evidence capture did not publish every attached original")]
@@ -681,7 +689,7 @@ impl RoundError {
             | Self::ClockDiscontinuity => ErrorCode::DependencyUnavailable,
             Self::Evidence(error) => error.code(),
             Self::FlowBeforeFloor | Self::DuplicateFlow => ErrorCode::EvidenceIncomplete,
-            Self::ObjectNotEstablished | Self::IdentityNotEstablished => {
+            Self::ObjectNotEstablished | Self::IdentityNotEstablished | Self::OwnerSessionEnded => {
                 ErrorCode::IdentityUnestablished
             }
         }
@@ -2589,6 +2597,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         return acquire_state_change_rounds(store, run, operations, specs, mint, io, state);
     }
     let mut rounds = Vec::new();
+    let mut owner_seen = false;
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
@@ -2656,6 +2665,9 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         // cannot create an object is a result of the retest (F-16), so the
         // round keeps its twelve steps and sends nothing it has no object for.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
+        if owner_session_ended(&acquired, &mut owner_seen) && !tolerant {
+            return Err(RoundError::OwnerSessionEnded);
+        }
         let acquisition: Result<(), RoundError> = (|| {
             let plant = PlantCreate::new(operations, origin, mint)?;
             plant.record(&mut acquired, RoundFlow::P);
@@ -2848,6 +2860,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         return Err(RoundError::AdmissionMismatch);
     }
     let mut rounds = Vec::new();
+    let mut owner_seen = false;
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
@@ -2901,6 +2914,9 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         // F-16), so the round keeps its twelve steps and sends nothing it has
         // no object for. A paired baseline keeps a verify's rule.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
+        if owner_session_ended(&acquired, &mut owner_seen) && !tolerant {
+            return Err(RoundError::OwnerSessionEnded);
+        }
         let acquisition: Result<(), RoundError> = (|| {
             let plant = PlantCreate::new(operations, origin, mint)?;
             plant.record(&mut acquired, RoundFlow::P);
@@ -3187,6 +3203,21 @@ fn plant_object<I: RoundIo>(
             Ok((None, execution.flows, action.status))
         }
     }
+}
+
+/// Whether this round's owner identity probe (`I1`) named no subject although
+/// an earlier round's did: the target ended the owner's session during the
+/// run. A verify then stops before its plant rather than send a create the
+/// target can only refuse, which would leave that plant's cleanup owed and
+/// blame the create (bn-2w4w). `owner_seen` carries the earlier rounds.
+fn owner_session_ended(round: &AcquiredRound, owner_seen: &mut bool) -> bool {
+    let named = round
+        .identities
+        .iter()
+        .any(|identity| identity.contract == RoundFlow::I1 && identity.subject_digest.is_some());
+    let ended = *owner_seen && !named;
+    *owner_seen |= named;
+    ended
 }
 
 /// Why a plant gave no object: a 4xx or 5xx answer is the target refusing or
@@ -4683,6 +4714,14 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         engagement: &[u8],
         class: &str,
     ) -> (ManifestRevision, crate::template::FrozenExperiment) {
+        fixture_of_property(engagement, class, "orders")
+    }
+
+    fn fixture_of_property(
+        engagement: &[u8],
+        class: &str,
+        property: &str,
+    ) -> (ManifestRevision, crate::template::FrozenExperiment) {
         let pass: PassRef = "pass.development-fixture".parse().unwrap();
         let digest = Sha256Digest::of(b"fixture pass");
         let manifest = EngagementDraft::parse_toml(engagement)
@@ -4703,7 +4742,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 digest: manifest.digest().clone(),
             },
             lead: LeadId::from_str("L-rounds").unwrap(),
-            property: Some("orders".parse().unwrap()),
+            property: Some(property.parse().unwrap()),
             lead_slots: vec![slot("owner", "alice"), slot("other", "bob")],
             overrides: Vec::new(),
         };
@@ -5824,6 +5863,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 "Evidence.BackendTimeout",
             ),
             (RoundError::PlantRefused(409), "PlantRefused"),
+            (RoundError::OwnerSessionEnded, "OwnerSessionEnded"),
             (
                 RoundError::InstrumentEdit(GateRefusalReason::SessionBehavior),
                 "InstrumentEdit.SessionBehavior",
@@ -9295,5 +9335,73 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
         for status in [200, 204] {
             assert_eq!(own(status), CleanupOwnership::Unknown);
         }
+    }
+
+    /// bn-2w4w. The development fixture's expiring reports end the reading
+    /// session on the owner's own read, so round 1's F1 ends the verifier
+    /// owner's session: its removals are answered 401 and its I3 names no
+    /// subject. Round 2's I1 then names no subject either, and the verify
+    /// stops there with the session as its cause. It sends no plant the
+    /// target can only refuse, so no plant is left owed and cleanup is never
+    /// unknown: round 1's two objects are a failed removal, as answered.
+    #[test]
+    fn a_verify_stops_before_planting_under_an_owner_session_the_target_ended() {
+        let target = DevelopmentTarget::start();
+        let (manifest, experiment) = fixture_of_property(
+            ENGAGEMENT,
+            "web-authz/private-object-read",
+            "expiring_reports",
+        );
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 0xa000 });
+        let mut io = FixtureIo {
+            cookies: fixture_sessions(&target.origin),
+            origin_cookies: BTreeMap::new(),
+            sent: BTreeMap::new(),
+            highest: 0,
+            reads: BTreeMap::new(),
+            attached: Vec::new(),
+        };
+        let mut state = AcquisitionState::default();
+        let error = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &target.origin,
+            2,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )
+        .unwrap_err();
+        assert!(matches!(error, RoundError::OwnerSessionEnded), "{error:?}");
+        assert_eq!(error.code(), ErrorCode::IdentityUnestablished);
+
+        // Round 1 ran its twelve steps; round 2 stopped after its identity
+        // probes and sent no plant.
+        let recovered = store.recover_run(&run.id).unwrap();
+        let steps = recovered
+            .steps
+            .iter()
+            .map(|step| step.step.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(steps.len(), 14, "{steps:?}");
+        assert_eq!(&steps[12..], ["round.2.I1", "round.2.I2"]);
+        let creates = io
+            .sent
+            .values()
+            .filter(|url| url.ends_with("/app/api/expiring-reports"))
+            .count();
+        assert_eq!(creates, 2, "{:?}", io.sent);
+
+        let cleanup = store.recover_cleanup(&run.id).unwrap();
+        assert_eq!(cleanup.len(), 2, "{cleanup:?}");
+        for object in &cleanup {
+            assert_eq!(object.round, 1);
+            assert_eq!(object.ownership, CleanupOwnership::Established);
+            assert_eq!(object.outcome, CleanupObjectOutcome::Failed, "{object:?}");
+        }
+        assert_eq!(recovered.cleanup, Cleanup::Failed);
     }
 }
