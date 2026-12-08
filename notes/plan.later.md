@@ -91,9 +91,12 @@ Multi-step workflows such as checkout need a setup sequence before the treatment
 
 ### 1.8 M3 work packages and gate
 
+Re-cut on 2026-12-08 by [`docs/adr/m3-recut.md`](../docs/adr/m3-recut.md). M3.0 comes first. M3.2 to M3.7 wait for Tier 1 round 2.
+
 | ID | Package | Acceptance evidence |
 |---|---|---|
 | M3.1 | Design note | Work packages re-cut from M2 results and the Tier 1 failure analysis. |
+| M3.0 | Verification that reaches a report (added by M3.1) | A lead Scourge verifies yields a report a third party can replay without reading the store. |
 | M3.2 | `map` and coverage | Cells derive only from leads and runs. Invalid tests never mark coverage. Unknown denominators are shown. |
 | M3.3 | `next` ranking and stall detection | Deterministic order with stated reasons. Fixtures for each rule. |
 | M3.4 | Out-of-band collector and one template | Fixtures including a worker-generated callback and a replayed token. Mutation suite. Shared-custody caveat on the badge. |
