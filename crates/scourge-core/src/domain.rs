@@ -305,6 +305,11 @@ pub struct RunCleanup {
     pub instrument_reference: Option<WireText>,
     pub effects: Option<Effect>,
     pub response_status: Option<u16>,
+    /// The status of the owner read that confirms a removal answered with a
+    /// 2xx other than `204` (bn-37lp). A complete such removal carries `404`
+    /// or `410`; rows recorded before the read's status was kept have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_status: Option<u16>,
     pub flows: Vec<Flow>,
     pub outcome: CleanupObjectOutcome,
 }

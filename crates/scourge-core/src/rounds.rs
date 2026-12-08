@@ -3146,6 +3146,7 @@ fn plant_object<I: RoundIo>(
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -3403,6 +3404,7 @@ fn update_cleanup_action(
     reference: WireText,
     effect: Effect,
     status: Option<u16>,
+    confirm_status: Option<u16>,
     flows: &[AcquiredFlow],
     outcome: CleanupObjectOutcome,
 ) -> Result<(), RoundError> {
@@ -3410,6 +3412,7 @@ fn update_cleanup_action(
     cleanup.instrument_reference = Some(reference);
     cleanup.effects = Some(effect);
     cleanup.response_status = status;
+    cleanup.confirm_status = confirm_status;
     cleanup.flows = flows.iter().map(|flow| flow.reference.clone()).collect();
     cleanup.outcome = outcome;
     store.record_cleanup(run, &cleanup)?;
@@ -3665,6 +3668,7 @@ fn execute_step<I: RoundIo>(
                 action_reference.clone(),
                 action_effect,
                 receipt.status,
+                None,
                 &[],
                 CleanupObjectOutcome::InFlight,
             )?;
@@ -3782,7 +3786,7 @@ fn execute_step<I: RoundIo>(
             // The removal's own answer is kept on its object; a confirming
             // read adds its flows after the removal's and decides the
             // outcome. Only an observed 404 or 410 shows the object gone.
-            let (removal, flows, outcome) = if action.confirming {
+            let (removal, flows, outcome, confirm_status) = if action.confirming {
                 let removal = match unconfirmed.take() {
                     Some(removal) => removal,
                     None => fail_step!(RoundError::AdmissionMismatch, Some(object)),
@@ -3793,7 +3797,12 @@ fn execute_step<I: RoundIo>(
                     terminal_complete(&action_execution.flows),
                 );
                 let flows = [removal.flows.as_slice(), action_execution.flows.as_slice()].concat();
-                (removal, flows, Some(outcome))
+                // The read's own status is kept with the removal's, so the
+                // store can check a complete row was confirmed (bn-37lp).
+                let confirm_status = action_execution
+                    .status
+                    .filter(|_| action_execution.effect == Effect::Observed);
+                (removal, flows, Some(outcome), confirm_status)
             } else if removal_needs_confirmation(
                 action_execution.effect,
                 action_execution.status,
@@ -3802,7 +3811,7 @@ fn execute_step<I: RoundIo>(
             {
                 queue.push_front(confirmation);
                 unconfirmed = Some(action_execution.clone());
-                (action_execution.clone(), Vec::new(), None)
+                (action_execution.clone(), Vec::new(), None, None)
             } else {
                 let outcome = cleanup_outcome(
                     action_execution.effect,
@@ -3813,6 +3822,7 @@ fn execute_step<I: RoundIo>(
                     action_execution.clone(),
                     action_execution.flows.clone(),
                     Some(outcome),
+                    None,
                 )
             };
             if let Some(outcome) = outcome {
@@ -3824,6 +3834,7 @@ fn execute_step<I: RoundIo>(
                     removal.reference,
                     removal.effect,
                     removal.status,
+                    confirm_status,
                     &flows,
                     outcome,
                 )?;
@@ -6736,6 +6747,9 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         for (cleanup, object) in rounds[0].cleanup.iter().zip(["primary", "control"]) {
             assert_eq!(cleanup.outcome, CleanupObjectOutcome::Complete);
             assert_eq!(cleanup.response_status, Some(200));
+            // The read's own status is on the row with the removal's
+            // (bn-37lp).
+            assert_eq!(cleanup.confirm_status, Some(404));
             assert_eq!(cleanup.effects, Some(Effect::Observed));
             assert_eq!(
                 cleanup
@@ -6830,14 +6844,11 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
                 .count(),
             2
         );
-        assert!(
-            rounds[0]
-                .cleanup
-                .iter()
-                .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Unknown
-                    && cleanup.response_status == Some(200)
-                    && cleanup.flows.len() == 2)
-        );
+        assert!(rounds[0].cleanup.iter().all(|cleanup| cleanup.outcome
+            == CleanupObjectOutcome::Unknown
+            && cleanup.response_status == Some(200)
+            && cleanup.confirm_status == Some(200)
+            && cleanup.flows.len() == 2));
         assert_eq!(
             store.recover_run(&run.id).unwrap().cleanup,
             Cleanup::Unknown

@@ -838,6 +838,7 @@ fn completed_cleanup(
         instrument_reference: Some(format!("send-{object_id}").parse().unwrap()),
         effects: Some(Effect::Observed),
         response_status: Some(204),
+        confirm_status: None,
         flows: vec![flow],
         outcome: CleanupObjectOutcome::Complete,
     }

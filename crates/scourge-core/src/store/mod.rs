@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("024_sealed_capture.sql"),
     include_str!("025_confirmed_removal.sql"),
     include_str!("026_delete_key.sql"),
+    include_str!("027_confirm_status.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -1880,7 +1881,10 @@ impl Store {
         cleanup: &RunCleanup,
         may_create: bool,
     ) -> Result<Cleanup> {
-        if !cleanup_record_coherent(cleanup) {
+        // A row completed before the read's status was recorded is kept as
+        // it was: it may be written again unchanged, never made anew.
+        let coherent = cleanup_record_coherent(cleanup);
+        if !coherent && !legacy_complete(cleanup) {
             return Err(StoreError::Conflict);
         }
         let tx = self
@@ -1890,6 +1894,9 @@ impl Store {
             return Err(StoreError::SelectorNotFound);
         }
         let stored = cleanup_object(&tx, run, cleanup.round, cleanup.object)?;
+        if !coherent && stored.as_ref() != Some(cleanup) {
+            return Err(StoreError::Conflict);
+        }
         if !may_create && stored.is_none() {
             return Err(StoreError::Conflict);
         }
@@ -4434,6 +4441,10 @@ fn cleanup_bound_to_step(db: &Connection, run: &RunId, cleanup: &RunCleanup) -> 
 /// The schema that added the recorded delete key (migration 26, bn-2pvh).
 pub(super) const DELETE_KEY_SCHEMA_VERSION: usize = 26;
 
+/// The schema that records a confirming read's status (migration 27,
+/// bn-37lp).
+pub(super) const CONFIRM_STATUS_SCHEMA_VERSION: usize = 27;
+
 fn cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<RunCleanup>> {
     cleanup_objects_at(db, run, MIGRATIONS.len())
 }
@@ -4450,10 +4461,15 @@ pub(super) fn cleanup_objects_at(
     } else {
         "NULL"
     };
+    let confirm_status = if schema_version >= CONFIRM_STATUS_SCHEMA_VERSION {
+        "confirm_status"
+    } else {
+        "NULL"
+    };
     let mut query = db.prepare(&format!(
         "SELECT round, object, plant_step, plant_request_digest, object_id, ownership,
                 cleanup_step, cleanup_request_digest, flow_id_floor, instrument_reference,
-                effects, response_status, flow_refs, outcome, {delete_key}
+                effects, response_status, flow_refs, outcome, {delete_key}, {confirm_status}
          FROM run_cleanup WHERE run_id=?1 ORDER BY CAST(round AS INTEGER), object DESC"
     ))?;
     query
@@ -4471,7 +4487,7 @@ fn cleanup_object(
     db.query_row(
         "SELECT round, object, plant_step, plant_request_digest, object_id, ownership,
                 cleanup_step, cleanup_request_digest, flow_id_floor, instrument_reference,
-                effects, response_status, flow_refs, outcome, delete_key
+                effects, response_status, flow_refs, outcome, delete_key, confirm_status
          FROM run_cleanup WHERE run_id=?1 AND round=?2 AND object=?3",
         params![run.as_str(), round.to_string(), tag(object)?],
         cleanup_row,
@@ -4497,6 +4513,7 @@ type CleanupRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
 );
 
 fn cleanup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CleanupRow> {
@@ -4516,6 +4533,7 @@ fn cleanup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CleanupRow> {
         row.get(12)?,
         row.get(13)?,
         row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -4562,6 +4580,10 @@ impl TryFrom<CleanupRow> for RunCleanup {
                 .11
                 .map(|value| value.parse().map_err(|_| StoreError::Decode))
                 .transpose()?,
+            confirm_status: row
+                .15
+                .map(|value| value.parse().map_err(|_| StoreError::Decode))
+                .transpose()?,
             flows: json_value(&row.12)?,
             outcome: tag_value(&row.13)?,
         })
@@ -4598,12 +4620,14 @@ fn put_cleanup(tx: &Transaction<'_>, run: &RunId, cleanup: &RunCleanup) -> Resul
         json(&cleanup.flows)?,
         tag(cleanup.outcome)?,
         cleanup.delete_key.as_ref().map(WireText::as_str),
+        cleanup.confirm_status.map(|value| value.to_string()),
     ];
     if stored {
         return one(tx.execute(
             "UPDATE run_cleanup SET object_id=?6, ownership=?7, cleanup_step=?8,
                  cleanup_request_digest=?9, flow_id_floor=?10, instrument_reference=?11,
-                 effects=?12, response_status=?13, flow_refs=?14, outcome=?15, delete_key=?16
+                 effects=?12, response_status=?13, flow_refs=?14, outcome=?15, delete_key=?16,
+                 confirm_status=?17
              WHERE run_id=?1 AND round=?2 AND object=?3
                AND plant_step=?4 AND plant_request_digest=?5",
             values,
@@ -4612,8 +4636,9 @@ fn put_cleanup(tx: &Transaction<'_>, run: &RunId, cleanup: &RunCleanup) -> Resul
     one(tx.execute(
         "INSERT INTO run_cleanup (run_id, round, object, plant_step, plant_request_digest,
              object_id, ownership, cleanup_step, cleanup_request_digest, flow_id_floor,
-             instrument_reference, effects, response_status, flow_refs, outcome, delete_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             instrument_reference, effects, response_status, flow_refs, outcome, delete_key,
+             confirm_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         values,
     )?)
 }
@@ -4666,8 +4691,24 @@ fn cleanup_transition(before: &RunCleanup, after: &RunCleanup) -> bool {
             || before.outcome == CleanupObjectOutcome::InFlight && before.effects.is_none()
             || before.effects == Some(Effect::Unknown) && after.effects == Some(Effect::Observed))
         && (before.response_status.is_none() || before.response_status == after.response_status)
+        // The confirming read is never repeated: its status never changes.
+        && (before.confirm_status.is_none() || before.confirm_status == after.confirm_status)
         && (before.flows.is_empty() || before.flows == after.flows)
         && outcome
+}
+
+/// Whether a row is shaped like a removal answered with a 2xx other than 204
+/// that was completed before migration 27 recorded its confirming read's
+/// status: coherent but for that status. Only the stored row itself may be
+/// written again in this shape.
+fn legacy_complete(cleanup: &RunCleanup) -> bool {
+    cleanup.outcome == CleanupObjectOutcome::Complete
+        && cleanup.confirm_status.is_none()
+        && cleanup.response_status != Some(204)
+        && cleanup_record_coherent(&RunCleanup {
+            confirm_status: Some(404),
+            ..cleanup.clone()
+        })
 }
 
 fn cleanup_record_coherent(cleanup: &RunCleanup) -> bool {
@@ -4681,6 +4722,20 @@ fn cleanup_record_coherent(cleanup: &RunCleanup) -> bool {
             .is_some_and(|key| !crate::operator_registry::valid_delete_key(key.as_str(), true))
         || cleanup.ownership != CleanupOwnership::Established && intent
         || cleanup.effects == Some(Effect::Observed) && cleanup.instrument_reference.is_none()
+    {
+        return false;
+    }
+    // A confirming read's status is kept only on a removal answered with a
+    // 2xx other than 204 that its read settled (bn-37lp).
+    if let Some(confirm) = cleanup.confirm_status
+        && (!(100..600).contains(&confirm)
+            || !matches!(
+                cleanup.outcome,
+                CleanupObjectOutcome::Complete | CleanupObjectOutcome::Unknown
+            )
+            || !cleanup
+                .response_status
+                .is_some_and(|status| (200..300).contains(&status) && status != 204))
     {
         return false;
     }
@@ -4748,8 +4803,11 @@ fn cleanup_record_coherent(cleanup: &RunCleanup) -> bool {
                         .is_some_and(|flow| terminal(flow) && flow.flow_id == removal),
                     // Another 2xx is confirmed by the owner read that follows
                     // the removal's complete terminal flow (bn-3e9a).
+                    // Only a read answered 404 or 410 shows the object gone
+                    // (bn-37lp).
                     (Some(status), Some(read)) if (200..300).contains(&status) => {
-                        read > 0
+                        matches!(cleanup.confirm_status, Some(404 | 410))
+                            && read > 0
                             && cleanup.flows[read - 1].flow_id == removal
                             && terminal(&cleanup.flows[read - 1])
                             && !confirming_flow(&cleanup.flows[read - 1])
@@ -4793,6 +4851,7 @@ fn cleanup_same_except_originals(before: &RunCleanup, after: &RunCleanup) -> boo
         && before.instrument_reference == after.instrument_reference
         && before.effects == after.effects
         && before.response_status == after.response_status
+        && before.confirm_status == after.confirm_status
         && before.outcome == after.outcome
 }
 

@@ -56,6 +56,7 @@ fn cleanup_outcome_is_durable_without_erasing_an_oracle_result() {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -384,6 +385,7 @@ fn cleanup_transition_settles_known_noncreation_and_preserves_inflight_evidence(
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -409,6 +411,7 @@ fn cleanup_transition_settles_known_noncreation_and_preserves_inflight_evidence(
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -473,6 +476,7 @@ fn cleanup_sql_identity_and_original_enrichment_are_monotonic() {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -878,6 +882,7 @@ fn cleanup_rows_cannot_be_replaced_or_deleted_across_reopen() {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -1024,6 +1029,7 @@ fn cleanup_step_growth_is_scoped_to_the_objects_durable_boundary() {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };
@@ -1237,6 +1243,7 @@ fn a_flowless_unknown_cleanup_can_bind_only_its_exact_recovered_flow() {
             instrument_reference: None,
             effects: None,
             response_status: None,
+            confirm_status: None,
             flows: Vec::new(),
             outcome: CleanupObjectOutcome::Owed,
         };
@@ -1322,6 +1329,7 @@ fn reopened_inflight_cleanup_requires_a_flow_strictly_above_its_floor() {
             instrument_reference: None,
             effects: None,
             response_status: None,
+            confirm_status: None,
             flows: Vec::new(),
             outcome: CleanupObjectOutcome::Owed,
         };
@@ -1471,6 +1479,7 @@ fn pending_cleanup() -> RunCleanup {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     }
@@ -2853,7 +2862,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "run_cleanup",
-            "run_id round object plant_step plant_request_digest object_id ownership cleanup_step cleanup_request_digest flow_id_floor instrument_reference effects response_status flow_refs outcome delete_key",
+            "run_id round object plant_step plant_request_digest object_id ownership cleanup_step cleanup_request_digest flow_id_floor instrument_reference effects response_status flow_refs outcome delete_key confirm_status",
         ),
         ("run_conflict_sets", "run_id set_digest claim_kind"),
         ("run_conflicts", "conflict_key run_id"),
@@ -5527,4 +5536,216 @@ fn migration_v26_adds_a_delete_key_fixed_with_the_object_key() {
     ] {
         assert!(transaction.execute(sql, []).is_err(), "{sql}");
     }
+}
+
+/// A store with one run whose primary removal was answered 200 and is in
+/// flight, with its C step holding the removal's and the read's flows.
+fn confirmed_removal_in_flight() -> (TempDir, std::path::PathBuf, Store, RunId, RunCleanup) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let engagement = "local".parse().unwrap();
+    let asset = artifact();
+    store
+        .append_manifest(&engagement, &asset, &asset.digest)
+        .unwrap();
+    let mut run = Run::declare(engagement, asset.digest);
+    run.state = RunState::Finalized;
+    run.oracle_result = Some(OracleResult::True);
+    store.seed_historical_run_fixture(&run).unwrap();
+    let flow = |step: &str, flow_id| Flow {
+        step: step.parse().unwrap(),
+        flow_id: Some(flow_id),
+        original: None,
+        completeness: Completeness::Complete,
+        decoder: None,
+    };
+    let flows = vec![
+        flow("C.primary.request", 77),
+        flow("C.primary.read.request", 78),
+    ];
+    let mut cleanup = RunCleanup {
+        round: 1,
+        object: CleanupObjectRole::Primary,
+        plant_step: 3,
+        plant_request_digest: Sha256Digest::of(b"plant intent"),
+        object_id: Some("run-object".parse().unwrap()),
+        delete_key: None,
+        ownership: CleanupOwnership::Established,
+        cleanup_step: None,
+        cleanup_request_digest: None,
+        flow_id_floor: None,
+        instrument_reference: None,
+        effects: None,
+        response_status: None,
+        confirm_status: None,
+        flows: Vec::new(),
+        outcome: CleanupObjectOutcome::Owed,
+    };
+    store.record_cleanup(&run.id, &cleanup).unwrap();
+    cleanup.cleanup_step = Some(12);
+    cleanup.cleanup_request_digest = Some(Sha256Digest::of(b"remove intent"));
+    let mut step = RunStep {
+        number: 12,
+        step: "round.1.C".parse().unwrap(),
+        request_digest: cleanup.cleanup_request_digest.clone().unwrap(),
+        flow_id_floor: None,
+        instrument_reference: None,
+        effects: None,
+        flows: Vec::new(),
+    };
+    store.record_step(&run.id, &step).unwrap();
+    cleanup.outcome = CleanupObjectOutcome::InFlight;
+    store.record_cleanup(&run.id, &cleanup).unwrap();
+    step.instrument_reference = Some("flow:77".parse().unwrap());
+    step.effects = Some(Effect::Observed);
+    step.flows = flows.clone();
+    store.record_step(&run.id, &step).unwrap();
+    cleanup.instrument_reference = Some("flow:77".parse().unwrap());
+    cleanup.effects = Some(Effect::Observed);
+    cleanup.response_status = Some(200);
+    cleanup.flows = flows;
+    cleanup.outcome = CleanupObjectOutcome::Complete;
+    (dir, path, store, run.id, cleanup)
+}
+
+/// A removal answered 200 is complete only when the row records that its
+/// confirming read answered 404 or 410, in the store's own write check and
+/// in SQL (bn-37lp). The recorded status is fixed once written.
+#[test]
+fn a_confirmed_removal_is_complete_only_with_a_404_or_410_read_status() {
+    let (_dir, _path, mut store, run, complete) = confirmed_removal_in_flight();
+    for status in [None, Some(200), Some(204), Some(500), Some(42)] {
+        let mut unconfirmed = complete.clone();
+        unconfirmed.confirm_status = status;
+        // Refused by the write check before SQL sees it.
+        assert!(
+            matches!(
+                store.record_cleanup(&run, &unconfirmed),
+                Err(StoreError::Conflict)
+            ),
+            "{status:?}"
+        );
+    }
+    // The same rows written directly are refused by the store itself.
+    for status in [None, Some("200"), Some("500"), Some("4x4")] {
+        assert!(
+            store
+                .db
+                .execute(
+                    "UPDATE run_cleanup SET instrument_reference='flow:77', effects='observed',
+                         response_status='200', flow_refs=?2, outcome='complete',
+                         confirm_status=?3
+                     WHERE run_id=?1 AND object='primary'",
+                    params![run.as_str(), json(&complete.flows).unwrap(), status],
+                )
+                .is_err(),
+            "{status:?}"
+        );
+    }
+    // A read status is never kept on a 204 removal or an in-flight row.
+    let mut on_204 = complete.clone();
+    on_204.response_status = Some(204);
+    on_204.confirm_status = Some(404);
+    assert!(store.record_cleanup(&run, &on_204).is_err());
+    let mut in_flight = store.recover_cleanup(&run).unwrap()[0].clone();
+    in_flight.confirm_status = Some(404);
+    assert!(store.record_cleanup(&run, &in_flight).is_err());
+
+    for gone in [404, 410] {
+        let (_dir, _path, mut store, run, mut complete) = confirmed_removal_in_flight();
+        complete.confirm_status = Some(gone);
+        assert_eq!(
+            store.record_cleanup(&run, &complete).unwrap(),
+            Cleanup::Complete
+        );
+        assert_eq!(store.recover_cleanup(&run).unwrap(), [complete.clone()]);
+        // Once recorded the read's status never changes or goes away.
+        let mut changed = complete.clone();
+        changed.confirm_status = Some(if gone == 404 { 410 } else { 404 });
+        assert!(store.record_cleanup(&run, &changed).is_err());
+        for sql in [
+            "UPDATE run_cleanup SET confirm_status=NULL",
+            "UPDATE run_cleanup SET confirm_status='200'",
+            "UPDATE run_cleanup SET confirm_status=CASE confirm_status WHEN '404' THEN '410' ELSE '404' END",
+        ] {
+            assert!(store.db.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    // A read that did not show the object gone keeps its status on an
+    // unknown row.
+    let (_dir, _path, mut store, run, complete) = confirmed_removal_in_flight();
+    let mut unknown = complete.clone();
+    unknown.outcome = CleanupObjectOutcome::Unknown;
+    unknown.confirm_status = Some(200);
+    assert_eq!(
+        store.record_cleanup(&run, &unknown).unwrap(),
+        Cleanup::Unknown
+    );
+    assert_eq!(store.recover_cleanup(&run).unwrap(), [unknown]);
+}
+
+/// Migration 27 adds the confirming read's status (bn-37lp). A removal
+/// completed before it keeps no status and stays complete: it can be written
+/// again unchanged and gain its originals, but never gains a status other
+/// than 404 or 410.
+#[test]
+fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
+    let (_dir, path, mut store, run, mut complete) = confirmed_removal_in_flight();
+    complete.confirm_status = Some(404);
+    store.record_cleanup(&run, &complete).unwrap();
+    drop(store);
+    // Take the store back to schema 26, as a store written before the
+    // migration: the row has no read status.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER run_cleanup_confirm_status_insert;
+         DROP TRIGGER run_cleanup_confirm_status_update;
+         ALTER TABLE run_cleanup DROP COLUMN confirm_status;
+         PRAGMA user_version = 26;",
+    )
+    .unwrap();
+    let mut legacy = complete.clone();
+    legacy.confirm_status = None;
+    assert_eq!(
+        super::cleanup_objects_at(&db, &run, 26).unwrap(),
+        [legacy.clone()]
+    );
+    drop(db);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        pragma(&store.db, "user_version").unwrap() as usize,
+        MIGRATIONS.len()
+    );
+    assert_eq!(store.recover_cleanup(&run).unwrap(), [legacy.clone()]);
+    assert_eq!(store.recover_run(&run).unwrap().cleanup, Cleanup::Complete);
+    // Written again unchanged, as reconciliation does.
+    assert_eq!(
+        store.reconcile_recorded_cleanup(&run, &legacy).unwrap(),
+        Cleanup::Complete
+    );
+    // Its flows may still gain their retained originals.
+    store
+        .db
+        .execute(
+            "UPDATE run_cleanup SET flow_refs=flow_refs WHERE run_id=?1",
+            [run.as_str()],
+        )
+        .unwrap();
+    // It never gains a status that does not show the object gone.
+    let mut wrong = legacy.clone();
+    wrong.confirm_status = Some(200);
+    assert!(store.record_cleanup(&run, &wrong).is_err());
+    assert!(
+        store
+            .db
+            .execute("UPDATE run_cleanup SET confirm_status='200'", [])
+            .is_err()
+    );
+    // A new complete row without the status is still refused.
+    let mut fresh = legacy.clone();
+    fresh.round = 2;
+    assert!(store.record_cleanup(&run, &fresh).is_err());
 }

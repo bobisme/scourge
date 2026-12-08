@@ -3510,6 +3510,7 @@ fn persist_partial_cleanup_flow(store: &mut Store, run: &RunId) {
         instrument_reference: None,
         effects: None,
         response_status: None,
+        confirm_status: None,
         flows: Vec::new(),
         outcome: CleanupObjectOutcome::Owed,
     };

@@ -2032,6 +2032,7 @@ mod cleanup_binding_tests {
             instrument_reference: Some(format!("flow:{id}").parse().unwrap()),
             effects: Some(Effect::Observed),
             response_status: Some(204),
+            confirm_status: None,
             flows: vec![flow(
                 match object {
                     CleanupObjectRole::Primary => "C.primary.request",
