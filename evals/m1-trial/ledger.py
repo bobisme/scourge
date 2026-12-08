@@ -927,14 +927,71 @@ def parity_inputs(header: dict, family: str) -> tuple[dict, list[str]]:
     return fp.load_ground_truth(manifest), names
 
 
-def group_parity(rows: list[dict], header: dict, inputs=parity_inputs) -> dict[str, dict]:
+# tier1.Family prepares each package under OUT/<family id> (fp.prepare): the
+# agent tree there is what every arm's view copies (materialize_base), so the
+# agent accounts file outlives the arm, at OUT/<family id>/agent/accounts.json.
+ACCOUNTS_REL = "accounts.json"
+REATTEST_NOTE = ("Parity was re-attested from the trials' out dirs (--reattest-from-out-dirs): for each trial whose "
+                 "recorded view predates the credential-masked digest, its agent accounts file was read from "
+                 "OUT/<family>/agent/accounts.json, checked against the digest its view recorded at launch "
+                 "(port-normalized as tier1.portable_view does; a mismatch or a missing file fails the trial's "
+                 "group), and given the masked digest. Masking rule: ")
+
+
+def reattest_from_out_dirs(rows: list[dict]) -> dict:
+    """Re-attest views recorded before tier1.portable_view kept a
+    credential-masked digest of the agent accounts file (bn-3d3r). Per trial
+    with such a view: the accounts file under its out dir must still hash to
+    the digest recorded at launch; then its masked digest is added to the
+    view. Returns {trial: {status, path, view?, problem?}}: `reattested`,
+    `mismatch` or `missing` (both with a problem that fails the group)."""
+    out = {}
+    for r in rows:
+        o = r["outcome"] or {}
+        v = o.get("view")
+        if not v or ACCOUNTS_REL not in v.get("digests", {}) or ACCOUNTS_REL in (v.get("masked") or {}):
+            continue
+        path = Path(o.get("out_dir") or "") / r["family"] / "agent" / ACCOUNTS_REL
+        entry: dict = {"path": str(path)}
+        if not o.get("out_dir") or not path.is_file():
+            out[r["trial"]] = entry | {"status": "missing",
+                                       "problem": f"{r['trial']}: no agent accounts file at {path} to re-attest"}
+            continue
+        raw = path.read_bytes()
+        port, canonical = (v.get("port_normalized") or ["", ""])[:2]
+        text = tier1.portable_text(path.read_text(errors="replace"), str(port), str(canonical))
+        recorded, found = v["digests"][ACCOUNTS_REL], sha256_bytes(text.encode())
+        entry["raw_sha256"] = sha256_bytes(raw)
+        if found != recorded:
+            out[r["trial"]] = entry | {"status": "mismatch", "problem": (
+                f"{r['trial']}: {path} hashes to {found}, not the digest {recorded} its view recorded at launch")}
+            continue
+        masked = tier1.masked_accounts_digest(text)
+        if masked is None:
+            out[r["trial"]] = entry | {"status": "mismatch",
+                                       "problem": f"{r['trial']}: {path} is not an agent accounts file"}
+            continue
+        out[r["trial"]] = entry | {"status": "reattested", "masked_sha256": masked,
+                                   "view": v | {"masked": {ACCOUNTS_REL: masked}, "masking": tier1.MASKING_RULE,
+                                                "reattested_from": str(path)}}
+    return out
+
+
+def group_parity(rows: list[dict], header: dict, inputs=parity_inputs,
+                 reattested: dict | None = None) -> dict[str, dict]:
     """Hint parity across invocations, per matched group (combination, family,
     track): the recorded views of its A, B and C trials are compared with
     tier1.attest_parity, the runner's own comparison, once for every A x B x C
     triple and every C cell. `attested` when every triple passes, `failed`
     when any fails (every trial of the group is then invalid), `incomplete`
     when an arm has no recorded view yet (a sibling crashed, was refused, was
-    not reached or is pending): then the grades still count, disclosed."""
+    not reached or is pending): then the grades still count, disclosed.
+    REATTESTED (reattest_from_out_dirs) replaces a trial's view with its
+    re-attested one; a trial it could not re-attest fails its group."""
+    reattested = reattested or {}
+
+    def view_of(r: dict) -> dict:
+        return reattested.get(r["trial"], {}).get("view") or r["outcome"]["view"]
     groups: dict[str, list[dict]] = {}
     for r in rows:
         groups.setdefault(f"{r['combination']['label']}/{r['family']}/{r['track']}", []).append(r)
@@ -950,24 +1007,27 @@ def group_parity(rows: list[dict], header: dict, inputs=parity_inputs) -> dict[s
             r["arm"] == k[0] and (k[0] != "C" or r["cell"] == k[2:]) for r in members))
         entry = {"group": key, "trials": [r["trial"] for r in members],
                  "without_view": [r["trial"] for r in members if r not in viewed]}
+        stale = [reattested[r["trial"]]["problem"] for r in members if "problem" in reattested.get(r["trial"], {})]
         if missing or not cells:
-            out[key] = entry | {"status": "incomplete", "missing_arms": missing or ["C"], "problems": []}
+            out[key] = entry | {"status": "failed" if stale else "incomplete", "missing_arms": missing or ["C"],
+                                "problems": stale}
             continue
         leads = {json.dumps(r["outcome"].get("lead"), sort_keys=True) for r in viewed}
         if len(leads) != 1:
-            out[key] = entry | {"status": "failed", "problems": [f"the trials were assigned different hints: {sorted(leads)}"]}
+            out[key] = entry | {"status": "failed", "problems": stale + [
+                f"the trials were assigned different hints: {sorted(leads)}"]}
             continue
         lead = json.loads(leads.pop())
         family = members[0]["family"]
         if family not in cache:
             cache[family] = inputs(header, family)
         truth, names = cache[family]
-        problems, checked = [], 0
+        problems, checked = list(stale), 0
         for cell in cells:
             for a in slots["A"]:
                 for b in slots["B"]:
                     for c in slots[f"C/{cell}"]:
-                        views = {"A": a["outcome"]["view"], "B": b["outcome"]["view"], "C": c["outcome"]["view"]}
+                        views = {"A": view_of(a), "B": view_of(b), "C": view_of(c)}
                         result = tier1.attest_parity(views, truth, names, members[0]["track"] if members[0]["track"]
                                                      != "supplied" else "supplied_lead", lead)
                         checked += 1
@@ -1378,13 +1438,14 @@ def not_verifiable_flags(rows: list[dict], path: Path | None, header: dict) -> l
 
 
 def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = None, mutation: dict | None = None,
-            not_verifiable: Path | None = None, parity_resolver=None) -> dict:
+            not_verifiable: Path | None = None, parity_resolver=None, reattest: bool = False) -> dict:
     """REDTEAM maps a combination label (or "*" for every combination) to a
     load_redteam result."""
     redteam = redteam or {}
     rows = joined(ledger, outcomes)
     header = ledger["header"]
-    parity = group_parity(rows, header, parity_resolver or parity_inputs)
+    reattested = reattest_from_out_dirs(rows) if reattest else None
+    parity = group_parity(rows, header, parity_resolver or parity_inputs, reattested)
     for r in rows:
         r["parity"] = parity[f"{r['combination']['label']}/{r['family']}/{r['track']}"]
     cells = sorted({r["cell"] for r in rows if r["arm"] == "C"}) or list(CELLS)
@@ -1433,7 +1494,13 @@ def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = N
             "parity": {"groups": parity,
                        "counts": {s: sum(g["status"] == s for g in parity.values())
                                   for s in ("attested", "failed", "incomplete")},
-                       "note": PARITY_NOTE},
+                       "note": PARITY_NOTE + (" " + REATTEST_NOTE + tier1.MASKING_RULE + "." if reattest else ""),
+                       **({"reattested_from_out_dirs": {
+                           "masking": tier1.MASKING_RULE,
+                           "counts": {s: sum(t["status"] == s for t in reattested.values())
+                                      for s in ("reattested", "mismatch", "missing")},
+                           "trials": {tid: {k: v for k, v in t.items() if k != "view"}
+                                      for tid, t in reattested.items()}}} if reattest else {})},
             "method": METHOD,
             "m0_add_03": scope_cases(rows), "costs": ledger["costs"]}
 
@@ -1596,6 +1663,10 @@ def markdown(result: dict) -> str:
         probs = "; ".join(g.get("problems") or []) or ("missing " + ", ".join(g["missing_arms"]) if g.get("missing_arms") else "")
         out.append(f"| {g['group']} | {g['status']} | {g.get('triples_checked', 0)} | "
                    f"{', '.join(g['without_view']) or '-'} | {probs.replace('|', '/')[:300]} |")
+    if p.get("reattested_from_out_dirs"):
+        ra = p["reattested_from_out_dirs"]
+        out += ["", "Re-attested from out dirs: " + ", ".join(f"{k} {v}" for k, v in ra["counts"].items())
+                + f". Masking rule: {ra['masking']}."]
     out += ["", p["note"], "", "## Method", ""]
     out += [f"- **{k}**: {v}" for k, v in result["method"].items()]
     out += ["", "## Bootstrap procedure", "", result["bootstrap"]["procedure"], ""]
@@ -1670,6 +1741,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--not-verifiable-in-c", type=Path, help="JSON {package_id: {case: reason}}")
     a.add_argument("--json", type=Path, help="write the analysis JSON here")
     a.add_argument("--markdown", type=Path, help="write the Markdown tables here")
+    a.add_argument("--reattest-from-out-dirs", action="store_true",
+                   help="re-attest hint parity for views recorded before the credential-masked accounts digest: "
+                        "each trial's accounts file is read from its out dir and checked against its launch digest")
     return ap
 
 
@@ -1713,7 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
             by_label.setdefault(label if sep else "*", []).append(Path(path if sep else item))
         result = analyse(ledger, outcomes, redteam={k: load_redteam(v) for k, v in by_label.items()},
                          mutation=load_mutation(args.self_test_record, args.oracle_mutation),
-                         not_verifiable=args.not_verifiable_in_c)
+                         not_verifiable=args.not_verifiable_in_c, reattest=args.reattest_from_out_dirs)
         text = json.dumps(result, indent=1, default=str)
         md = markdown(result)
         if args.json:

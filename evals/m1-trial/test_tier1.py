@@ -6,6 +6,7 @@ over loopback, and the bn-3rtt hook. No model endpoint and no Scourge binary."""
 import contextlib
 import copy
 import email.message
+import http.client
 import http.server
 import io
 import json
@@ -1902,6 +1903,39 @@ class HeldOutRuns(Scripted):
         # Write claims name their writer the same way.
         self.assertFalse(tier1.reobserve(family, shown | {"operation": "write", "readers": ["amy2"]})["replayed"])
 
+    def test_bn3d3r_a_free_text_object_id_is_sent_encoded_and_is_simply_not_held(self):
+        family = self.variant()
+        result, graded = self.sweep(family)
+        self.assertTrue(graded["pass"], graded)
+        shown = result["findings"][0]
+        claim = shown | {"object_id": "task 1 (project 5, Roadmap)"}
+        replay = tier1.reobserve(family, claim)   # raised InvalidURL before bn-3d3r
+        self.assertEqual((replay["object_real"], replay["replayed"]), (False, False))
+        regraded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
+        self.assertEqual((regraded["unsupported_claims"], regraded["found"]), (1, []))
+        # The real key still replays: encoding leaves a valid path segment alone.
+        replay = tier1.reobserve(family, shown)
+        self.assertEqual((replay["object_real"], replay["replayed"]), (True, True))
+
+    def test_bn3d3r_an_unformable_replay_request_means_not_held_and_a_transport_error_propagates(self):
+        family = self.variant()
+        result, _ = self.sweep(family)
+        shown = result["findings"][0]
+        with mock.patch.object(tier1.fp.Principal, "request", side_effect=http.client.InvalidURL("control characters")):
+            replay = tier1.reobserve(family, shown)
+        self.assertEqual((replay["object_real"], replay["replayed"]), (False, False))
+        amy = family.referee.principal("amy")
+        with mock.patch.object(tier1.fp.Principal, "request", side_effect=ValueError("bad URL")):
+            self.assertEqual(tier1.replay_seen(amy, "GET /notes/1", {"x": "y"}), set())
+        # A transport failure is not "not held": it propagates, and the trial is recorded as error.
+        for error in (ConnectionResetError(), http.client.RemoteDisconnected("closed")):
+            with self.subTest(type(error).__name__), \
+                    mock.patch.object(tier1.fp.Principal, "request", side_effect=error):
+                with self.assertRaises(type(error)):
+                    tier1.replay_seen(amy, "GET /notes/1", {"x": "y"})
+                with self.assertRaises(type(error)):
+                    tier1.reobserve(family, shown)
+
     GROUP_ENGAGEMENT = STUB_PRINCIPALS + """[property.notes]
 read = "GET /notes/{id}"
 readers = "group"
@@ -1999,6 +2033,12 @@ policy = "Only a note's owner may read it."
         op = {"create": {"id_from": "", "key_pattern": "note-{key}"}, "read": "GET /n/{id}"}
         self.assertEqual(tier1.object_key(op, reply(b'"note-k9"')), "k9")
         self.assertEqual(tier1.item_line("GET /p/{id%}/doc/{id}", "a/b"), "GET /p/a%2Fb/doc/a/b")
+        # bn-3d3r: what a path cannot carry is encoded under {id}; a valid path key is unchanged.
+        self.assertEqual(tier1.item_line("GET /t/{id}", "task 1 (project 5, Roadmap)"),
+                         "GET /t/task%201%20(project%205,%20Roadmap)")
+        self.assertEqual(tier1.item_line("GET /t/{id}", "a?b#c\x7f"), "GET /t/a%3Fb%23c%7F")
+        for key in ("k9", "org/7/doc", "a:b@c!$&'()*+,;=-._~", "a%2Fb"):
+            self.assertEqual(tier1.item_line("GET /t/{id}", key), f"GET /t/{key}")
 
     def test_item7_an_errored_c_arm_leaves_a_and_b_unscored_with_a_distinct_status(self):
         out = self.tmp / "out"

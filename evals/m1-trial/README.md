@@ -378,7 +378,7 @@ python3 -B evals/m1-trial/ledger.py run --ledger LEDGER.jsonl --outcomes OUTCOME
   [--qualify | --qualification-state DIR] [--expect-pin NAME=SHA256] [--dry-run]
 python3 -B evals/m1-trial/ledger.py analyse --ledger LEDGER.jsonl --outcomes OUTCOMES.jsonl \
   [--redteam [H1=]redteam.json] [--self-test-record SELFTEST/self-test.json] \
-  [--not-verifiable-in-c NV.json] --json ANALYSIS.json --markdown ANALYSIS.md
+  [--not-verifiable-in-c NV.json] [--reattest-from-out-dirs] --json ANALYSIS.json --markdown ANALYSIS.md
 python3 -B evals/m1-trial/test_ledger.py   # offline: synthetic ledgers and outcomes, a fake runner
 just tier1-ledger-dry-run T I H SELFTEST/self-test.json /home/$USER/.ct/ledger-$(date +%s)   # native, scripted
 ```
@@ -466,6 +466,21 @@ group is then invalid and stays in its denominator) or `incomplete` (an arm
 has no recorded view, because a sibling crashed, was refused or not reached;
 its grades still count, disclosed). The false-promotion gate counts a graded
 C trial whatever its group's parity.
+
+Every invocation also writes the agent's `accounts.json` with freshly
+generated passwords. The view therefore keeps a second digest of that file
+(`masked`, rule in `masking`): each account's `password` value is replaced
+with a fixed placeholder and the file is digested as canonical JSON. When
+both views carry it, `attest_parity` compares the accounts file by that
+digest; account names, usernames and every other field must still match,
+and every other input is still compared byte for byte. A round whose views
+predate the masked digest can be re-attested with `analyse
+--reattest-from-out-dirs`: for each such trial, the accounts file is read
+from `OUT_DIR/<family>/agent/accounts.json`, checked against the digest its
+view recorded at launch (a mismatch or a missing file fails its group), and
+given the masked digest. The analysis records this under
+`parity.reattested_from_out_dirs` with the masking rule, and the Markdown
+report states it.
 
 **M0-ADD-03 in the analysis.** The `m0_add_03` section counts collection and
 existence claims per combination, arm and cell. For each scope it counts

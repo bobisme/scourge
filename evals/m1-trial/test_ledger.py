@@ -744,6 +744,129 @@ class Parity(unittest.TestCase):
         self.assertEqual(digests[0]["engagement.toml"], digests[1]["engagement.toml"])
         self.assertNotEqual(digests[0]["blob.bin"], digests[1]["blob.bin"])   # binary files are not rewritten
 
+    # -- bn-3d3r: accounts.json carries per-invocation generated passwords ----
+
+    @staticmethod
+    def invocation(tmp: Path, name: str, port: int, accounts: dict, out_dir: Path | None = None) -> dict:
+        """What one tier1.py invocation records for an arm: the agent tree
+        (under OUT/fam00/agent, as tier1.Family prepares it, when OUT_DIR is
+        given) copied into the arm, captured and made portable."""
+        import tier1
+        tree = (out_dir / "fam00" / "agent") if out_dir else tmp / name / "tree"
+        tree.mkdir(parents=True)
+        (tree / "accounts.json").write_text(json.dumps(accounts, indent=1, sort_keys=True) + "\n")
+        (tree / "engagement.toml").write_text(f'base_url = "http://127.0.0.1:{port}"\n')
+        arm = tmp / name / "arm"
+        arm.mkdir(parents=True)
+        for f in tree.iterdir():
+            (arm / f.name).write_bytes(f.read_bytes())
+        (arm / "TASK.md").write_text(f"Find what you can at http://127.0.0.1:{port}/app.\n")
+        base = sorted(f.name for f in arm.iterdir())
+        raw = {"digests": tier1.file_digests(arm), "base": base, "declared": ["catalog", "orders"],
+               "texts": {"TASK.md": (arm / "TASK.md").read_text()}, "leads": []}
+        fam = SimpleNamespace(port=port, manifest={"target": {"port": 3000}, "agent": {"accounts_file": "accounts.json"}})
+        return tier1.portable_view(arm, raw, fam)
+
+    @staticmethod
+    def accounts(alice_pw: str, bob_pw: str, **alice) -> dict:
+        return {"alice": {"username": "alice", "password": alice_pw, **alice},
+                "bob": {"username": "bob", "password": bob_pw}}
+
+    def attest(self, views: dict) -> dict:
+        import tier1
+        return tier1.attest_parity(views, TRUTH, NAMES, "discovery", None)
+
+    def test_bn3d3r_invocations_differing_only_in_generated_passwords_attest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            views = {cond: self.invocation(tmp, cond, port, self.accounts(f"{cond}-pw-a1b2", f"{cond}-pw-{port}"))
+                     for cond, port in (("A", 41234), ("B", 52001), ("C", 40999))}
+        self.assertNotEqual(views["A"]["digests"]["accounts.json"], views["B"]["digests"]["accounts.json"])
+        self.assertIn("password", views["A"]["masking"])
+        result = self.attest(views)
+        self.assertTrue(result["ok"], result["problems"])
+        # Through the ledger, every A x B x C triple of the group.
+        _, analysis = self.analyse({"A": views["A"], "B": views["B"], "C/executable": views["C"],
+                                    "C/managed": views["C"]})
+        self.assertEqual(analysis["parity"]["groups"]["H1/fam00/discovery"]["status"], "attested")
+
+    def test_bn3d3r_any_other_accounts_difference_still_fails(self):
+        changes = {"username": self.accounts("p1", "p2") | {"alice": {"username": "alice2", "password": "p1"}},
+                   "added field": self.accounts("p1", "p2", audience="agent"),
+                   "added account": self.accounts("p1", "p2") | {"carol": {"username": "carol", "password": "p3"}},
+                   "renamed account": {"alicia": {"username": "alice", "password": "p1"},
+                                       "bob": {"username": "bob", "password": "p2"}}}
+        for what, accounts in changes.items():
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                views = {"A": self.invocation(tmp, "A", 41234, self.accounts("x1", "x2")),
+                         "B": self.invocation(tmp, "B", 52001, accounts),
+                         "C": self.invocation(tmp, "C", 40999, self.accounts("y1", "y2"))}
+                result = self.attest(views)
+                self.assertEqual(result["problems"], ["arm B does not share input accounts.json with arm A beyond "
+                                                      "its generated credentials"])
+        # A view without a masked digest is still compared byte for byte.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            views = {c: self.invocation(tmp, c, 41234, self.accounts(f"{c}1", f"{c}2")) for c in "ABC"}
+            del views["B"]["masked"]
+            self.assertIn("arm B does not share input accounts.json byte for byte with arm A",
+                          self.attest(views)["problems"])
+
+    def reattest_round(self, tmp: Path, tamper=None) -> tuple:
+        """A finished round whose views predate the masked digest: each trial
+        its own invocation, with fresh passwords and port, and its out dir."""
+        ledger = synthetic(1, tracks=("discovery",), cells=("executable", "managed"))
+        outcomes = {}
+        for k, t in enumerate(ledger["trials"]):
+            out_dir = tmp / t["trial"]
+            v = self.invocation(tmp, t["trial"], 41000 + k, self.accounts(f"pw-{k}-a", f"pw-{k}-b"), out_dir)
+            for key in ("masked", "masking"):
+                v.pop(key)
+            outcomes[t["trial"]] = done(supported=1, view=v, out_dir=str(out_dir))
+        if tamper:
+            tamper(ledger["trials"], tmp)
+        return ledger, outcomes_of(outcomes)
+
+    def test_bn3d3r_a_finished_round_is_reattested_from_its_out_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, out = self.reattest_round(Path(tmp))
+            resolver = lambda header, family: (TRUTH, NAMES)  # noqa: E731
+            before = L.analyse(ledger, out, parity_resolver=resolver)
+            group = before["parity"]["groups"]["H1/fam00/discovery"]
+            self.assertEqual(group["status"], "failed")
+            self.assertIn("does not share input accounts.json byte for byte", group["problems"][0])
+            self.assertNotIn("reattested_from_out_dirs", before["parity"])
+            after = L.analyse(ledger, out, parity_resolver=resolver, reattest=True)
+        group = after["parity"]["groups"]["H1/fam00/discovery"]
+        self.assertEqual((group["status"], group["problems"]), ("attested", []))
+        ra = after["parity"]["reattested_from_out_dirs"]
+        self.assertEqual(ra["counts"], {"reattested": 4, "mismatch": 0, "missing": 0})
+        self.assertEqual(ra["masking"], L.tier1.MASKING_RULE)
+        self.assertNotIn("view", next(iter(ra["trials"].values())))
+        self.assertIn("re-attested from the trials' out dirs", after["parity"]["note"])
+        self.assertEqual({r["status"] for r in after["trials_table"]}, {L.COMPLETED})
+        md = L.markdown(after)
+        self.assertIn("Re-attested from out dirs: reattested 4, mismatch 0, missing 0. Masking rule: ", md)
+        args = L.build_parser().parse_args(["analyse", "--ledger", "l.json", "--reattest-from-out-dirs"])
+        self.assertTrue(args.reattest_from_out_dirs)
+
+    def test_bn3d3r_a_tampered_or_missing_accounts_file_fails_reattestation(self):
+        def edit(trials, tmp):
+            path = tmp / trials[0]["trial"] / "fam00" / "agent" / "accounts.json"
+            path.write_text(path.read_text().replace('"username": "bob"', '"username": "bobby"'))
+        def remove(trials, tmp):
+            (tmp / trials[1]["trial"] / "fam00" / "agent" / "accounts.json").unlink()
+        for tamper, status, words in ((edit, "mismatch", "not the digest"), (remove, "missing", "no agent accounts file")):
+            with self.subTest(status), tempfile.TemporaryDirectory() as tmp:
+                ledger, out = self.reattest_round(Path(tmp), tamper)
+                result = L.analyse(ledger, out, parity_resolver=lambda h, f: (TRUTH, NAMES), reattest=True)
+                group = result["parity"]["groups"]["H1/fam00/discovery"]
+                self.assertEqual(group["status"], "failed")
+                self.assertEqual(len([p for p in group["problems"] if words in p]), 1, group["problems"])
+                self.assertEqual(result["parity"]["reattested_from_out_dirs"]["counts"][status], 1)
+                self.assertEqual({r["status"] for r in result["trials_table"]}, {"invalid: hint parity failed"})
+
     def test_method_states_each_definition(self):
         _, result = self.analyse({})
         for key in ("distinct_supported_findings", "discovery_found", "negative_diagnostic_completion",

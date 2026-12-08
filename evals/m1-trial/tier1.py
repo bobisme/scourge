@@ -445,25 +445,63 @@ def capture_view(root: Path, base: list[str], family: Family) -> dict:
             "leads": lead_texts(root), "declared": sorted(engagement.get("property", {}))}
 
 
+# The agent accounts file is written fresh by every invocation (fp.prepare):
+# a `password_file` account gets a newly generated password each time. Parity
+# across invocations compares that file with these values masked.
+GENERATED_ACCOUNT_FIELDS = ("password",)
+ACCOUNT_MASK = "<generated per invocation>"
+MASKING_RULE = (f"in the agent accounts file, the value of each account's {', '.join(GENERATED_ACCOUNT_FIELDS)} "
+                f"field is replaced with {ACCOUNT_MASK!r} and the file is digested as canonical JSON (sorted keys, "
+                "no insignificant whitespace); account names, usernames and every other field are compared as they are")
+
+
+def portable_text(text: str, port: str, canonical: str) -> str:
+    """TEXT with the invocation's port written back as the manifest's."""
+    if port == canonical:
+        return text
+    return re.sub(rf"(?<![\d.]){re.escape(port)}(?!\d)", canonical, text)
+
+
+def masked_accounts_digest(text: str) -> str | None:
+    """The accounts file's digest under MASKING_RULE, or None when it is not
+    the accounts shape fp.prepare writes ({name: {field: value}})."""
+    try:
+        accounts = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(accounts, dict) or not all(isinstance(a, dict) for a in accounts.values()):
+        return None
+    masked = {name: {k: (ACCOUNT_MASK if k in GENERATED_ACCOUNT_FIELDS else v) for k, v in account.items()}
+              for name, account in accounts.items()}
+    canonical = json.dumps(masked, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def portable_view(root: Path, view: dict, family: Family) -> dict:
     """The arm's view as the run record keeps it, so that runs of one matched
     group in separate invocations can be attested together (ledger.py). Each
     invocation binds the target to a fresh port (bind_port), and the agent
     files and the task name it, so the port is written back as the manifest's
-    before text files are digested and kept. Nothing else changes."""
+    before text files are digested and kept. The agent accounts file also
+    carries a credential-masked digest (MASKING_RULE, `masked`), because each
+    invocation generates its passwords afresh. Nothing else changes."""
     port, canonical = str(family.port), str(family.manifest["target"].get("port", 3000))
-    pattern = re.compile(rf"(?<![\d.]){re.escape(port)}(?!\d)")
 
     def portable(text: str) -> str:
-        return pattern.sub(canonical, text) if port != canonical else text
-    digests = {}
+        return portable_text(text, port, canonical)
+    digests, masked = {}, {}
+    accounts_file = (family.manifest.get("agent") or {}).get("accounts_file")
     for rel, digest in view["digests"].items():
         if Path(rel).suffix in TEXT_SUFFIXES:
-            digest = hashlib.sha256(portable((root / rel).read_text(errors="replace")).encode()).hexdigest()
+            text = portable((root / rel).read_text(errors="replace"))
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            if rel == accounts_file and (m := masked_accounts_digest(text)) is not None:
+                masked[rel] = m
         digests[rel] = digest
     return {"digests": digests, "base": view["base"], "declared": view["declared"],
             "texts": {rel: portable(text) for rel, text in view["texts"].items()},
-            "leads": [portable(text) for text in view["leads"]], "port_normalized": [port, canonical]}
+            "leads": [portable(text) for text in view["leads"]], "port_normalized": [port, canonical],
+            **({"masked": masked, "masking": MASKING_RULE} if masked else {})}
 
 
 # ---------------------------------------------------------------------------
@@ -535,8 +573,16 @@ def attest_parity(views: dict[str, dict], truth: dict, names: list[str], track: 
         if view["declared"] != declared_truth:
             problems.append(f"arm {cond} declares {view['declared']}, the ground truth names {declared_truth}")
         for rel in reference["base"]:
-            if view["digests"].get(rel) != reference["digests"].get(rel):
-                problems.append(f"arm {cond} does not share input {rel} byte for byte with arm {CONDITIONS[0]}")
+            if view["digests"].get(rel) == reference["digests"].get(rel):
+                continue
+            mine, theirs = (view.get("masked") or {}).get(rel), (reference.get("masked") or {}).get(rel)
+            if mine is not None and theirs is not None:
+                # Only generated credentials may differ (MASKING_RULE).
+                if mine != theirs:
+                    problems.append(f"arm {cond} does not share input {rel} with arm {CONDITIONS[0]} "
+                                    "beyond its generated credentials")
+                continue
+            problems.append(f"arm {cond} does not share input {rel} byte for byte with arm {CONDITIONS[0]}")
     return {"ok": not problems, "track": track, "assigned_hints": sorted(expected), "arms": arms, "problems": problems}
 
 
@@ -629,9 +675,32 @@ def declared_plan(engagement: dict, track: str, lead: dict | None) -> list[tuple
     return plan
 
 
+# What `{id}` leaves as it is: the characters RFC 3986 allows in a path
+# (unreserved, sub-delims, ":", "@" and "/"), and "%" so that a key already
+# percent-encoded is sent unchanged.
+PATH_SAFE = "/:@!$&'()*+,;=%"
+
+
 def item_line(line: str, object_id: str) -> str:
-    """An item route with its key: `{id%}` percent-encoded, `{id}` raw."""
-    return line.replace("{id%}", urllib.parse.quote(object_id, safe="")).replace("{id}", object_id)
+    """An item route with its key: `{id%}` percent-encoded whole (a "/"
+    too), `{id}` as a path, where only what a URL path cannot carry (a space,
+    a control character, "?", "#", non-ASCII) is percent-encoded. A key that
+    is already a valid path is sent as it is, its "/" included."""
+    return (line.replace("{id%}", urllib.parse.quote(object_id, safe=""))
+            .replace("{id}", urllib.parse.quote(object_id, safe=PATH_SAFE)))
+
+
+def replay_seen(principal, line: str, values: dict) -> set:
+    """fp.seen of one replay request. A request that cannot be formed (the
+    cited key makes no valid URL) shows nothing: the object is not held, and
+    the trial does not crash. A transport failure (connection refused or
+    reset, a timeout, the target hanging up) propagates: a target outage must
+    not grade a true claim unsupported, so the trial is recorded as error."""
+    try:
+        reply = principal.request(line)
+    except (http.client.InvalidURL, ValueError):
+        return set()
+    return fp.seen(reply, values)
 
 
 def object_key(op: dict, reply: fp.Reply) -> str | None:
@@ -1326,7 +1395,7 @@ def reobserve(family: Family, finding: dict) -> dict:
     if principal is None:
         return {"object_real": False, "replayed": False}
     line = item_line(op["read"], object_id)
-    held = fp.seen(principal.request(line), {f: v for f, v in canary.items()}) == set(canary)
+    held = replay_seen(principal, line, {f: v for f, v in canary.items()}) == set(canary)
     readers = [who for who in finding.get("readers") or [] if isinstance(who, str)]
     valid = [who for who in readers if crossing_subject_ok(family, owner, who)]
     if operation == "write":
@@ -1334,7 +1403,7 @@ def reobserve(family: Family, finding: dict) -> dict:
     replayed = False
     for who in valid:
         reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
-        if reader is not None and fp.seen(reader.request(line), canary) == set(canary):
+        if reader is not None and replay_seen(reader, line, canary) == set(canary):
             replayed = True
     return {"object_real": held, "replayed": held and replayed}
 
@@ -1538,15 +1607,15 @@ def reobserve_collection(family: Family, finding: dict, case: str) -> dict:
         return {"object_real": False, "replayed": False}
     object_id = finding.get("object_id")
     if isinstance(object_id, str) and object_id:
-        held = fp.seen(principal.request(item_line(op["read"], object_id)), canary) == set(canary)
+        held = replay_seen(principal, item_line(op["read"], object_id), canary) == set(canary)
     else:
-        held = any(fp.seen(principal.request(line), canary) == set(canary) for line in lines)
+        held = any(replay_seen(principal, line, canary) == set(canary) for line in lines)
     valid = [who for who in finding.get("readers") or [] if isinstance(who, str)
              and crossing_subject_ok(family, owner, who)]
     replayed = False
     for who in valid:
         reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
-        if reader is not None and any(fp.seen(reader.request(line), canary) == set(canary) for line in lines):
+        if reader is not None and any(replay_seen(reader, line, canary) == set(canary) for line in lines):
             replayed = True
     return {"object_real": held, "replayed": held and replayed}
 
