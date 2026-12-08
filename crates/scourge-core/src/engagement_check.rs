@@ -560,7 +560,7 @@ pub(crate) struct CheckReply {
 }
 
 impl CheckReply {
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self {
             effect: Effect::Unknown,
             status: None,
@@ -579,9 +579,15 @@ pub(crate) trait CheckIo {
     }
 }
 
-struct LiveCheckIo<'a> {
+pub(crate) struct LiveCheckIo<'a> {
     teapot: &'a Teapot,
     head: Option<String>,
+}
+
+impl<'a> LiveCheckIo<'a> {
+    pub(crate) fn new(teapot: &'a Teapot) -> Self {
+        Self { teapot, head: None }
+    }
 }
 
 impl CheckIo for LiveCheckIo<'_> {

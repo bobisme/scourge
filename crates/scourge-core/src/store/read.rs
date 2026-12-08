@@ -767,6 +767,17 @@ impl Snapshot<'_> {
     }
 }
 
+impl Snapshot<'_> {
+    /// Every object the engagement's verify runs hold or held for a verified
+    /// lead's reproduction (bn-23m6). Empty in a store from before the hold.
+    pub fn held_reproductions(
+        &self,
+        engagement: &EngagementId,
+    ) -> Result<Vec<super::HeldReproduction>> {
+        super::held::held_rows(self.db, None, Some(engagement), self.schema_version)
+    }
+}
+
 /// Select a durable acceptance by exact run ID or request key.
 #[derive(Debug, Clone, Copy)]
 pub enum RecoverySelector<'a> {
@@ -814,7 +825,12 @@ pub struct RunRecovery {
 
 impl RunRecovery {
     pub fn established_effects(&self) -> Effect {
-        let provenance = if self.input.command() == super::ENGAGEMENT_CHECK_COMMAND {
+        // A check and a release record no verifier steps: their effects stand
+        // once they are finalized with no pending obligation.
+        let provenance = if matches!(
+            self.input.command(),
+            super::ENGAGEMENT_CHECK_COMMAND | super::RELEASE_COMMAND
+        ) {
             Provenance::Check {
                 state: self.acceptance.run.state,
                 obligations: &self.cleanup,
@@ -1582,8 +1598,12 @@ impl Scope<'_> {
         let check = self.schema_version >= REQUEST_KEYS_SCHEMA_VERSION
             && exists(
                 self.db,
-                "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
-                params![view.run.id.as_str(), super::ENGAGEMENT_CHECK_COMMAND],
+                "SELECT 1 FROM request_keys WHERE run_id=?1 AND command IN (?2, ?3)",
+                params![
+                    view.run.id.as_str(),
+                    super::ENGAGEMENT_CHECK_COMMAND,
+                    super::RELEASE_COMMAND
+                ],
             )?;
         let obligations;
         let provenance = if check {
@@ -2044,6 +2064,7 @@ mod provenance_tests {
             delete_key: None,
             ownership: CleanupOwnership::Established,
             outcome,
+            held: false,
         }
     }
 

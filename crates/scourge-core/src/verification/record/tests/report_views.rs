@@ -901,3 +901,129 @@ fn a_disposed_run_stays_among_unknown_effects_in_every_report_view() {
     }
     assert_eq!(summaries, 1);
 }
+
+/// bn-23m6: report v2 cites a verified finding's held object, only while the
+/// object is still in place and only while the finding is verified; a v1
+/// view (without `held_object`) still decodes.
+#[test]
+fn a_reproduction_cites_only_a_verified_findings_object_that_is_still_held() {
+    use crate::{
+        domain::CleanupObjectOutcome,
+        report::{REPRODUCTION_SCHEMA, REPRODUCTION_SCHEMA_V1, attach_held_objects},
+        store::HeldReproduction,
+    };
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let run = history.record("positive").1.run_id.clone();
+    let selection = select(&history, Audience::Internal);
+    let (review, _, _) = render(&selection, Audience::Internal);
+    let base = || match View::of(Kind::Reproduction, review.clone(), &selection) {
+        View::Reproduction(view) => view,
+        _ => unreachable!(),
+    };
+    let exposure = serde_json::json!({
+        "schema": "scourge.reproduction.v1",
+        "name": format!("{}/round.1.primary", run.as_str()),
+        "run_id": run.as_str(),
+        "round": 1,
+        "oracle": "web.private-object-read.v1",
+        "object_key": "held-object-1",
+        "read_url": "http://127.0.0.1:9/app/api/orders/held-object-1",
+        "reader": "cross_principal",
+        "fields": [{"field": "note", "canary": "held-canary-1"}],
+    });
+    let held = |outcome, exposure: Option<serde_json::Value>| HeldReproduction {
+        run_id: run.clone(),
+        round: 1,
+        object_id: "held-object-1".to_owned(),
+        session: "alice_verify".to_owned(),
+        removal_url: "http://127.0.0.1:9/app/api/orders/held-object-1".to_owned(),
+        read_url: "http://127.0.0.1:9/app/api/orders/held-object-1".to_owned(),
+        exposure,
+        releasable: false,
+        release_run: None,
+        outcome,
+        response_status: None,
+        confirm_status: None,
+    };
+
+    // Held and exposed: cited, rendered, and the run is returned for marking.
+    let mut view = base();
+    assert_eq!(
+        view.findings[0].status,
+        crate::bundle::manifest::Status::Verified
+    );
+    let cited = attach_held_objects(
+        &mut view,
+        &selection,
+        &[held(CleanupObjectOutcome::Owed, Some(exposure.clone()))],
+    );
+    assert_eq!(cited, std::slice::from_ref(&run));
+    assert_eq!(view.findings[0].held_object.as_ref(), Some(&exposure));
+    let shown = View::Reproduction(view.clone());
+    let markdown = shown.render_markdown();
+    assert!(
+        markdown.contains("- Held object: key `held-object-1`"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("Field `note` holds canary `held-canary-1`"));
+    let json: serde_json::Value = serde_json::from_slice(&shown.render_json().unwrap()).unwrap();
+    assert_eq!(json["schema"], REPRODUCTION_SCHEMA);
+    assert_eq!(json["findings"][0]["held_object"], exposure);
+    assert_eq!(View::from_value(json.clone()).as_ref(), Some(&shown));
+
+    // A release the target refused leaves the object in place: still cited.
+    let mut view = base();
+    assert_eq!(
+        attach_held_objects(
+            &mut view,
+            &selection,
+            &[held(CleanupObjectOutcome::Failed, Some(exposure.clone()))],
+        ),
+        std::slice::from_ref(&run)
+    );
+
+    // Released, in flight, unknown, or never exposed: nothing is cited.
+    for (outcome, exposed) in [
+        (CleanupObjectOutcome::Complete, Some(exposure.clone())),
+        (CleanupObjectOutcome::InFlight, Some(exposure.clone())),
+        (CleanupObjectOutcome::Unknown, Some(exposure.clone())),
+        (CleanupObjectOutcome::Owed, None),
+    ] {
+        let mut view = base();
+        assert!(
+            attach_held_objects(&mut view, &selection, &[held(outcome, exposed)]).is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(view.findings[0].held_object, None);
+        let markdown = View::Reproduction(view).render_markdown();
+        assert!(!markdown.contains("Held object"));
+    }
+
+    // A finding no longer verified (retested fixed, refuted, disputed)
+    // cites nothing, even with an object still held.
+    for status in [
+        crate::bundle::manifest::Status::Refuted,
+        crate::bundle::manifest::Status::Disputed,
+        crate::bundle::manifest::Status::NeedsReview,
+    ] {
+        let mut view = base();
+        view.findings[0].status = status;
+        assert!(
+            attach_held_objects(
+                &mut view,
+                &selection,
+                &[held(CleanupObjectOutcome::Owed, Some(exposure.clone()))],
+            )
+            .is_empty(),
+            "{status:?}"
+        );
+        assert_eq!(view.findings[0].held_object, None);
+    }
+
+    // A v1 view, written before held_object, still decodes.
+    let mut v1 = serde_json::to_value(base()).unwrap();
+    v1["schema"] = serde_json::json!(REPRODUCTION_SCHEMA_V1);
+    assert!(v1["findings"][0].get("held_object").is_none());
+    assert!(matches!(View::from_value(v1), Some(View::Reproduction(_))));
+}

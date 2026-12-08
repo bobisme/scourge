@@ -1643,7 +1643,7 @@ fn compiled_oracle(oracle: &crate::wire::VersionedDigest) -> Result<CompiledOrac
 /// Each round owes one cleanup per object it planted: the primary and the
 /// control object in a read round, the one planted object in a state-change
 /// round.
-fn validate_round_cleanup(
+pub(crate) fn validate_round_cleanup(
     round: &AcquiredRound,
     oracle: CompiledOracle,
 ) -> Result<(), RecordError> {
@@ -1891,6 +1891,15 @@ fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, Reco
 
 /// The state-change oracle's evaluation of one acquired round, as a record's
 /// publication evaluates it.
+/// The typed observations of one acquired state-change round.
+pub(crate) fn state_change_observations(
+    run: &RunId,
+    experiment: &FrozenExperiment,
+    round: &AcquiredRound,
+) -> Result<crate::verification::state_change::ChangeObservations, RecordError> {
+    state_change::observations_from_acquired(run, experiment, round)
+}
+
 #[cfg(test)]
 pub(crate) fn evaluate_state_change_round(
     run: &RunId,

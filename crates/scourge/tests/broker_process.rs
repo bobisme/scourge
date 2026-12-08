@@ -502,6 +502,7 @@ fn operator_only(seed: &[String]) -> bool {
                     ..
                 ]
                 | ["bundle", "export", ..]
+                | ["run", "release", ..]
         )
 }
 

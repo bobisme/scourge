@@ -2176,6 +2176,7 @@ fn round_specs(
                 origin: origin.clone(),
                 read_route: operations.read_path.clone(),
                 phase: RoundPhase::Verify,
+                hold: number == round_count,
             })
             .collect();
         return Ok((specs, None));
@@ -2206,6 +2207,7 @@ fn round_specs(
                 origin: paired.origin.clone(),
                 read_route: operations.read_path.clone(),
                 phase: RoundPhase::PairedBaseline,
+                hold: false,
             });
         }
     }
@@ -2218,6 +2220,7 @@ fn round_specs(
                 origin: origin.clone(),
                 read_route: route.clone(),
                 phase: RoundPhase::RetestCandidate,
+                hold: false,
             });
         }
     }
@@ -2554,6 +2557,9 @@ pub(crate) struct RoundSpec {
     /// and removing always use the primary collection.
     pub read_route: String,
     pub phase: RoundPhase,
+    /// Hold this round's primary object instead of removing it in `C`: the
+    /// final round of a verify run (bn-23m6). Released after the verdict.
+    pub hold: bool,
 }
 
 #[cfg(test)]
@@ -2574,6 +2580,7 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
             origin: origin.clone(),
             read_route: operations.read_path.clone(),
             phase: RoundPhase::Verify,
+            hold: false,
         })
         .collect::<Vec<_>>();
     acquire_planned_rounds(store, run, operations, &specs, mint, io, state)
@@ -2800,16 +2807,26 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             Ok(())
         })();
 
+        // The final verify round holds its primary object for a reproduction
+        // (bn-23m6). Only a complete round whose both plants are established
+        // holds; the control object is removed here as always.
+        let held = match (&primary_id, &control_id) {
+            (Some(primary), Some(_)) if spec.hold && acquisition.is_ok() => {
+                hold_primary(store, run, operations, round, origin, primary)?
+            }
+            _ => false,
+        };
+        let objects = [
+            (CleanupObjectRole::Primary, primary_id.as_deref()),
+            (CleanupObjectRole::Control, control_id.as_deref()),
+        ];
         let cleanup = cleanup_objects(
             store,
             run,
             operations,
             round,
             origin,
-            &[
-                (CleanupObjectRole::Primary, primary_id.as_deref()),
-                (CleanupObjectRole::Control, control_id.as_deref()),
-            ],
+            if held { &objects[1..] } else { &objects[..] },
             io,
             state,
         )?;
@@ -3019,18 +3036,27 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             Ok(())
         })();
 
+        // The final verify round holds its one object for a reproduction
+        // (bn-23m6): its C step is recorded and sends nothing.
+        let held = match &object {
+            Some(primary) if spec.hold && acquisition.is_ok() => {
+                hold_primary(store, run, operations, round, origin, primary)?
+            }
+            _ => false,
+        };
+        let objects = [(CleanupObjectRole::Primary, object.as_deref())];
         let cleanup = cleanup_objects(
             store,
             run,
             operations,
             round,
             origin,
-            &[(CleanupObjectRole::Primary, object.as_deref())],
+            if held { &objects[..0] } else { &objects[..] },
             io,
             state,
         )?;
         acquired.flows.extend(cleanup.flows);
-        if tolerant && object.is_none() && acquisition.is_ok() {
+        if (tolerant && object.is_none() && acquisition.is_ok()) || held {
             // Cleanup sends no DELETE without an established object. The
             // step is still recorded, empty, so the round keeps its steps;
             // the plant's own cleanup record says what is owed.
@@ -3268,6 +3294,46 @@ pub(crate) fn creation_status_accepted(
         Some(204) => shape.lenient && shape.key == "location",
         _ => false,
     }
+}
+
+/// Hold a final verify round's primary object (bn-23m6): fix its removal
+/// and confirming read now, from the values recorded with its plant, exactly
+/// as `C` would send them. A removal that cannot be formed is not held; the
+/// round's `C` then removes the object as before.
+fn hold_primary(
+    store: &mut ExecutionStore<'_>,
+    run: &RunId,
+    operations: &RegisteredOperations,
+    round: u64,
+    origin: &TargetOrigin,
+    id: &str,
+) -> Result<bool, RoundError> {
+    let Some(stored) = store
+        .recover_cleanup(run)?
+        .into_iter()
+        .find(|item| item.round == round && item.object == CleanupObjectRole::Primary)
+    else {
+        return Ok(false);
+    };
+    if stored.object_id.as_ref().map(WireText::as_str) != Some(id) {
+        return Ok(false);
+    }
+    let removal = match (&operations.shape.delete_key, &stored.delete_key) {
+        (None, None) => item_url(origin, &operations.shape.delete, id),
+        (Some(_), Some(key)) => delete_url(origin, &operations.shape.delete, key.as_str()),
+        _ => return Ok(false),
+    };
+    let (Ok(removal), Ok(read)) = (removal, item_url(origin, &operations.read_path, id)) else {
+        return Ok(false);
+    };
+    store.hold_reproduction(
+        run,
+        round,
+        operations.owner_session.as_str(),
+        removal.as_str(),
+        read.as_str(),
+    )?;
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9414,5 +9480,1037 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             assert_eq!(object.outcome, CleanupObjectOutcome::Failed, "{object:?}");
         }
         assert_eq!(recovered.cleanup, Cleanup::Failed);
+    }
+
+    // -- Held reproduction of a verified lead (bn-23m6) ---------------------
+
+    mod held_reproduction {
+        use super::*;
+        use crate::{
+            engagement_check::{CheckIo, CheckReply},
+            release::{HeldRound, ReleaseFailure, exposure, release, settle_held},
+            store::{EngagementClose, RequestScope},
+            verification::oracle::Verdict,
+            wire::{Exposure, FindingStatus},
+        };
+
+        const ORACLE: &str = "web.private-object-read.v1";
+
+        fn scope() -> RequestScope {
+            RequestScope::new(
+                "round-test".parse().unwrap(),
+                "workspace:held-test".parse().unwrap(),
+            )
+        }
+
+        /// One final verify round against the development fixture, as a
+        /// live verify plans it: its primary object is held.
+        fn held_round(
+            store: &mut Store,
+            run: &RunId,
+            origin: &TargetOrigin,
+            cookies: &BTreeMap<String, String>,
+            entropy: u128,
+        ) -> (AcquiredRound, Verdict, Option<Exposure>) {
+            let (manifest, experiment) = fixture();
+            let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+            let specs = [RoundSpec {
+                number: 1,
+                origin: origin.clone(),
+                read_route: operations.read_path.clone(),
+                phase: RoundPhase::Verify,
+                hold: true,
+            }];
+            let mut mint = CanaryMint::new(CounterEntropy { next: entropy });
+            let mut io = FixtureIo {
+                cookies: cookies.clone(),
+                origin_cookies: BTreeMap::new(),
+                sent: BTreeMap::new(),
+                highest: 0,
+                reads: BTreeMap::new(),
+                attached: Vec::new(),
+            };
+            let mut state = AcquisitionState::default();
+            let mut rounds = acquire_planned_rounds(
+                &mut ExecutionStore::fixture(store),
+                run,
+                &operations,
+                &specs,
+                &mut mint,
+                &mut io,
+                &mut state,
+            )
+            .unwrap();
+            let finalized = io.finalize(Completion::Complete).unwrap();
+            link_originals(
+                &mut ExecutionStore::fixture(store),
+                run,
+                &mut state,
+                &finalized,
+                0,
+            )
+            .unwrap();
+            refresh_round_originals(&mut rounds, &state).unwrap();
+            refresh_round_cleanup(store, run, &mut rounds).unwrap();
+            let round = rounds.pop().unwrap();
+            let observations =
+                crate::verification::record::observations_from_acquired(run, &experiment, &round)
+                    .unwrap();
+            let evaluation = crate::verification::oracle::evaluate(&observations);
+            let (result, exposure) = (evaluation.result, evaluation.exposure);
+            // The held round is still a valid record round: its cleanup rows
+            // and C flows bind as the record requires.
+            crate::verification::record::validate_round_cleanup(
+                &round,
+                crate::verification::CompiledOracle::ObjectRead,
+            )
+            .unwrap();
+            crate::verification::record::record_round(
+                &round,
+                evaluation,
+                &experiment,
+                crate::verification::CompiledOracle::ObjectRead,
+            )
+            .unwrap();
+            (round, result, exposure)
+        }
+
+        /// Sends a release's removal and read to the fixture under the
+        /// cookie of the session the action names.
+        struct FixtureRelease {
+            cookies: BTreeMap<String, String>,
+            sent: Vec<(Method, String)>,
+        }
+
+        impl CheckIo for FixtureRelease {
+            fn send(&mut self, action: &RequestAction) -> CheckReply {
+                self.sent.push((action.method, action.url.clone()));
+                let mut headers = Vec::new();
+                if let Some(cookie) = self.cookies.get(&action.session) {
+                    headers.push(format!("Cookie: {cookie}"));
+                }
+                let (status, _, body) =
+                    fixture_http(&action.url, action.method.as_str(), &headers, None);
+                CheckReply {
+                    effect: Effect::Observed,
+                    status: Some(status),
+                    body: Some(body),
+                }
+            }
+        }
+
+        fn read_as(url: &str, cookie: Option<&str>) -> (u16, Vec<u8>) {
+            let headers = cookie
+                .map(|cookie| vec![format!("Cookie: {cookie}")])
+                .unwrap_or_default();
+            let (status, _, body) = fixture_http(url, "GET", &headers, None);
+            (status, body)
+        }
+
+        fn obligation(store: &Store, run: &RunId) -> crate::store::CleanupObligation {
+            store
+                .run_obligations(run)
+                .unwrap()
+                .into_iter()
+                .find(|obligation| obligation.object == "round.1.primary")
+                .unwrap()
+        }
+
+        /// Verified, then shown, then the cross principal still reads the
+        /// object, then the operator's release, then cleanup is complete.
+        #[test]
+        fn a_verified_round_holds_its_object_until_the_operator_releases_it() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (round, verdict, reader) =
+                held_round(&mut store, &run.id, &target.origin, &cookies, 0x4000);
+            assert_eq!(verdict, Verdict::True);
+            let reader = reader.expect("a true round names its exposure");
+
+            // The round removed its control object and held its primary one.
+            let cleanup = store.recover_cleanup(&run.id).unwrap();
+            let control = cleanup
+                .iter()
+                .find(|object| object.object == CleanupObjectRole::Control)
+                .unwrap();
+            assert_eq!(control.outcome, CleanupObjectOutcome::Complete);
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert_eq!(held.outcome, CleanupObjectOutcome::Owed);
+            assert_eq!(held.exposure, None);
+            assert!(obligation(&store, &run.id).held);
+            assert!(obligation(&store, &run.id).unresolved());
+
+            // Nothing is exposed before the record is published. A verify
+            // whose exposure write fails (here: the run is not finalized)
+            // shows nothing and keeps the object held: a store error never
+            // removes it.
+            let rounds = [round];
+            let verified = || HeldRound {
+                run: &run.id,
+                rounds: &rounds,
+                experiment: &experiment,
+                oracle: ORACLE,
+                status: Some(FindingStatus::Verified),
+            };
+            let (name, value) = settle_held(&mut store, verified(), |_| {
+                panic!("a store error must not release the object")
+            })
+            .unwrap();
+            assert_eq!(name, "held_object");
+            assert_eq!(value["exposed"], false);
+            assert_eq!(value["state"], "held");
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert_eq!(held.outcome, CleanupObjectOutcome::Owed);
+            assert_eq!(held.exposure, None);
+
+            store.finalize_run_fixture(&run.id).unwrap();
+            let (name, block) = settle_held(&mut store, verified(), |_| {
+                panic!("a verified held object is not released")
+            })
+            .unwrap();
+            assert_eq!(name, "reproduction");
+            assert_eq!(block["state"], "held");
+            // The exposure is written once.
+            assert!(matches!(
+                store.expose_reproduction(&run.id, &block),
+                Err(StoreError::Conflict)
+            ));
+            assert!(settle_held(&mut store, verified(), |_| panic!("settled")).is_none());
+            let [round] = rounds;
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            let shown = held.exposure.clone().unwrap();
+            assert_eq!(shown["reader"], serde_json::to_value(reader).unwrap());
+            assert_eq!(shown["object_key"], held.object_id.as_str());
+            assert_eq!(shown["reader"], "cross_principal");
+            assert_eq!(
+                shown["name"],
+                format!("{}/round.1.primary", run.id.as_str())
+            );
+            let canaries = shown["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field["canary"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                canaries,
+                round
+                    .primary
+                    .iter()
+                    .map(|planted| planted.canary.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            );
+
+            // A third party replays it: the exploration account of the other
+            // principal, never the verifier's, reads the owner's object.
+            let (status, body) = read_as(held.read_url.as_str(), Some(&cookies["bob"]));
+            assert_eq!(status, 200);
+            for canary in &canaries {
+                assert!(
+                    String::from_utf8_lossy(&body).contains(canary.as_str()),
+                    "the held object still carries {canary}"
+                );
+            }
+
+            // The report marks it releasable; that sends nothing.
+            assert!(
+                !store
+                    .held_reproduction(&run.id)
+                    .unwrap()
+                    .unwrap()
+                    .releasable
+            );
+            assert_eq!(
+                crate::release::mark_cited(&mut store, std::slice::from_ref(&run.id)),
+                std::slice::from_ref(&run.id)
+            );
+            assert!(
+                store
+                    .held_reproduction(&run.id)
+                    .unwrap()
+                    .unwrap()
+                    .releasable
+            );
+            assert!(!store.mark_releasable(&run.id).unwrap());
+            let (status, _) = read_as(held.read_url.as_str(), Some(&cookies["bob"]));
+            assert_eq!(status, 200);
+
+            // The operator's release removes it, and cleanup is complete.
+            let mut io = FixtureRelease {
+                cookies: cookies.clone(),
+                sent: Vec::new(),
+            };
+            let report = release(
+                &mut store,
+                &scope(),
+                &run.id,
+                &target.origin,
+                |_| Ok(()),
+                &mut io,
+            )
+            .unwrap();
+            assert_eq!(io.sent[0], (Method::Delete, held.removal_url.clone()));
+            assert_eq!(report.held.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(report.held.state(), "released");
+            assert!(report.held.releasable);
+            assert_eq!(report.effects, Effect::Observed);
+            let (status, _) = read_as(held.read_url.as_str(), Some(&cookies["alice_verify"]));
+            assert_eq!(status, 404);
+            let obligation = obligation(&store, &run.id);
+            assert_eq!(obligation.outcome, CleanupObjectOutcome::Complete);
+            assert!(!obligation.unresolved());
+            assert_eq!(
+                store.recover_run(&run.id).unwrap().cleanup,
+                Cleanup::Complete
+            );
+            let released = store.recover_run(&report.acceptance.run.id).unwrap();
+            assert_eq!(released.state, crate::wire::RunState::Finalized);
+            assert_eq!(released.effects, Effect::Observed);
+            // The engagement now closes with nothing to accept.
+            assert!(matches!(
+                store
+                    .close_engagement(&scope().engagement, &BTreeSet::new())
+                    .unwrap(),
+                EngagementClose::Closed { .. }
+            ));
+            // A second release finds nothing held and sends nothing.
+            let mut again = FixtureRelease {
+                cookies,
+                sent: Vec::new(),
+            };
+            assert!(matches!(
+                release(
+                    &mut store,
+                    &scope(),
+                    &run.id,
+                    &target.origin,
+                    |_| Ok(()),
+                    &mut again
+                ),
+                Err(ReleaseFailure::NotHeld)
+            ));
+            assert!(again.sent.is_empty());
+        }
+
+        #[test]
+        fn close_refuses_while_an_object_is_held_and_names_it() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (_, verdict, _) = held_round(&mut store, &run.id, &target.origin, &cookies, 0x5000);
+            assert_eq!(verdict, Verdict::True);
+            store.finalize_run_fixture(&run.id).unwrap();
+            let name = format!("{}/round.1.primary", run.id.as_str());
+            match store
+                .close_engagement(&scope().engagement, &BTreeSet::new())
+                .unwrap()
+            {
+                EngagementClose::Refused { unresolved, .. } => {
+                    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+                    assert_eq!(unresolved[0].name(), name);
+                    assert!(unresolved[0].held);
+                    assert_eq!(unresolved[0].outcome, CleanupObjectOutcome::Owed);
+                }
+                closed => panic!("close must refuse while an object is held: {closed:?}"),
+            }
+            // Only the operator's acceptance by name closes over it.
+            assert!(matches!(
+                store
+                    .close_engagement(&scope().engagement, &BTreeSet::from([name]))
+                    .unwrap(),
+                EngagementClose::Closed { .. }
+            ));
+        }
+
+        /// A finding that is not verified exposes nothing, and the object is
+        /// removed at once, as the round's own cleanup would have.
+        #[test]
+        fn a_round_that_is_not_verified_exposes_nothing_and_is_released_at_once() {
+            let target = DevelopmentTarget::start();
+            set_fixture_mode(&target.origin, "cross_user_order_read", "real");
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (round, verdict, reader) =
+                held_round(&mut store, &run.id, &target.origin, &cookies, 0x6000);
+            assert_eq!(verdict, Verdict::False);
+            assert_eq!(reader, None);
+            assert!(store.held_reproduction(&run.id).unwrap().is_some());
+            // The path a verify takes: the published finding is verified
+            // (an intermittent run's two true rounds), but the held round
+            // itself is false, so nothing is exposable and it is released.
+            let mut io = FixtureRelease {
+                cookies: cookies.clone(),
+                sent: Vec::new(),
+            };
+            store.finalize_run_fixture(&run.id).unwrap();
+            let rounds = [round];
+            let mut released = None;
+            let (name, value) = settle_held(
+                &mut store,
+                HeldRound {
+                    run: &run.id,
+                    rounds: &rounds,
+                    experiment: &experiment,
+                    oracle: ORACLE,
+                    status: Some(FindingStatus::Verified),
+                },
+                |store| {
+                    let report = release(
+                        store,
+                        &scope(),
+                        &run.id,
+                        &target.origin,
+                        |_| Ok(()),
+                        &mut io,
+                    );
+                    released = Some(report.as_ref().map(|report| report.held.clone()).ok());
+                    report
+                },
+            )
+            .unwrap();
+            assert_eq!(name, "held_object");
+            assert_eq!(value["exposed"], false);
+            assert_eq!(value["state"], "released");
+            assert!(value["release_run"].is_string());
+            let report_held = released.unwrap().unwrap();
+            assert_eq!(report_held.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(io.sent.first().map(|sent| sent.0), Some(Method::Delete));
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert_eq!(held.exposure, None);
+            assert!(
+                !store.mark_releasable(&run.id).unwrap(),
+                "no exposure to cite"
+            );
+            let (status, _) = read_as(held.read_url.as_str(), Some(&cookies["alice_verify"]));
+            assert_eq!(status, 404);
+        }
+
+        /// The exposed canary cannot be fed back: a later run mints fresh
+        /// canaries and matches only those, so a target that echoes the
+        /// earlier run's exposed value everywhere still reads `false`.
+        #[test]
+        fn an_exposed_canary_fed_back_changes_no_later_verdict() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir1, _path1, mut first, run1) = open_run(&manifest, &experiment);
+            let (round1, verdict, reader) =
+                held_round(&mut first, &run1.id, &target.origin, &cookies, 0x7000);
+            assert_eq!(verdict, Verdict::True);
+            first.finalize_run_fixture(&run1.id).unwrap();
+            let held = first.held_reproduction(&run1.id).unwrap().unwrap();
+            assert!(reader.is_some());
+            let shown = exposure(&held, &round1, &experiment, ORACLE).unwrap();
+            first.expose_reproduction(&run1.id, &shown).unwrap();
+            let exposed = shown["fields"][0]["canary"].as_str().unwrap().to_owned();
+
+            // The target is fixed; the earlier held object stays readable.
+            set_fixture_mode(&target.origin, "cross_user_order_read", "real");
+            let (_dir2, _path2, mut second, run2) = open_run(&manifest, &experiment);
+            let (round2, verdict, _) =
+                held_round(&mut second, &run2.id, &target.origin, &cookies, 0x7100);
+            assert_eq!(verdict, Verdict::False);
+            assert!(
+                round2
+                    .primary
+                    .iter()
+                    .all(|planted| planted.canary.as_str() != exposed),
+                "each run mints its own canaries (live runs from OS entropy)"
+            );
+            // Feed the exposed value into every treatment read of the later
+            // round, as an echoing target or an agent's planted text would.
+            let mut observations = crate::verification::record::observations_from_acquired(
+                &run2.id,
+                &experiment,
+                &round2,
+            )
+            .unwrap();
+            for flow in &mut observations.flows {
+                if matches!(
+                    flow.flow,
+                    crate::verification::observations::FlowId::F0
+                        | crate::verification::observations::FlowId::F2
+                        | crate::verification::observations::FlowId::F3
+                ) {
+                    flow.body.extend_from_slice(exposed.as_bytes());
+                }
+            }
+            assert_eq!(
+                crate::verification::oracle::evaluate(&observations).result,
+                Verdict::False
+            );
+            // And the earlier run's exposure is written once: it cannot be
+            // replaced to point at the later run's object.
+            assert!(matches!(
+                first.expose_reproduction(&run1.id, &shown),
+                Err(StoreError::Conflict)
+            ));
+        }
+
+        /// A state-change verify's final round holds its one object: its C
+        /// step is recorded and sends nothing, and the exposure names the
+        /// value the object actually holds, with the held round's own reader:
+        /// V1 when only the other principal's write landed, V3 when the
+        /// anonymous write (which runs last) landed.
+        #[test]
+        fn a_state_change_round_holds_its_object_with_the_value_it_holds() {
+            for (cross, anonymous, reader, held_flow) in [
+                (
+                    "vulnerable",
+                    "real",
+                    Exposure::CrossPrincipal,
+                    RoundFlow::W1,
+                ),
+                (
+                    "real",
+                    "vulnerable",
+                    Exposure::Unauthenticated,
+                    RoundFlow::W3,
+                ),
+                (
+                    "vulnerable",
+                    "vulnerable",
+                    Exposure::Unauthenticated,
+                    RoundFlow::W3,
+                ),
+            ] {
+                state_change_held(cross, anonymous, reader, held_flow);
+            }
+        }
+
+        fn state_change_held(
+            cross: &str,
+            anonymous: &str,
+            expected_reader: Exposure,
+            held_flow: RoundFlow,
+        ) {
+            let target = DevelopmentTarget::start();
+            set_fixture_mode(&target.origin, "cross_user_order_patch", cross);
+            set_fixture_mode(&target.origin, "anonymous_order_patch", anonymous);
+            let cookies = fixture_sessions(&target.origin);
+            let engagement = std::str::from_utf8(ENGAGEMENT).unwrap().replace(
+                r#"allow_effects = ["observe", "plant"]"#,
+                r#"allow_effects = ["observe", "plant", "mutate"]"#,
+            );
+            let (manifest, experiment) =
+                fixture_of_class(engagement.as_bytes(), "web-authz/state-change");
+            let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let specs = [RoundSpec {
+                number: 1,
+                origin: target.origin.clone(),
+                read_route: operations.read_path.clone(),
+                phase: RoundPhase::Verify,
+                hold: true,
+            }];
+            let mut mint = CanaryMint::new(CounterEntropy { next: 0xa000 });
+            let mut io = FixtureIo {
+                cookies: cookies.clone(),
+                origin_cookies: BTreeMap::new(),
+                sent: BTreeMap::new(),
+                highest: 0,
+                reads: BTreeMap::new(),
+                attached: Vec::new(),
+            };
+            let mut state = AcquisitionState::default();
+            let mut rounds = acquire_planned_rounds(
+                &mut ExecutionStore::fixture(&mut store),
+                &run.id,
+                &operations,
+                &specs,
+                &mut mint,
+                &mut io,
+                &mut state,
+            )
+            .unwrap();
+            let finalized = io.finalize(Completion::Complete).unwrap();
+            link_originals(
+                &mut ExecutionStore::fixture(&mut store),
+                &run.id,
+                &mut state,
+                &finalized,
+                0,
+            )
+            .unwrap();
+            refresh_round_originals(&mut rounds, &state).unwrap();
+            refresh_round_cleanup(&store, &run.id, &mut rounds).unwrap();
+            let round = rounds.pop().unwrap();
+            assert!(
+                !io.sent.values().any(|url| url.contains("DELETE")),
+                "nothing removed"
+            );
+            let recovered = store.recover_run(&run.id).unwrap();
+            let cleanup_step = recovered
+                .steps
+                .iter()
+                .find(|step| step.step.as_str() == "round.1.C")
+                .expect("the round keeps its C step");
+            assert!(cleanup_step.flows.is_empty());
+            crate::verification::record::validate_round_cleanup(
+                &round,
+                crate::verification::CompiledOracle::StateChange,
+            )
+            .unwrap();
+            let evaluation = crate::verification::record::evaluate_state_change_round(
+                &run.id,
+                &experiment,
+                &round,
+            )
+            .unwrap();
+            assert_eq!(evaluation.result, Verdict::True, "{cross} {anonymous}");
+            assert_eq!(evaluation.exposure, Some(expected_reader));
+            store.finalize_run_fixture(&run.id).unwrap();
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            let shown =
+                exposure(&held, &round, &experiment, "web.forbidden-state-change.v1").unwrap();
+            assert_eq!(
+                shown["reader"],
+                serde_json::to_value(expected_reader).unwrap()
+            );
+            let value = round.writes[&held_flow][0].canary.as_str().to_owned();
+            assert_eq!(
+                shown["fields"][0]["canary"],
+                value.as_str(),
+                "{cross} {anonymous}"
+            );
+            let other = if held_flow == RoundFlow::W1 {
+                RoundFlow::W3
+            } else {
+                RoundFlow::W1
+            };
+            assert_ne!(
+                shown["fields"][0]["canary"],
+                round.writes[&other][0].canary.as_str()
+            );
+            // The held object still carries the forbidden write's value.
+            let (status, body) = read_as(held.read_url.as_str(), Some(&cookies["alice_verify"]));
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&body).contains(value.as_str()));
+            let mut release_io = FixtureRelease {
+                cookies,
+                sent: Vec::new(),
+            };
+            let report = release(
+                &mut store,
+                &scope(),
+                &run.id,
+                &target.origin,
+                |_| Ok(()),
+                &mut release_io,
+            )
+            .unwrap();
+            assert_eq!(report.held.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(
+                store.recover_run(&run.id).unwrap().cleanup,
+                Cleanup::Complete
+            );
+        }
+
+        /// Only the final round of a verify holds its object. A retest's
+        /// rounds (sequential or paired) never hold one.
+        #[test]
+        fn only_the_final_verify_round_holds_its_object() {
+            let (manifest, experiment) = fixture();
+            let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+            let origin = TargetOrigin::parse("http://127.0.0.1:9").unwrap();
+            let vulnerable = TargetOrigin::parse("http://127.0.0.1:10").unwrap();
+            for rounds in [1, 2, 3] {
+                let (specs, _) = round_specs(&operations, &origin, rounds, None, None).unwrap();
+                assert_eq!(
+                    specs.iter().map(|spec| spec.hold).collect::<Vec<_>>(),
+                    (1..=rounds).map(|n| n == rounds).collect::<Vec<_>>()
+                );
+            }
+            for paired in [None, Some((&vulnerable, 1))] {
+                let retest = RetestRun {
+                    mode: if paired.is_some() {
+                        RetestMode::Paired
+                    } else {
+                        RetestMode::Sequential
+                    },
+                    baseline_record: crate::ids::VerificationId::generate(),
+                    baseline_digest: Sha256Digest::of(b"baseline"),
+                    rounds_per_route: 2,
+                    required_rounds: 2,
+                    paired: paired.map(|(origin, rounds)| PairedRun {
+                        origin: origin.clone(),
+                        rounds,
+                    }),
+                    profile: crate::wire::Profile::RuntimeControlledV1,
+                    intermittent: None,
+                };
+                let total = retest
+                    .total_rounds(operations.alternates.len() as u64)
+                    .unwrap();
+                let (specs, _) = round_specs(
+                    &operations,
+                    &origin,
+                    total,
+                    Some(&retest),
+                    paired.map(|(origin, _)| origin),
+                )
+                .unwrap();
+                assert!(!specs.is_empty());
+                assert!(specs.iter().all(|spec| !spec.hold), "{specs:?}");
+            }
+        }
+
+        /// A true held round whose finding is not verified (refuted here)
+        /// shows nothing and is released at once.
+        #[test]
+        fn a_finding_that_is_not_verified_exposes_nothing_even_on_a_true_round() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (round, verdict, _) =
+                held_round(&mut store, &run.id, &target.origin, &cookies, 0x6800);
+            assert_eq!(verdict, Verdict::True);
+            store.finalize_run_fixture(&run.id).unwrap();
+            let rounds = [round];
+            for status in [
+                Some(FindingStatus::Refuted),
+                Some(FindingStatus::Conditional),
+                None,
+            ] {
+                let mut called = false;
+                let settled = settle_held(
+                    &mut store,
+                    HeldRound {
+                        run: &run.id,
+                        rounds: &rounds,
+                        experiment: &experiment,
+                        oracle: ORACLE,
+                        status,
+                    },
+                    |_| {
+                        called = true;
+                        Err(ReleaseFailure::Origin)
+                    },
+                )
+                .unwrap();
+                assert!(called, "{status:?}: nothing exposable is released");
+                assert_eq!(settled.0, "held_object");
+                assert_eq!(settled.1["exposed"], false);
+                assert_eq!(settled.1["state"], "held");
+            }
+            assert_eq!(
+                store.held_reproduction(&run.id).unwrap().unwrap().exposure,
+                None
+            );
+        }
+
+        /// Two releases race for one object: the one that loses after it was
+        /// declared starts nothing and is settled with no effect, so close is
+        /// not left with a running release whose effects are unknown.
+        #[test]
+        fn a_release_that_loses_a_race_is_settled_with_no_effect() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (manifest, experiment) = fixture();
+            let (_dir, path, mut store, run) = open_run(&manifest, &experiment);
+            let (_, verdict, _) = held_round(&mut store, &run.id, &target.origin, &cookies, 0x6c00);
+            assert_eq!(verdict, Verdict::True);
+            store.finalize_run_fixture(&run.id).unwrap();
+
+            let mut first_io = FixtureRelease {
+                cookies: cookies.clone(),
+                sent: Vec::new(),
+            };
+            let mut second_io = FixtureRelease {
+                cookies: cookies.clone(),
+                sent: Vec::new(),
+            };
+            // The second release passes its own check of the hold, then the
+            // first one, on its own connection, takes the object and removes
+            // it before the second declares and begins.
+            let mut first = None;
+            let second = release(
+                &mut store,
+                &scope(),
+                &run.id,
+                &target.origin,
+                |_| {
+                    let mut other = Store::open(&path).unwrap();
+                    first = Some(release(
+                        &mut other,
+                        &scope(),
+                        &run.id,
+                        &target.origin,
+                        |_| Ok(()),
+                        &mut first_io,
+                    ));
+                    Ok(())
+                },
+                &mut second_io,
+            );
+            assert!(matches!(second, Err(ReleaseFailure::NotHeld)), "{second:?}");
+            assert!(second_io.sent.is_empty(), "the loser sent nothing");
+            let first = first.unwrap().unwrap();
+            assert_eq!(first.held.outcome, CleanupObjectOutcome::Complete);
+            assert_eq!(first_io.sent.len(), 1);
+            // No release is left running with unknown effects.
+            match store
+                .close_engagement(&scope().engagement, &BTreeSet::new())
+                .unwrap()
+            {
+                EngagementClose::Closed { .. } => {}
+                refused => panic!("close must not be refused: {refused:?}"),
+            }
+        }
+
+        const KILL_DB: &str = "SCOURGE_HELD_KILL_DB";
+        const KILL_RUN: &str = "SCOURGE_HELD_KILL_RUN";
+        const KILL_AT: &str = "SCOURGE_HELD_KILL_AT";
+
+        /// Parks the process at the release's removal: the release run is
+        /// started and the object is in flight, the DELETE is not sent.
+        struct ParkBeforeRemoval;
+
+        impl CheckIo for ParkBeforeRemoval {
+            fn send(&mut self, action: &RequestAction) -> CheckReply {
+                assert_eq!(action.method, Method::Delete);
+                println!("held-release-ready {}", action.url);
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+
+        /// Sends the release's DELETE to the fixture, then parks before its
+        /// reply is recorded.
+        struct ParkAfterRemoval {
+            cookies: BTreeMap<String, String>,
+        }
+
+        impl CheckIo for ParkAfterRemoval {
+            fn send(&mut self, action: &RequestAction) -> CheckReply {
+                assert_eq!(action.method, Method::Delete);
+                let cookie = format!("Cookie: {}", self.cookies[action.session.as_str()]);
+                let (status, _, _) = fixture_http(&action.url, "DELETE", &[cookie], None);
+                println!("held-release-sent {status} {}", action.url);
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "subprocess helper for the held-object SIGKILL points"]
+        fn held_kill_child() {
+            let path = PathBuf::from(std::env::var_os(KILL_DB).expect("child DB path"));
+            let run: RunId = std::env::var(KILL_RUN).unwrap().parse().unwrap();
+            let mut store = Store::open(&path).unwrap();
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let (_, verdict, _) = held_round(&mut store, &run, &target.origin, &cookies, 0x8000);
+            assert_eq!(verdict, Verdict::True);
+            store.finalize_run_fixture(&run).unwrap();
+            if std::env::var(KILL_AT).unwrap() == "held" {
+                println!("held-object-ready {}", run.as_str());
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            if std::env::var(KILL_AT).unwrap() == "after_delete" {
+                let mut io = ParkAfterRemoval {
+                    cookies: cookies.clone(),
+                };
+                let _ = release(
+                    &mut store,
+                    &scope(),
+                    &run,
+                    &target.origin,
+                    |_| Ok(()),
+                    &mut io,
+                );
+                unreachable!("the parent must kill this process after the removal is sent")
+            }
+            let _ = release(
+                &mut store,
+                &scope(),
+                &run,
+                &target.origin,
+                |_| Ok(()),
+                &mut ParkBeforeRemoval,
+            );
+            unreachable!("the parent must kill this process before the removal is sent")
+        }
+
+        #[cfg(unix)]
+        fn kill_child_at(point: &str, ready: &str) -> (tempfile::TempDir, PathBuf, Run, String) {
+            use std::os::unix::process::ExitStatusExt as _;
+            let (manifest, experiment) = fixture();
+            let (dir, path, store, run) = open_run(&manifest, &experiment);
+            drop(store);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rounds::tests::held_reproduction::held_kill_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(KILL_DB, &path)
+                .env(KILL_RUN, run.id.as_str())
+                .env(KILL_AT, point)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let line = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map(|line| line.unwrap())
+                .find(|line| line.starts_with(ready))
+                .expect("the child reached its kill point");
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            (dir, path, run, line)
+        }
+
+        /// A verifier killed while it holds an object leaves the object named,
+        /// owed and held: recovery lists it and close refuses until the
+        /// operator releases it or accepts it by name.
+        #[cfg(unix)]
+        #[test]
+        fn sigkill_while_an_object_is_held_leaves_a_named_obligation() {
+            let (_dir, path, run, _) = kill_child_at("held", "held-object-ready ");
+            let mut store = Store::open(&path).unwrap();
+            let obligations = store.engagement_obligations(&scope().engagement).unwrap();
+            let held = obligations
+                .iter()
+                .find(|obligation| obligation.held)
+                .expect("the held object is an obligation");
+            assert_eq!(held.name(), format!("{}/round.1.primary", run.id.as_str()));
+            assert_eq!(held.outcome, CleanupObjectOutcome::Owed);
+            assert_eq!(held.ownership, CleanupOwnership::Established);
+            assert!(held.object_id.is_some());
+            assert!(held.unresolved());
+            // Readers see it as owed cleanup through the run's attention.
+            let attention = crate::store::read::ReadStore::open(&path)
+                .unwrap()
+                .snapshot(|snapshot| snapshot.scope(scope().engagement)?.entry_status())
+                .unwrap()
+                .run_attention;
+            assert!(attention.owed_cleanup.contains(&run.id), "{attention:?}");
+            match store
+                .close_engagement(&scope().engagement, &BTreeSet::new())
+                .unwrap()
+            {
+                EngagementClose::Refused { unresolved, .. } => {
+                    assert!(unresolved.iter().any(|item| item.name() == held.name()));
+                }
+                closed => panic!("close must refuse: {closed:?}"),
+            }
+        }
+
+        /// A release killed after its DELETE was sent, before the reply was
+        /// recorded, leaves the object in flight under a running release run
+        /// whose effects are unknown: the removal may have landed, so nothing
+        /// is cleared, a second release refuses, and close names both.
+        #[cfg(unix)]
+        #[test]
+        fn sigkill_after_the_release_delete_is_sent_leaves_the_outcome_unknown() {
+            let (_dir, path, run, line) = kill_child_at("after_delete", "held-release-sent ");
+            let mut store = Store::open(&path).unwrap();
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                line.ends_with(&held.removal_url),
+                "the DELETE was sent: {line}"
+            );
+            assert!(line.starts_with("held-release-sent 204 "), "{line}");
+            assert_eq!(held.outcome, CleanupObjectOutcome::InFlight);
+            assert_eq!(held.response_status, None);
+            let release_id = held.release_run.clone().unwrap();
+            let release_run = store.recover_run(&release_id).unwrap();
+            assert_eq!(release_run.state, crate::wire::RunState::Running);
+            assert_eq!(release_run.effects, Effect::Unknown);
+            assert!(obligation(&store, &run.id).unresolved());
+            assert!(matches!(
+                release(
+                    &mut store,
+                    &scope(),
+                    &run.id,
+                    &TargetOrigin::parse("http://127.0.0.1:9").unwrap(),
+                    |_| Ok(()),
+                    &mut ParkBeforeRemoval,
+                ),
+                Err(ReleaseFailure::NotHeld)
+            ));
+            match store
+                .close_engagement(&scope().engagement, &BTreeSet::new())
+                .unwrap()
+            {
+                EngagementClose::Refused {
+                    unresolved,
+                    unknown_effects,
+                } => {
+                    assert!(
+                        unresolved
+                            .iter()
+                            .any(|item| item.name()
+                                == format!("{}/round.1.primary", run.id.as_str()))
+                    );
+                    assert_eq!(unknown_effects, vec![release_id]);
+                }
+                closed => panic!("close must refuse: {closed:?}"),
+            }
+        }
+
+        /// A release killed after its object went in flight, before or while
+        /// the removal is sent, leaves the object in flight under a running
+        /// release run whose effects are unknown. Close names both.
+        #[cfg(unix)]
+        #[test]
+        fn sigkill_during_a_release_leaves_the_object_in_flight_and_named() {
+            let (_dir, path, run, line) = kill_child_at("release", "held-release-ready ");
+            let mut store = Store::open(&path).unwrap();
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert_eq!(line, format!("held-release-ready {}", held.removal_url));
+            assert_eq!(held.outcome, CleanupObjectOutcome::InFlight);
+            let release = held.release_run.clone().expect("the release run is named");
+            let release_run = store.recover_run(&release).unwrap();
+            assert_eq!(release_run.state, crate::wire::RunState::Running);
+            assert_eq!(release_run.effects, Effect::Unknown);
+            let obligation = obligation(&store, &run.id);
+            assert!(obligation.held);
+            assert_eq!(obligation.outcome, CleanupObjectOutcome::InFlight);
+            assert!(obligation.unresolved());
+            // A second release refuses: the first one's effect is unknown.
+            assert!(matches!(
+                crate::release::release(
+                    &mut store,
+                    &scope(),
+                    &run.id,
+                    &TargetOrigin::parse("http://127.0.0.1:9").unwrap(),
+                    |_| Ok(()),
+                    &mut ParkBeforeRemoval,
+                ),
+                Err(ReleaseFailure::NotHeld)
+            ));
+            match store
+                .close_engagement(&scope().engagement, &BTreeSet::new())
+                .unwrap()
+            {
+                EngagementClose::Refused {
+                    unresolved,
+                    unknown_effects,
+                } => {
+                    assert!(
+                        unresolved
+                            .iter()
+                            .any(|item| item.name() == obligation.name())
+                    );
+                    assert_eq!(unknown_effects, vec![release]);
+                }
+                closed => panic!("close must refuse: {closed:?}"),
+            }
+        }
     }
 }

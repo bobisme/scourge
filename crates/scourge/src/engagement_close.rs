@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::workspace_failure;
 
-pub(crate) const AFTER_HELP: &str = "Operator command, not on the agent's path; the broker refuses it from the worker. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object, RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.";
+pub(crate) const AFTER_HELP: &str = "Operator command, not on the agent's path; the broker refuses it from the worker. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object (held: true for a verified lead's held reproduction, which run release removes), RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct CloseArgs {
@@ -136,6 +136,11 @@ fn item(obligation: &CleanupObligation) -> Value {
     // a delete key (bn-2pvh): what an operator removes the object by.
     if let Some(key) = &obligation.delete_key {
         item["delete_key"] = json!(key);
+    }
+    // A verified lead's held reproduction (bn-23m6): the operator releases
+    // it with `run release`, or accepts it here by name.
+    if obligation.held {
+        item["held"] = json!(true);
     }
     item
 }

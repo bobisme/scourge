@@ -851,6 +851,8 @@ Use the instrument's sessions. Scourge keeps no cookie store. The verifier runs 
 
 Cancel means request, observe acknowledgment and termination, then reconcile what remains. Killing the CLI does not show that the engine's job stopped. Cleanup is part of the template and its outcome is recorded per run. It removes only objects whose creation by this run is established by the plant's own response; when creation is uncertain nothing is deleted and cleanup stays owed (INV-40). A removal is observed, not trusted: an observed `204` with a complete response completes it; any other observed 2xx is followed, in the same `C` step, by exactly one owner read of the object's read route, and only a `404` or `410` there completes it. Anything else leaves the object's cleanup `unknown`, and the read is never repeated (bn-3e9a). Local containment continues after a pass expires; cleanup traffic to the target needs a still-valid pass or a new one. A verified finding can coexist with failed cleanup. The engagement cannot close until cleanup and unknown effects are resolved or the operator accepts them by name (INV-19, F-27).
 
+One removal runs outside the frozen round (bn-23m6). The final round of a `verify` run holds its primary object so that a `verified` finding can be replayed. The published record says that object's cleanup is owed. Writing the reproduction report marks it releasable and sends nothing. The operator's `scourge run release RUN` then removes it in a run of its own, with the same removal and confirming read as `C`. Until then close lists it as `RUN/round.N.primary` (docs/adr/verified-reproduction.md).
+
 ### 7.8 Effect classes
 
 | Class | Example | Needs |

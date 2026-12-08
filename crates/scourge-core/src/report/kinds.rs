@@ -29,8 +29,11 @@ use crate::{
     },
 };
 
-/// Schema name of the reproduction kind's strict JSON view.
-pub const REPRODUCTION_SCHEMA: &str = "scourge.report.reproduction.v1";
+/// Schema name of the reproduction kind's strict JSON view. v2 adds each
+/// finding's `held_object` (bn-23m6); a v1 view still decodes.
+pub const REPRODUCTION_SCHEMA: &str = "scourge.report.reproduction.v2";
+/// The reproduction view before `held_object`.
+pub const REPRODUCTION_SCHEMA_V1: &str = "scourge.report.reproduction.v1";
 /// Schema name of the summary kind's strict JSON view.
 pub const SUMMARY_SCHEMA: &str = "scourge.report.summary.v1";
 
@@ -126,6 +129,12 @@ pub struct ReproductionFinding {
     pub reproduced_from: ReproductionRecord,
     /// The read-only commands that prepare a new run. Each sends nothing.
     pub prepare: Vec<Vec<String>>,
+    /// The object a verify run held for this finding, as the verify exposed
+    /// it once the finding was verified (bn-23m6): its key, read route,
+    /// reader role and the values Scourge planted there. A third party reads
+    /// it as the reader to replay the finding. Absent when nothing is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_object: Option<serde_json::Value>,
 }
 
 /// The reproduction view (§10.1): for each finding with linked records, the
@@ -228,7 +237,9 @@ impl View {
     pub fn from_value(value: serde_json::Value) -> Option<Self> {
         match value.get("schema")?.as_str()? {
             super::SCHEMA => serde_json::from_value(value).ok().map(Self::Review),
-            REPRODUCTION_SCHEMA => serde_json::from_value(value).ok().map(Self::Reproduction),
+            REPRODUCTION_SCHEMA | REPRODUCTION_SCHEMA_V1 => {
+                serde_json::from_value(value).ok().map(Self::Reproduction)
+            }
             SUMMARY_SCHEMA => serde_json::from_value(value).ok().map(Self::Summary),
             _ => None,
         }
@@ -281,6 +292,52 @@ pub fn reproduction(review: &ReportV1, selection: &CoherentSelection) -> Reprodu
         leads_without_records,
         limits,
     }
+}
+
+/// Attach each finding's held object (bn-23m6): the exposure written by the
+/// verify run of one of its linked records. Only a finding whose current
+/// status is `verified` cites one, and only an object that is still in place
+/// (its hold owed, or its release refused by the target): a released object,
+/// or a finding since retested fixed, refuted or disputed, cites nothing.
+/// Returns the runs whose objects the view cites, which writing the report
+/// marks releasable.
+pub fn attach_held_objects(
+    view: &mut ReproductionV1,
+    selection: &CoherentSelection,
+    held: &[crate::store::HeldReproduction],
+) -> Vec<crate::ids::RunId> {
+    let mut cited = Vec::new();
+    for finding in &mut view.findings {
+        if finding.status != manifest::Status::Verified {
+            continue;
+        }
+        let Some(selected) = selection
+            .leads
+            .iter()
+            .find(|selected| selected.lead == finding.lead_id)
+        else {
+            continue;
+        };
+        // The latest linked record whose run exposed a held object.
+        let exposed = selected.records.iter().rev().find_map(|linked| {
+            held.iter().find(|held| {
+                held.run_id == linked.record.run_id
+                    && held.exposure.is_some()
+                    && matches!(
+                        held.outcome,
+                        crate::domain::CleanupObjectOutcome::Owed
+                            | crate::domain::CleanupObjectOutcome::Failed
+                    )
+            })
+        });
+        if let Some(held) = exposed {
+            finding.held_object = held.exposure.clone();
+            if !cited.contains(&held.run_id) {
+                cited.push(held.run_id.clone());
+            }
+        }
+    }
+    cited
 }
 
 fn reproduction_finding(
@@ -378,6 +435,7 @@ fn reproduction_finding(
             not_tested: shown.not_tested.clone(),
         },
         prepare,
+        held_object: None,
     })
 }
 
@@ -543,6 +601,43 @@ fn write_reproduction(out: &mut String, finding: &ReproductionFinding) {
     );
     if let Some(deciding) = &finding.deciding_record {
         let _ = writeln!(out, "- Deciding record: {}", code(deciding.as_str()));
+    }
+    if let Some(held) = &finding.held_object {
+        let text = |key: &str| held.get(key).and_then(|value| value.as_str()).unwrap_or("");
+        let _ = writeln!(
+            out,
+            "- Held object: key {} at {}, readable as {} (run {} round {})",
+            code(text("object_key")),
+            code(text("read_url")),
+            code(text("reader")),
+            code(text("run_id")),
+            held.get("round")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        for field in held
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let _ = writeln!(
+                out,
+                "  - Field {} holds canary {}",
+                code(
+                    field
+                        .get("field")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                ),
+                code(
+                    field
+                        .get("canary")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                ),
+            );
+        }
     }
     let _ = writeln!(
         out,

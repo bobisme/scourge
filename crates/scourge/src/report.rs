@@ -174,8 +174,19 @@ pub(crate) fn execute(
         );
         return response;
     }
-    let report = View::of(kind, review, &selection);
+    let mut report = View::of(kind, review, &selection);
+    // A reproduction cites each verified finding's held object (bn-23m6).
+    let cited = match &mut report {
+        View::Reproduction(view) => {
+            match store.snapshot(|snapshot| snapshot.held_reproductions(&engagement)) {
+                Ok(held) => report::attach_held_objects(view, &selection, &held),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
     drop(selection);
+    drop(store);
     let value = serde_json::to_value(&report).expect("the report serializes");
     let files = match write_views(&workspace.root, &report) {
         Ok(files) => files,
@@ -191,6 +202,22 @@ pub(crate) fn execute(
         }
     };
     let mut response = context.success("reported");
+    // Writing the reproduction marks each object it cites releasable. It
+    // sends nothing; the operator's run release removes the object after the
+    // replay (docs/adr/verified-reproduction.md).
+    if !cited.is_empty() {
+        let marked = workspace
+            .open_coordination_writer()
+            .ok()
+            .map(|mut store| scourge_core::release::mark_cited(&mut store, &cited));
+        response.extensions.insert(
+            "held_objects".into(),
+            json!({
+                "cited": cited,
+                "marked_releasable": marked.unwrap_or_default(),
+            }),
+        );
+    }
     response.extensions.insert("report".into(), value);
     response.extensions.insert(
         "report_files".into(),

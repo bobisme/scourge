@@ -21,8 +21,8 @@ mod kinds;
 
 pub use kinds::{
     BRIEF_FINDINGS, BRIEF_RECORDS, BriefFailure, FailureBrief, REPRODUCTION_SCHEMA,
-    ReproductionFinding, ReproductionV1, SUMMARY_SCHEMA, SummaryRow, SummaryV1, View,
-    failure_brief, reproduction, summary,
+    REPRODUCTION_SCHEMA_V1, ReproductionFinding, ReproductionV1, SUMMARY_SCHEMA, SummaryRow,
+    SummaryV1, View, attach_held_objects, failure_brief, reproduction, summary,
 };
 
 use serde::{Deserialize, Serialize};

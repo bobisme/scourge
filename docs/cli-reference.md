@@ -698,7 +698,7 @@ Options:
       --engagement <ID>
           Select an engagement within the workspace
 
-Operator command, not on the agent's path; the broker refuses it from the worker. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object, RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.
+Operator command, not on the agent's path; the broker refuses it from the worker. The engagement closes only when no cleanup is owed and no run has unknown effects. Otherwise the refusal (EFFECT_UNKNOWN, nothing changed) lists each unresolved item by name: RUN/OBJECT for an owed object (held: true for a verified lead's held reproduction, which run release removes), RUN/effects for a run whose effects are unknown. Accept an item with --accept NAME, once per item; the close records every accepted name. A name that is not an unresolved item is refused as OBJECT_NOT_FOUND and nothing closes. This sends no target traffic and removes nothing.
 ```
 
 ### `scourge lead`
@@ -1103,6 +1103,7 @@ Commands:
   show       Show an accepted run by its service-issued run ID or request key
   reconcile  Reconcile an existing run from durable local and retained evidence
   cancel     Request cancellation of a run, observe whether its work stopped, then reconcile it
+  release    Remove the object a verify run holds for a verified lead's reproduction. Operator only
   dispose    Dispose of a reconciled run whose effects stay unknown, by name. Operator only
 
 Options:
@@ -1218,6 +1219,38 @@ Options:
           Select an engagement within the workspace
 
 The request stops the run before its next step. Stopped is reported only when no verifier holds the run and the instrument answered every step it started; otherwise the job state is reported unknown or running and the run stays blocked. Killing a verifier does not show that the instrument's work stopped. This sends no target traffic and never creates or retries a run.
+```
+
+### `scourge run release`
+
+```text
+Remove the object a verify run holds for a verified lead's reproduction. Operator only
+
+Usage: scourge run release [OPTIONS] <RUN>
+
+Arguments:
+  <RUN>
+          The verify run that holds the object
+
+Options:
+  -h, --help
+          Print help
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Example:
+  scourge run release "$run_id"
+
+Operator command, not on the agent's path; the broker refuses it from the worker. A verify run's final round holds its primary object so a third party can replay a verified finding (docs/adr/verified-reproduction.md). The object stays until this command removes it: it declares a release run, marks the object in flight, then sends the removal the round's C step would have sent, under the owner session, with one confirming owner read for a 2xx other than 204. A report --kind reproduction that cites the object marks it releasable, which this command shows but does not require. A release needs the verifier runtime, a running engagement and, with a bound Hallpass, a pass that still authorizes a new run. A run that holds no object, or whose release completed or is unknown, is refused with OBJECT_NOT_FOUND and nothing is sent. A held or half-released object stays listed by run show and engagement close as RUN/round.N.primary with held: true.
 ```
 
 ### `scourge run dispose`

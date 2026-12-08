@@ -121,6 +121,10 @@ pub struct CleanupObligation {
     pub delete_key: Option<String>,
     pub ownership: CleanupOwnership,
     pub outcome: CleanupObjectOutcome,
+    /// The object is a verified lead's held reproduction (bn-23m6): its
+    /// outcome is the operator's release, read from the hold.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl CleanupObligation {
@@ -428,14 +432,20 @@ pub(super) fn run_obligations(
 ) -> Result<Vec<CleanupObligation>> {
     let mut obligations = Vec::new();
     if schema_version >= RUN_CLEANUP_SCHEMA_VERSION {
+        let held = super::held::held_rows(db, Some(run), None, schema_version)?;
         for object in cleanup_objects_at(db, run, schema_version)? {
+            let hold = held.iter().find(|held| {
+                object.object == crate::domain::CleanupObjectRole::Primary
+                    && held.round == object.round
+            });
             obligations.push(CleanupObligation {
                 run_id: run.clone(),
                 object: format!("round.{}.{}", object.round, tag(object.object)?),
                 object_id: object.object_id.map(|id| id.as_str().to_owned()),
                 delete_key: object.delete_key.map(|key| key.as_str().to_owned()),
                 ownership: object.ownership,
-                outcome: object.outcome,
+                outcome: hold.map_or(object.outcome, |hold| hold.outcome),
+                held: hold.is_some(),
             });
         }
     }
@@ -448,6 +458,7 @@ pub(super) fn run_obligations(
                 delete_key: object.delete_key,
                 ownership: object.ownership,
                 outcome: object.outcome,
+                held: false,
             });
         }
     }

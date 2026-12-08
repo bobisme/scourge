@@ -130,6 +130,17 @@ canary string, and destructive or fixed-value transitions such as delete,
 cancel and approve. Those actions need the later three-object template; this
 oracle must not stretch its predicate to cover them.
 
+### Held reproduction object (bn-23m6)
+
+The final round of a `verify` run holds its primary object instead of removing
+it in `C`, so a third party can replay a `verified` finding. That round's `C`
+removes only what else it planted (the read oracle's control object), or
+nothing (the state-change oracle). The published record says the held
+object's cleanup is owed. The operator's `run release` removes it later, in its
+own run, with the same DELETE and confirming owner read as `C`. No predicate
+changes: cleanup is recorded separately and never changes a result. See
+[verified-reproduction](verified-reproduction.md).
+
 ## Qualification and revisit triggers
 
 Each released version is compiled into the verifier and is qualified only when

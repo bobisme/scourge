@@ -298,6 +298,9 @@ impl Command {
             Self::Run {
                 action: Some(run::RunCommand::Dispose { .. }),
             } => "run dispose",
+            Self::Run {
+                action: Some(run::RunCommand::Release { .. }),
+            } => "run release",
             Self::Run { action: None } => "run",
             Self::Repair {
                 action: Some(repair::RepairCommand::Index),

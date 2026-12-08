@@ -98,6 +98,7 @@ gives the reason as a type. Nothing is committed and nothing is sent.
 | `init`, `engagement add` | `worker-engagement-amendment` | An amendment, and the only way to admit a policy rule (INV-39, §4.5). |
 | `demo`, `engagement draft` | `worker-operator-setup` | Operator setup: binds runtime authority or reads operator files and the bound project. |
 | `engagement check` (with or without `--plan`) | `worker-verifier-session` | Sends under verifier sessions and is not counted against the run cap (INV-49, F-49). |
+| `run release RUN` | `worker-verifier-session` | Removes a verified run's held object under the verifier owner session, outside the run cap. Operator-only ([verified-reproduction](verified-reproduction.md)). |
 | `show teapot:flow:N` | `worker-verifier-flow` | Every locally recorded flow belongs to a verifier run (INV-49, F-49). |
 | `lead add --flow N` where a verifier run recorded flow N | `worker-verifier-flow` | Same flows, used as a hint. |
 | `lead withdraw`, `defer`, `block`, `duplicate` on a lead with a linked verification record | `worker-recorded-lead` | A disposition on verified records (INV-39). |

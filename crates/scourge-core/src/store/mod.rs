@@ -4,10 +4,12 @@
 
 pub mod checks;
 pub mod entry;
+mod held;
 mod obligations;
 pub mod read;
 mod recovery;
 mod repair;
+pub use held::{HeldReproduction, RELEASE_COMMAND};
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
     CaptureSeal, DisposalRefusal, JobTermination, RecoveryQuery, RunAcquisitionFailure,
@@ -77,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("025_confirmed_removal.sql"),
     include_str!("026_delete_key.sql"),
     include_str!("027_confirm_status.sql"),
+    include_str!("028_held_reproduction.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -1295,33 +1298,35 @@ impl Store {
         cleanup: Option<Cleanup>,
         operation: &str,
     ) -> Result<u64> {
+        self.transition_run_without_steps(
+            run,
+            ENGAGEMENT_CHECK_COMMAND,
+            from,
+            to,
+            effects,
+            cleanup,
+            operation,
+        )
+    }
+
+    /// Move a run of a command that records no verifier steps (`engagement
+    /// check`, `run release`) between its declared, running and finalized
+    /// states.
+    #[allow(clippy::too_many_arguments)]
+    fn transition_run_without_steps(
+        &mut self,
+        run: &RunId,
+        command: &str,
+        from: RunState,
+        to: RunState,
+        effects: Effect,
+        cleanup: Option<Cleanup>,
+        operation: &str,
+    ) -> Result<u64> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !exists(
-            &tx,
-            "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
-            params![run.as_str(), ENGAGEMENT_CHECK_COMMAND],
-        )? {
-            return Err(StoreError::Conflict);
-        }
-        let durable = load_run(&tx, run)?;
-        if durable.state != from
-            || !durable.steps.is_empty()
-            || !durable.flags.is_empty()
-            || durable.oracle_result.is_some()
-            || durable.reproduction != Reproduction::NotAttempted
-        {
-            return Err(StoreError::Conflict);
-        }
-        let cleanup = match cleanup {
-            Some(cleanup) => cleanup,
-            None => obligations::durable_check_summary(&tx, run)?,
-        };
-        one(tx.execute(
-            "UPDATE runs SET state=?2, effects=?3, cleanup=?4 WHERE id=?1",
-            params![run.as_str(), tag(to)?, tag(effects)?, tag(cleanup)?],
-        )?)?;
+        transition_run_without_steps_in(&tx, run, command, from, to, effects, cleanup)?;
         commit(tx, operation, run.as_str())
     }
 
@@ -4057,10 +4062,23 @@ fn conflict_owner_unstarted(tx: &Transaction<'_>, run: &RunId) -> Result<bool> {
     .ok_or(StoreError::Integrity)
 }
 
+/// A run's conflict claims are released once its outcome is resolved. A held
+/// reproduction object (bn-23m6) that is still owed, or whose release the
+/// target refused, does not keep them: the object is in place on purpose and
+/// close still lists it. Any other unresolved object does.
 fn conflicts_resolved(tx: &Transaction<'_>, run: &RunId) -> Result<bool> {
     tx.query_row(
         "SELECT r.state='finalized' AND r.effects<>'unknown'
-             AND r.cleanup NOT IN ('partial', 'failed', 'unknown')
+             AND (r.cleanup NOT IN ('partial', 'failed', 'unknown')
+                  OR (EXISTS(SELECT 1 FROM run_held_reproduction h
+                          WHERE h.run_id=r.id AND h.outcome IN ('owed', 'failed'))
+                      AND NOT EXISTS(SELECT 1 FROM run_cleanup c
+                          WHERE c.run_id=r.id
+                            AND c.outcome NOT IN ('complete', 'not_required')
+                            AND NOT EXISTS(SELECT 1 FROM run_held_reproduction h
+                                WHERE h.run_id=c.run_id AND h.round=c.round
+                                  AND h.object=c.object
+                                  AND h.outcome IN ('owed', 'failed')))))
              AND NOT EXISTS(SELECT 1 FROM run_steps s
                  WHERE s.run_id=r.id AND (s.effects IS NULL OR s.effects='unknown'))
          FROM runs r WHERE r.id=?",
@@ -4856,37 +4874,42 @@ fn cleanup_same_except_originals(before: &RunCleanup, after: &RunCleanup) -> boo
 }
 
 fn cleanup_summary(db: &Connection, run: &RunId) -> Result<Cleanup> {
-    let objects = cleanup_objects(db, run)?;
-    if objects.is_empty()
-        || objects
-            .iter()
-            .all(|object| object.outcome == CleanupObjectOutcome::NotRequired)
-    {
-        return Ok(Cleanup::NotRequired);
-    }
-    let complete = objects
+    let outcomes = cleanup_objects(db, run)?
+        .into_iter()
+        .map(|object| object.outcome)
+        .collect::<Vec<_>>();
+    Ok(summarize_cleanup(&outcomes))
+}
+
+/// A run's cleanup summary over its objects' outcomes.
+fn summarize_cleanup(outcomes: &[CleanupObjectOutcome]) -> Cleanup {
+    if outcomes
         .iter()
-        .filter(|object| object.outcome == CleanupObjectOutcome::Complete)
+        .all(|outcome| *outcome == CleanupObjectOutcome::NotRequired)
+    {
+        return Cleanup::NotRequired;
+    }
+    let complete = outcomes
+        .iter()
+        .filter(|outcome| **outcome == CleanupObjectOutcome::Complete)
         .count();
-    let unresolved = objects.iter().any(|object| {
+    let unresolved = outcomes.iter().any(|outcome| {
         matches!(
-            object.outcome,
+            outcome,
             CleanupObjectOutcome::Owed
                 | CleanupObjectOutcome::InFlight
                 | CleanupObjectOutcome::Unknown
         )
     });
-    let failed = objects
-        .iter()
-        .any(|object| object.outcome == CleanupObjectOutcome::Failed);
+    let failed = outcomes.contains(&CleanupObjectOutcome::Failed);
     if complete > 0 && (unresolved || failed) {
-        Ok(Cleanup::Partial)
+        Cleanup::Partial
     } else if unresolved {
-        Ok(Cleanup::Unknown)
+        Cleanup::Unknown
     } else if failed {
-        Ok(Cleanup::Failed)
+        Cleanup::Failed
     } else {
-        Ok(Cleanup::Complete)
+        Cleanup::Complete
     }
 }
 
@@ -5266,6 +5289,44 @@ fn tag(value: impl Serialize) -> Result<String> {
 
 fn pragma(db: &Connection, name: &str) -> Result<i64> {
     Ok(db.pragma_query_value(None, name, |row| row.get(0))?)
+}
+
+/// Move a run with no steps (`engagement check`, `run release`) between
+/// states inside the caller's transaction.
+pub(super) fn transition_run_without_steps_in(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    command: &str,
+    from: RunState,
+    to: RunState,
+    effects: Effect,
+    cleanup: Option<Cleanup>,
+) -> Result<()> {
+    if !exists(
+        tx,
+        "SELECT 1 FROM request_keys WHERE run_id=?1 AND command=?2",
+        params![run.as_str(), command],
+    )? {
+        return Err(StoreError::Conflict);
+    }
+    let durable = load_run(tx, run)?;
+    if durable.state != from
+        || !durable.steps.is_empty()
+        || !durable.flags.is_empty()
+        || durable.oracle_result.is_some()
+        || durable.reproduction != Reproduction::NotAttempted
+    {
+        return Err(StoreError::Conflict);
+    }
+    let cleanup = match cleanup {
+        Some(cleanup) => cleanup,
+        None => obligations::durable_check_summary(tx, run)?,
+    };
+    one(tx.execute(
+        "UPDATE runs SET state=?2, effects=?3, cleanup=?4 WHERE id=?1",
+        params![run.as_str(), tag(to)?, tag(effects)?, tag(cleanup)?],
+    )?)?;
+    Ok(())
 }
 
 fn commit(tx: Transaction<'_>, operation: &str, subject: &str) -> Result<u64> {

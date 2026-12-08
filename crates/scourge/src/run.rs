@@ -58,6 +58,14 @@ pub enum RunCommand {
         #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(0..=600))]
         wait: u64,
     },
+    /// Remove the object a verify run holds for a verified lead's
+    /// reproduction. Operator only.
+    #[command(after_help = RELEASE_AFTER_HELP)]
+    Release {
+        /// The verify run that holds the object.
+        #[arg(value_name = "RUN")]
+        run: RunId,
+    },
     /// Dispose of a reconciled run whose effects stay unknown, by name.
     /// Operator only.
     #[command(after_help = DISPOSE_AFTER_HELP)]
@@ -73,6 +81,8 @@ pub enum RunCommand {
         actor: Option<String>,
     },
 }
+
+const RELEASE_AFTER_HELP: &str = "Example:\n  scourge run release \"$run_id\"\n\nOperator command, not on the agent's path; the broker refuses it from the worker. A verify run's final round holds its primary object so a third party can replay a verified finding (docs/adr/verified-reproduction.md). The object stays until this command removes it: it declares a release run, marks the object in flight, then sends the removal the round's C step would have sent, under the owner session, with one confirming owner read for a 2xx other than 204. A report --kind reproduction that cites the object marks it releasable, which this command shows but does not require. A release needs the verifier runtime, a running engagement and, with a bound Hallpass, a pass that still authorizes a new run. A run that holds no object, or whose release completed or is unknown, is refused with OBJECT_NOT_FOUND and nothing is sent. A held or half-released object stays listed by run show and engagement close as RUN/round.N.primary with held: true.";
 
 const DISPOSE_AFTER_HELP: &str = "Example:\n  scourge run dispose \"$run_id\" --reason \"checked the target by hand\"\n\nOperator command, not on the agent's path; the broker refuses it from the worker. Plan §7.5: reconciliation may end with a run's effects still unknown, and the run then blocks every conflicting run (CONFLICTING_RUN). Disposing of it records who, when and why, and releases its conflict keys so a later verify or retest can run. The run's effects stay unknown and it stays listed everywhere: status, next, show, list, reports and engagement close, which still needs --accept RUN/effects. A run that is not finalized is refused with CONFLICTING_RUN (reconcile it first); a run whose effects are established is refused with OBJECT_NOT_FOUND. A repeat returns the recorded disposition and changes nothing. This sends no target traffic and never creates or retries a run.";
 
@@ -168,6 +178,7 @@ pub(crate) fn dispatch(
         RunCommand::Dispose { run, reason, actor } => {
             dispose(&context, workspace, &scope, run, reason, actor.as_deref())
         }
+        RunCommand::Release { run } => release(&context, workspace, &engagement, &scope, run),
         RunCommand::Reconcile { run } => {
             // Preserve the accepted identity in all post-resolution failures.
             // Qualified Investigation reads may authenticate a retained
@@ -243,6 +254,142 @@ pub(crate) fn dispatch(
                 ),
             };
             reconcile_response(&context, reconciled, publication, true)
+        }
+    }
+}
+
+/// `run release` (bn-23m6): the operator removes the object a verify run
+/// held for a verified lead's reproduction.
+fn release(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    scope: &scourge_core::store::RequestScope,
+    run: &RunId,
+) -> ResponseV1 {
+    if crate::broker::from_worker() {
+        return crate::broker::WorkerRefusal::HeldRelease.refuse(context);
+    }
+    let refuse = |code: ErrorCode, message: &'static str| {
+        context.failure(code, message, CommitStatus::NotCommitted, Effect::None)
+    };
+    let runtime = match workspace.resolve_verifier_runtime(engagement.as_str()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return refuse(
+                match error {
+                    scourge_core::workspace::RuntimeAuthorityError::Missing => {
+                        ErrorCode::CapabilityUnavailable
+                    }
+                    scourge_core::workspace::RuntimeAuthorityError::Conflict => {
+                        ErrorCode::IntegrityFailure
+                    }
+                },
+                "A release sends only through the operator's verifier runtime, which is unavailable or conflicts. Nothing was sent.",
+            );
+        }
+    };
+    let Ok(manifest) = scourge_core::engagement::ManifestRevision::from_canonical_bytes(
+        &runtime.manifest.canonical_bytes,
+        &runtime.manifest.digest,
+    ) else {
+        return refuse(
+            ErrorCode::IntegrityFailure,
+            "The admitted engagement manifest failed its integrity check.",
+        );
+    };
+    // Cleanup traffic to the target needs a pass that still authorizes it
+    // (plan §7.7). With a bound Hallpass, the pass is observed as a new run's.
+    if let Some(observed) = scourge_core::hallpass::Hallpass::from_runtime(runtime)
+        .map(|hallpass| hallpass.observe(&runtime.pass.path, manifest.pass_digest()))
+    {
+        let state = match observed {
+            Ok(observation) => observation.state(manifest.pass_digest()),
+            Err(error) => {
+                return refuse(
+                    error.code(),
+                    "Hallpass could not observe the pinned pass; nothing was sent.",
+                );
+            }
+        };
+        if let Err(refusal) = manifest.check_new_run(&manifest.settings().pass_ref, state) {
+            return refuse(
+                scourge_core::preflight::PreflightError::Pass(refusal).code(),
+                "The pinned pass no longer authorizes target traffic; the object stays held and nothing was sent.",
+            );
+        }
+    }
+    let teapot = match Teapot::from_runtime(runtime) {
+        Ok(teapot) => teapot,
+        Err(error) => return refuse(error.code(), "The admitted Teapot runtime is invalid."),
+    };
+    let mut store = match workspace.open_coordination_writer() {
+        Ok(store) => store,
+        Err(error) => return workspace_failure(context, error),
+    };
+    match scourge_core::release::release_live(
+        &mut store,
+        scope,
+        run,
+        &teapot,
+        &runtime.origin,
+        manifest.settings().required_enforcement,
+    ) {
+        Ok(report) => {
+            let mut response = context.success(match report.held.state() {
+                "released" => "released",
+                _ => "release-unresolved",
+            });
+            response.effects = report.effects;
+            response.request_key = Some(report.acceptance.run.request_key.clone());
+            response.extensions.insert(
+                "release".into(),
+                json!({
+                    "name": report.held.name(),
+                    "release_run": report.acceptance.run.id,
+                    "object_id": report.held.object_id,
+                    "state": report.held.state(),
+                    "outcome": report.held.outcome,
+                    "releasable": report.held.releasable,
+                    "removal_status": report.removal_status,
+                    "confirm_status": report.confirm_status,
+                }),
+            );
+            response
+        }
+        Err(failure) => {
+            let code = failure.code();
+            match failure {
+                scourge_core::release::ReleaseFailure::NotHeld => refuse(
+                    code,
+                    "The run holds no object to release, or its release completed or is unknown. Nothing was sent.",
+                ),
+                scourge_core::release::ReleaseFailure::Origin => refuse(
+                    code,
+                    "The held removal does not go to the operator-bound target origin. Nothing was sent.",
+                ),
+                scourge_core::release::ReleaseFailure::Gate(_) => refuse(
+                    code,
+                    "The instrument gate refused the release before any send.",
+                ),
+                scourge_core::release::ReleaseFailure::Declare(_) => {
+                    refuse(code, "The release could not be declared; nothing was sent.")
+                }
+                scourge_core::release::ReleaseFailure::Record {
+                    acceptance,
+                    effects,
+                    ..
+                } => {
+                    let mut response = context.failure(
+                        code,
+                        "The release was declared but its outcome could not be recorded. The object stays listed as owed; see run show.",
+                        CommitStatus::Committed,
+                        effects,
+                    );
+                    response.request_key = Some(acceptance.run.request_key.clone());
+                    response
+                }
+            }
         }
     }
 }
@@ -726,6 +873,9 @@ fn attach_recovery(response: &mut ResponseV1, recovery: &RunRecovery, effects: E
                     if let Some(key) = &obligation.delete_key {
                         item["delete_key"] = json!(key);
                     }
+                    if obligation.held {
+                        item["held"] = json!(true);
+                    }
                     item
                 })
                 .collect(),
@@ -957,6 +1107,7 @@ mod tests {
                 delete_key: None,
                 ownership: scourge_core::domain::CleanupOwnership::Established,
                 outcome: scourge_core::domain::CleanupObjectOutcome::InFlight,
+                held: false,
             });
         let response = show_response(&Context::for_command("run show"), &recovery);
         assert_eq!(

@@ -874,7 +874,73 @@ pub(crate) fn live(
     response
         .extensions
         .insert("verification".into(), verification);
+    let oracle = format!(
+        "{}.v{}",
+        record.oracle.id.as_str(),
+        record.oracle.version.as_str()
+    );
+    held_reproduction(
+        &mut response,
+        &mut store,
+        HeldContext {
+            scope: &scope,
+            teapot: &teapot,
+            origin: &runtime.origin,
+            requirement: manifest.settings().required_enforcement,
+            rounds: execution.rounds(),
+            experiment: execution.experiment(),
+            run: &record.run_id,
+            oracle: &oracle,
+        },
+    );
     response
+}
+
+/// What a verify needs to expose or release the object its final round held.
+struct HeldContext<'a> {
+    scope: &'a scourge_core::store::RequestScope,
+    teapot: &'a Teapot,
+    origin: &'a scourge_core::rounds::TargetOrigin,
+    requirement: scourge_core::engagement::RequiredEnforcement,
+    rounds: &'a [scourge_core::rounds::AcquiredRound],
+    experiment: &'a scourge_core::template::FrozenExperiment,
+    run: &'a scourge_core::ids::RunId,
+    oracle: &'a str,
+}
+
+/// A verify's final round holds its primary object (bn-23m6,
+/// docs/adr/verified-reproduction.md). Only when the published finding is
+/// verified, and the held round itself was true, is the object exposed: its
+/// key, read route, reader role and planted values, which the agent cites in
+/// its report. It then stays in place until the operator's `run release`.
+/// Any other outcome exposes nothing and releases the object at once, as the
+/// round's own cleanup would have.
+fn held_reproduction(response: &mut ResponseV1, store: &mut Store, held: HeldContext<'_>) {
+    let status = response.finding.as_ref().map(|finding| finding.status);
+    let HeldContext {
+        scope,
+        teapot,
+        origin,
+        requirement,
+        rounds,
+        experiment,
+        run,
+        oracle,
+    } = held;
+    let settled = scourge_core::release::settle_held(
+        store,
+        scourge_core::release::HeldRound {
+            run,
+            rounds,
+            experiment,
+            oracle,
+            status,
+        },
+        |store| scourge_core::release::release_live(store, scope, run, teapot, origin, requirement),
+    );
+    if let Some((name, value)) = settled {
+        response.extensions.insert(name.into(), value);
+    }
 }
 
 /// The source of the finding's status. A finding with no policy source had no

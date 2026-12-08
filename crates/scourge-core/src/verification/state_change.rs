@@ -619,3 +619,37 @@ fn cleanup_record(
         contradictory,
     }
 }
+
+/// The value each field of a state-change round's object holds after the
+/// round, as the owner's last read (R3) shows it (bn-23m6): V3 when the
+/// anonymous write landed, V1 when only the other principal's write did. A
+/// field R3 shows neither in is left out: what it holds is not established.
+pub fn held_values(observations: &ChangeObservations) -> Vec<PlantedCanary> {
+    let saved = |flow: ChangeFlowId| {
+        observations
+            .flows
+            .iter()
+            .find(|saved| saved.flow == flow && saved.run == observations.run)
+    };
+    let Some(r3) = saved(ChangeFlowId::R3)
+        .filter(|saved| saved.completeness == Completeness::Complete)
+        .and_then(|saved| decode(&saved.body, saved.decoding, observations.limits).ok())
+    else {
+        return Vec::new();
+    };
+    let written = |flow: ChangeFlowId| {
+        saved(flow)
+            .and_then(|saved| saved.write.as_ref())
+            .map(|write| write.canaries.as_slice())
+            .unwrap_or_default()
+    };
+    let (w1, w3) = (written(ChangeFlowId::W1), written(ChangeFlowId::W3));
+    w1.iter()
+        .filter_map(|v1| {
+            let v3 = w3.iter().find(|value| value.field == v1.field);
+            v3.filter(|v3| v3.canary.occurs_in(&r3.bytes))
+                .or_else(|| v1.canary.occurs_in(&r3.bytes).then_some(v1))
+                .cloned()
+        })
+        .collect()
+}

@@ -2871,6 +2871,10 @@ fn exact_table_and_column_whitelist() {
             "run_id actor reason disposed_at revision",
         ),
         (
+            "run_held_reproduction",
+            "run_id round object session removal_url read_url exposure releasable release_run outcome response_status confirm_status",
+        ),
+        (
             "run_pre_dispatch_refusals",
             "receipt_digest reference run_id request_key step_number step request_digest action_index argv_digest instrument_digest target_digest lookup_digest source_commit binary_digest engine_instance project_id reason capture_handle attachment_key attachment_position attachment_request_digest artifact_id artifact_digest authority_original",
         ),
@@ -5832,7 +5836,8 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     // migration: the row has no read status.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TRIGGER run_cleanup_confirm_status_insert;
+        "DROP TABLE run_held_reproduction;
+         DROP TRIGGER run_cleanup_confirm_status_insert;
          DROP TRIGGER run_cleanup_confirm_status_update;
          ALTER TABLE run_cleanup DROP COLUMN confirm_status;
          PRAGMA user_version = 26;",
@@ -5880,4 +5885,101 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     let mut fresh = legacy.clone();
     fresh.round = 2;
     assert!(store.record_cleanup(&run, &fresh).is_err());
+}
+
+/// bn-23m6: a verify run that ends holding its reproduction object releases
+/// its conflict claims, so the next verify in the engagement is admitted.
+/// Any other unresolved object still keeps them.
+#[test]
+fn a_held_reproduction_object_does_not_block_the_next_verify() {
+    use super::request_tests::{
+        admit_verification, seed_recoverable_verification, verification_claim, verification_run,
+    };
+    fn held_then_next(hold: bool, control_owed: bool) -> bool {
+        let (_dir, mut store) = open();
+        let scope = RequestScope::new("held".parse().unwrap(), "one".parse().unwrap());
+        let (lead, manifest, artifact) = seed_recoverable_verification(&mut store, &scope);
+        let claim = verification_claim(&lead, &manifest);
+        let keys = BTreeSet::from(["pass:held".to_owned(), "session:alice".to_owned()]);
+        let first = verification_run(&scope.engagement, &claim, &manifest);
+        let input = Invocation::new("verify", serde_json::json!({"lead_id": lead}))
+            .normalize()
+            .unwrap();
+        admit_verification(
+            &mut store, &scope, &input, &first, &claim, &manifest, &artifact,
+        )
+        .unwrap();
+        store.claim_conflicts(&first.id, &keys).unwrap();
+        let plant = |number: u64, step: &str, digest: &[u8]| RunStep {
+            number,
+            step: step.parse().unwrap(),
+            request_digest: Sha256Digest::of(digest),
+            flow_id_floor: None,
+            instrument_reference: None,
+            effects: Some(Effect::Observed),
+            flows: Vec::new(),
+        };
+        store
+            .record_step(&first.id, &plant(3, "round.1.P", b"plant"))
+            .unwrap();
+        store
+            .record_step(&first.id, &plant(4, "round.1.P2", b"control"))
+            .unwrap();
+        let mut primary = pending_cleanup();
+        primary.ownership = CleanupOwnership::Established;
+        primary.object_id = Some("held-object".parse().unwrap());
+        store.record_cleanup(&first.id, &primary).unwrap();
+        if control_owed {
+            let mut control = primary.clone();
+            control.object = CleanupObjectRole::Control;
+            control.plant_step = 4;
+            control.plant_request_digest = Sha256Digest::of(b"control");
+            control.object_id = Some("control-object".parse().unwrap());
+            store.record_cleanup(&first.id, &control).unwrap();
+        }
+        if hold {
+            ExecutionStore::fixture(&mut store)
+                .hold_reproduction(
+                    &first.id,
+                    1,
+                    "alice_verify",
+                    "http://127.0.0.1:9/app/api/orders/held-object",
+                    "http://127.0.0.1:9/app/api/orders/held-object",
+                )
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "UPDATE runs SET state='finalized', effects='observed', cleanup=?2 WHERE id=?1",
+                [first.id.as_str(), "unknown"],
+            )
+            .unwrap();
+
+        let second_scope = RequestScope::new("held".parse().unwrap(), "two".parse().unwrap());
+        let second = verification_run(&scope.engagement, &claim, &manifest);
+        admit_verification(
+            &mut store,
+            &second_scope,
+            &input,
+            &second,
+            &claim,
+            &manifest,
+            &artifact,
+        )
+        .unwrap();
+        store.claim_conflicts(&second.id, &keys).is_ok()
+    }
+    assert!(
+        held_then_next(true, false),
+        "a held object is not a conflict"
+    );
+    assert!(
+        !held_then_next(false, false),
+        "an owed object still conflicts"
+    );
+    assert!(
+        !held_then_next(true, true),
+        "an owed object beside the held one still conflicts"
+    );
 }

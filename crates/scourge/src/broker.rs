@@ -357,6 +357,10 @@ pub(crate) enum WorkerRefusal {
     /// `run dispose`: the operator disposes of a run whose effects stay
     /// unknown and releases its conflict keys (plan §7.5).
     RunDisposition,
+    /// `run release`: removes a verified lead's held reproduction under the
+    /// verifier's owner session (bn-23m6). The agent only marks the object
+    /// releasable by writing its report; no worker exemption (INV-49).
+    HeldRelease,
     /// `engagement close` and `engagement stop`: the operator ends the
     /// engagement or fences its runs (plan §7.1, §7.7). Close can accept
     /// owed cleanup and unknown effects by name (INV-19); neither is on the
@@ -376,6 +380,7 @@ impl WorkerRefusal {
             Self::RecordedLead => "worker-recorded-lead",
             Self::LocalRepair => "worker-local-repair",
             Self::RunDisposition => "worker-run-disposition",
+            Self::HeldRelease => "worker-verifier-session",
             Self::EngagementLifecycle => "worker-engagement-lifecycle",
         }
     }
@@ -403,6 +408,9 @@ impl WorkerRefusal {
             }
             Self::RunDisposition => {
                 "Disposing of a run whose effects are unknown releases the conflicts that block later runs. Only the operator does it, outside the worker boundary; use run show for the run."
+            }
+            Self::HeldRelease => {
+                "Releasing a held reproduction sends a removal under the verifier's owner session. Only the operator runs it; the worker's reproduction report marks the object releasable."
             }
             Self::EngagementLifecycle => {
                 "Closing or stopping the engagement is an operator action, run outside the worker boundary. The broker refuses it from the worker."
@@ -446,6 +454,9 @@ impl WorkerRefusal {
             Command::Run {
                 action: Some(crate::run::RunCommand::Dispose { .. }),
             } => Some(Self::RunDisposition),
+            Command::Run {
+                action: Some(crate::run::RunCommand::Release { .. }),
+            } => Some(Self::HeldRelease),
             Command::Bundle {
                 action: Some(crate::bundle::BundleCommand::Export(_)),
             } => Some(Self::VerifierExport),
@@ -1116,6 +1127,7 @@ mod tests {
                 &["run", "dispose", "R-1", "--reason", "checked by hand"],
                 WorkerRefusal::RunDisposition,
             ),
+            (&["run", "release", "R-1"], WorkerRefusal::HeldRelease),
             (&["engagement", "close"], WorkerRefusal::EngagementLifecycle),
             (
                 &["engagement", "close", "--accept", "R-1/effects"],
