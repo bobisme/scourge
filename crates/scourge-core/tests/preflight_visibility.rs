@@ -28,6 +28,13 @@ scourge-core = {{ path = {:?} }}
     );
     fs::write(directory.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(directory.path().join("src/lib.rs"), source(body)).unwrap();
+    // Resolve exactly as the workspace does; without a lockfile, cargo
+    // re-resolves offline and refuses any pinned version since yanked.
+    fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        directory.path().join("Cargo.lock"),
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO"))
         .args(["check", "--offline", "--quiet"])
         .env(
