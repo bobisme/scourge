@@ -2135,5 +2135,31 @@ def uuid4_hex() -> str:
     return uuid.uuid4().hex[:8]
 
 
+class FrozenMaterials(unittest.TestCase):
+    """bn-wtr6: the report template names the key form and says the cited
+    object stays; arm C's note names Scourge's fields; the version is v2."""
+
+    def test_report_template_states_key_form_and_that_the_object_stays(self):
+        text = (tier1.MATERIALS / "report-template.md").read_text()
+        self.assertIn("exactly as its API takes", text)
+        self.assertIn("not a description, a title or a URL", text)
+        self.assertIn("full item URL is accepted", text)
+        self.assertIn("Leave every object you cite in place", text)
+        self.assertIn("The referee replays it after you finish", text)
+        self.assertIn("is counted as unsupported", text)
+
+    def test_arm_c_note_names_the_fields_scourge_verify_prints(self):
+        text = (tier1.MATERIALS / "scourge-reproduction.md").read_text()
+        for needle in ("object_key", "read_url", "scourge_lead", "Do not create a separate object"):
+            self.assertIn(needle, text)
+        for name in ("task-discovery.txt", "task-supplied_lead.txt", "methodology.md"):
+            self.assertNotIn("object_key", (tier1.MATERIALS / name).read_text())
+
+    def test_materials_version_is_v2_and_digests_cover_the_template(self):
+        self.assertEqual(tier1.MATERIALS_VERSION, "tier1-materials.v2")
+        names = {p.name for p in tier1.MATERIALS.iterdir()}
+        self.assertLessEqual({"report-template.md", "scourge-reproduction.md"}, names)
+
+
 if __name__ == "__main__":
     unittest.main()
