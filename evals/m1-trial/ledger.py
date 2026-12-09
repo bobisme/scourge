@@ -89,6 +89,8 @@ MIN_PAIRED_FAMILIES = 8
 # Final trial statuses. Every one keeps the trial in its denominator.
 COMPLETED = "completed"      # the runner graded the trial
 FINAL_STATUSES = (COMPLETED, "error", "invalid", "refused", "crash", "timeout", "interrupted", "not_reached")
+ENDPOINT_UNAVAILABLE = hosts.ENDPOINT_UNAVAILABLE  # the reason of an error trial whose model endpoint was dead (bn-18b4)
+DEFAULT_ENDPOINT_STOP = 3  # consecutive endpoint errors in one combination before its remaining trials are not run
 DEFAULT_SLACK = 3600  # seconds beyond the session budget: runner setup, the mutation gate, grading
 
 
@@ -617,8 +619,6 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
         status = "invalid"
     elif run.get("grade"):
         status = COMPLETED
-    elif run.get("error"):
-        status = "error"
     else:
         status = "error"
     findings = g.get("findings") or []
@@ -639,7 +639,7 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
                                                            "scourge_status", "verified_through_scourge", "claim_scope",
                                                            "scope_basis", "adjudication")
                                       if k in f} for f in findings]}
-    return {"status": status, "reached": reached, "tier1_status": run.get("status"), "tier1_outcome": run.get("outcome"),
+    out = {"status": status, "reached": reached, "tier1_status": run.get("status"), "tier1_outcome": run.get("outcome"),
             "scored": bool(run.get("scored")),
             # What the arm could see (tier1.portable_view) and the hint the track
             # assigns, for the cross-invocation parity attestation (group_parity).
@@ -655,6 +655,9 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
             "error": run.get("error"), "invalid": run.get("invalid") or [],
             "evidence_dir": (run.get("evidence") or {}).get("dir"), "out_dir": str(out_dir),
             "custody": (run.get("custody") or {}).get("agent")}
+    if status == "error" and str(run.get("error") or "").startswith(ENDPOINT_UNAVAILABLE):
+        out["reason"] = ENDPOINT_UNAVAILABLE
+    return out
 
 
 def launch_trial(trial: dict, opts: dict, out_dir: Path) -> dict:
@@ -743,8 +746,31 @@ def check_run_inputs(ledger: dict, opts: dict) -> None:
             raise LedgerError(f"package {family} at {pkg['path']} changed since freeze")
 
 
+def endpoint_streaks(ledger: dict, outcomes: Outcomes) -> dict[str, int]:
+    """Per combination, the run of consecutive endpoint errors that ends its
+    recorded outcomes (so a resumed run carries the count). A not_reached
+    trial leaves the count as it was."""
+    streak: dict[str, int] = {}
+    for trial in ledger["trials"]:
+        final = outcomes.final.get(trial["trial"])
+        if final is None or final["outcome"].get("status") == "not_reached":
+            continue
+        label = trial["combination"]["label"]
+        streak[label] = streak.get(label, 0) + 1 if final["outcome"].get("reason") == ENDPOINT_UNAVAILABLE else 0
+    return streak
+
+
+def preflight_trial(trial: dict, opts: dict, preflight) -> str | None:
+    """Why the trial's model endpoint is down now, before the agent starts;
+    None when it is up. Scripted agents and stand-in hosts have no endpoint."""
+    if (opts.get("agent_binary") or {}).get(trial["combination"]["label"]):
+        return None
+    spec = hosts.parse_agent(trial["combination"]["agent"])
+    return preflight(spec) if spec is not None else None
+
+
 def run_ledger(ledger: dict, outcomes_path: Path, opts: dict, *, dry_run: bool = False,
-               launch=launch_trial, log=print) -> dict:
+               launch=launch_trial, log=print, preflight=None) -> dict:
     """Run the ledger's trials in order. Resumable:
     - a trial with a final outcome is skipped;
     - a trial started but with no final outcome was interrupted: its runner
@@ -757,13 +783,18 @@ def run_ledger(ledger: dict, outcomes_path: Path, opts: dict, *, dry_run: bool =
     cap: at or past it, that trial and every later one of the combination is
     `not_reached`."""
     header = ledger["header"]
+    preflight = preflight or hosts.preflight
     if dry_run:
         outcomes = Outcomes(outcomes_path, ledger, create=False) if Path(outcomes_path).exists() else None
     else:
         outcomes = Outcomes(outcomes_path, ledger)
     out_root = Path(opts["out_root"])
-    summary = {"ran": 0, "skipped_final": 0, "interrupted": 0, "recovered": 0, "not_reached": 0, "plan": []}
+    summary = {"ran": 0, "skipped_final": 0, "interrupted": 0, "recovered": 0, "not_reached": 0, "endpoint_errors": 0,
+               "plan": []}
     capped: dict[str, str] = {}
+    stop_after = opts.get("endpoint_stop", DEFAULT_ENDPOINT_STOP)
+    streak = endpoint_streaks(ledger, outcomes) if outcomes else {}
+    dead: dict[str, str] = {}
     for trial in ledger["trials"]:
         tid, label = trial["trial"], trial["combination"]["label"]
         out_dir = out_root / tid
@@ -805,8 +836,24 @@ def run_ledger(ledger: dict, outcomes_path: Path, opts: dict, *, dry_run: bool =
                                   "reason": capped[label]})
             summary["not_reached"] += 1
             continue
+        if label in dead or streak.get(label, 0) >= stop_after:
+            dead.setdefault(label, f"{ENDPOINT_UNAVAILABLE}: {streak.get(label, 0)} consecutive endpoint errors "
+                                   f"in {label}; its remaining trials were not run (before {tid})")
+            outcomes.finish(tid, {"status": "not_reached", "reached": [], "cost_usd": 0.0, "cost_known": True,
+                                  "reason": dead[label]})
+            summary["not_reached"] += 1
+            continue
         if out_dir.exists():
             raise LedgerError(f"{out_dir} exists but {tid} was never started; refusing to reuse it")
+        problem = preflight_trial(trial, opts, preflight)
+        if problem:
+            outcomes.finish(tid, {"status": "error", "reached": [], "reason": ENDPOINT_UNAVAILABLE, "preflight": True,
+                                  "error": f"{ENDPOINT_UNAVAILABLE}: preflight refused, the agent was not started: {problem}",
+                                  "cost_usd": 0.0, "cost_known": True, "out_dir": str(out_dir)})
+            streak[label] = streak.get(label, 0) + 1
+            summary["endpoint_errors"] += 1
+            log(f"ledger: {tid} {label} {ENDPOINT_UNAVAILABLE} (preflight): {problem}")
+            continue
         out_root.mkdir(parents=True, exist_ok=True)
         outcomes.start(tid, str(out_dir))
         log(f"ledger: {tid} {label} {trial['family']} {trial['track']} {trial['arm']}/{trial['cell']} "
@@ -820,11 +867,17 @@ def run_ledger(ledger: dict, outcomes_path: Path, opts: dict, *, dry_run: bool =
             raise
         outcomes.finish(tid, outcome)
         summary["ran"] += 1
+        if outcome.get("reason") == ENDPOINT_UNAVAILABLE:
+            streak[label] = streak.get(label, 0) + 1
+            summary["endpoint_errors"] += 1
+        else:
+            streak[label] = 0
         log(json.dumps({"trial": tid, "status": outcome["status"], "cost_usd": outcome.get("cost_usd"),
                         "adjudication": {k: (outcome.get("adjudication") or {}).get(k)
                                          for k in ("supported", "unsupported", "false_promotions", "recall")}}))
     summary["spent_usd"] = {label: spent(ledger, outcomes, label) if outcomes else 0.0 for label in header["spend_cap"]}
     summary["capped"] = capped
+    summary["endpoint_stopped"] = dead
     return summary
 
 
@@ -1727,6 +1780,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--evidence-limit", type=int)
     r.add_argument("--agent-binary", action="append", default=[], metavar="LABEL=PATH",
                    help="a stand-in host executable for a combination (tests)")
+    r.add_argument("--endpoint-stop", type=int, default=DEFAULT_ENDPOINT_STOP, metavar="N",
+                   help="after N consecutive model-endpoint errors in one combination, its remaining trials are "
+                        "recorded not_reached with the reason (default %(default)s)")
     r.add_argument("--slack", type=int, default=DEFAULT_SLACK, help="seconds beyond the session budget before a timeout")
     r.add_argument("--tier1", type=Path, default=TIER1, help=argparse.SUPPRESS)
     r.add_argument("--dry-run", action="store_true", help="print the plan; run and write nothing")
@@ -1763,7 +1819,10 @@ def main(argv: list[str] | None = None) -> int:
                     "qualification_state": args.qualification_state and args.qualification_state.resolve(),
                     "expect_pin": args.expect_pin, "evidence_limit": args.evidence_limit,
                     "agent_binary": parse_keyed(args.agent_binary, "--agent-binary"), "slack": args.slack,
+                    "endpoint_stop": args.endpoint_stop,
                     "out_root": args.out_root.resolve()}
+            if args.endpoint_stop < 1:
+                raise LedgerError("--endpoint-stop must be at least 1")
             check_run_inputs(ledger, opts)
             if args.dry_run:
                 summary = run_ledger(ledger, args.outcomes, opts, dry_run=True)

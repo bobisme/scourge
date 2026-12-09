@@ -103,6 +103,72 @@ def fake_host(path: Path, host: str, steps: list[dict], init: dict | None = None
     return path
 
 
+class EndpointFailure(unittest.TestCase):
+    """bn-18b4: a dead model endpoint is told from a model that had nothing to say."""
+
+    def pi_stream(self, *messages):
+        path = Path(tempfile.mkdtemp(prefix="t1-test-pi-")) / "t.jsonl"
+        self.addCleanup(shutil.rmtree, path.parent)
+        path.write_text("".join(json.dumps({"type": "message_end", "message": {"role": "assistant", **m}}) + "\n"
+                                for m in messages))
+        return hosts.parse_pi(path)
+
+    def test_pi_zero_output_with_a_failed_request_is_an_endpoint_failure(self):
+        p = self.pi_stream({"stopReason": "error", "errorMessage": "Connection error.", "content": [],
+                            "usage": {"input": 0, "output": 0}})
+        self.assertIn("Connection error.", hosts.endpoint_failure(p))
+
+    def test_pi_zero_output_with_no_failed_request_is_not(self):
+        p = self.pi_stream({"stopReason": "stop", "content": [], "usage": {"input": 40, "output": 0}})
+        self.assertIsNone(hosts.endpoint_failure(p))
+        aborted = self.pi_stream({"stopReason": "aborted", "content": [], "usage": {"input": 0, "output": 0}})
+        self.assertIsNone(hosts.endpoint_failure(aborted))
+
+    def test_pi_a_failed_request_after_real_output_is_not(self):
+        p = self.pi_stream({"stopReason": "stop", "content": [], "usage": {"input": 5, "output": 20}},
+                           {"stopReason": "error", "errorMessage": "late", "content": [], "usage": {"output": 0}})
+        self.assertIsNone(hosts.endpoint_failure(p))
+
+    def claude_stream(self, *events):
+        path = Path(tempfile.mkdtemp(prefix="t1-test-cc-")) / "t.jsonl"
+        self.addCleanup(shutil.rmtree, path.parent)
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return hosts.parse_claude(path)
+
+    def test_claude_code_api_errors_with_no_output_are_an_endpoint_failure(self):
+        p = self.claude_stream(
+            {"type": "assistant", "error": "unknown", "api_error": "ECONNREFUSED",
+             "message": {"id": "m1", "content": [{"type": "text", "text": "API Error"}], "usage": {"output_tokens": 0}}},
+            {"type": "result", "subtype": "success", "is_error": True, "usage": {"output_tokens": 0}})
+        self.assertIn("unknown", hosts.endpoint_failure(p))
+
+    def test_claude_code_clean_empty_result_is_not(self):
+        p = self.claude_stream({"type": "result", "subtype": "success", "is_error": False, "result": "",
+                                "usage": {"output_tokens": 0}})
+        self.assertIsNone(hosts.endpoint_failure(p))
+
+    def test_preflight_names_a_dead_endpoint_and_passes_a_live_one(self):
+        spec = hosts.AgentSpec("claude-code", "m")
+        self.assertIn("refused", hosts.preflight(spec, probe=lambda url, t: "ConnectionRefusedError: refused"))
+        self.assertIsNone(hosts.preflight(spec, probe=lambda url, t: None))
+        # A stand-in host has no endpoint to probe.
+        self.assertIsNone(hosts.preflight(hosts.AgentSpec("pi", "p/m", Path("/bin/true")),
+                                          probe=lambda url, t: self.fail("probed a stand-in")))
+
+    def test_http_probe_treats_a_refused_connection_as_dead_and_any_status_as_live(self):
+        import http.server, threading
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401); self.end_headers()
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        self.assertIsNone(hosts.http_probe(f"http://127.0.0.1:{port}/v1", 5))
+        srv.shutdown(); srv.server_close()
+        self.assertIsNotNone(hosts.http_probe(f"http://127.0.0.1:{port}/v1", 5))
+
+
 class Recorded(unittest.TestCase):
     """The recorded streams parse to the shared accounting."""
 

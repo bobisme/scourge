@@ -28,6 +28,8 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -305,7 +307,7 @@ def _events(path: Path) -> tuple[list[dict], int]:
 
 
 def parse_pi(path: Path) -> dict:
-    calls, pending, errors = [], {}, []
+    calls, pending, errors, failed = [], {}, [], []
     usage, final_text, last_text, turns, init = empty_usage(), "", "", 0, None
     events, unparsed = _events(path)
     for e in events:
@@ -326,6 +328,8 @@ def parse_pi(path: Path) -> dict:
                 usage["cost_usd"] += float((u.get("cost") or {}).get("total", 0) or 0)
                 if m.get("stopReason") in ("error", "aborted"):
                     errors.append(m.get("errorMessage") or m.get("stopReason"))
+                if m.get("stopReason") == "error":  # the model request itself failed; "aborted" is a stop, not a failure
+                    failed.append(m.get("errorMessage") or "error")
                 text = "".join(x.get("text", "") for x in m.get("content", []) if x.get("type") == "text")
                 last_text = text or last_text
         elif t == "tool_execution_start":
@@ -347,7 +351,7 @@ def parse_pi(path: Path) -> dict:
     for c in pending.values():  # started, never finished (budget ran out)
         calls.append(c | {"output": "", "is_error": True, "exit_code": None, "unfinished": True})
     return {"host": "pi", "calls": calls, "final_text": final_text or last_text, "usage": usage, "errors": errors,
-            "turns": turns, "init": init, "unparsed_lines": unparsed}
+            "request_errors": failed, "turns": turns, "init": init, "unparsed_lines": unparsed}
 
 
 CLAUDE_TOOL_NAMES = {"Bash": "bash", "Read": "read", "Write": "write", "Edit": "edit"}
@@ -371,7 +375,7 @@ def _tool_result_text(content) -> str:
 
 
 def parse_claude(path: Path) -> dict:
-    calls, pending, order, errors = [], {}, [], []
+    calls, pending, order, errors, failed = [], {}, [], [], []
     per_message, result, init, last_text, turns = {}, None, None, "", 0
     events, unparsed = _events(path)
     for e in events:
@@ -385,6 +389,7 @@ def parse_claude(path: Path) -> dict:
             m = e.get("message") or {}
             if e.get("error"):
                 errors.append(f"{e.get('error')}: {e.get('api_error') or _tool_result_text(m.get('content'))}")
+                failed.append(str(e.get("error")))
             mid = m.get("id")
             if mid not in per_message:
                 turns += 1
@@ -425,11 +430,71 @@ def parse_claude(path: Path) -> dict:
             final_text = result["result"]
         if result.get("is_error") or result.get("subtype") not in (None, "success"):
             errors.append(f"result {result.get('subtype')}: {result.get('api_error') or result.get('terminal_reason')}")
+            if result.get("api_error"):
+                failed.append(str(result["api_error"]))
     else:
         errors.append("no result event: the session did not finish")
     return {"host": "claude-code", "calls": calls, "final_text": final_text, "usage": usage,
-            "errors": list(dict.fromkeys(e for e in errors if e)), "turns": turns, "init": init,
+            "errors": list(dict.fromkeys(e for e in errors if e)),
+            "request_errors": list(dict.fromkeys(failed)), "turns": turns, "init": init,
             "unparsed_lines": unparsed, "terminal_reason": (result or {}).get("terminal_reason")}
+
+
+ENDPOINT_UNAVAILABLE = "model_endpoint_unavailable"
+
+
+def endpoint_failure(parsed: dict) -> str | None:
+    """Why a session's model endpoint was unavailable; None when it was not.
+    The signal is both: no output token at all, and the host's own report
+    that a model request failed (Pi: an assistant message that stopped with
+    `error`; Claude Code: an assistant event or result carrying an API
+    error). A session that produced nothing without a failed request (a
+    model that answered with an empty turn, a budget that ran out) is not
+    an endpoint failure."""
+    failed = parsed.get("request_errors") or []
+    if (parsed.get("usage") or {}).get("output_tokens", 0) == 0 and failed:
+        return f"0 output tokens and {len(failed)} failed model request(s): {'; '.join(failed)[:300]}"
+    return None
+
+
+def endpoint_url(spec: AgentSpec) -> str | None:
+    """The URL to probe for SPEC's endpoint: Pi's provider base URL from the
+    operator's Pi config, Claude Code's API host. None when there is nothing
+    to probe (a stand-in host, or a Pi provider with no base URL)."""
+    if spec.binary is not None:
+        return None
+    if spec.host == "claude-code":
+        return "https://api.anthropic.com"
+    provider = spec.model.split("/", 1)[0]
+    try:
+        models = json.loads((Path.home() / ".pi" / "agent" / "models.json").read_text())
+    except (OSError, ValueError):
+        return None
+    url = ((models.get("providers") or {}).get(provider) or {}).get("baseUrl")
+    return str(url) if url else None
+
+
+def http_probe(url: str, timeout: float) -> str | None:
+    """None when URL answers at all (any HTTP status: the endpoint is up);
+    otherwise why it does not."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout):
+            return None
+    except urllib.error.HTTPError as error:
+        error.close()
+        return None
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        return f"{type(error).__name__}: {getattr(error, 'reason', error)}"
+
+
+def preflight(spec: AgentSpec, probe=http_probe, timeout: float = 10.0) -> str | None:
+    """Why SPEC's model endpoint cannot be reached now; None when it can, or
+    when there is nothing to probe. No model call is made."""
+    url = endpoint_url(spec)
+    if url is None:
+        return None
+    problem = probe(url, timeout)
+    return f"{url}: {problem}" if problem else None
 
 
 def parse(host: str, path: Path) -> dict:

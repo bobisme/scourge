@@ -464,6 +464,11 @@ class Run(unittest.TestCase):
         self.opts = {"tier1": self.fake, "scourge": self.dir / "scourge", "self_test_record": self.dir / "st.json",
                      "seed": 11, "out_root": self.dir / "runs", "slack": 0, "grace": 5}
 
+        # No test touches the network: the default preflight is a live endpoint.
+        patch = mock.patch.object(L.hosts, "preflight", lambda spec: None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def tearDown(self):
         self.tmp.cleanup()
 
@@ -486,6 +491,100 @@ class Run(unittest.TestCase):
         self.assertEqual(result["combinations"]["H2"]["not_reached"], 18)
         self.assertEqual(sum(e["assigned"] for e in result["per_fixture"]), 48)
         self.assertEqual(result["decision"]["decision"], "Inconclusive")
+
+    def _h1(self):
+        return [t for t in self.ledger["trials"] if t["combination"]["label"] == "H1"]
+
+    def _run_endpoint(self, launch, preflight, **extra):
+        opts = {**self.opts, **extra}
+        summary = L.run_ledger(self.ledger, self.dir / "o.jsonl", opts, launch=launch, preflight=preflight,
+                               log=lambda m: None)
+        return summary, L.Outcomes(self.dir / "o.jsonl", self.ledger, create=False)
+
+    def test_a_dead_endpoint_run_is_an_error_not_completed(self):
+        """A run the runner marked model_endpoint_unavailable becomes an `error` outcome with the reason."""
+        record = {"groups": [{"agent": "pi:x/y:low", "runs": [{
+            "condition": "A", "error": f"{L.ENDPOINT_UNAVAILABLE}: 0 output tokens and 2 failed model request(s): Connection error.",
+            "accounting": {"cost_usd": 0.0, "output_tokens": 0}, "submission": []}]}]}
+        o = L.outcome_from_record(record, self._h1()[0], self.dir / "x")
+        self.assertEqual((o["status"], o["reason"]), ("error", L.ENDPOINT_UNAVAILABLE))
+        record["groups"][0]["runs"][0]["error"] = "RuntimeError: arm broke"
+        self.assertNotIn("reason", L.outcome_from_record(record, self._h1()[0], self.dir / "x"))
+
+    def test_a_live_endpoint_with_no_output_stays_completed(self):
+        """Nothing produced for a legitimate reason: the runner graded it, so the ledger keeps `completed`."""
+        record = {"groups": [{"agent": "pi:x/y:low", "runs": [{
+            "condition": "A", "submission": [], "scored": True,
+            "grade": {"expected": [], "found": [], "findings": [], "pass": True},
+            "accounting": {"cost_usd": 0.0, "output_tokens": 0}}]}]}
+        o = L.outcome_from_record(record, self._h1()[0], self.dir / "x")
+        self.assertEqual(o["status"], L.COMPLETED)
+        self.assertNotIn("reason", o)
+
+    def test_preflight_refusal_records_error_without_starting_the_agent(self):
+        launched = []
+        dead = lambda spec: "http://127.0.0.1:1: URLError: Connection refused"
+        summary, outcomes = self._run_endpoint(lambda t, o, d: launched.append(t["trial"]) or {"status": L.COMPLETED},
+                                               dead, endpoint_stop=1000)
+        self.assertEqual(launched, [])   # the preflight refused every trial of both combinations
+        first = outcomes.final[self._h1()[0]["trial"]]["outcome"]
+        self.assertEqual((first["status"], first["reason"], first["preflight"]), ("error", L.ENDPOINT_UNAVAILABLE, True))
+        self.assertIn("agent was not started", first["error"])
+        self.assertNotIn(self._h1()[0]["trial"], outcomes.started)
+
+    def test_preflight_is_skipped_for_a_stand_in_host(self):
+        calls = []
+        self._run_endpoint(lambda t, o, d: {"status": L.COMPLETED, "cost_usd": 0.0},
+                           lambda spec: calls.append(spec) or "down",
+                           agent_binary={"H1": "/bin/true", "H2": "/bin/true"})
+        self.assertEqual(calls, [])
+
+    def test_stops_a_combination_after_n_consecutive_endpoint_errors(self):
+        launched = []
+
+        def launch(trial, opts, out_dir):
+            launched.append(trial["trial"])
+            if trial["combination"]["label"] == "H1":
+                return {"status": "error", "reason": L.ENDPOINT_UNAVAILABLE, "cost_usd": 0.0}
+            return {"status": L.COMPLETED, "cost_usd": 0.0}
+        summary, outcomes = self._run_endpoint(launch, lambda spec: None, endpoint_stop=3)
+        h1 = [outcomes.final[t["trial"]]["outcome"] for t in self._h1()]
+        self.assertEqual([o["status"] for o in h1[:3]], ["error"] * 3)
+        self.assertEqual({o["status"] for o in h1[3:]}, {"not_reached"})
+        self.assertIn(L.ENDPOINT_UNAVAILABLE, h1[3]["reason"])
+        self.assertIn("3 consecutive", h1[3]["reason"])
+        self.assertEqual(sum(t in launched for t in (x["trial"] for x in self._h1())), 3)
+        h2 = [outcomes.final[t["trial"]]["outcome"]["status"] for t in self.ledger["trials"]
+              if t["combination"]["label"] == "H2"]
+        self.assertEqual(set(h2), {L.COMPLETED})   # the other combination is untouched
+        self.assertEqual(summary["endpoint_errors"], 3)
+        # analyse reads them as errors and not-reached trials, in their denominators.
+        result = L.analyse(self.ledger, outcomes)
+        self.assertEqual(result["combinations"]["H1"]["not_reached"], len(h1) - 3)
+
+    def test_a_success_resets_the_consecutive_count(self):
+        seqs = {l: iter(["error", "error", L.COMPLETED] * 20) for l in ("H1", "H2")}
+
+        def launch(trial, opts, out_dir):
+            status = next(seqs[trial["combination"]["label"]])
+            return {"status": status, "cost_usd": 0.0, **({"reason": L.ENDPOINT_UNAVAILABLE} if status == "error" else {})}
+        summary, outcomes = self._run_endpoint(launch, lambda spec: None, endpoint_stop=3)
+        self.assertEqual(summary["not_reached"], 0)
+
+    def test_the_streak_survives_a_resume(self):
+        def launch(trial, opts, out_dir):
+            return {"status": "error", "reason": L.ENDPOINT_UNAVAILABLE, "cost_usd": 0.0}
+        L.run_ledger(self.ledger, self.dir / "o.jsonl", {**self.opts, "endpoint_stop": 5}, launch=launch,
+                     preflight=lambda s: None, log=lambda m: None)
+        outcomes = L.Outcomes(self.dir / "o.jsonl", self.ledger, create=False)
+        self.assertEqual(L.endpoint_streaks(self.ledger, outcomes)["H2"], 5)
+
+    def test_endpoint_stop_must_be_positive(self):
+        with redirect_stderr(io.StringIO()):
+            code = L.main(["run", "--ledger", str(self.dir / "ledger.jsonl"), "--outcomes", str(self.dir / "o.jsonl"),
+                           "--out-root", str(self.dir / "r"), "--scourge", str(self.dir / "scourge"),
+                           "--self-test-record", str(self.dir / "st.json"), "--endpoint-stop", "0"])
+        self.assertEqual(code, 2)
 
     def test_resume_marks_interrupted_and_never_reruns_it(self):
         calls = []

@@ -2178,6 +2178,7 @@ def run_host_agent(spec: hosts.AgentSpec, cond: str, arm: Path, ctx: dict | None
     findings, report_error = read_report(arm)
     usage = parsed["usage"]
     return {"findings": findings, "calls": parsed["calls"],
+            "endpoint_failure": hosts.endpoint_failure(parsed),
             "usage": {"endpoint": hosts.endpoint(spec), "attempts": 1, **usage},
             "host": {"agent": spec.label, "cell": opts.get("cell"), "commands": commands, "prompt": prompt,
                      "launch": launch, "init": parsed["init"],
@@ -2362,8 +2363,13 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                     record["custody"] = {"agent": "isolated worker", "agent_scourge": "worker shim", **boundary.summary}
             # The referee's own Scourge reads must not count as the agent's calls.
             record["calls"] = result["calls"] if cond == "C" or host is not None else None
-            # The referee reads Scourge directly, never through the worker.
-            record["grade"] = grade(family, cond, result, {**ctx, "calls": [], "worker": None} if ctx else None, track, lead)
+            if result.get("endpoint_failure"):
+                # No output and failed model requests: the endpoint, not the
+                # agent, produced this empty report. An error, never a grade (bn-18b4).
+                record["error"] = f"{hosts.ENDPOINT_UNAVAILABLE}: {result['endpoint_failure']}"
+            else:
+                # The referee reads Scourge directly, never through the worker.
+                record["grade"] = grade(family, cond, result, {**ctx, "calls": [], "worker": None} if ctx else None, track, lead)
             record["elapsed_seconds"] = round(time.monotonic() - started, 1)
         except Exception as error:  # a broken arm is a recorded failure, not a crash
             record["error"] = f"{type(error).__name__}: {error}"
