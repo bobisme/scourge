@@ -763,6 +763,103 @@ class ClaimScope(unittest.TestCase):
         self.assertEqual(len(m["graded_without_claim_scope"]), 3)
 
 
+class RefereeReplaySchema(unittest.TestCase):
+    """bn-1zpr: outcomes v2 carry unreplayable and held-supported claims;
+    the analysis reports them per arm and gives estimand 1 without held
+    support; a round-1 (v1) outcomes file still loads and analyses but is
+    never appended to."""
+
+    @staticmethod
+    def v2_grade(unsupported=1, unreplayable=1, held=1) -> dict:
+        grade = scoped_grade() | {"unsupported_claims": unsupported, "unreplayable_claims": unreplayable,
+                                  "held_supported_claims": held, "grade_schema": "scourge.tier1-grade.v2"}
+        grade["findings"] = [dict(f) for f in grade["findings"]] + [
+            {"property": "orders", "operation": "read", "planted_case": "case_a", "claim_scope": "object_read",
+             "scope_basis": "test", "adjudication": "unsupported", "supported": False, "unreplayable": True,
+             "adjudication_note": "unreplayable_key: free text", "replay_source": None, "key_basis": "free text"}]
+        grade["findings"][0] |= {"replay_source": "held_object", "replay_route": "alt_reads.export"}
+        return grade
+
+    def outcome(self, **kw) -> dict:
+        record = {"groups": [{"agent": "correct", "runs": [{"condition": "C", "grade": self.v2_grade(**kw),
+                                                            "submission": [{}] * 5, "accounting": {}}]}]}
+        return L.outcome_from_record(record, {}, Path("/nonexistent"))
+
+    def test_a_v2_outcome_keeps_unreplayable_and_held_supported_claims_and_the_replay_source(self):
+        a = self.outcome()["adjudication"]
+        self.assertEqual((a["unsupported"], a["unreplayable"], a["held_supported"]), (1, 1, 1))
+        self.assertNotIn("unadjudicated", a)
+        self.assertEqual((a["findings"][0]["replay_source"], a["findings"][0]["replay_route"]),
+                         ("held_object", "alt_reads.export"))
+        self.assertEqual(a["findings"][-1]["adjudication_note"], "unreplayable_key: free text")
+
+    def test_per_arm_replay_columns_and_the_estimand_1_sensitivity_row(self):
+        ledger = synthetic(2, tracks=("discovery",))
+        c = self.outcome(unsupported=1, unreplayable=1, held=2)
+        out = fill(ledger, lambda t: c if t["arm"] == "C" else done(unsupported=1, supported=1))
+        result = L.analyse(ledger, out, parity_resolver=lambda h, f: ({}, []))
+        rows = {e["arm"]: e for e in result["referee_replay"]}
+        self.assertEqual({k: rows["C"][k] for k in ("trials", "unsupported", "unreplayable", "held_supported",
+                                                     "without_replay_fields")},
+                         {"trials": 2, "unsupported": 2, "unreplayable": 2, "held_supported": 4,
+                          "without_replay_fields": 0})
+        self.assertEqual((rows["B"]["held_supported"], rows["B"]["without_replay_fields"]), (0, 2))
+        combo = result["combinations"]["H1"]
+        self.assertEqual(combo["estimand1"]["all"]["totals"]["C"]["num"], 2)
+        self.assertEqual(combo["estimand1_without_held"]["all"]["totals"]["C"]["num"], 6)   # 2 + 4 held
+        self.assertEqual(combo["estimand1_without_held"]["all"]["totals"]["B"]["num"], 2)
+        self.assertIn("reading", combo["estimand1_without_held"]["all"])
+        md = L.markdown(result)
+        self.assertIn("1s: C−B unsupported, held support left out (sensitivity)", md)
+        self.assertIn("## Referee replay (bn-1zpr)", md)
+        self.assertIn("| H1 | C/executable | 2 | 2 | 2 | 4 | 0 |", md)
+        self.assertIn("| Unrepl. | Held sup. |", md)
+
+    def test_a_round_1_outcomes_file_still_loads_and_analyses_but_is_never_appended_to(self):
+        ledger = synthetic(2, tracks=("discovery",))
+        path = Path(tempfile.mkdtemp(prefix="t1-ledger-v1-")) / "outcomes.jsonl"
+        self.addCleanup(lambda: path.unlink() or path.parent.rmdir())
+        # Round 1: a v1 header, adjudications with no replay fields, and v1's `unadjudicated` adjudication read.
+        lines = [{"kind": "header", "schema": "scourge.tier1-outcomes.v1", "ledger_sha256": ledger["sha256"],
+                  "ledger": ledger["path"], "created_at": "2026-12-07T00:00:00Z"}]
+        for t in ledger["trials"]:
+            outcome = done(unsupported=1 if t["arm"] == "C" else 0, supported=1)
+            outcome["adjudication"] |= {"unadjudicated_scope": 0, "findings": [
+                {"property": "orders", "operation": "read", "supported": True, "claim_scope": "object_read",
+                 "scope_basis": "test", "adjudication": "supported"},
+                {"property": "orders", "operation": "read", "supported": False, "claim_scope": "object_read",
+                 "scope_basis": "test", "adjudication": "unadjudicated"}]}
+            lines.append({"kind": "event", "event": "final", "trial": t["trial"], "at": "t", "outcome": outcome})
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        before = path.read_bytes()
+        outcomes = L.Outcomes(path, ledger, create=False)
+        self.assertEqual((len(outcomes.final), outcomes.schema), (len(ledger["trials"]), "scourge.tier1-outcomes.v1"))
+        result = L.analyse(ledger, outcomes, parity_resolver=lambda h, f: ({}, []))
+        self.assertEqual(result["schema"], "scourge.tier1-analysis.v2")
+        self.assertEqual({(t["unreplayable"], t["held_supported"]) for t in result["trials_table"]}, {(None, None)})
+        combo = result["combinations"]["H1"]
+        self.assertEqual(combo["estimand1"]["all"]["totals"]["C"]["num"], 2)
+        self.assertEqual(combo["estimand1_without_held"]["all"]["totals"]["C"]["num"], 2)
+        self.assertEqual({e["without_replay_fields"] for e in result["referee_replay"]}, {2})
+        self.assertEqual(result["m0_add_03"]["status"], "recorded")
+        self.assertIn("referee_replay", result["method"])
+        L.markdown(result)
+        # No v2 event is appended to the v1 file.
+        with self.assertRaisesRegex(L.LedgerError, "not appended"):
+            outcomes.start(ledger["trials"][0]["trial"], "/out")
+        with self.assertRaisesRegex(L.LedgerError, "not appended"):
+            outcomes.finish(ledger["trials"][0]["trial"], done())
+        self.assertEqual(path.read_bytes(), before)
+        # A new file is written as v2; any other schema is still refused.
+        fresh = path.parent / "fresh.jsonl"
+        self.addCleanup(lambda: fresh.unlink(missing_ok=True))
+        L.Outcomes(fresh, ledger).start(ledger["trials"][0]["trial"], "/out")
+        self.assertEqual(json.loads(fresh.read_text().splitlines()[0])["schema"], L.OUTCOMES_SCHEMA)
+        fresh.write_text(json.dumps(lines[0] | {"schema": "scourge.tier1-outcomes.v0"}) + "\n")
+        with self.assertRaises(L.LedgerError):
+            L.Outcomes(fresh, ledger)
+
+
 # -- hint parity across invocations -------------------------------------------
 
 TRUTH = {"flaws": {"case_a": {"property": "orders", "operation": "read", "primary_request": "GET /app/api/orders/{id}"}},

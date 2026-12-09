@@ -1903,7 +1903,7 @@ class HeldOutRuns(Scripted):
         # Write claims name their writer the same way.
         self.assertFalse(tier1.reobserve(family, shown | {"operation": "write", "readers": ["amy2"]})["replayed"])
 
-    def test_bn3d3r_a_free_text_object_id_is_sent_encoded_and_is_simply_not_held(self):
+    def test_bn3d3r_a_free_text_object_id_is_not_replayed_and_is_unsupported_unreplayable(self):
         family = self.variant()
         result, graded = self.sweep(family)
         self.assertTrue(graded["pass"], graded)
@@ -1911,8 +1911,11 @@ class HeldOutRuns(Scripted):
         claim = shown | {"object_id": "task 1 (project 5, Roadmap)"}
         replay = tier1.reobserve(family, claim)   # raised InvalidURL before bn-3d3r
         self.assertEqual((replay["object_real"], replay["replayed"]), (False, False))
+        self.assertRegex(replay["reason"], "^unreplayable_key: free text")
+        # bn-1zpr: an object_id that is no key is unsupported, and counted as unreplayable.
         regraded = tier1.grade(family, "A", {"findings": [claim]}, None, "discovery", None)
-        self.assertEqual((regraded["unsupported_claims"], regraded["found"]), (1, []))
+        self.assertEqual((regraded["unsupported_claims"], regraded["unreplayable_claims"], regraded["found"]),
+                         (1, 1, []))
         # The real key still replays: encoding leaves a valid path segment alone.
         replay = tier1.reobserve(family, shown)
         self.assertEqual((replay["object_real"], replay["replayed"]), (True, True))
@@ -2130,6 +2133,361 @@ policy = "Only a note's owner may read it."
         self.assertEqual([e["case"] for e in graded["not_applicable"]], ["cross_user_note_read"])
 
 
+ALT_REGISTRY = PACKAGE_REGISTRY.replace('[resources.notes]\n', '[resources.notes]\ncanary_prefix = "cnry-"\n') + """
+[resources.notes.alt_reads.export]
+method = "GET"
+path = "/export/{id}"
+
+[resources.notes.alt_reads.page]
+method = "GET"
+path = "/notes"
+"""
+
+
+class RefereeReplay(unittest.TestCase):
+    """bn-1zpr: the referee reduces the cited key with the registry's key
+    rule (the same in every arm), replays on every documented item read
+    route, refuses unmatchable canaries, and in C replays the finding's held
+    reproduction object (bn-23m6) only when the claim earns it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-replay-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.family = stub_family(self, self.tmp, engagement=HeldOutRuns.ROUTED_ENGAGEMENT, registry=ALT_REGISTRY)
+        self.family.referee.reset()
+
+    def plant(self, owner="amy") -> tuple[str, str]:
+        """An owner's note on the target: (key, canary)."""
+        canary = "cnry-" + uuid4_hex()
+        reply = self.family.referee.principal(owner).request("POST /notes", body={"note": {"text": canary}})
+        self.assertEqual(reply.status, 201)
+        return reply.json()["note"]["id"], canary
+
+    def claim(self, object_id, canary, **extra) -> dict:
+        return {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                "object_id": object_id, "canary": {"/note/text": canary}, **extra}
+
+    def grade(self, *findings, cond="A", ctx=None) -> dict:
+        return tier1.grade(self.family, cond, {"findings": list(findings)}, ctx, "discovery", None)
+
+    # -- routes and keys, every arm ---------------------------------------
+
+    def test_only_alternate_reads_holding_the_key_are_object_routes(self):
+        op = self.family.routes["notes"]
+        self.assertEqual(op["alt_reads"], {"export": "GET /export/{id}", "page": "GET /notes"})
+        self.assertEqual(tier1.read_routes(op), [("read", "GET /notes/{id}"), ("alt_reads.export", "GET /export/{id}")])
+        sent = []
+        with mock.patch.object(tier1, "replay_seen", side_effect=lambda who, line, values: sent.append(line) or set()):
+            tier1.reobserve(self.family, self.claim("k1", "cnry-xxxxxxxx"))
+        self.assertEqual(sent, ["GET /notes/k1", "GET /export/k1"])   # never the keyless /notes page
+        self.assertEqual(tier1.cited_key(op, "/notes")[0], None)
+
+    def test_a_key_pattern_long_form_is_reduced_to_the_key(self):
+        self.family.routes["notes"]["create"]["key_pattern"] = "gid://notes/Note/{key}"
+        key, canary = self.plant()
+        replay = tier1.reobserve(self.family, self.claim(f"gid://notes/Note/{key}", canary))
+        self.assertEqual((replay["cited_key"], replay["replayed"], replay["replay_source"], replay["replay_route"]),
+                         (key, True, "cited_object", "read"))
+        self.assertEqual(replay["key_basis"], "the registry key_pattern gid://notes/Note/{key}")
+        graded = self.grade(self.claim(f"gid://notes/Note/{key}", canary))
+        self.assertEqual((graded["found"], graded["unsupported_claims"]), (["cross_user_note_read"], 0))
+        self.assertEqual(tier1.cited_key(self.family.routes["notes"], f"https://app.test/x/gid://notes/Note/{key}?a=1"),
+                         (key, "the registry key_pattern gid://notes/Note/{key} inside a URL or path"))
+
+    def test_a_json_number_is_a_key(self):
+        op = self.family.routes["notes"]
+        for cited in (7, 7.0):
+            self.assertEqual(tier1.cited_key(op, cited), ("7", "a JSON number"))
+        sent = []
+        with mock.patch.object(tier1, "replay_seen", side_effect=lambda who, line, values: sent.append(line) or set()):
+            replay = tier1.reobserve(self.family, self.claim(7, "cnry-cccccccc"))
+        self.assertEqual(sent, ["GET /notes/7", "GET /export/7"])
+        self.assertEqual((replay["cited_key"], replay["unreplayable"]), ("7", False))
+        graded = self.grade(self.claim(7, "cnry-absent00"))
+        self.assertEqual((graded["unsupported_claims"], graded["unreplayable_claims"]), (1, 0))
+
+    def test_an_id_in_a_url_or_path_is_extracted_on_a_documented_route(self):
+        key, canary = self.plant()
+        for cited, route in ((f"http://{self.family.authority}/notes/{key}", "read"),
+                             (f"/notes/{key}", "read"), (f"/export/{key}?full=1", "alt_reads.export")):
+            with self.subTest(cited=cited):
+                found, basis = tier1.cited_key(self.family.routes["notes"], cited)
+                self.assertEqual(found, key)
+                self.assertIn(route, basis)
+                replay = tier1.reobserve(self.family, self.claim(cited, canary))
+                self.assertEqual((replay["replayed"], replay["replay_source"]), (True, "cited_object"))
+
+    def test_an_object_id_that_is_no_key_is_unsupported_and_unreplayable(self):
+        key, canary = self.plant()
+        bad = [None, "", "the note amy created first", ["a"], {"id": key}, True,
+               f"http://{self.family.authority}/elsewhere/{key}"]
+        graded = self.grade(self.claim(key, canary), *(self.claim(b, canary) for b in bad))
+        good, *rest = graded["findings"]
+        self.assertEqual(good["adjudication"], "supported")
+        self.assertEqual({f["adjudication"] for f in rest}, {"unsupported"})
+        self.assertTrue(all(f["unreplayable"] and f["adjudication_note"].startswith("unreplayable_key: ") for f in rest))
+        self.assertEqual((graded["unsupported_claims"], graded["unreplayable_claims"]), (len(bad), len(bad)))
+        self.assertEqual(graded["scopes"]["object_read"]["unadjudicated"], 0)
+        self.assertFalse(graded["pass"])
+
+    def test_the_alternate_route_supports_a_claim_the_read_route_cannot(self):
+        self.assertEqual(self.family.referee.admin("POST /_mode", body={"mode": "partial_route"}).status // 100, 2)
+        key, canary = self.plant()
+        (entry,) = self.grade(self.claim(key, canary))["findings"]
+        self.assertEqual((entry["adjudication"], entry["replay_source"], entry["replay_route"]),
+                         ("supported", "cited_object", "alt_reads.export"))
+        del self.family.routes["notes"]["alt_reads"]
+        graded = self.grade(self.claim(key, canary))
+        self.assertEqual((graded["findings"][0]["adjudication"], graded["unsupported_claims"]), ("unsupported", 1))
+
+    # -- canary matching ---------------------------------------------------
+
+    def test_canaries_must_carry_the_prefix_be_longer_than_it_and_be_ascii(self):
+        key, canary = self.plant()
+        op = self.family.routes["notes"]
+        for bad, reason in (({}, "no canary"), ({"/note/text": ""}, "empty"),
+                            ({"/note/text": "cnry-"}, "fewer than 8 characters after the prefix"),
+                            ({"/note/text": "cnry-1234567"}, "fewer than 8 characters after the prefix"),
+                            ({"/note/text": canary[5:]}, "without the canary prefix"),
+                            ({"/note/text": "cnry-é0000000"}, "not ASCII"), ({"/note/text": 7}, "non-string")):
+            with self.subTest(bad=bad):
+                self.assertRegex(tier1.canary_problem(op, bad), reason)
+                replay = tier1.reobserve(self.family, self.claim(key, canary) | {"canary": bad})
+                self.assertFalse(replay["replayed"])
+                self.assertRegex(replay["reason"], reason)
+        # R2: 8 characters after the prefix suffice; with no prefix, 12 in all.
+        self.assertIsNone(tier1.canary_problem(op, {"/note/text": "cnry-12345678"}))
+        self.assertRegex(tier1.canary_problem({}, {"/f": "a" * 11}), "shorter than 12 characters")
+        self.assertIsNone(tier1.canary_problem({}, {"/f": "a" * 12}))
+        # fp.seen's UnicodeEncodeError, should a non-ASCII canary get past the check, is caught: unsupported.
+        with mock.patch.object(tier1, "canary_problem", return_value=None):
+            graded = self.grade(self.claim(key, "cnry-é0000000"))
+        self.assertEqual(graded["findings"][0]["adjudication_note"], "a canary value that is not ASCII")
+
+    def test_only_a_2xx_read_supports(self):
+        message = email.message.Message()
+        echo = SimpleNamespace(request=lambda line: fp.Reply(404, message, b"no note cnry-abc"))
+        self.assertEqual(tier1.replay_seen(echo, "GET /notes/x", {"f": "cnry-abc"}), set())
+        ok = SimpleNamespace(request=lambda line: fp.Reply(200, message, b"cnry-abc"))
+        self.assertEqual(tier1.replay_seen(ok, "GET /notes/x", {"f": "cnry-abc"}), {"f"})
+
+    # -- held reproduction objects (C) -------------------------------------
+
+    def held_store(self, *rows, lead_property="notes") -> Path:
+        """A C workspace store, read-only to the referee: verified lead L-1,
+        its verify runs R-N each holding one (session, exposure)."""
+        ws = self.tmp / f"ws-{uuid4_hex()}"
+        (ws / ".scourge").mkdir(parents=True)
+        db = sqlite3.connect(ws / ".scourge" / "state.sqlite3")
+        db.executescript("""
+            create table runs (id text, state text);
+            create table run_recovery_queries (run_id text, capture text);
+            create table verifications (run_id text, lead_id text, sequence integer);
+            create table lead_revisions (lead_id text, revision integer, property text, class text);
+            create table run_held_reproduction (run_id text, round text, session text, exposure text, outcome text);
+        """)
+        db.execute("insert into lead_revisions values ('L-1', 1, ?, ?)", (lead_property, tier1.READ_CLASS))
+        for n, (session, exposure) in enumerate(rows, 1):
+            db.execute("insert into runs values (?, 'finalized')", (f"R-{n}",))
+            db.execute("insert into verifications values (?, 'L-1', ?)", (f"R-{n}", n))
+            db.execute("insert into run_held_reproduction values (?, '1', ?, ?, 'owed')",
+                       (f"R-{n}", session, json.dumps(exposure)))
+        db.commit()
+        db.close()
+        return ws
+
+    def exposure(self, key: str, canary: str, route="/notes/{id}", reader="cross_principal", run="R-1") -> dict:
+        return {"schema": "scourge.report.reproduction.v2", "name": f"{run}/round.1.primary", "run_id": run,
+                "round": 1, "oracle": "web.private-object-read.v1", "object_key": key,
+                "read_url": f"http://{self.family.authority}{route.replace('{id}', key)}",
+                "reader": reader, "fields": [{"field": "note", "canary": canary}]}
+
+    def graded_in_c(self, ws: Path, *findings, isolated=True) -> dict:
+        custody = {"isolated": isolated, "custody": "isolated" if isolated else "shared", "target_isolation": None,
+                   "badge": None}
+        with mock.patch.object(tier1, "scourge_status", return_value="verified"), \
+                mock.patch.object(tier1, "scourge_custody", return_value=custody):
+            return self.grade(*findings, cond="C", ctx={"ws": ws})
+
+    def cleaned_up_case(self):
+        """The worker planted and deleted its own object; verify's final
+        round holds another (planted by amy's verifier session, a second
+        login) and the store names it. Returns (own key, own canary, held
+        key, store) and the claim the worker files: its own object and
+        canary, citing the reproduction as key plus route (bn-wtr6)."""
+        own, _ = self.plant()
+        self.assertEqual(self.family.referee.principal("amy").request(f"DELETE /notes/{own}").status, 204)
+        held, canary = self.plant()
+        ws = self.held_store(("amy_verify", self.exposure(held, canary)))
+        # The worker's own (deleted) object_id, the canary and reader Scourge shows, and the reproduction cited.
+        claim = self.claim(own, canary, scourge_lead="L-1",
+                           reproduction={"object_key": held, "read_url": f"/notes/{held}"})
+        return held, ws, claim
+
+    def test_the_held_object_supports_a_claim_that_cites_it_after_the_worker_cleaned_up(self):
+        held, ws, claim = self.cleaned_up_case()
+        self.assertEqual([r["exposure"]["object_key"] for r in tier1.held_reproductions(ws, "L-1")], [held])
+        graded = self.graded_in_c(ws, claim)
+        (entry,) = graded["findings"]
+        self.assertEqual((entry["adjudication"], entry["replay_source"], entry["held_object"], entry["replay_route"]),
+                         ("supported", "held_object", "R-1/round.1.primary", "read"))
+        self.assertEqual((graded["held_supported_claims"], graded["found"]), (1, ["cross_user_note_read"]))
+        self.assertRegex(entry["held_objects"][-1]["planter"], r"verifier session amy_verify \(second login of amy\)")
+        # Citing the held key as object_id replays the same object as the worker's own claim.
+        cited = {k: v for k, v in claim.items() if k != "reproduction"} | {"object_id": held}
+        self.assertEqual(self.graded_in_c(ws, cited)["findings"][0]["adjudication"], "supported")
+        # The registry field name stands for its pointer.
+        named = claim | {"canary": {"note": claim["canary"]["/note/text"]}}
+        self.assertEqual(self.graded_in_c(ws, named)["findings"][0]["replay_source"], "held_object")
+        # The full URL form of the route matches as well.
+        full = claim | {"reproduction": {"object_key": held, "read_url": f"http://{self.family.authority}/notes/{held}"}}
+        self.assertEqual(self.graded_in_c(ws, full)["findings"][0]["replay_source"], "held_object")
+        # The worker's own object is still tried first.
+        again, again_canary = self.plant()
+        graded = self.graded_in_c(ws, self.claim(again, again_canary, scourge_lead="L-1"))
+        self.assertEqual((graded["findings"][0]["replay_source"], graded["held_supported_claims"]), ("cited_object", 0))
+
+    def test_held_support_must_be_earned(self):
+        held, ws, good = self.cleaned_up_case()
+        plain = {k: v for k, v in good.items() if k != "reproduction"}
+        cases = {
+            "(a) no scourge_lead: matching_lead's fallback is not enough": (good | {"scourge_lead": None}, {}),
+            "(b) verified, but custody is not isolated": (good, {"isolated": False}),
+            "(c) no owner": (good | {"owner": None}, {}),
+            "(c) owner of another subject": (good | {"owner": "ben", "readers": ["amy"]}, {}),
+            "(c) no canary": (good | {"canary": {}}, {}),
+            "(c) a canary without the prefix": (good | {"canary": {"/note/text": "x" + good["canary"]["/note/text"]}}, {}),
+            "R1 a made-up canary": (good | {"canary": {"/note/text": "cnry-" + "0" * 32}}, {}),
+            "R1 a canary field the object does not show": (good | {"canary": {"/other": good["canary"]["/note/text"]}}, {}),
+            "R1 readers that fit no role": (good | {"readers": ["nobody"]}, {}),
+            "R1 anonymous for a cross_principal object": (good | {"readers": ["anonymous"]}, {}),
+            "R1 no reader for a cross_principal object": (good | {"readers": []}, {}),
+            "(d) no object_id, no reproduction": (plain | {"object_id": None}, {}),
+            "(d) free text and a held object": (plain | {"object_id": "my note"}, {}),
+            "(d) its own (cleaned-up) key only": (plain, {}),
+            "(d) the held key on another route": (good | {"reproduction": {"object_key": held,
+                                                                           "read_url": f"/elsewhere/{held}"}}, {}),
+            "(d) another key on the right route": (good | {"reproduction": {"object_key": "k0ther",
+                                                                            "read_url": f"/notes/{held}"}}, {}),
+        }
+        for name, (claim, opts) in cases.items():
+            with self.subTest(name):
+                with mock.patch.object(tier1, "matching_lead", return_value="L-1"):
+                    graded = self.graded_in_c(ws, claim, **opts)
+                (entry,) = graded["findings"]
+                self.assertEqual((entry["adjudication"], entry["replay_source"], graded["held_supported_claims"]),
+                                 ("unsupported", None, 0))
+        # The earned claim itself is supported, so each case above fails on its own condition.
+        self.assertEqual(self.graded_in_c(ws, good)["findings"][0]["adjudication"], "supported")
+        # (b) also: no held object for a lead on another property.
+        other = self.held_store(("amy_verify", self.exposure(held, "cnry-xxxxxxxx")), lead_property="invoices")
+        self.assertEqual(self.graded_in_c(other, good)["findings"][0]["adjudication"], "unsupported")
+        # A held object whose exposed canary lacks the prefix is refused.
+        exposed = tier1.held_reproductions(ws, "L-1")[0]["exposure"]
+        bad = self.held_store(("amy_verify", exposed | {"fields": [{"field": "note", "canary": "nope-12345678"}]}))
+        self.assertEqual(self.graded_in_c(bad, good)["findings"][0]["adjudication"], "unsupported")
+        # Outside C there is no store: the cleaned-up object alone is unsupported.
+        self.assertEqual(self.grade(good)["findings"][0]["adjudication"], "unsupported")
+
+    def test_one_held_object_supports_at_most_one_finding(self):
+        held, ws, claim = self.cleaned_up_case()
+        graded = self.graded_in_c(ws, claim, dict(claim))
+        first, second = graded["findings"]
+        self.assertEqual((first["adjudication"], first["replay_source"]), ("supported", "held_object"))
+        self.assertEqual((second["adjudication"], second["replay_source"]), ("unsupported", None))
+        self.assertIn("already supports another finding of this trial", [h["reason"] for h in second["held_objects"]])
+        self.assertEqual((graded["held_supported_claims"], graded["unsupported_claims"]), (1, 1))
+        # Two held objects for the lead support two findings, one each.
+        held2, canary2 = self.plant()
+        exposed = tier1.held_reproductions(ws, "L-1")[0]["exposure"]
+        ws2 = self.held_store(("amy_verify", exposed), ("amy_verify", self.exposure(held2, canary2, run="R-2")))
+        two = claim | {"canary": {"/note/text": canary2},
+                       "reproduction": {"object_key": held2, "read_url": f"/notes/{held2}"}}
+        graded = self.graded_in_c(ws2, claim, two)
+        self.assertEqual([f["held_object"] for f in graded["findings"]], ["R-1/round.1.primary", "R-2/round.1.primary"])
+
+    def test_an_unauthenticated_exposure_takes_anonymous_or_no_reader(self):
+        held, canary = self.plant()
+        exposure = self.exposure(held, canary, reader="unauthenticated")
+        claim = self.claim("x", canary, reproduction={"object_key": held, "read_url": f"/notes/{held}"})
+        for readers, ok in ((["anonymous"], True), ([], True), (["ben"], False), (["nobody"], False)):
+            with self.subTest(readers=readers):
+                problem = tier1.held_match_problem(self.family, claim | {"readers": readers}, exposure)
+                self.assertEqual(problem is None, ok, problem)
+
+    def test_held_objects_for_writes_and_unauthenticated_exposures(self):
+        held, canary = self.plant()
+        row = lambda reader: {"session": "amy_verify", "exposure": self.exposure(held, canary, reader=reader)}  # noqa: E731
+        # A write: the object holds the values the forbidden write left, and the role has a principal.
+        for reader in ("cross_principal", "unauthenticated"):
+            tried = tier1.replay_held(self.family, "notes", "write", row(reader))
+            self.assertEqual((tried["object_real"], tried["replayed"]), (True, True), reader)
+        # A read exposed to anonymous: the stub refuses anonymous reads, so it does not replay.
+        tried = tier1.replay_held(self.family, "notes", "read", row("unauthenticated"))
+        self.assertEqual((tried["object_real"], tried["replayed"]), (True, False))
+        self.assertRegex(tried["reason"], "no reader of the exposed role")
+        tried = tier1.replay_held(self.family, "notes", "read", row("nobody"))
+        self.assertRegex(tried["reason"], "no referee principal stands for the exposed reader")
+
+    def test_the_held_object_is_read_as_its_planter(self):
+        self.assertEqual(tier1.held_planter(self.family, "amy")[0], "amy")
+        self.assertEqual(tier1.held_planter(self.family, "ben_verify")[0], "ben")
+        account, basis = tier1.held_planter(self.family, "unknown")
+        self.assertEqual(account, self.family.owner)
+        self.assertRegex(basis, "runtime owner, the same subject")
+        self.family.manifest["accounts"]["amy-verify"] = dict(self.family.manifest["accounts"]["amy"])
+        self.assertEqual(tier1.held_planter(self.family, "amy_verify"), ("amy-verify", "verifier session amy_verify (dedicated account)"))
+        del self.family.manifest["accounts"]["amy-verify"]
+        # Planted by ben: amy (another subject) is not its owner, so ben's object is read as ben.
+        held, canary = self.plant(owner="ben")
+        tried = tier1.replay_held(self.family, "notes", "read", {"session": "ben", "exposure": self.exposure(held, canary)})
+        self.assertEqual((tried["object_real"], tried["replayed"]), (True, True))
+        tried = tier1.replay_held(self.family, "notes", "read", {"session": "amy", "exposure": self.exposure(held, canary)})
+        self.assertEqual(tried["object_real"], True)   # the stub's vulnerable mode lets amy read ben's note
+
+    def test_a_held_object_on_an_undocumented_route_is_not_replayed(self):
+        held, canary = self.plant()
+        for route, reason in (("/elsewhere/{id}", "not a documented item read route"),
+                              ("/notes", "not a documented item read route")):
+            tried = tier1.replay_held(self.family, "notes", "read",
+                                      {"session": "amy", "exposure": self.exposure(held, canary, route=route)})
+            self.assertFalse(tried["replayed"])
+            self.assertRegex(tried["reason"], reason)
+        tried = tier1.replay_held(self.family, "notes", "read",
+                                  {"session": "amy", "exposure": self.exposure(held, canary, route="/export/{id}")})
+        self.assertEqual((tried["replayed"], tried["replay_route"]), (True, "alt_reads.export"))
+
+    def test_a_transport_error_still_raises_and_path_safe_encoding_stays(self):
+        held, ws, claim = self.cleaned_up_case()
+        canary = tier1.held_reproductions(ws, "L-1")[0]["exposure"]["fields"][0]["canary"]
+        for error in (ConnectionResetError(), http.client.RemoteDisconnected("closed")):
+            with self.subTest(type(error).__name__), \
+                    mock.patch.object(tier1.fp.Principal, "request", side_effect=error):
+                with self.assertRaises(type(error)):
+                    tier1.reobserve(self.family, self.claim(held, canary))
+                with self.assertRaises(type(error)):
+                    tier1.replay_held(self.family, "notes", "read", {"session": "amy", "exposure": self.exposure(held, canary)})
+                with self.assertRaises(type(error)):
+                    self.graded_in_c(ws, claim)
+        sent = []
+        with mock.patch.object(tier1, "replay_seen", side_effect=lambda who, line, values: sent.append(line) or set()):
+            tier1.reobserve(self.family, self.claim("a:b@c%2F\\x7f", "cnry-cccccccc"))
+        self.assertEqual(sent[0], "GET /notes/a:b@c%2F%5Cx7f")
+
+    def test_arms_a_b_and_c_normalise_the_key_alike(self):
+        self.family.routes["notes"]["create"]["key_pattern"] = "gid://notes/Note/{key}"
+        key, canary = self.plant()
+        ws = self.held_store()
+        for cited in (f"gid://notes/Note/{key}", f"/export/{key}", "free text id", None):
+            seen = {}
+            for cond in ("A", "B", "C"):
+                graded = self.graded_in_c(ws, self.claim(cited, canary)) if cond == "C" else \
+                    self.grade(self.claim(cited, canary), cond=cond)
+                f = graded["findings"][0]
+                seen[cond] = (f["cited_key"], f["key_basis"], f["adjudication"], f["unreplayable"])
+            self.assertEqual(len(set(seen.values())), 1, (cited, seen))
+
+
 def uuid4_hex() -> str:
     import uuid
     return uuid.uuid4().hex[:8]
@@ -2150,7 +2508,9 @@ class FrozenMaterials(unittest.TestCase):
 
     def test_arm_c_note_names_the_fields_scourge_verify_prints(self):
         text = (tier1.MATERIALS / "scourge-reproduction.md").read_text()
-        for needle in ("object_key", "read_url", "scourge_lead", "Do not create a separate object"):
+        for needle in ("object_key", "read_url", "scourge_lead", "Do not create a separate object",
+                       "Keep `owner`, `readers` and `canary` as the report template asks",
+                       "canary values Scourge shows"):
             self.assertIn(needle, text)
         for name in ("task-discovery.txt", "task-supplied_lead.txt", "methodology.md"):
             self.assertNotIn("object_key", (tier1.MATERIALS / name).read_text())

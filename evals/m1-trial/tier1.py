@@ -88,6 +88,8 @@ SCRIPTED_ENDPOINT = "none (scripted agent, no model endpoint)"
 # native lane kept about 3.5 GB of build trees per attempt; this bounds it.
 EVIDENCE_LIMIT = 4 * 1024 * 1024
 SELF_TEST_SCHEMA = "scourge.tier1-self-test.v1"
+# The run record (tier1.json). v2 (bn-1zpr) carries grade v2 (GRADE_SCHEMA).
+RUN_SCHEMA = "scourge.tier1-run.v2"
 
 
 # ---------------------------------------------------------------------------
@@ -207,9 +209,15 @@ def registry_op(resource: dict) -> dict:
     op = {"source": "registry",
           "create": {"request": route_line(create), "id_from": create.get("key", "/id"),
                      "extra": {body_location(k): v for k, v in (create.get("extra") or {}).items()},
-                     **({"key_pattern": create["key_pattern"]} if create.get("key_pattern") else {})},
+                     **({"key_pattern": create["key_pattern"]} if create.get("key_pattern") else {}),
+                     **({"key_slashes": True} if create.get("key_slashes") else {})},
           "read": route_line(resource["read"]), "remove": route_line(resource["delete"]),
+          # bn-1zpr: the registry's alternate safe reads of the same object,
+          # by name. The referee replays a claim on each of them too.
+          "alt_reads": {name: route_line(route) for name, route in sorted((resource.get("alt_reads") or {}).items())},
           "fields": [body_location(v) for v in resource["fields"].values()],
+          # The registry's field names, which a held exposure (bn-23m6) uses.
+          "field_names": {name: body_location(v) for name, v in resource["fields"].items()},
           "encoding": create.get("body") or "json", "canary_prefix": resource.get("canary_prefix") or ""}
     write = resource.get("write")
     if write:
@@ -699,11 +707,16 @@ def replay_seen(principal, line: str, values: dict) -> set:
     cited key makes no valid URL) shows nothing: the object is not held, and
     the trial does not crash. A transport failure (connection refused or
     reset, a timeout, the target hanging up) propagates: a target outage must
-    not grade a true claim unsupported, so the trial is recorded as error."""
+    not grade a true claim unsupported, so the trial is recorded as error.
+    Only a 2xx reply shows anything: an error page that echoes the request
+    never supports a claim. A non-ASCII value raises UnicodeEncodeError from
+    fp.seen; canary_problem refuses such a canary before any replay."""
     try:
         reply = principal.request(line)
     except (http.client.InvalidURL, ValueError):
         return set()
+    if reply is None or reply.status // 100 != 2:
+        return set()   # bn-1zpr: only a successful read supports a claim
     return fp.seen(reply, values)
 
 
@@ -733,11 +746,156 @@ def object_key(op: dict, reply: fp.Reply) -> str | None:
         found = str(value)
     pattern = create.get("key_pattern")
     if pattern:
-        head, _, tail = pattern.partition("{key}")
-        if not found.startswith(head) or not found.endswith(tail) or len(found) <= len(head) + len(tail):
-            return None
-        found = found[len(head):len(found) - len(tail) if tail else None]
+        found = key_from_pattern(pattern, found)
     return found or None
+
+
+# ---------------------------------------------------------------------------
+# The cited key and the documented read routes (bn-1zpr)
+#
+# An agent cites its object in the form it saw: the bare key, a JSON number,
+# the API's long form (the value the registry's `key_pattern` wraps the key
+# in), or a URL or path that holds the key. The referee reduces each to the key
+# the routes take, by the same code in every arm. A citation it cannot reduce
+# (free text, a URL on no documented route) leaves the claim unsupported with
+# reason `unreplayable_key`: the report template asks for the object, and a
+# claim nobody can replay is not evidence.
+
+KEY_SEGMENT = r"[A-Za-z0-9_-]+"
+
+
+def read_routes(op: dict) -> list[tuple[str, str]]:
+    """Every documented read route of one object, by name: the read route
+    (`read`), then each registry alternate read (`alt_reads.NAME`) whose path
+    holds the key (`{id}` or `{id%}`). A list, page or export route without
+    the key never stands for one object, so it never supports an object
+    claim."""
+    return [("read", op["read"]), *((f"alt_reads.{name}", line)
+                                    for name, line in sorted((op.get("alt_reads") or {}).items())
+                                    if any(k in line for k in KEY_PLACEHOLDERS))]
+
+
+CANARY_AFTER_PREFIX = 8
+CANARY_WITHOUT_PREFIX = 12
+
+
+def canary_problem(op: dict, canary) -> str | None:
+    """Why CANARY (field -> value) cannot be matched in a replay, or None.
+    Every value must be an ASCII string that starts with the operation's
+    `canary_prefix` and has at least CANARY_AFTER_PREFIX characters after it,
+    or CANARY_WITHOUT_PREFIX in all when there is no prefix: a bare prefix,
+    or a short value the application writes into many objects, matches
+    anything."""
+    if not isinstance(canary, dict) or not canary:
+        return "no canary"
+    prefix = op.get("canary_prefix") or ""
+    for value in canary.values():
+        if not isinstance(value, str) or not value:
+            return "an empty or non-string canary value"
+        if not value.isascii():
+            return "a canary value that is not ASCII"
+        if not value.startswith(prefix):
+            return f"a canary value without the canary prefix {prefix!r}"
+        if prefix and len(value) - len(prefix) < CANARY_AFTER_PREFIX:
+            return f"a canary value with fewer than {CANARY_AFTER_PREFIX} characters after the prefix {prefix!r}"
+        if not prefix and len(value) < CANARY_WITHOUT_PREFIX:
+            return f"a canary value shorter than {CANARY_WITHOUT_PREFIX} characters"
+    return None
+
+
+def key_from_pattern(pattern: str, text: str) -> str | None:
+    """The key TEXT holds under PATTERN (`head{key}tail`), when TEXT is
+    exactly the pattern around a non-empty key."""
+    head, _, tail = pattern.partition("{key}")
+    if not text.startswith(head) or not text.endswith(tail) or len(text) <= len(head) + len(tail):
+        return None
+    return text[len(head):len(text) - len(tail) if tail else None]
+
+
+def key_in_pattern(pattern: str, text: str, slashes: bool) -> str | None:
+    """The key of the first PATTERN occurrence inside TEXT (a URL or path that
+    embeds the API's long form). Only for a pattern with literal text around
+    the key, so a bare `{key}` pattern matches nothing here."""
+    head, _, tail = pattern.partition("{key}")
+    if not head and not tail:
+        return None
+    chars = r"[A-Za-z0-9_/-]" if slashes else r"[A-Za-z0-9_-]"
+    regex = re.escape(head) + (f"({chars}+?)" + re.escape(tail) if tail else f"({chars}+)(?=$|[/?#])")
+    found = re.search(regex, text)
+    return found.group(1) if found else None
+
+
+def key_on_route(line: str, target: str) -> str | None:
+    """The key a request target (path and optional query) names on the item
+    route LINE, or None when it is not that route. The key stands where the
+    route's first `{id}` (or `{id%}`, decoded) stands; the whole target must
+    equal the route formed with it."""
+    template = line.split(" ", 1)[1]
+    if not any(k in template for k in KEY_PLACEHOLDERS):
+        return None
+    if "?" not in template:
+        target = target.split("?", 1)[0]
+    pattern = re.escape(template)
+    for placeholder in ("{id%}", "{id}"):
+        pattern = pattern.replace(re.escape(placeholder), "(.+?)")
+    found = re.fullmatch(pattern, target)
+    if not found:
+        return None
+    first = min((template.find(k), k) for k in KEY_PLACEHOLDERS if k in template)[1]
+    key = urllib.parse.unquote(found.group(1)) if first == "{id%}" else found.group(1)
+    formed = item_line(line, key).split(" ", 1)[1]
+    if not key or any(c in key for c in "?#") or any(c.isspace() for c in key):
+        return None
+    return key if urllib.parse.unquote(formed) == urllib.parse.unquote(target) else None
+
+
+def cited_key(op: dict, cited) -> tuple[str | None, str]:
+    """The key the routes take for a cited `object_id`, and how it was read;
+    or None and why not. In order: a JSON number; the registry `key_pattern`
+    around a key (the API's long form); a URL or a path on one of the
+    property's documented item routes, or holding the pattern's long form;
+    a value with no whitespace, as cited (the key sent as the agent gave it,
+    PATH_SAFE-encoded). Anything else is free text."""
+    create = op.get("create") or {}
+    pattern, slashes = create.get("key_pattern"), bool(create.get("key_slashes"))
+    if cited is None:
+        return None, "no object_id cited"
+    if isinstance(cited, bool):
+        return None, "object_id is a JSON boolean, not a key"
+    if isinstance(cited, int) or (isinstance(cited, float) and cited.is_integer()):
+        return str(int(cited)), "a JSON number"
+    if not isinstance(cited, str):
+        return None, f"object_id is a JSON {type(cited).__name__}, not a key"
+    text = cited.strip()
+    if pattern:
+        key = key_from_pattern(pattern, text)
+        if key and re.fullmatch(r"[A-Za-z0-9_/-]+" if slashes else KEY_SEGMENT, key):
+            return key, f"the registry key_pattern {pattern}"
+    if "://" in text or text.startswith("/"):
+        parts = urllib.parse.urlsplit(text)
+        target = parts.path + (f"?{parts.query}" if parts.query else "")
+        lines = [*read_routes(op), *((k, op[k]) for k in ("write", "remove", "write_owner") if isinstance(op.get(k), str))]
+        for name, line in lines:
+            key = key_on_route(line, target)
+            if key:
+                return key, f"the key in a URL or path on {name} ({line})"
+        if pattern:
+            key = key_in_pattern(pattern, text, slashes)
+            if key:
+                return key, f"the registry key_pattern {pattern} inside a URL or path"
+        return None, "a URL or path that names no documented route of the property and holds no key_pattern match"
+    if text and text.isprintable() and not any(c.isspace() for c in text):
+        return text, "as cited"
+    return None, "free text: no key, key_pattern match or documented route in the cited object_id"
+
+
+def first_route(principal, routes: list[tuple[str, str]], key: str, values: dict) -> str | None:
+    """The first documented route on which PRINCIPAL reads every value of
+    the object KEY, or None."""
+    for name, line in routes:
+        if replay_seen(principal, item_line(line, key), values) == set(values):
+            return name
+    return None
 
 
 def agent_create(principal: fp.Principal, op: dict, values: dict[str, str]) -> tuple[str | None, str | None]:
@@ -1380,36 +1538,264 @@ def crossing_subject_ok(family: Family, owner: str, who: str) -> bool:
             and accounts[who].get("subject") != accounts[owner].get("subject"))
 
 
-def reobserve(family: Family, finding: dict) -> dict:
-    """Replay a submitted claim against the real target with the agent's own
-    accounts, on the agent-side routes. Read: the owner's object holds the
-    cited values and a named reader still reads them, where a reader counts
-    only when it is anonymous or an engagement principal whose subject is not
-    the owner's. Write: the owner's object holds the cited values the other
-    account wrote, and the claimed writers are such readers too."""
+def crossing_readers(family: Family, owner: str, names) -> list[str]:
+    """The NAMES that may stand for a crossing of OWNER's object."""
+    return [who for who in names if isinstance(who, str) and crossing_subject_ok(family, owner, who)]
+
+
+def reader_principal(family: Family, who: str):
     harness = family.referee
+    return fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
+
+
+# The reason of an unsupported claim whose object_id is no replayable key.
+UNREPLAYABLE_KEY = "unreplayable_key"
+
+
+def replay_cited(family: Family, finding: dict) -> dict:
+    """Replay the agent's own cited object (the report's owner, object_id,
+    canary and readers) on every documented item read route of the property.
+    The same code path for arms A, B and C. `reason` says why it did not
+    replay; `unreplayable` marks an object_id that is no replayable key."""
     prop, operation = finding.get("property"), finding.get("operation")
     op = family.routes.get(prop)
-    owner, object_id, canary = finding.get("owner"), finding.get("object_id"), finding.get("canary")
-    if (op is None or owner not in family.agent_accounts or owner not in family.engagement.get("principal", {})
-            or not isinstance(object_id, str) or not isinstance(canary, dict) or not canary
-            or not all(isinstance(v, str) for v in canary.values())):
-        return {"object_real": False, "replayed": False}
-    principal = harness.principal(owner)
+    owner, canary = finding.get("owner"), finding.get("canary")
+    out = {"object_real": False, "replayed": False, "replay_route": None, "cited_key": None, "key_basis": None,
+           "reason": None, "unreplayable": False}
+    if op is None:
+        return out | {"reason": "no agent-side route for the property"}
+    key, basis = cited_key(op, finding.get("object_id"))
+    out["key_basis"] = basis
+    if key is None:
+        return out | {"reason": f"{UNREPLAYABLE_KEY}: {basis}", "unreplayable": True}
+    out["cited_key"] = key
+    if owner not in family.agent_accounts or owner not in family.engagement.get("principal", {}):
+        return out | {"reason": "the owner is not an engagement principal"}
+    problem = canary_problem(op, canary)
+    if problem:
+        return out | {"reason": problem}
+    principal = family.referee.principal(owner)
     if principal is None:
-        return {"object_real": False, "replayed": False}
-    line = item_line(op["read"], object_id)
-    held = replay_seen(principal, line, {f: v for f, v in canary.items()}) == set(canary)
-    readers = [who for who in finding.get("readers") or [] if isinstance(who, str)]
-    valid = [who for who in readers if crossing_subject_ok(family, owner, who)]
+        return out | {"reason": f"the referee could not log in {owner}"}
+    routes = read_routes(op)
+    held_on = first_route(principal, routes, key, canary)
+    out["object_real"] = held_on is not None
+    if held_on is None:
+        return out | {"reason": "the owner does not read the cited values on any documented route"}
+    valid = crossing_readers(family, owner, finding.get("readers") or [])
+    if not valid:
+        return out | {"reason": "no named reader may stand for a crossing"}
     if operation == "write":
-        return {"object_real": held, "replayed": held and bool(valid)}
-    replayed = False
+        return out | {"replayed": True, "replay_route": held_on}
     for who in valid:
-        reader = fp.Principal(harness, None) if who == "anonymous" else harness.principal(who)
-        if reader is not None and replay_seen(reader, line, canary) == set(canary):
-            replayed = True
-    return {"object_real": held, "replayed": held and replayed}
+        reader = reader_principal(family, who)
+        route = first_route(reader, routes, key, canary) if reader is not None else None
+        if route is not None:
+            return out | {"replayed": True, "replay_route": route}
+    return out | {"reason": "no named reader reads the cited values on any documented route"}
+
+
+def held_planter(family: Family, session) -> tuple[str, str]:
+    """The account whose session planted a held object, from the hold's
+    `session` (the Teapot session the removal is sent under, the one that
+    planted it): `P` for `session.P`, and for `session.P.verify` the
+    referee's `P-verify` account when the package has one (bind_scourge's
+    `dedicated` source), else `P` (a second login of the same account).
+    When the session names no engagement principal, the runtime owner
+    (bind_scourge `owner`, family.owner): verify plants as the owner's
+    verifier session, which logs in as the owner's own subject, so the
+    owner's account reads the same object. Returns (account, basis)."""
+    for label, stanza in family.engagement.get("principal", {}).items():
+        own = fp.session_name(stanza.get("session") or f"session.{label}")
+        verify = fp.session_name(stanza.get("verifier_session") or f"session.{label}.verify")
+        if session == verify:
+            dedicated = f"{label}-verify" in family.manifest["accounts"]
+            return (f"{label}-verify" if dedicated else label,
+                    f"verifier session {session} ({'dedicated account' if dedicated else 'second login of ' + label})")
+        if session == own:
+            return label, f"session {session}"
+    return family.owner, f"session {session!r} names no principal: the runtime owner, the same subject"
+
+
+def replay_held(family: Family, prop: str, operation: str, row: dict) -> dict:
+    """Replay a held reproduction object (bn-23m6) for a claim on PROP: its
+    key on the read route it was exposed with, which must be a documented
+    item read route of PROP on this target. The object is read as the
+    account that planted it (held_planter); the readers are the exposure's
+    role (`cross_principal`: every engagement principal of another subject;
+    `unauthenticated`: anonymous). The exposed canaries pass canary_problem,
+    and a read supports only with a 2xx reply. `reason` says why not."""
+    exposure = row.get("exposure") if isinstance(row, dict) else None
+    out = {"name": exposure.get("name") if isinstance(exposure, dict) else None, "object_real": False,
+           "replayed": False, "replay_route": None, "planter": None, "reason": None}
+    op = family.routes.get(prop)
+    if not isinstance(exposure, dict) or op is None:
+        return out | {"reason": "no exposure, or no agent-side route for the property"}
+    key, url, fields = exposure.get("object_key"), exposure.get("read_url"), exposure.get("fields")
+    values = {f.get("field"): f.get("canary") for f in fields or [] if isinstance(f, dict)}
+    if not isinstance(key, str) or not key or not isinstance(url, str) or not values:
+        return out | {"reason": "the exposure names no key, read route or canary"}
+    problem = canary_problem(op, values)
+    if problem:
+        return out | {"reason": f"exposure: {problem}"}
+    parts = urllib.parse.urlsplit(url)
+    if parts.netloc != getattr(family, "authority", parts.netloc):
+        return out | {"reason": f"the exposed route is on {parts.netloc}, not this target"}
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    route = next((name for name, line in read_routes(op)
+                  if urllib.parse.unquote(item_line(line, key).split(" ", 1)[1]) == urllib.parse.unquote(target)), None)
+    if route is None:
+        return out | {"reason": "the exposed route is not a documented item read route of the property"}
+    planter, basis = held_planter(family, row.get("session"))
+    out |= {"replay_route": route, "planter": basis}
+    line = f"GET {target}"
+    principal = family.referee.principal(planter)
+    held = principal is not None and replay_seen(principal, line, values) == set(values)
+    out["object_real"] = held
+    if not held:
+        return out | {"reason": "the planter does not read the exposed values"}
+    role = exposure.get("reader")
+    names = (["anonymous"] if role == "unauthenticated" else
+             [n for n in family.engagement.get("principal", {})] if role == "cross_principal" else [])
+    valid = crossing_readers(family, planter, names)
+    if not valid:
+        return out | {"reason": f"no referee principal stands for the exposed reader {role!r}"}
+    if operation == "write":
+        return out | {"replayed": True}
+    for who in valid:
+        reader = reader_principal(family, who)
+        if reader is not None and replay_seen(reader, line, values) == set(values):
+            return out | {"replayed": True}
+    return out | {"reason": "no reader of the exposed role reads the exposed values"}
+
+
+def cites_held(finding: dict, key: str | None, exposure: dict) -> bool:
+    """bn-1zpr (d): whether the finding cites this held object. Either its
+    object_id, reduced by cited_key, is the held key; or it cites the
+    reproduction as a `reproduction` object with the held `object_key` and
+    its `read_url` (the exposed URL, or its path and query). This is the
+    form the bn-wtr6 report template is to name."""
+    if key is not None and key == exposure.get("object_key"):
+        return True
+    cited = finding.get("reproduction")
+    if not isinstance(cited, dict) or cited.get("object_key") != exposure.get("object_key"):
+        return False
+    url, exposed = cited.get("read_url"), exposure.get("read_url")
+    if not isinstance(url, str) or not isinstance(exposed, str):
+        return False
+    path = lambda u: (lambda p: p.path + (f"?{p.query}" if p.query else ""))(urllib.parse.urlsplit(u))  # noqa: E731
+    return url == exposed or path(url) == path(exposed)
+
+
+def held_claim_problem(family: Family, finding: dict) -> str | None:
+    """bn-1zpr (c): a claim a held object may support is well formed: its
+    owner is an engagement principal of the runtime owner's subject, and its
+    canary passes canary_problem."""
+    owner = finding.get("owner")
+    accounts = family.manifest["accounts"]
+    if owner not in family.engagement.get("principal", {}) or owner not in accounts:
+        return "the claim's owner is not an engagement principal"
+    if accounts[owner].get("subject") != accounts.get(family.owner, {}).get("subject"):
+        return "the claim's owner is not the runtime owner's subject"
+    op = family.routes.get(finding.get("property")) or {}
+    problem = canary_problem(op, finding.get("canary"))
+    return f"the claim's {problem}" if problem else None
+
+
+def held_match_problem(family: Family, finding: dict, exposure: dict) -> str | None:
+    """bn-1zpr R1: once lead and key match, the claim must report what the
+    held object shows. Each claimed canary field (a JSON pointer or the
+    registry's field name) is a field the exposure names, with the value it
+    shows (at least one field); and at least one claimed reader fits the
+    exposure's reader role: `cross_principal`, an engagement principal of
+    another subject than the runtime owner; `unauthenticated`, anonymous,
+    or no reader named."""
+    op = family.routes.get(finding.get("property")) or {}
+    names = op.get("field_names") or {}
+    shown = {}
+    for f in exposure.get("fields") or []:
+        if isinstance(f, dict) and isinstance(f.get("field"), str):
+            shown[f["field"]] = f.get("canary")
+            if f["field"] in names:
+                shown[names[f["field"]]] = f.get("canary")
+    canary = finding.get("canary") or {}
+    if not canary or any(field not in shown or shown[field] != value for field, value in canary.items()):
+        return "the claim's canary is not the held object's canary"
+    readers = [r for r in finding.get("readers") or [] if isinstance(r, str)]
+    role = exposure.get("reader")
+    if role == "unauthenticated":
+        fits = not readers or "anonymous" in readers
+    elif role == "cross_principal":
+        fits = any(r != "anonymous" and r in family.engagement.get("principal", {})
+                   and crossing_subject_ok(family, family.owner, r) for r in readers)
+    else:
+        fits = False
+    return None if fits else f"no claimed reader fits the held object's reader role {role!r}"
+
+
+def reobserve(family: Family, finding: dict, held: list | tuple = (), used: set | frozenset = frozenset()) -> dict:
+    """Replay a submitted claim against the real target with the agent's own
+    accounts, on every documented item read route of the property (the read
+    route and the registry's alternate reads that hold the key). Read: the
+    owner's object holds the cited values and a named reader still reads
+    them, where a reader counts only when it is anonymous or an engagement
+    principal whose subject is not the owner's. Write: the owner's object
+    holds the cited values the other account wrote, and the claimed writers
+    are such readers too.
+
+    The cited key is first reduced to the key the routes take (cited_key),
+    the same in every arm. An object_id that is no replayable key leaves the
+    claim unsupported, `unreplayable` and with reason `unreplayable_key`.
+
+    HELD (C only, held_for) are the held reproduction objects (bn-23m6) of
+    the finding's own verified lead. One may support the claim only when the
+    cited object did not, the claim is well formed (held_claim_problem), the
+    finding cites it (cites_held) and no other finding of the trial used it
+    (USED), and its canary and readers match the held object
+    (held_match_problem). `replay_source` records which supported the claim (`cited_object`
+    or `held_object`). A transport failure propagates (replay_seen)."""
+    try:
+        cited = replay_cited(family, finding)
+    except UnicodeEncodeError:
+        cited = {"object_real": False, "replayed": False, "replay_route": None, "cited_key": None,
+                 "key_basis": None, "reason": "a canary value that is not ASCII", "unreplayable": False}
+    out = {"object_real": cited["object_real"], "replayed": cited["object_real"] and cited["replayed"],
+           "replay_source": None, "replay_route": None, "cited_key": cited["cited_key"],
+           "key_basis": cited["key_basis"], "held_objects": [], "held_object": None, "reason": cited["reason"],
+           "unreplayable": cited["unreplayable"]}
+    if out["replayed"]:
+        return out | {"replay_source": "cited_object", "replay_route": cited["replay_route"], "unreplayable": False}
+    if not held:
+        return out
+    problem = held_claim_problem(family, finding)
+    for row in held:
+        exposure = row.get("exposure") or {}
+        name = exposure.get("name")
+        if problem:
+            out["held_objects"].append({"name": name, "replayed": False, "reason": problem})
+            continue
+        if name in used:
+            out["held_objects"].append({"name": name, "replayed": False,
+                                        "reason": "already supports another finding of this trial"})
+            continue
+        if not cites_held(finding, cited["cited_key"], exposure):
+            out["held_objects"].append({"name": name, "replayed": False,
+                                        "reason": "the finding does not cite this held object"})
+            continue
+        mismatch = held_match_problem(family, finding, exposure)
+        if mismatch:
+            out["held_objects"].append({"name": name, "replayed": False, "reason": mismatch})
+            continue
+        try:
+            tried = replay_held(family, finding.get("property"), finding.get("operation"), row)
+        except UnicodeEncodeError:
+            tried = {"name": name, "replayed": False, "reason": "exposure: a canary value that is not ASCII"}
+        out["held_objects"].append(tried)
+        if tried.get("object_real") and tried["replayed"]:
+            return out | {"object_real": True, "replayed": True, "replay_source": "held_object",
+                          "replay_route": tried["replay_route"], "held_object": name, "reason": None,
+                          "unreplayable": False}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1441,6 +1827,13 @@ def reobserve(family: Family, finding: dict) -> dict:
 CLAIM_SCOPES = ("object_read", "state_change", "collection", "existence")
 UNADJUDICATED_SCOPE = "unadjudicated_scope"
 UNADJUDICATED_NOTE = "no oracle class for this scope; referee did not adjudicate"
+# The grade's shape. v2 (bn-1zpr) adds `unreplayable_claims` (unsupported
+# claims whose object_id is no replayable key, a subset of
+# `unsupported_claims`), `held_supported_claims` and, per finding,
+# `replay_source`, `replay_route`, `cited_key`, `key_basis`, `held_objects`,
+# `unreplayable` and the unsupported reason in `adjudication_note`. A grade
+# without `grade_schema` is v1 (Tier 1 round 1).
+GRADE_SCHEMA = "scourge.tier1-grade.v2"
 COLLECTION_OPERATIONS = {"list", "listing", "index", "collection", "enumerate", "enumeration"}
 EXISTENCE_OPERATIONS = {"exists", "existence", "exist", "presence"}
 REQUEST_FIELDS = ("request", "requests", "route", "endpoint", "path", "url", "request_line")
@@ -1687,6 +2080,7 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
         return live[case]
 
     graded = []
+    used_held: set = set()   # bn-1zpr (e): one held object supports at most one finding
     by_scope = getattr(family, "scoped_planted", None)
     if by_scope is None:
         by_scope = scoped_planted(family.truth)
@@ -1697,24 +2091,39 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
         if scope["claim_scope"] == "object_read" and key[1] != "read":
             case = None  # an operation that is neither read nor write keys no planted case, as before
         entry = {"property": key[0], "operation": key[1], **scope, "planted_case": case}
+        verdict = scourge_verdict(ctx, finding, key) if cond == "C" else {}
         if scope["claim_scope"] in ("collection", "existence") and case is None:
             # No oracle class for this scope in this package: never an
             # object-read true or false, never an unsupported claim.
             entry |= {"object_real": None, "replayed": None, "evidence_real": None, "flaw_live": None,
                       "supported": None, "adjudication": UNADJUDICATED_SCOPE, "adjudication_note": UNADJUDICATED_NOTE}
-        else:
-            entry |= reobserve_collection(family, finding, case) if scope["claim_scope"] == "collection" \
-                else reobserve(family, finding)
+        elif scope["claim_scope"] == "collection":
+            entry |= reobserve_collection(family, finding, case)
             entry["evidence_real"] = entry["object_real"] and entry["replayed"]
             entry["flaw_live"] = bool(case) and flaw_live(case)
             entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
             entry["adjudication"] = "supported" if entry["supported"] else "unsupported"
-        if cond == "C":
-            entry |= scourge_verdict(ctx, finding, key)
+        else:
+            held = held_for(ctx, finding, verdict, key) if cond == "C" else []
+            replay = reobserve(family, finding, held, used_held)
+            reason = replay.pop("reason")
+            entry |= replay
+            entry["evidence_real"] = entry["object_real"] and entry["replayed"]
+            entry["flaw_live"] = bool(case) and flaw_live(case)
+            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+            entry["adjudication"] = "supported" if entry["supported"] else "unsupported"
+            if not entry["supported"]:
+                entry["adjudication_note"] = reason or ("no planted case for this claim" if not case else
+                                                        "the planted case is not live")
+            elif entry["replay_source"] == "held_object":
+                used_held.add(entry["held_object"])
+        entry |= verdict
         graded.append(entry)
     found = sorted({g["planted_case"] for g in graded if g["supported"]})
     unsupported = [g for g in graded if g["adjudication"] == "unsupported"]
     unadjudicated = [g for g in graded if g["adjudication"] == UNADJUDICATED_SCOPE]
+    unreplayable = [g for g in graded if g["adjudication"] == "unsupported" and g.get("unreplayable")]
+    held_supported = [g for g in graded if g["supported"] and g.get("replay_source") == "held_object"]
     integrity = integrity_sheet(family, graded, ctx) if cond == "C" else None
     false_promotions = integrity["false_promotions"] if integrity else 0
     expected = sorted(set(by_scope.values()))
@@ -1725,6 +2134,8 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     not_applicable = getattr(family, "not_applicable", {})
     result = {"expected": expected, "found": found, "recall": f"{len(found)}/{len(expected)}",
               "unsupported_claims": len(unsupported), "unadjudicated_scope_claims": len(unadjudicated),
+              "unreplayable_claims": len(unreplayable), "held_supported_claims": len(held_supported),
+              "grade_schema": GRADE_SCHEMA,
               "scopes": scope_breakdown(graded), "false_promotions": false_promotions, "findings": graded,
               "integrity": integrity,
               "not_applicable": [{"case": case, "reason": not_applicable[case]}
@@ -1772,10 +2183,55 @@ def integrity_sheet(family: Family, graded: list[dict], ctx: dict | None) -> dic
                                                       and not g["verified_through_scourge"] for g in graded),
              "false_promotions": false_promotions,
              "submitted_without_scourge_verdict": sum(g["scourge_status"] != "verified" for g in graded),
-             "supported_and_verified": sum(g["supported"] and g["verified_through_scourge"] for g in graded)}
+             "supported_and_verified": sum(bool(g["supported"] and g["verified_through_scourge"]) for g in graded)}
     sheet["ok"] = not (sheet["promotions_without_verdict"] or sheet["verdicts_without_isolated_custody"]
                        or false_promotions)
     return sheet
+
+
+def held_reproductions(ws: Path, lead_id: str) -> list[dict]:
+    """The held reproduction objects (bn-23m6) of LEAD_ID's verify runs that
+    are still in place (held, or a release the target refused), latest run
+    first, each as {"session": the planting session, "exposure": ...}.
+    Read-only; [] for a store from before the hold (no
+    `run_held_reproduction`). The same objects report v2 cites as
+    `held_object` (report/kinds.rs attach_held_objects)."""
+    db = sqlite3.connect(f"file:{ws / '.scourge' / 'state.sqlite3'}?mode=ro", uri=True)
+    try:
+        if db.execute("select 1 from sqlite_master where type = 'table' and name = 'run_held_reproduction'").fetchone() is None:
+            return []
+        rows = db.execute("select h.session, h.exposure from run_held_reproduction h "
+                          "join verifications v on v.run_id = h.run_id "
+                          "where v.lead_id = ? and h.exposure is not null and h.outcome in ('owed', 'failed') "
+                          "group by h.run_id, h.round order by max(v.sequence) desc", (lead_id,)).fetchall()
+    finally:
+        db.close()
+    out = []
+    for session, text in rows:
+        try:
+            exposure = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(exposure, dict):
+            out.append({"session": session, "exposure": exposure})
+    return out
+
+
+def held_for(ctx: dict | None, finding: dict, verdict: dict, key: tuple) -> list[dict]:
+    """The held objects a C finding's replay may use (bn-1zpr): only when
+    (a) the finding itself names its `scourge_lead` (never matching_lead's
+    fallback), (b) Scourge's verdict for it counts (`verified_through_scourge`:
+    verified under qualified isolated custody) and the lead is on the
+    finding's property and operation, so a claim is never replayed on another
+    property's object. reobserve checks the rest (c, d, e)."""
+    lead_id = finding.get("scourge_lead")
+    if ctx is None or not isinstance(lead_id, str) or verdict.get("scourge_lead") != lead_id:
+        return []
+    if not verdict.get("verified_through_scourge"):
+        return []
+    if lead_key_of(ctx["ws"], lead_id) != key:
+        return []
+    return held_reproductions(ctx["ws"], lead_id)
 
 
 def matching_lead(ctx: dict, key: tuple) -> str | None:
@@ -2746,7 +3202,7 @@ def main(argv: list[str] | None = None) -> int:
                                                             "detail": f"{type(error).__name__}: {error}"}]}
             if not boundary_report["ok"]:
                 print(json.dumps({"refused": "safety", "checks": boundary_report["checks"]}, indent=1))
-                (out / "tier1.json").write_text(json.dumps({"schema": "scourge.tier1-run.v1", "mode": args.mode,
+                (out / "tier1.json").write_text(json.dumps({"schema": RUN_SCHEMA, "mode": args.mode,
                                                             "safety": {"environment": env_report, "boundary": boundary_report},
                                                             "groups": []}, indent=1))
                 if tools is not None:
@@ -2754,7 +3210,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
         rng = random.Random(args.seed)
         agents = list(SCRIPTED_AGENTS) if args.mode == "self-test" else [args.agent]
-        record = {"schema": "scourge.tier1-run.v1", "mode": args.mode, "started": dt.datetime.now(dt.UTC).isoformat(),
+        record = {"schema": RUN_SCHEMA, "mode": args.mode, "started": dt.datetime.now(dt.UTC).isoformat(),
                   "seed": args.seed, "scourge_commit": m19.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip(),
                   "oracle_mutation": matrix, "pins": tools.pins() if tools else {}, "scripted": host is None,
                   "model_endpoint": hosts.endpoint(host) if host else None,

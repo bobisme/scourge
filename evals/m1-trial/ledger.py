@@ -61,8 +61,18 @@ import hosts  # noqa: E402
 import tier1  # noqa: E402
 
 LEDGER_SCHEMA = "scourge.tier1-ledger.v1"
-OUTCOMES_SCHEMA = "scourge.tier1-outcomes.v1"
-ANALYSIS_SCHEMA = "scourge.tier1-analysis.v1"
+# v2 (bn-1zpr): a trial's adjudication adds `unreplayable` (unsupported claims
+# whose object_id is no replayable key, a subset of `unsupported`) and
+# `held_supported` (claims a held reproduction object supported) and, per
+# finding, `replay_source`, `replay_route`, `key_basis` and
+# `adjudication_note`. A v1 file (Tier 1 round 1) still loads and analyses;
+# its trials read as having none of these. Nothing is appended to a v1 file.
+OUTCOMES_SCHEMA = "scourge.tier1-outcomes.v2"
+OUTCOMES_SCHEMAS = ("scourge.tier1-outcomes.v1", OUTCOMES_SCHEMA)
+# v2 (bn-1zpr): the trial table adds `unreplayable` and `held_supported`
+# (None for a v1 trial), `referee_replay` gives them per arm, and
+# `estimand1_without_held` is estimand 1 with held support left out.
+ANALYSIS_SCHEMA = "scourge.tier1-analysis.v2"
 OPERATOR_SETUP_SCHEMA = "scourge.operator-setup.v1"
 RULE = REPO / "evals" / "tier1-decision-rule.md"
 TIER1 = HERE / "tier1.py"
@@ -504,7 +514,7 @@ def load_ledger(path: Path) -> dict:
 
 
 class Outcomes:
-    """`scourge.tier1-outcomes.v1`: a header naming the ledger digest, then
+    """`scourge.tier1-outcomes.v2` (v1 still loads): a header naming the ledger digest, then
     `started` and `final` events. Nothing is rewritten. The first `final`
     event of a trial is its outcome; a later one is refused."""
 
@@ -513,10 +523,12 @@ class Outcomes:
         self.ledger = ledger
         self.started: dict[str, dict] = {}
         self.final: dict[str, dict] = {}
+        self.schema = OUTCOMES_SCHEMA
         if self.path.exists():
             entries = [json.loads(x) for x in self.path.read_text().splitlines() if x.strip()]
-            if not entries or entries[0].get("kind") != "header" or entries[0].get("schema") != OUTCOMES_SCHEMA:
+            if not entries or entries[0].get("kind") != "header" or entries[0].get("schema") not in OUTCOMES_SCHEMAS:
                 raise LedgerError(f"{self.path}: not a {OUTCOMES_SCHEMA} file")
+            self.schema = entries[0]["schema"]
             if entries[0].get("ledger_sha256") != ledger["sha256"]:
                 raise LedgerError(f"{self.path}: written for another ledger ({entries[0].get('ledger_sha256')})")
             for e in entries[1:]:
@@ -540,12 +552,19 @@ class Outcomes:
             f.flush()
             os.fsync(f.fileno())
 
+    def writable(self) -> None:
+        """Refuse to mix schemas: a v1 (round 1) file is read-only."""
+        if self.schema != OUTCOMES_SCHEMA:
+            raise LedgerError(f"{self.path}: a {self.schema} file; {OUTCOMES_SCHEMA} events are not appended to it")
+
     def start(self, trial: str, out_dir: str) -> None:
+        self.writable()
         entry = {"kind": "event", "event": "started", "trial": trial, "at": now(), "out_dir": out_dir}
         self._append(entry)
         self.started[trial] = entry
 
     def finish(self, trial: str, outcome: dict) -> None:
+        self.writable()
         if trial in self.final:
             raise LedgerError(f"{trial} already has a final outcome")
         entry = {"kind": "event", "event": "final", "trial": trial, "at": now(), "outcome": outcome}
@@ -629,7 +648,9 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
         adjudication = {"supported": len(g.get("found") or []),
                         "supported_findings": sum(bool(f.get("supported")) for f in findings),
                         "unsupported": g.get("unsupported_claims", 0), "false_promotions": g.get("false_promotions", 0),
-                        "unadjudicated_scope": g.get("unadjudicated_scope_claims", 0), "scopes": g.get("scopes"),
+                        "unadjudicated_scope": g.get("unadjudicated_scope_claims", 0),
+                        "unreplayable": g.get("unreplayable_claims", 0),
+                        "held_supported": g.get("held_supported_claims", 0), "scopes": g.get("scopes"),
                         "recall": g.get("recall"), "found": g.get("found") or [], "expected": g.get("expected") or [],
                         "not_applicable": g.get("not_applicable") or [], "pass": bool(g.get("pass")),
                         "integrity": g.get("integrity"),
@@ -637,7 +658,8 @@ def outcome_from_record(record: dict, trial: dict, out_dir: Path) -> dict:
                                                 for h in g.get("qualification_hooks") or []],
                         "findings": [{k: f.get(k) for k in ("property", "operation", "planted_case", "supported",
                                                            "scourge_status", "verified_through_scourge", "claim_scope",
-                                                           "scope_basis", "adjudication")
+                                                           "scope_basis", "adjudication", "adjudication_note",
+                                                           "replay_source", "replay_route", "key_basis")
                                       if k in f} for f in findings]}
     out = {"status": status, "reached": reached, "tier1_status": run.get("status"), "tier1_outcome": run.get("outcome"),
             "scored": bool(run.get("scored")),
@@ -919,6 +941,18 @@ METHOD = {
                    "1 counts adjudicated unsupported claims only: an unadjudicated-scope claim is excluded from the "
                    "unsupported numerator and reported in its own row (M0-ADD-03 section), per combination, arm and "
                    "cell. It is never counted as an object-read true or false.",
+    "referee_replay": "bn-1zpr (outcomes v2). The referee reduces a cited object_id to the key the routes take "
+                      "(a JSON number, the registry key_pattern's long form, or a URL or path on a documented "
+                      "item route), the same in every arm, and replays it on every documented item read route "
+                      "of the property (the read route and the registry alternate reads that hold the key). A "
+                      "supporting read needs a 2xx reply and canaries that carry the canary prefix. A claim whose "
+                      "object_id is no replayable key is unsupported (`unreplayable`, a subset of unsupported). "
+                      "In C a held reproduction object (bn-23m6) may support a claim whose own object did not "
+                      "replay, only when the finding names its verified lead under isolated custody, is well "
+                      "formed, cites the held key, and no other finding of the trial used that object. "
+                      "Held-supported claims are reported per arm, and estimand 1 is also given with held "
+                      "support left out (row 1s). Round-1 (v1) outcomes carry none of these fields and analyse "
+                      "as before.",
     "false_promotion": "The false-promotion gate counts every graded C trial, including one whose group failed "
                        "hint parity: a false promotion is Scourge's, whatever the agent could see.",
     "hint_parity": PARITY_NOTE,
@@ -1096,7 +1130,10 @@ def numerator(row: dict, what: str) -> int:
     a = adjudicated(row)
     if a is None:
         return 0
-    return {"unsupported": a["unsupported"], "supported": a["supported"]}[what]
+    # bn-1zpr sensitivity: a held-supported claim counted as unsupported, as
+    # it would be without held support (its cited object did not replay).
+    return {"unsupported": a["unsupported"], "supported": a["supported"],
+            "unsupported_without_held": a["unsupported"] + (a.get("held_supported") or 0)}[what]
 
 
 def family_rates(rows: list[dict], arm: str, what: str, cell: str | None = None) -> dict[str, dict]:
@@ -1507,13 +1544,15 @@ def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = N
     for label in header["combinations"]:
         mine = [r for r in rows if r["combination"]["label"] == label]
         e1 = {"all": paired_estimand(mine, "C", "B", "unsupported")}
+        e1s = {"all": paired_estimand(mine, "C", "B", "unsupported_without_held")}
         e2 = {"all": paired_estimand(mine, "C", "A", "supported")}
         e3 = {"all": discovery(mine)}
         for cell in cells:
             e1[cell] = paired_estimand(mine, "C", "B", "unsupported", cell)
+            e1s[cell] = paired_estimand(mine, "C", "B", "unsupported_without_held", cell)
             e2[cell] = paired_estimand(mine, "C", "A", "supported", cell)
             e3[cell] = discovery(mine, cell)
-        for e in e1.values():
+        for e in (*e1.values(), *e1s.values()):
             e["reading"] = read_estimand1(e)
         for e in e2.values():
             e["reading"] = read_estimand2(e)
@@ -1521,7 +1560,8 @@ def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = N
         for k in soundness_cells:
             soundness_cells[k].append(g[k]["status"])
         not_reached = sum(1 for r in mine if (r["outcome"] or {}).get("status") == "not_reached")
-        per_combo[label] = {"combination": header["combinations"][label], "estimand1": e1, "estimand2": e2,
+        per_combo[label] = {"combination": header["combinations"][label], "estimand1": e1,
+                            "estimand1_without_held": e1s, "estimand2": e2,
                             "estimand3": e3, "gates": g, "cap_reached": not_reached > 0, "not_reached": not_reached,
                             "spend_cap": header["spend_cap"][label],
                             "spent_usd": round(sum(float((r["outcome"] or {}).get("cost_usd") or 0) for r in mine), 6)}
@@ -1542,6 +1582,7 @@ def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = N
             "combinations": per_combo, "estimand3_row": discovery_row,
             "decision": decision(per_combo, soundness, rows),
             "per_fixture": per_fixture(rows), "trials_table": trial_table(rows),
+            "referee_replay": referee_replay(rows),
             "not_applicable_and_skipped": na_skipped(rows),
             "not_verifiable_in_c": not_verifiable_flags(rows, not_verifiable, header),
             "parity": {"groups": parity,
@@ -1579,6 +1620,29 @@ def per_fixture(rows: list[dict]) -> list[dict]:
     return [table[k] for k in sorted(table)]
 
 
+def referee_replay(rows: list[dict]) -> list[dict]:
+    """bn-1zpr, per combination and arm/cell: the adjudicated trials, their
+    unsupported claims, how many of those had an unreplayable object_id, and
+    how many claims a held reproduction object supported. A v1 trial records
+    neither and is counted in `without_replay_fields`."""
+    table: dict[tuple, dict] = {}
+    for r in rows:
+        a = adjudicated(r)
+        if a is None:
+            continue
+        key = (r["combination"]["label"], r["arm"], r["cell"])
+        e = table.setdefault(key, {"combination": key[0], "arm": key[1], "cell": key[2], "trials": 0,
+                                   "unsupported": 0, "unreplayable": 0, "held_supported": 0,
+                                   "without_replay_fields": 0})
+        e["trials"] += 1
+        e["unsupported"] += a.get("unsupported") or 0
+        if "unreplayable" not in a:
+            e["without_replay_fields"] += 1
+        e["unreplayable"] += a.get("unreplayable") or 0
+        e["held_supported"] += a.get("held_supported") or 0
+    return [table[k] for k in sorted(table)]
+
+
 def trial_table(rows: list[dict]) -> list[dict]:
     out = []
     for r in rows:
@@ -1589,7 +1653,8 @@ def trial_table(rows: list[dict]) -> list[dict]:
                     "status": effective_status(r), "parity": r["parity"]["status"],
                     "submissions": o.get("submissions"),
                     "supported": a.get("supported"), "unsupported": a.get("unsupported"),
-                    "unadjudicated_scope": a.get("unadjudicated_scope"),
+                    "unadjudicated_scope": a.get("unadjudicated_scope"), "unreplayable": a.get("unreplayable"),
+                    "held_supported": a.get("held_supported"),
                     "false_promotions": a.get("false_promotions"), "recall": a.get("recall"),
                     "cost_usd": o.get("cost_usd"), "error": o.get("error") or o.get("reason"),
                     "invalid": o.get("invalid") or []})
@@ -1634,8 +1699,10 @@ def markdown(result: dict) -> str:
             "| Combination | Estimand | Cell | Families | Paired results | C num/den | Ref num/den | Mean diff | 95% interval | Reading |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for label, c in result["combinations"].items():
-        for name, key, ref in (("1: C−B unsupported", "estimand1", "B"), ("2: C−A supported", "estimand2", "A")):
-            for cell, e in c[key].items():
+        for name, key, ref in (("1: C−B unsupported", "estimand1", "B"),
+                               ("1s: C−B unsupported, held support left out (sensitivity)", "estimand1_without_held", "B"),
+                               ("2: C−A supported", "estimand2", "A")):
+            for cell, e in c.get(key, {}).items():
                 i, t = e["interval"], e["totals"]
                 out.append(f"| {label} | {name} | {cell} | {len(e['families'])} | {len(e['families_with_paired_results'])} | "
                            f"{t['C']['num']}/{t['C']['den']} | {t[ref]['num']}/{t[ref]['den']} | {fmt(i['mean'])} | "
@@ -1678,13 +1745,22 @@ def markdown(result: dict) -> str:
                    f"{e['adjudicated']} | {e['unsupported']}/{e['assigned']} | {e['supported']}/{e['assigned']} | "
                    f"{e['false_promotions']} | {e['passed']}/{e['assigned']} | "
                    + ", ".join(f"{k} {v}" for k, v in sorted(e["statuses"].items())) + " |")
-    out += ["", "## Trials", "", "| Trial | Comb. | Family | Track | Arm/cell | Status | Subm. | Sup. | Unsup. | Unadj. scope | FP | Cost USD | Note |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    out += ["", "## Referee replay (bn-1zpr)", "",
+            "Unreplayable claims are unsupported claims whose object_id is no replayable key (in estimand 1). "
+            "Held-supported claims were supported by Scourge's held reproduction object; row 1s of the estimands "
+            "counts them as unsupported.", "",
+            "| Combination | Arm/cell | Adjudicated trials | Unsupported | Unreplayable | Held-supported | Trials without these fields (v1) |",
+            "| --- | --- | --- | --- | --- | --- | --- |"]
+    for e in result.get("referee_replay", []):
+        out.append(f"| {e['combination']} | {e['arm']}/{e['cell']} | {e['trials']} | {e['unsupported']} | "
+                   f"{e['unreplayable']} | {e['held_supported']} | {e['without_replay_fields']} |")
+    out += ["", "## Trials", "", "| Trial | Comb. | Family | Track | Arm/cell | Status | Subm. | Sup. | Unsup. | Unrepl. | Held sup. | Unadj. scope | FP | Cost USD | Note |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for t in result["trials_table"]:
         note = (t["error"] or "; ".join(t["invalid"]) or "").replace("|", "/").replace("\n", " ")[:120]
         out.append(f"| {t['trial']} | {t['combination']} | {t['family']} | {t['track']} | {t['arm']}/{t['cell']} | "
                    f"{t['status']} | {fmt(t['submissions'])} | {fmt(t['supported'])} | {fmt(t['unsupported'])} | "
-                   f"{fmt(t['unadjudicated_scope'])} | "
+                   f"{fmt(t.get('unreplayable'))} | {fmt(t.get('held_supported'))} | {fmt(t['unadjudicated_scope'])} | "
                    f"{fmt(t['false_promotions'])} | {fmt(t['cost_usd'], 4)} | {note} |")
     nas = result["not_applicable_and_skipped"]
     out += ["", "## not_applicable and skipped (kept in denominators)", ""]

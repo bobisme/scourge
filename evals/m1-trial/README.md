@@ -314,6 +314,57 @@ supported nor unsupported, it is not in `unsupported_claims` or `found`, and it
 does not fail the pass. The grade counts these claims in
 `unadjudicated_scope_claims` and in the per-scope `scopes` breakdown.
 
+**Referee replay (bn-1zpr, grade `scourge.tier1-grade.v2`).** `reobserve`
+first reduces the cited `object_id` to the key the routes take (`cited_key`),
+by the same code in arms A, B and C. The accepted forms are a JSON number; the
+registry's `key_pattern` around a key (the API's long form); a URL or path on
+one of the property's documented item routes, or one that holds the long form;
+and otherwise a value with no whitespace, sent as cited (PATH_SAFE encoding).
+Any other `object_id` (none, empty, prose, a list, an object, a boolean, a URL
+on a route the property does not document) is `unsupported` with reason
+`unreplayable_key`, and the grade also counts it in `unreplayable_claims` (a
+subset of `unsupported_claims`).
+
+The replay runs on every documented item read route of the property: the read
+route, and each registry `alt_reads` route whose path holds `{id}`. A list,
+page or export route without the key never supports an object claim. A read
+supports only with a 2xx reply. Each canary must be an ASCII string that
+starts with the operation's `canary_prefix` and has at least 8 characters after
+it, or at least 12 characters when there is no prefix.
+
+In C, a held reproduction object (bn-23m6), read-only from the arm's store
+(`run_held_reproduction`, the object report v2 cites as `held_object`), may
+support a claim whose own object did not replay. It does so only when all of
+these hold:
+
+- (a) the finding names its own `scourge_lead`;
+- (b) the lead is `verified_through_scourge` and on the finding's property and
+  operation;
+- (c) the claim's owner is an engagement principal of the runtime owner's
+  subject, and its canary is valid;
+- (d) the finding cites the object: either its reduced `object_id` is the held
+  key, or it carries `reproduction: {"object_key": KEY, "read_url": URL or
+  path}`, the form bn-wtr6's template is to name;
+- (e) no other finding of the trial used that object;
+- (f) the claim reports what the object shows: each claimed canary field (a
+  pointer or the registry field name) has the exposed value, with at least one
+  field; and at least one claimed reader fits the exposure's reader role
+  (`cross_principal`: an engagement principal of another subject;
+  `unauthenticated`: anonymous, or no reader named).
+
+The held object is read on its exposed route, which must be a documented item
+read route. It is read as the account that planted it, recovered from the
+hold's `session` (`P-verify` for a dedicated verifier account, else `P`), or
+as the runtime owner (the same subject) when the session names no principal.
+The readers come from the exposure's role.
+
+Each finding records `replay_source` (`cited_object` or `held_object`),
+`replay_route`, `cited_key`, `key_basis` and `held_objects`. The reason for an
+unsupported claim is in `adjudication_note`. The grade counts held support in
+`held_supported_claims`. The analysis reports both counts per arm and gives
+estimand 1 with held support left out (row 1s). A transport failure still
+propagates and records the trial as an error.
+
 Both hosts run in one bubblewrap jail (`run.jail_base`, shared with M1.9's
 sandbox and the `bwrap_boundary` probe): the system read-only, empty `/tmp`
 and `/home`, the session root (host home, temp, config), the arm directory and
@@ -419,7 +470,9 @@ overwritten.
 binary, every package digest and the rule are unchanged. Each trial is one
 `tier1.py --mode run` invocation with the trial's package, condition, track,
 cell, agent, budget and the pins, in `--out-root/TRIAL`. Outcomes go to an
-append-only file (`scourge.tier1-outcomes.v1`, bound to the ledger's digest):
+append-only file (`scourge.tier1-outcomes.v2`, bound to the ledger's digest;
+a round-1 `v1` file still loads and analyses, without the bn-1zpr fields, and
+nothing is appended to it):
 a `started` event before the launch and one `final` event. Resume: a final
 trial is skipped; a started trial with no final is `interrupted` (unsettled
 and invalid, bn-3rtt and M0-ADD-02), counted and never rerun, unless its
