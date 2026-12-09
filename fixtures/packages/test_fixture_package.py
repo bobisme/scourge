@@ -736,6 +736,40 @@ policy = "Only a note's owner may read it."
 NATIVE = {key: fp.os.environ.get(f"SCOURGE_NATIVE_{key.upper()}") for key in ("teapot", "investigation")}
 
 
+class AgentAccounts(unittest.TestCase):
+    """bn-s6xw: the agent accounts file describes each credential the way
+    the target takes it, from the package's [auth] block."""
+
+    ACCOUNT = {"audience": "agent", "username": "amy", "password": "s3cret", "subject": "amy"}
+
+    def test_an_api_key_target_gets_a_token_and_its_header_never_a_password(self):
+        manifest = {"auth": {"kind": "api_key", "header": ["Authorization", "Token {token}"]}}
+        entry = fp.agent_account(manifest, self.ACCOUNT, Path("/nonexistent"))
+        self.assertEqual(entry, {"username": "amy", "api_token": "s3cret",
+                                 "auth_header": "Authorization: Token s3cret"})
+
+    def test_a_login_target_gets_the_password_and_identifiers_the_login_derives(self):
+        manifest = {"auth": {"kind": "bearer_token", "header": ["Authorization", "Token {token}"],
+                             "login": {"request": "POST /login", "body": {
+                                 "user": {"email": "{username}@example.invalid", "password": "{password}"}}}}}
+        entry = fp.agent_account(manifest, self.ACCOUNT, Path("/nonexistent"))
+        self.assertEqual(entry, {"username": "amy", "password": "s3cret", "email": "amy@example.invalid"})
+
+    def test_a_plain_username_login_adds_nothing_and_also_steps_are_read(self):
+        manifest = {"auth": {"kind": "cookie_session",
+                             "login": {"request": "POST /login", "body": {"_username": "{username}",
+                                                                          "_password": "{password}"}},
+                             "also": [{"kind": "bearer_token", "login": {"request": "POST /token", "body": {
+                                 "username": "{username}", "password": "{password}",
+                                 "login_hint": "user:{username}"}}}]}}
+        entry = fp.agent_account(manifest, self.ACCOUNT, Path("/nonexistent"))
+        self.assertEqual(entry, {"username": "amy", "password": "s3cret", "login_hint": "user:amy"})
+
+    def test_no_auth_block_keeps_the_old_shape(self):
+        self.assertEqual(fp.agent_account({}, self.ACCOUNT, Path("/nonexistent")),
+                         {"username": "amy", "password": "s3cret"})
+
+
 @unittest.skipUnless(fp.os.environ.get("SCOURGE_BIN") and all(NATIVE.values()),
                      "native: needs SCOURGE_BIN and the pinned Teapot and Investigation; "
                      "run `just fixture-package-native-binding TEAPOT INVESTIGATION`")

@@ -448,7 +448,7 @@ def capture_view(root: Path, base: list[str], family: Family) -> dict:
 # The agent accounts file is written fresh by every invocation (fp.prepare):
 # a `password_file` account gets a newly generated password each time. Parity
 # across invocations compares that file with these values masked.
-GENERATED_ACCOUNT_FIELDS = ("password",)
+GENERATED_ACCOUNT_FIELDS = ("password", "api_token", "auth_header")
 ACCOUNT_MASK = "<generated per invocation>"
 MASKING_RULE = (f"in the agent accounts file, the value of each account's {', '.join(GENERATED_ACCOUNT_FIELDS)} "
                 f"field is replaced with {ACCOUNT_MASK!r} and the file is digested as canonical JSON (sorted keys, "

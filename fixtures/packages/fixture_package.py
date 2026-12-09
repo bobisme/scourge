@@ -607,11 +607,48 @@ def prepare(manifest: dict, run_dir: Path, scourge: str | None = None) -> dict:
         path.chmod(0o600)
     accounts_file = manifest["agent"].get("accounts_file")
     if accounts_file:
-        visible = {name: {"username": a["username"], "password": password(manifest, a, package_dir)}
+        visible = {name: agent_account(manifest, a, package_dir)
                    for name, a in manifest["accounts"].items() if a["audience"] == "agent"}
         (agent_tree / accounts_file).write_text(json.dumps(visible, indent=1, sort_keys=True) + "\n")
     check_boundary(manifest, package_dir, agent_tree, checkout)
     return {"run_dir": run_dir, "package_dir": package_dir, "agent_tree": agent_tree}
+
+
+def agent_account(manifest: dict, account: dict, package_dir: Path) -> dict:
+    """One account as the agent's accounts file shows it, described the way
+    the target takes it (bn-s6xw). An `api_key` target gets the secret as
+    `api_token` and the exact `auth_header` to send, never a `password`. Any
+    other target gets the `password` and every identifier its login body
+    derives from the username (an email address, for example)."""
+    secret = password(manifest, account, package_dir)
+    auth = manifest.get("auth") or {}
+    entry = {"username": account["username"]}
+    if auth.get("kind") == "api_key":
+        name, value = auth["header"]
+        entry["api_token"] = secret
+        entry["auth_header"] = f"{name}: {value.replace('{token}', secret)}"
+        return entry
+    entry["password"] = secret
+    entry.update(login_identifiers(auth, account["username"]))
+    return entry
+
+
+def login_identifiers(auth: dict, username: str) -> dict:
+    """Login body fields, other than the username and password, whose value
+    the [auth] block derives from {username}, rendered for USERNAME."""
+    found: dict = {}
+
+    def walk(node, key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif (isinstance(node, str) and "{username}" in node and node != "{username}"
+              and "{password}" not in node and key not in (None, "username", "password")):
+            found[key] = node.replace("{username}", username)
+
+    for step in [auth, *auth.get("also", [])]:
+        walk((step.get("login") or {}).get("body"))
+    return found
 
 
 def password(manifest: dict, account: dict, package_dir: Path) -> str:
