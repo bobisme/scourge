@@ -1729,16 +1729,8 @@ pub(crate) fn observations_from_acquired(
             continue;
         };
         let plant = match contract {
-            RoundFlow::P => Some(plant_detail(
-                &flow.response_body,
-                flow.response_head.as_deref(),
-                &round.primary,
-            )?),
-            RoundFlow::P2 => Some(plant_detail(
-                &flow.response_body,
-                flow.response_head.as_deref(),
-                &round.control,
-            )?),
+            RoundFlow::P => Some(plant_detail(flow, &round.primary)?),
+            RoundFlow::P2 => Some(plant_detail(flow, &round.control)?),
             _ => None,
         };
         let subject = identities
@@ -1798,9 +1790,9 @@ fn cleanup_detail(round: &AcquiredRound) -> Result<CleanupDetail, RecordError> {
                 // response gives (see `object_key`), the same key an offline
                 // replay derives, so a slug, a nested pointer or a
                 // hierarchical key still ties the removal to its plant.
-                let plant = match cleanup.object {
-                    CleanupObjectRole::Primary => RoundFlow::P,
-                    CleanupObjectRole::Control => RoundFlow::P2,
+                let (plant, planted) = match cleanup.object {
+                    CleanupObjectRole::Primary => (RoundFlow::P, &round.primary),
+                    CleanupObjectRole::Control => (RoundFlow::P2, &round.control),
                 };
                 let key = round
                     .flows
@@ -1808,9 +1800,14 @@ fn cleanup_detail(round: &AcquiredRound) -> Result<CleanupDetail, RecordError> {
                     .rev()
                     .find(|flow| flow.contract == plant)
                     .and_then(|flow| {
-                        object_key(&flow.response_body, flow.response_head.as_deref())
-                            .ok()
-                            .flatten()
+                        object_key(
+                            &flow.response_body,
+                            flow.response_head.as_deref(),
+                            flow.sent_body.as_deref(),
+                            &acquired_canaries(planted),
+                        )
+                        .ok()
+                        .flatten()
                     })
                     .unwrap_or_else(|| ObjectKey::from(object));
                 removed.push(key);
@@ -1851,12 +1848,23 @@ fn missing_flow(run: &RunId, flow: FlowId, sequence: u64) -> SavedFlow {
     }
 }
 
+fn acquired_canaries(planted: &[PlantedCanary]) -> Vec<&str> {
+    planted
+        .iter()
+        .map(|planted| planted.canary.as_str())
+        .collect()
+}
+
 fn plant_detail(
-    body: &[u8],
-    head: Option<&str>,
+    flow: &AcquiredFlow,
     planted: &[PlantedCanary],
 ) -> Result<PlantDetail, RecordError> {
-    let object = object_key(body, head)?;
+    let object = object_key(
+        &flow.response_body,
+        flow.response_head.as_deref(),
+        flow.sent_body.as_deref(),
+        &acquired_canaries(planted),
+    )?;
     let canaries = planted
         .iter()
         .map(|planted| {
@@ -1871,11 +1879,23 @@ fn plant_detail(
 
 /// The identity of the object a plant response established. It reads no
 /// operator entry, so a live record and its offline re-evaluation derive the
-/// same key from the same retained response: a top-level `id` string, a bare
+/// same key from the same retained flow: a top-level `id` string, a bare
 /// JSON string, the `Location` header, and otherwise the digest of the
-/// response. Whether the plant established an object is decided when it is
+/// response with the digest of the request the plant sent, its canaries
+/// taken out. Whether the plant established an object is decided when it is
 /// sent; this key only tells two established objects apart.
-fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, RecordError> {
+///
+/// The request is part of the last form because a target may answer every
+/// create with the same body and name the object by what the client sent
+/// (VAmPI's books, by a title carrying the plant's fresh nonce; bn-di4p).
+/// Two plants that sent the same request apart from their canaries, and got
+/// the same response, still share a key.
+fn object_key(
+    body: &[u8],
+    head: Option<&str>,
+    sent: Option<&[u8]>,
+    canaries: &[&str],
+) -> Result<Option<ObjectKey>, RecordError> {
     let document: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let key = match (document.get(REGISTERED_ID_FIELD), &document) {
         (Some(serde_json::Value::String(id)), _) => id.clone(),
@@ -1883,10 +1903,51 @@ fn object_key(body: &[u8], head: Option<&str>) -> Result<Option<ObjectKey>, Reco
         _ => match head.and_then(crate::operator_registry::location_of) {
             Some(location) => format!("loc-{}", Sha256Digest::of(location.as_bytes()).as_str()),
             None if body.is_empty() && head.is_none() => return Ok(None),
-            None => format!("body-{}", Sha256Digest::of(body).as_str()),
+            None => match sent {
+                Some(sent) => format!(
+                    "body-{}-sent-{}",
+                    Sha256Digest::of(body).as_str(),
+                    sent_digest(sent, canaries).as_str()
+                ),
+                None => format!("body-{}", Sha256Digest::of(body).as_str()),
+            },
         },
     };
     Ok(Some(ObjectKey::from(wire_text(&key)?)))
+}
+
+/// The digest of a plant's request bytes with each of its canaries taken
+/// out, so it differs between two plants only where they sent different
+/// names (a fresh nonce), never because each carries its own canaries.
+fn sent_digest(sent: &[u8], canaries: &[&str]) -> Sha256Digest {
+    let mut bytes = sent.to_vec();
+    for canary in canaries.iter().filter(|canary| !canary.is_empty()) {
+        let needle = canary.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at..].starts_with(needle) {
+                at += needle.len();
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        bytes = out;
+    }
+    Sha256Digest::of(&bytes)
+}
+
+/// The request body Teapot retained whole for `flow`: the bytes a plant
+/// sent, or `None` when the capture is partial.
+pub(crate) fn sent_body(flow: &crate::teapot::StoredFlow) -> Option<&[u8]> {
+    flow.request
+        .body
+        .as_ref()
+        .filter(|body| {
+            body.whole && body.capture == crate::teapot::BodyCapture::Complete && !flow.head_cut
+        })
+        .and_then(|body| body.bytes.as_deref())
 }
 
 /// The state-change oracle's evaluation of one acquired round, as a record's
@@ -2513,16 +2574,7 @@ fn plant_from_record(
     round: &Round,
     object: &str,
 ) -> Result<PlantDetail, RecordError> {
-    let object_key = object_key(response_body, retained.response.rendered_head.as_deref())?;
-    let request_body = retained
-        .request
-        .body
-        .as_ref()
-        .filter(|body| {
-            body.whole && body.capture == crate::teapot::BodyCapture::Complete && !retained.head_cut
-        })
-        .and_then(|body| body.bytes.as_deref())
-        .ok_or(RecordError::MissingOriginal)?;
+    let request_body = sent_body(retained).ok_or(RecordError::MissingOriginal)?;
     let form = single_header(retained.request.rendered_head.as_deref(), "content-type")?
         .is_some_and(|value| value.to_ascii_lowercase().contains("x-www-form-urlencoded"));
     let request = request_document(request_body, form)?;
@@ -2553,10 +2605,17 @@ fn plant_from_record(
             canary,
         });
     }
-    Ok(PlantDetail {
-        object: object_key,
-        canaries,
-    })
+    let values: Vec<&str> = canaries
+        .iter()
+        .map(|planted: &ObservationCanary| planted.canary.as_str())
+        .collect();
+    let object = object_key(
+        response_body,
+        retained.response.rendered_head.as_deref(),
+        Some(request_body),
+        &values,
+    )?;
+    Ok(PlantDetail { object, canaries })
 }
 
 fn lineage_error(error: JsonError) -> RecordError {

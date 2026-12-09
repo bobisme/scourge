@@ -221,6 +221,11 @@ class Inputs(unittest.TestCase):
         self.assertEqual(sorted(engagement["principal"]), ["alice", "bob"])
         self.assertEqual(registry["identity"], {"path": "/me", "subject": "/data/username"})
         self.assertEqual(registry["resources"]["books"]["read"], {"method": "GET", "path": "/books/v1/{id}"})
+        # VAmPI's create answers no key: the book is keyed by the fresh title
+        # the plant sent, never by a response pointer (bn-di4p).
+        create = registry["resources"]["books"]["create"]
+        self.assertEqual(create["key"], "sent:book_title")
+        self.assertIn("{nonce}", create["extra"]["book_title"])
         self.assertIn("{commands}", m2_smoke.PROMPT.read_text())
 
     def test_no_account_is_both_an_agent_session_and_a_referee_replay_account(self):

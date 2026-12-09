@@ -48,6 +48,11 @@ const MAX_POINTER_SEGMENTS: usize = 8;
 pub const DEFAULT_POINTER: &str = "/id";
 /// The key rule that reads the `Location` response header.
 pub const KEY_LOCATION: &str = "location";
+/// The prefix of a key rule that names a `create.extra` member: the key is
+/// the value the plant itself sent there, with its fresh `{nonce}` put in,
+/// for a target whose create response names no key at all (VAmPI's
+/// `POST /books/v1` answers only a status message; bn-di4p).
+pub const KEY_SENT: &str = "sent:";
 
 /// One operator-declared route: the HTTP method and the path template. The
 /// only placeholder is a final `{id}` segment.
@@ -576,13 +581,35 @@ impl OperatorRegistry {
                 "must be at most 64 letters, digits, '_', '.', '-', '/' or ':'",
             ));
         }
-        if let Some(key) = &ext.key {
+        if let Some(key) = &ext.key
+            && let Some(member) = key.strip_prefix(KEY_SENT)
+        {
+            // The key is a value the plant sent. Only a fresh nonce in it
+            // makes it name this plant's object and no earlier one.
+            match ext.extra.get(member) {
+                Some(value) if value.contains(NONCE) => {}
+                Some(_) => {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        at("create.key"),
+                        "names a sent create.extra value without {nonce}; a sent key must be fresh for each plant",
+                    ));
+                }
+                None => {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        at("create.key"),
+                        "names sent:NAME, but create.extra has no member NAME",
+                    ));
+                }
+            }
+        } else if let Some(key) = &ext.key {
             check_placeholders(key, &at("create.key"))?;
             if key != KEY_LOCATION && !valid_pointer(&key.replace(NONCE, NONCE_STAND_IN), true) {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
                     at("create.key"),
-                    "must be a JSON pointer such as /data/slug (empty for a bare JSON string) or location",
+                    "must be a JSON pointer such as /data/slug (empty for a bare JSON string), location, or sent:NAME",
                 ));
             }
             // The key can name the plant's own nonce only if the plant sent it.
@@ -1266,11 +1293,25 @@ pub fn extract_key(
 
 /// [`extract_key`] under an entry's whole key rule: where the key is, whether
 /// it may hold `/`, and the pattern that captures it from the value found.
+/// A `sent:NAME` rule reads no response: the key is the `create.extra` value
+/// this plant sent, so `shape` must be the plant's own (nonce put in).
 pub fn extract_key_of(
     shape: &Shape,
     document: Option<&serde_json::Value>,
     head: Option<&str>,
 ) -> Option<String> {
+    if let Some(member) = shape.key.strip_prefix(KEY_SENT) {
+        let (_, sent) = shape.extra.iter().find(|(name, _)| name == member)?;
+        if sent.contains(NONCE) {
+            return None;
+        }
+        let found = sent.clone();
+        let key = match shape.key_pattern.as_deref() {
+            Some(pattern) => key_from_pattern(pattern, &found)?,
+            None => found,
+        };
+        return valid_key(&key, shape.key_slashes).then_some(key);
+    }
     extract_key_by(
         &shape.key,
         &shape.item,
@@ -2436,6 +2477,71 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
         for bad in [&"a".repeat(65)[..], "a b", "a?b", "a\\b", ""] {
             let refusal = with(bad).unwrap_err();
             assert_eq!(refusal.field, "resources.notes.canary_prefix", "{bad:?}");
+        }
+    }
+
+    // -- A key the plant sent (bn-di4p) ---------------------------------------
+
+    /// VAmPI's `POST /books/v1`: the response names no key, and the book is
+    /// read by the title the client sent.
+    const TITLED: &str = r#"
+fields = { secret = "secret" }
+read = { method = "GET", path = "/books/v1/{id}" }
+create = { method = "POST", path = "/books/v1", key = "sent:book_title", extra = { book_title = "scg-{nonce}" } }
+delete = { method = "DELETE", path = "/books/v1/{id}" }
+"#;
+
+    #[test]
+    fn a_sent_key_is_the_title_the_plant_sent_with_its_own_nonce() {
+        let registry = extended(TITLED).unwrap();
+        let shape = registry.shape("notes").unwrap();
+        assert!(shape.uses_nonce());
+        let reply = serde_json::json!({"status": "success", "message": "Book has been added."});
+        let planted = shape.with_nonce("0123abcd");
+        assert_eq!(
+            extract_key_of(&planted, Some(&reply), None).as_deref(),
+            Some("scg-0123abcd")
+        );
+        // The key needs no response at all, and another plant's nonce gives
+        // another key.
+        assert_eq!(
+            extract_key_of(&shape.with_nonce("ffff"), None, None).as_deref(),
+            Some("scg-ffff")
+        );
+        // The unplanted shape still holds the placeholder: no key.
+        assert_eq!(extract_key_of(&shape, Some(&reply), None), None);
+        // A key pattern captures part of the sent value.
+        let patterned = extended(&TITLED.replace(
+            "key = \"sent:book_title\"",
+            "key = \"sent:book_title\", key_pattern = \"scg-{key}\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            extract_key_of(
+                &patterned.shape("notes").unwrap().with_nonce("ab12"),
+                None,
+                None
+            )
+            .as_deref(),
+            Some("ab12")
+        );
+    }
+
+    #[test]
+    fn a_sent_key_without_a_fresh_nonce_is_refused_at_load() {
+        for (entry, problem) in [
+            (
+                TITLED.replace("scg-{nonce}", "scg-fixed"),
+                "without {nonce}",
+            ),
+            (
+                TITLED.replace("sent:book_title", "sent:title"),
+                "has no member NAME",
+            ),
+        ] {
+            let refusal = extended(&entry).unwrap_err();
+            assert_eq!(refusal.field, "resources.notes.create.key", "{entry}");
+            assert!(refusal.problem.contains(problem), "{}", refusal.problem);
         }
     }
 

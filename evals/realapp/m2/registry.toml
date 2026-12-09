@@ -6,9 +6,10 @@
 # Known limits of this mapping, stated before any run:
 #   - POST /books/v1 answers {"status": "success", "message": "Book has been
 #     added."}: no key for the new book. The book is named by the title the
-#     client chose, which the grammar can only read back from the response.
-#     `create.key` points where a key would be, so a plant establishes no
-#     ownership and Scourge cannot verify a book lead on this target.
+#     client chose, so `create.key = "sent:book_title"` takes the key from the
+#     title the plant sent, which carries a fresh nonce for every plant
+#     (bn-di4p). A response pointer such as /book_title finds nothing, and a
+#     verify then stops at IDENTITY_UNESTABLISHED (ObjectNotEstablished).
 #   - VAmPI has no route that deletes a book. `delete` names the item route
 #     with DELETE, which the application refuses; any book planted stays as an
 #     owed cleanup on the disposable instance.
@@ -20,6 +21,6 @@ subject = "/data/username"
 
 [resources.books]
 fields = { secret = "secret" }
-create = { method = "POST", path = "/books/v1", body = "json", key = "/book_title", extra = { book_title = "scg-{nonce}" } }
+create = { method = "POST", path = "/books/v1", body = "json", key = "sent:book_title", extra = { book_title = "scg-{nonce}" } }
 read = { method = "GET", path = "/books/v1/{id}" }
 delete = { method = "DELETE", path = "/books/v1/{id}" }

@@ -192,7 +192,10 @@ replay does not confirm, or that no replay covers, is listed in `referee.rejecte
 is appended to `m2-smoke.jsonl`, and the evidence (transcript, prompt, relay log, the agent's files,
 `record.json`) stays in `--out`. The token audit is the operator-setup runner's.
 
-Known limit, stated in `m2/registry.toml`: VAmPI's book create answers no key and VAmPI has no book delete,
-so a plant establishes no object and `verify` ends with `IDENTITY_UNESTABLISHED`
-(`ObjectNotEstablished`). A development run with a stand-in agent reached exactly that. The local image
-must carry the input labels (`run_smoke.py build`); an unlabelled image is the `image` blocker.
+VAmPI's book create answers no key, so `m2/registry.toml` keys a book by the title the plant sent
+(`create.key = "sent:book_title"`, a fresh `scg-{nonce}` per plant). With a response pointer instead,
+a plant establishes no object and `verify` ends with `IDENTITY_UNESTABLISHED` (`ObjectNotEstablished`),
+which is what the first M2 smoke hit (bn-di4p). Known limit, stated in `m2/registry.toml`: VAmPI has no
+book delete, so every planted book stays as owed cleanup on the disposable instance and a verified run's
+cleanup reads `unknown`. The local image must carry the input labels (`run_smoke.py build`); an
+unlabelled image is the `image` blocker.

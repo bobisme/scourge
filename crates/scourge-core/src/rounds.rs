@@ -224,6 +224,9 @@ pub struct AcquiredFlow {
     /// Teapot's rendered response head, used only to select a compiled body
     /// decoder. It is not proof of wire bytes and is never passed to an oracle.
     pub response_head: Option<String>,
+    /// The request body Teapot retained whole for this flow, when it did. A
+    /// plant's names the object when the response does not (bn-di4p).
+    pub sent_body: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,6 +1557,7 @@ pub(crate) struct Readback {
     pub(crate) status: Option<u16>,
     pub(crate) response_body: Vec<u8>,
     pub(crate) response_head: Option<String>,
+    pub(crate) sent_body: Option<Vec<u8>>,
     pub(crate) completeness: Completeness,
     original: Vec<u8>,
 }
@@ -1828,12 +1832,14 @@ pub(crate) fn teapot_read(teapot: &Teapot, id: u64) -> Result<Readback, RoundErr
     let window = BodyWindow::new(0, 1024 * 1024)?;
     let observation = teapot.read_flow(id, Some(window))?;
     let retained = observation.value.retained_response();
+    let sent_body = crate::verification::record::sent_body(&observation.value).map(<[u8]>::to_vec);
     Ok(Readback {
         id,
         url: observation.value.url,
         method: observation.value.method,
         status: observation.value.status,
         response_body: retained.body,
+        sent_body,
         response_head: observation.value.response.rendered_head,
         completeness: retained.completeness,
         original: observation.evidence.stdout().to_vec(),
@@ -3696,6 +3702,7 @@ fn execute_step<I: RoundIo>(
                             reference: missing,
                             response_body: Vec::new(),
                             response_head: None,
+                            sent_body: None,
                         });
                     }
                     if let UnresolvedDispatch::WithOriginal(failure) = failure {
@@ -3777,6 +3784,7 @@ fn execute_step<I: RoundIo>(
                         reference,
                         response_body: Vec::new(),
                         response_head: None,
+                        sent_body: None,
                     });
                 }
                 FlowReference::Retained(id) => {
@@ -3830,6 +3838,7 @@ fn execute_step<I: RoundIo>(
                         reference,
                         response_body: readback.response_body,
                         response_head: readback.response_head,
+                        sent_body: readback.sent_body,
                     });
                 }
             }
@@ -4271,6 +4280,7 @@ pub(crate) fn plant_response_id(body: &[u8]) -> Option<String> {
         },
         response_body: body.to_vec(),
         response_head: None,
+        sent_body: None,
     };
     object_id(std::slice::from_ref(&flow)).ok()
 }
@@ -4554,6 +4564,7 @@ write = { method = "POST", path = "/api/p/{id}/edit", body = "json", fields = { 
             },
             response_body: body.to_vec(),
             response_head: head.map(str::to_owned),
+            sent_body: None,
         };
         let by_pointer = shape_of(FORM_NOTES);
         // A real application's answer carries more than the key.
@@ -4617,6 +4628,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             },
             response_body: body.to_vec(),
             response_head: None,
+            sent_body: None,
         };
         let shape = shape_of(SLASH_NOTES);
         let key = object_id_for(&[flow(br#"{"name":"projects/p1/uid-9"}"#)], &shape).unwrap();
@@ -4893,6 +4905,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 },
                 response_body: b"finalized flow".to_vec(),
                 response_head: None,
+                sent_body: None,
             }],
             identities: Vec::new(),
             cleanup: Vec::new(),
@@ -4956,6 +4969,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             },
             response_body: br#"{"error":"authentication_required"}"#.to_vec(),
             response_head: None,
+            sent_body: None,
         };
         let mut round = AcquiredRound {
             number: 1,
@@ -5018,6 +5032,10 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
         by_name: Option<BTreeMap<String, String>>,
         /// The process dies at the first removal, before it is sent.
         crash_at_delete: bool,
+        /// A VAmPI-shaped target (bn-di4p): a create stores the object under
+        /// the `book_title` it sent and answers every create with the same
+        /// body, naming no key; Teapot retains each request body.
+        titles: bool,
     }
 
     impl FakeIo {
@@ -5034,6 +5052,13 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 names.insert(name.clone(), id.clone());
                 return serde_json::to_vec(&serde_json::json!({"file": {"id": id, "name": name}}))
                     .unwrap();
+            }
+            if action.method == Method::Post && self.titles {
+                self.next_object += 1;
+                let fields: BTreeMap<String, String> =
+                    serde_json::from_str(action.body.as_deref().unwrap()).unwrap();
+                self.objects.insert(fields["book_title"].clone(), fields);
+                return br#"{"status": "success", "message": "Book has been added."}"#.to_vec();
             }
             if action.method == Method::Post
                 && let Some(upserts) = self.upserts.as_mut()
@@ -5205,6 +5230,10 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                     }),
                     response_body: response,
                     response_head: None,
+                    sent_body: self
+                        .titles
+                        .then(|| action.body.clone().map(String::into_bytes))
+                        .flatten(),
                     completeness: if action.method == Method::Delete
                         && self.partial_delete == Some(self.deletes)
                     {
@@ -6404,6 +6433,98 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
         assert_eq!(io.upserts.unwrap().len(), 1);
     }
 
+    // -- A key the plant sent (bn-di4p) ---------------------------------------
+
+    /// VAmPI's books: the create answers only a status message, and the
+    /// object is read by the title the client chose.
+    const TITLED: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/books/{id}" }
+create = { method = "POST", path = "/app/api/books", key = "sent:book_title", extra = { book_title = "scg-{nonce}" } }
+delete = { method = "DELETE", path = "/app/api/books/{id}" }
+"#;
+
+    fn titled_rounds(entry: &str, rounds: u64) -> Result<Vec<AcquiredRound>, RoundError> {
+        let (manifest, experiment) = fixture();
+        let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        operations.shape = shape_of(entry);
+        operations.collection = operations.shape.collection.clone();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
+        // VAmPI answers a create `200`.
+        let mut io = FakeIo {
+            titles: true,
+            plant_statuses: vec![200; 8],
+            ..FakeIo::default()
+        };
+        let mut state = AcquisitionState::default();
+        let rounds = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            rounds,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )?;
+        // Every round's plants are two distinct objects to the oracle, though
+        // the target answered both creates with the same bytes.
+        for round in &rounds {
+            let observations = crate::verification::record::observations_from_acquired(
+                &run.id,
+                &experiment,
+                round,
+            )
+            .unwrap();
+            let objects: Vec<_> = observations
+                .flows
+                .iter()
+                .filter(|flow| flow.flow.is_plant())
+                .map(|flow| flow.plant.as_ref().unwrap().object.clone().unwrap())
+                .collect();
+            assert_eq!(objects.len(), 2);
+            assert_ne!(objects[0], objects[1], "{objects:?}");
+        }
+        Ok(rounds)
+    }
+
+    #[test]
+    fn a_create_that_names_no_key_is_keyed_by_the_title_the_plant_sent() {
+        let rounds = titled_rounds(TITLED, 2).unwrap();
+        for round in &rounds {
+            for (contract, role) in [
+                (RoundFlow::P, CleanupObjectRole::Primary),
+                (RoundFlow::P2, CleanupObjectRole::Control),
+            ] {
+                let nonce = &round.nonces[&contract];
+                let cleanup = round
+                    .cleanup
+                    .iter()
+                    .find(|cleanup| cleanup.object == role)
+                    .unwrap();
+                assert_eq!(cleanup.ownership, CleanupOwnership::Established);
+                assert_eq!(
+                    cleanup.object_id.as_ref().map(WireText::as_str),
+                    Some(format!("scg-{nonce}").as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_response_pointer_where_the_create_names_no_key_leaves_the_object_unestablished() {
+        // The bn-di4p failure: the key rule points into a response that has
+        // no key, so the verify stops before any read.
+        let pointer = TITLED.replace("key = \"sent:book_title\"", "key = \"/book_title\"");
+        let error = titled_rounds(&pointer, 1).unwrap_err();
+        assert!(
+            matches!(error, RoundError::ObjectNotEstablished),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn a_nonce_in_the_create_path_and_key_is_the_same_value_in_each() {
         let entry = UPSERT
@@ -7389,6 +7510,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                         status: Some(if id == 8 { 401 } else { 200 }),
                         response_body: body,
                         response_head: None,
+                        sent_body: None,
                         completeness: Completeness::Complete,
                         original: format!("exact-relogin-flow-{id}\n").into_bytes(),
                     },
@@ -7506,6 +7628,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 },
                 response_body: br#"{"id":"preexisting-object"}"#.to_vec(),
                 response_head: None,
+                sent_body: None,
             },
             AcquiredFlow {
                 contract: RoundFlow::P,
@@ -7519,6 +7642,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 },
                 response_body: br#"{"id":"new-object""#.to_vec(),
                 response_head: None,
+                sent_body: None,
             },
         ];
         assert!(matches!(
@@ -8486,6 +8610,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                     status: Some(status),
                     response_body: body,
                     response_head: None,
+                    sent_body: None,
                     completeness: Completeness::Complete,
                     original: format!("fixture-flow-{id}\n").into_bytes(),
                 },

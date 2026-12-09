@@ -173,13 +173,7 @@ pub(super) fn observations_from_acquired(
             continue;
         };
         let plant = (contract == RoundFlow::P)
-            .then(|| {
-                plant_detail(
-                    &flow.response_body,
-                    flow.response_head.as_deref(),
-                    &round.primary,
-                )
-            })
+            .then(|| plant_detail(flow, &round.primary))
             .transpose()?;
         let write = round
             .writes

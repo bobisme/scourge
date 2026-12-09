@@ -739,6 +739,7 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
             },
             response_body: live_body,
             response_head: None,
+            sent_body: None,
         });
     }
     let control_cleanup_id = 13;
@@ -765,6 +766,7 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
         },
         response_body: control_cleanup_body,
         response_head: None,
+        sent_body: None,
     });
     let primary_cleanup_flow = flows
         .iter()
@@ -4684,9 +4686,50 @@ pub(crate) fn genuine_record() -> GenuineRecord {
 // -- Replay without the operator entry (bn-x7ep) ------------------------------
 
 #[test]
+fn a_create_answered_with_the_same_bytes_is_told_apart_by_what_the_plant_sent() {
+    // bn-di4p: VAmPI answers every create alike and names the book by the
+    // title the client sent, which carries the plant's fresh nonce.
+    let reply = br#"{"status": "success", "message": "Book has been added."}"#;
+    let key = |sent: Option<&[u8]>, canaries: &[&str]| {
+        object_key(reply, None, sent, canaries).unwrap().unwrap()
+    };
+    let canary_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let canary_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let primary = format!(r#"{{"book_title":"scg-0001","secret":"{canary_a}"}}"#);
+    let control = format!(r#"{{"book_title":"scg-0002","secret":"{canary_b}"}}"#);
+    // Without the request the two plants are one object.
+    assert_eq!(key(None, &[]), key(None, &[]));
+    // With it they are two.
+    assert_ne!(
+        key(Some(primary.as_bytes()), &[canary_a]),
+        key(Some(control.as_bytes()), &[canary_b])
+    );
+    // Two plants that sent the same name, differing only in their canaries,
+    // are still one object: the canaries are taken out.
+    let same = format!(r#"{{"book_title":"scg-0001","secret":"{canary_b}"}}"#);
+    assert_eq!(
+        key(Some(primary.as_bytes()), &[canary_a]),
+        key(Some(same.as_bytes()), &[canary_b])
+    );
+    // A response that names its key is unchanged by the request.
+    assert_eq!(
+        object_key(
+            br#"{"id":"o-1"}"#,
+            None,
+            Some(primary.as_bytes()),
+            &[canary_a]
+        )
+        .unwrap()
+        .unwrap()
+        .as_str(),
+        "o-1"
+    );
+}
+
+#[test]
 fn object_keys_and_subjects_replay_from_the_retained_response_alone() {
     let key = |body: &[u8], head: Option<&str>| {
-        object_key(body, head)
+        object_key(body, head, None, &[])
             .unwrap()
             .map(|key| key.as_str().to_owned())
     };
@@ -4793,6 +4836,7 @@ fn a_removal_is_named_by_the_key_its_plant_response_gives_so_replay_agrees() {
         },
         response_body: body.to_vec(),
         response_head: None,
+        sent_body: None,
     };
     let removal_flow = crate::wire::Flow {
         step: "C.primary.request".parse().unwrap(),
@@ -4823,7 +4867,7 @@ fn a_removal_is_named_by_the_key_its_plant_response_gives_so_replay_agrees() {
         (br#"{"data":{"slug":"my-note"}}"#.as_slice(), "my-note"),
     ] {
         let detail = cleanup_detail(&round(body, key)).unwrap();
-        let replayed = object_key(body, None).unwrap().unwrap();
+        let replayed = object_key(body, None, None, &[]).unwrap().unwrap();
         assert_eq!(detail.removed, vec![replayed]);
     }
     // The compiled key is unchanged.

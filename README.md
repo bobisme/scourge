@@ -641,6 +641,22 @@ path   = "/api/projects/{id}/notes.json?format=full"
   or `"location"` (the `Location` header, matched against the `read` template).
   Absent means `/id`. The key may be a slug or any server-assigned value of
   letters, digits, `-` and `_`. An operator create may answer `200` or `201` when the key rule extracts a key, and `204` only with `key = "location"`; the compiled fixture still answers `201`.
+- `create.key = "sent:NAME"` is for a target whose create response names no
+  key at all and that reads the object by a name the client chose (VAmPI's
+  `POST /books/v1` answers only `{"status": "success", ...}`). The key is the
+  value the plant sent in `create.extra.NAME`, which must name `{nonce}`, so
+  every plant names an object that did not exist before it:
+
+  ```toml
+  create = { method = "POST", path = "/books/v1", key = "sent:book_title", extra = { book_title = "scg-{nonce}" } }
+  ```
+
+  The create must still answer `200` or `201`. `create.key_pattern` and
+  `key_slashes` apply to the sent value as they do to a response value.
+  Registry load refuses, naming `create.key`, a `sent:NAME` whose
+  `create.extra.NAME` is missing or names no `{nonce}`. In the verification
+  record, a plant response that names no key tells the two plants of a round
+  apart by the request each sent, with its canaries taken out (bn-di4p).
 - `{nonce}` is a per-plant value for a target that names (or upserts) an
   object by a name the client chooses. For each plant the verifier mints a
   fresh 32-character hexadecimal nonce and puts the same value in wherever the
