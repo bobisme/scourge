@@ -185,6 +185,34 @@ pub(crate) fn lead_template_words(
     words
 }
 
+/// The `lead add --help` footer. The slots it names come from the compiled
+/// template's own declarations: only a non-property slot declared
+/// `supplied_by` lead is listed, so a slot only the operator supplies never
+/// appears. A lead-suppliable slot can still be bound by the operator's
+/// verifier runtime; the text says so and says what to do (bn-1v4d).
+pub(crate) fn lead_add_after_help() -> &'static str {
+    static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let words = lead_template_words(&BTreeMap::new());
+        let mut supplied = Templates::registry()
+            .iter()
+            .flat_map(|template| template.template.slots.iter())
+            .filter(|(_, declaration)| {
+                declaration.kind != SlotKind::Property
+                    && declaration.supplied_by.contains(&SuppliedBy::Lead)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        supplied.sort_unstable();
+        supplied.dedup();
+        format!(
+            "Example:\n  scourge lead add \"what you saw\" {}\n\nA lead may supply only these slots: {}. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot.\n\nscourge status --details setup lists the declared classes, properties and principals. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.",
+            words.join(" "),
+            supplied.join(", ")
+        )
+    });
+    HELP.as_str()
+}
+
 /// The entry screen's purpose and workflow lines with a catalog-derived lead
 /// line.
 pub(crate) fn workflow(lead: &[String]) -> String {
@@ -1352,5 +1380,25 @@ mod tests {
                 .get("operator_slots")
                 .is_none()
         );
+    }
+
+    // bn-1v4d: the help names only slots the template lets a lead supply,
+    // derived from its declarations, and marks them as runtime-bindable.
+    #[test]
+    fn lead_add_help_names_only_lead_suppliable_slots() {
+        let help = lead_add_after_help();
+        for lead in ["other=PRINCIPAL", "owner=PRINCIPAL"] {
+            assert!(help.contains(&format!("--slot {lead}")), "{help}");
+        }
+        for operator_only in ["read", "plant", "remove"] {
+            assert!(
+                !help.contains(&format!("--slot {operator_only}=")),
+                "{help}"
+            );
+        }
+        assert!(help.contains("only these slots: other, owner."), "{help}");
+        assert!(help.contains("runtime-bound"), "{help}");
+        assert!(help.contains("INPUT_AMBIGUOUS"), "{help}");
+        assert!(!help.contains("[--slot"), "{help}");
     }
 }

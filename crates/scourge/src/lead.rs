@@ -1011,7 +1011,7 @@ fn operator_bound_refusal<'a>(
     let mut response = fail(
         context,
         ErrorCode::InputAmbiguous,
-        "The verifier runtime already binds this principal slot, so a lead cannot supply it.",
+        "The verifier runtime binds a slot you supplied, so a lead cannot supply it. Leave out the slot the advice names and retry.",
     );
     let bindings = operator
         .iter()

@@ -780,10 +780,11 @@ Options:
           Attribution label. It grants no authority
 
 Example:
-  scourge lead add "what you saw" --class web-authz/private-object-read \
-      --property PROPERTY --slot other=PRINCIPAL [--slot owner=PRINCIPAL]
+  scourge lead add "what you saw" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL --slot owner=PRINCIPAL
 
-scourge status --details setup lists the declared classes, properties and principals. Leave out a slot the verifier runtime binds (the demo binds owner); scourge status shows the lead line for this workspace. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.
+A lead may supply only these slots: other, owner. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot.
+
+scourge status --details setup lists the declared classes, properties and principals. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.
 ```
 
 ### `scourge lead set`

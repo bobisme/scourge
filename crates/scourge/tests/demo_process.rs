@@ -1270,7 +1270,7 @@ fn ambiguous_owner(refused: &Value) {
     assert_eq!(refused["error"]["code"], "INPUT_AMBIGUOUS", "{refused}");
     assert_eq!(
         refused["error"]["message"],
-        "The verifier runtime already binds this principal slot, so a lead cannot supply it."
+        "The verifier runtime binds a slot you supplied, so a lead cannot supply it. Leave out the slot the advice names and retry."
     );
     assert_eq!(
         refused["operator_slots"],
