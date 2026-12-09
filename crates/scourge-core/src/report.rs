@@ -679,8 +679,12 @@ pub(crate) fn caveat(
         Status::Lead { .. } => ("lead_only", "A lead is not a finding. No run verified it."),
         Status::Conditional => (
             "conditional",
-            "No admitted policy rule decides this access, or the owner came from the lead. The \
-             observation is not a verified violation.",
+            "Conditional, not a verified violation. Either no admitted policy rule covers this \
+             finding's property and access, or the owner came from the lead. This is an evidence \
+             gap, not a policy question to defer: request an admitted rule (engagement, operator \
+             or scoped document) for the property and access this finding names; the rule's \
+             readers or writers decide it. If the owner came from the lead, a run that \
+             establishes the owner decides it. The finding re-evaluates with no new run.",
         ),
         _ if freshness == Freshness::Historical => (
             "historical",
@@ -1062,5 +1066,37 @@ fn write_finding(out: &mut String, finding: &ReportFinding) {
             let _ = writeln!(out, "- Not tested: {}", code(miss.as_str()));
         }
         out.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod conditional_caveat_tests {
+    use super::*;
+    use crate::verification::status::{Applicability, Computed};
+
+    #[test]
+    fn a_conditional_caveat_asks_for_an_admitted_rule_and_does_not_defer() {
+        let computed = Computed {
+            status: Status::Conditional,
+            applicability: Applicability::AsObserved,
+            status_record: None,
+            deciding_record: None,
+            qualified: true,
+        };
+        let caveat = caveat(&computed, LeadOrigin::Local, None, None, Freshness::Current);
+        assert_eq!(caveat.code, "conditional");
+        for needed in [
+            "request an admitted rule",
+            "engagement, operator or scoped document",
+            "property and access",
+            "not a policy question to defer",
+            "no new run",
+        ] {
+            assert!(caveat.text.contains(needed), "{needed}: {}", caveat.text);
+        }
+        assert!(!caveat.text.contains("No admitted policy rule decides"));
+        // Both views print this one string, so JSON and markdown agree.
+        let json = serde_json::to_value(&caveat).unwrap();
+        assert_eq!(json["text"], caveat.text.as_str());
     }
 }
