@@ -8,7 +8,7 @@
 //! step reports (including login and retry flows) is read by exact ID and
 //! attached to one Investigation capture.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -2610,7 +2610,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         return acquire_state_change_rounds(store, run, operations, specs, mint, io, state);
     }
     let mut rounds = Vec::new();
-    let mut owner_seen = false;
+    let mut owner_seen = BTreeSet::new();
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
@@ -2678,7 +2678,12 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         // cannot create an object is a result of the retest (F-16), so the
         // round keeps its twelve steps and sends nothing it has no object for.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
-        if owner_session_ended(&acquired, &mut owner_seen) && !tolerant {
+        // An owner whose session the target ended during the run is not an
+        // owner who cannot create: a retest stops here as a verify does, so
+        // the refused plant is never read as a regression (bn-xg1p). An
+        // owner never named from the first round still plants and reads as
+        // the retest's regression signal.
+        if owner_session_ended(&acquired, origin, &mut owner_seen) {
             return Err(RoundError::OwnerSessionEnded);
         }
         let acquisition: Result<(), RoundError> = (|| {
@@ -2857,6 +2862,13 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             .filter(|cleanup| cleanup.round == round)
             .collect();
         acquisition?;
+        // A retest round whose owner was named at I1 and not at I3 lost the
+        // owner's session inside the round: its owner-path failures are the
+        // session's, not the build's, so the run stops after its cleanup
+        // rather than record them as a regression (bn-xg1p).
+        if tolerant && owner_session_ended_within(&acquired) {
+            return Err(RoundError::OwnerSessionEnded);
+        }
         rounds.push(acquired);
     }
     Ok(rounds)
@@ -2883,7 +2895,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         return Err(RoundError::AdmissionMismatch);
     }
     let mut rounds = Vec::new();
-    let mut owner_seen = false;
+    let mut owner_seen = BTreeSet::new();
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
@@ -2937,7 +2949,12 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         // F-16), so the round keeps its twelve steps and sends nothing it has
         // no object for. A paired baseline keeps a verify's rule.
         let tolerant = spec.phase == RoundPhase::RetestCandidate;
-        if owner_session_ended(&acquired, &mut owner_seen) && !tolerant {
+        // An owner whose session the target ended during the run is not an
+        // owner who cannot create: a retest stops here as a verify does, so
+        // the refused plant is never read as a regression (bn-xg1p). An
+        // owner never named from the first round still plants and reads as
+        // the retest's regression signal.
+        if owner_session_ended(&acquired, origin, &mut owner_seen) {
             return Err(RoundError::OwnerSessionEnded);
         }
         let acquisition: Result<(), RoundError> = (|| {
@@ -3083,6 +3100,13 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             .filter(|cleanup| cleanup.round == round)
             .collect();
         acquisition?;
+        // A retest round whose owner was named at I1 and not at I3 lost the
+        // owner's session inside the round: its owner-path failures are the
+        // session's, not the build's, so the run stops after its cleanup
+        // rather than record them as a regression (bn-xg1p).
+        if tolerant && owner_session_ended_within(&acquired) {
+            return Err(RoundError::OwnerSessionEnded);
+        }
         rounds.push(acquired);
     }
     Ok(rounds)
@@ -3240,17 +3264,41 @@ fn plant_object<I: RoundIo>(
 
 /// Whether this round's owner identity probe (`I1`) named no subject although
 /// an earlier round's did: the target ended the owner's session during the
-/// run. A verify then stops before its plant rather than send a create the
+/// run. The round then stops before its plant rather than send a create the
 /// target can only refuse, which would leave that plant's cleanup owed and
-/// blame the create (bn-2w4w). `owner_seen` carries the earlier rounds.
-fn owner_session_ended(round: &AcquiredRound, owner_seen: &mut bool) -> bool {
+/// blame the create (bn-2w4w), or in a retest read as the build's regression
+/// (bn-xg1p). `owner_seen` carries the origins whose owner an earlier round
+/// named: a paired retest's two builds hold separate sessions, so an owner
+/// named on the vulnerable build says nothing of the build under test.
+fn owner_session_ended(
+    round: &AcquiredRound,
+    origin: &TargetOrigin,
+    owner_seen: &mut BTreeSet<String>,
+) -> bool {
     let named = round
         .identities
         .iter()
         .any(|identity| identity.contract == RoundFlow::I1 && identity.subject_digest.is_some());
-    let ended = *owner_seen && !named;
-    *owner_seen |= named;
-    ended
+    let origin = origin.0.as_str();
+    if named {
+        owner_seen.insert(origin.to_owned());
+        false
+    } else {
+        owner_seen.contains(origin)
+    }
+}
+
+/// Whether this round's owner identity probe named a subject at `I1` and
+/// none at `I3`: the target ended the owner's session inside the round.
+fn owner_session_ended_within(round: &AcquiredRound) -> bool {
+    let named = |contract: RoundFlow| {
+        round
+            .identities
+            .iter()
+            .find(|identity| identity.contract == contract)
+            .map(|identity| identity.subject_digest.is_some())
+    };
+    named(RoundFlow::I1) == Some(true) && named(RoundFlow::I3) == Some(false)
 }
 
 /// Why a plant gave no object: a 4xx or 5xx answer is the target refusing or
@@ -9605,6 +9653,205 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             assert_eq!(object.outcome, CleanupObjectOutcome::Failed, "{object:?}");
         }
         assert_eq!(recovered.cleanup, Cleanup::Failed);
+    }
+
+    /// A sequential retest's specs on the build under test, `per_route`
+    /// rounds for each read route, as a live retest plans them.
+    fn retest_specs(
+        operations: &RegisteredOperations,
+        origin: &TargetOrigin,
+        per_route: u64,
+    ) -> Vec<RoundSpec> {
+        let retest = RetestRun {
+            mode: RetestMode::Sequential,
+            baseline_record: crate::ids::VerificationId::generate(),
+            baseline_digest: Sha256Digest::of(b"baseline"),
+            rounds_per_route: per_route,
+            required_rounds: per_route,
+            paired: None,
+            profile: crate::wire::Profile::RuntimeControlledV1,
+            intermittent: None,
+        };
+        let total = retest
+            .total_rounds(operations.alternates.len() as u64)
+            .unwrap();
+        let (specs, _) = round_specs(operations, origin, total, Some(&retest), None).unwrap();
+        assert!(
+            specs
+                .iter()
+                .all(|spec| spec.phase == RoundPhase::RetestCandidate)
+        );
+        specs
+    }
+
+    /// A fixture IO that ends the owner's session at the owner's identity
+    /// probe of round `at`: the probe's cookie is dropped, as a target that
+    /// ended the session between rounds would refuse it.
+    struct SessionEndingIo {
+        inner: FixtureIo,
+        identity: String,
+        owner: String,
+        probes: u64,
+        at: u64,
+    }
+
+    impl RoundIo for SessionEndingIo {
+        fn flow_floor(&mut self) -> Result<Option<u64>, RoundError> {
+            self.inner.flow_floor()
+        }
+
+        fn dispatch(&mut self, action: &RequestAction) -> Result<DispatchReceipt, RoundError> {
+            if action.url.as_str().ends_with(&self.identity) && action.session == self.owner {
+                self.probes += 1;
+                // Each round probes the owner twice: I1 and I3.
+                if self.probes == 2 * (self.at - 1) + 1 {
+                    self.inner.cookies.remove(&self.owner);
+                }
+            }
+            self.inner.dispatch(action)
+        }
+
+        fn read_flow(&mut self, id: u64) -> Result<Readback, RoundError> {
+            self.inner.read_flow(id)
+        }
+
+        fn attach(&mut self, key: &str, bytes: &[u8]) -> Result<(), RoundError> {
+            self.inner.attach(key, bytes)
+        }
+
+        fn finalize(&mut self, completion: Completion) -> Result<Finalized, RoundError> {
+            self.inner.finalize(completion)
+        }
+    }
+
+    /// bn-xg1p. A retest round planting under an owner session the target
+    /// ended between rounds would send creates the target can only refuse,
+    /// and its refused plants read as `regression_observed`. The retest now
+    /// stops before that plant, as a verify does: no record and so no
+    /// functional verdict, and the cause is named. Round 1's objects were
+    /// removed under the live session.
+    #[test]
+    fn a_retest_stops_before_planting_under_an_owner_session_ended_between_rounds() {
+        let target = DevelopmentTarget::start();
+        let (manifest, experiment) = fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let specs = retest_specs(&operations, &target.origin, 1);
+        assert_eq!(specs.len(), 2);
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 0xb000 });
+        let mut io = SessionEndingIo {
+            inner: FixtureIo {
+                cookies: fixture_sessions(&target.origin),
+                origin_cookies: BTreeMap::new(),
+                sent: BTreeMap::new(),
+                highest: 0,
+                reads: BTreeMap::new(),
+                attached: Vec::new(),
+            },
+            identity: operations.identity_path.clone(),
+            owner: operations.owner_session.as_str().to_owned(),
+            probes: 0,
+            at: 2,
+        };
+        let mut state = AcquisitionState::default();
+        let error = acquire_planned_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &specs,
+            &mut mint,
+            &mut io,
+            &mut state,
+        )
+        .unwrap_err();
+        assert!(matches!(error, RoundError::OwnerSessionEnded), "{error:?}");
+        assert_eq!(error.code(), ErrorCode::IdentityUnestablished);
+
+        let recovered = store.recover_run(&run.id).unwrap();
+        let steps = recovered
+            .steps
+            .iter()
+            .map(|step| step.step.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &steps[steps.len() - 2..],
+            ["round.2.I1", "round.2.I2"],
+            "{steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|step| step.starts_with("round.2.P")),
+            "{steps:?}"
+        );
+        let cleanup = store.recover_cleanup(&run.id).unwrap();
+        assert_eq!(cleanup.len(), 2, "{cleanup:?}");
+        for object in &cleanup {
+            assert_eq!(object.round, 1);
+            assert_eq!(object.outcome, CleanupObjectOutcome::Complete, "{object:?}");
+        }
+    }
+
+    /// bn-xg1p. The fixture's expiring reports end the owner's session on the
+    /// owner's own read, inside round 1: I1 names the owner and I3 names no
+    /// one. Recorded, that round reads as the owner's path failing, a
+    /// `regression_observed` the build did not cause. The retest stops after
+    /// the round's cleanup with the session as its cause, and plants nothing
+    /// more, whether or not a round follows.
+    #[test]
+    fn a_retest_stops_when_the_owner_session_ends_inside_a_round() {
+        let target = DevelopmentTarget::start();
+        let (manifest, experiment) = fixture_of_property(
+            ENGAGEMENT,
+            "web-authz/private-object-read",
+            "expiring_reports",
+        );
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        for per_route in [1, 2] {
+            let specs = retest_specs(&operations, &target.origin, per_route);
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let mut mint = CanaryMint::new(CounterEntropy { next: 0xc000 });
+            let mut io = FixtureIo {
+                cookies: fixture_sessions(&target.origin),
+                origin_cookies: BTreeMap::new(),
+                sent: BTreeMap::new(),
+                highest: 0,
+                reads: BTreeMap::new(),
+                attached: Vec::new(),
+            };
+            let mut state = AcquisitionState::default();
+            let error = acquire_planned_rounds(
+                &mut ExecutionStore::fixture(&mut store),
+                &run.id,
+                &operations,
+                &specs,
+                &mut mint,
+                &mut io,
+                &mut state,
+            )
+            .unwrap_err();
+            assert!(matches!(error, RoundError::OwnerSessionEnded), "{error:?}");
+            assert_eq!(error.code(), ErrorCode::IdentityUnestablished);
+
+            let recovered = store.recover_run(&run.id).unwrap();
+            assert!(
+                recovered
+                    .steps
+                    .iter()
+                    .all(|step| step.step.as_str().starts_with("round.1.")),
+                "{:?}",
+                recovered.steps
+            );
+            let creates = io
+                .sent
+                .values()
+                .filter(|url| url.ends_with("/app/api/expiring-reports"))
+                .count();
+            assert_eq!(creates, 2, "{:?}", io.sent);
+            let cleanup = store.recover_cleanup(&run.id).unwrap();
+            assert!(
+                cleanup.iter().all(|object| object.round == 1),
+                "{cleanup:?}"
+            );
+        }
     }
 
     // -- Held reproduction of a verified lead (bn-23m6) ---------------------
