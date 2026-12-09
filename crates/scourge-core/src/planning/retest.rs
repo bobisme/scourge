@@ -78,16 +78,37 @@ pub struct CurrentExperiment {
     pub miss_threshold: Option<f64>,
 }
 
+/// Why the experiment a retest would run cannot be resolved. A lead's read
+/// route the registry does not document carries the same
+/// `refused_read_route` extension `verify` shows (bn-b9xy).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExperimentRefusal {
+    pub code: ErrorCode,
+    pub refused_read_route: Option<serde_json::Value>,
+}
+
+impl From<ErrorCode> for ExperimentRefusal {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            refused_read_route: None,
+        }
+    }
+}
+
 /// Freeze the experiment the lead resolves to under the operator's bound
 /// manifest, exactly as live verification would, and keep only its digests.
 pub fn current_experiment(
     workspace: &BoundWorkspace,
     engagement: &EngagementId,
     lead: &LeadRevision,
-) -> Result<CurrentExperiment, ErrorCode> {
+) -> Result<CurrentExperiment, ExperimentRefusal> {
     let (manifest, claim) = verification_claim(workspace, engagement, lead, &[])?;
     let experiment = Templates::resolve(&claim, &manifest)
-        .map_err(|error| error.code())?
+        .map_err(|error| ExperimentRefusal {
+            code: error.code(),
+            refused_read_route: error.refused_read_route(),
+        })?
         .ready()
         .map_err(|_| ErrorCode::SlotsIncomplete)?;
     let (_, experiment_digest) = experiment

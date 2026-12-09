@@ -2872,7 +2872,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "run_held_reproduction",
-            "run_id round object session removal_url read_url exposure releasable release_run outcome response_status confirm_status",
+            "run_id round object session removal_url read_url exposure releasable release_run outcome response_status confirm_status confirm_url",
         ),
         (
             "run_pre_dispatch_refusals",
@@ -5947,6 +5947,7 @@ fn a_held_reproduction_object_does_not_block_the_next_verify() {
                     &first.id,
                     1,
                     "alice_verify",
+                    "http://127.0.0.1:9/app/api/orders/held-object",
                     "http://127.0.0.1:9/app/api/orders/held-object",
                     "http://127.0.0.1:9/app/api/orders/held-object",
                 )

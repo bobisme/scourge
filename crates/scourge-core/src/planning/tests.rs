@@ -62,7 +62,9 @@ fn unsupported_and_fixed_slots_are_refused_before_authority_lookup() {
     let mut workspace = workspace_for(runtime_for(DECLARATION), DECLARATION);
     workspace.authority.verifier_runtime.clear();
     let mut input = lead();
-    let property_override = [slot("read", "operation.other.read")];
+    // `read` is a lead-suppliable selector since template v2 (bn-b9xy);
+    // `plant` stays a property slot the declared property fixes.
+    let property_override = [slot("plant", "operation.other.create")];
     input.class = Some("web-authz/collection-disclosure".parse().unwrap());
     assert_eq!(
         project(&workspace, &input, &property_override).unwrap_err(),
@@ -75,7 +77,7 @@ fn unsupported_and_fixed_slots_are_refused_before_authority_lookup() {
     );
     input
         .slots
-        .insert("read".parse().unwrap(), json!("operation.orders.read"));
+        .insert("plant".parse().unwrap(), json!("operation.orders.create"));
     assert_eq!(
         project(&workspace, &input, &[]).unwrap_err(),
         ErrorCode::SlotConflict

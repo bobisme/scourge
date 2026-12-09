@@ -265,6 +265,23 @@ pub(crate) fn live(
                 .insert("effect_not_allowed".into(), json!(effect));
             return response;
         }
+        // bn-b9xy: the lead named a read route the registry does not
+        // document for the property's resource. Nothing was sent.
+        Err(error) if error.refused_read_route().is_some() => {
+            let mut response = fail(
+                &context,
+                ErrorCode::MethodRefused,
+                CommitStatus::NotCommitted,
+                Effect::None,
+                "The read route is not one the registry documents for the property's resource; nothing was sent.",
+            );
+            if let Some(refused) = error.refused_read_route() {
+                response
+                    .extensions
+                    .insert("refused_read_route".into(), refused);
+            }
+            return response;
+        }
         Err(error) => {
             return fail(
                 &context,

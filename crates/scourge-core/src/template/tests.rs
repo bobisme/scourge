@@ -288,6 +288,15 @@ impl OperationMethods for Registry {
         self.calls.set(self.calls.get() + 1);
         self.methods.get(operation.as_str()).copied()
     }
+
+    /// The synthetic registry documents each of its operations as a read
+    /// route of every resource; the real one is checked in `operations`.
+    fn read_routes(&self, _resource: &ResourceRef) -> Vec<OperationRef> {
+        self.methods
+            .keys()
+            .map(|name| OperationRef::from_str(name).unwrap())
+            .collect()
+    }
 }
 
 fn state_change_resolution(claim: &Claim, methods: &Registry) -> Result<Resolution, ResolveError> {
@@ -312,12 +321,12 @@ fn the_compiled_registry_is_the_frozen_example() {
         .template;
     assert_eq!(template.schema_version, TemplateSchemaVersion::V1);
     assert_eq!(template.claim_class.as_str(), PRIVATE_OBJECT_READ);
-    assert_eq!(template.template_version, 1);
+    assert_eq!(template.template_version, 2);
     assert_eq!(
         template.versioned_id(),
         VersionedId {
             id: wire(PRIVATE_OBJECT_READ),
-            version: wire("1"),
+            version: wire("2"),
         }
     );
     assert_eq!(
@@ -949,7 +958,13 @@ fn every_frozen_oracle_reason_code_is_inside_the_bound() {
 #[test]
 fn template_validation_enforces_the_frozen_rules() {
     let mut document = frozen_document();
-    document["slots"]["read"]["supplied_by"] = json!(["lead", "operator"]);
+    document["slots"]["plant"]["supplied_by"] = json!(["lead", "operator"]);
+    assert_eq!(
+        template_issue(&document),
+        TemplateIssue::PropertySlotNotOperatorOnly
+    );
+    let mut document = frozen_document();
+    document["slots"]["read"]["kind"] = json!("property");
     assert_eq!(
         template_issue(&document),
         TemplateIssue::PropertySlotNotOperatorOnly
@@ -1094,7 +1109,7 @@ fn resolve_binds_the_declared_property_and_the_principal_pair() {
     let experiment = frozen(&engagement);
 
     assert_eq!(experiment.template.id.as_str(), PRIVATE_OBJECT_READ);
-    assert_eq!(experiment.template.version.as_str(), "1");
+    assert_eq!(experiment.template.version.as_str(), "2");
     assert_eq!(experiment.engagement.revision, engagement.revision());
     assert_eq!(&experiment.engagement.digest, engagement.digest());
 
@@ -1248,8 +1263,18 @@ fn a_claim_without_a_property_selection_reports_the_property_slots() {
         ]
     );
     for slot in &form.missing {
-        assert_eq!(slot.kind, SlotKind::Property);
-        assert_eq!(slot.supplied_by, vec![SuppliedBy::Operator]);
+        // `read` is a selector either side may name (bn-b9xy); unsupplied,
+        // the property fixes it like the property slots.
+        if slot.name.as_str() == "read" {
+            assert_eq!(slot.kind, SlotKind::Selector);
+            assert_eq!(
+                slot.supplied_by,
+                vec![SuppliedBy::Operator, SuppliedBy::Lead]
+            );
+        } else {
+            assert_eq!(slot.kind, SlotKind::Property);
+            assert_eq!(slot.supplied_by, vec![SuppliedBy::Operator]);
+        }
     }
     assert_eq!(form.resolved.len(), 2);
 }
@@ -1278,7 +1303,7 @@ fn a_property_that_fixes_no_operation_leaves_that_slot_missing() {
 #[test]
 fn a_lead_supplied_property_slot_is_a_slot_conflict() {
     let engagement = manifest();
-    for name in ["read", "plant", "remove"] {
+    for name in ["plant", "remove"] {
         let mut claim = base_claim(&engagement);
         claim.lead_slots.push(value(name, "operation.orders.read"));
         let error = resolve_error(&claim, &engagement);
@@ -1298,7 +1323,7 @@ fn a_lead_supplied_property_slot_is_a_slot_conflict() {
 #[test]
 fn an_operator_override_of_a_property_slot_is_a_slot_conflict() {
     let engagement = manifest();
-    for name in ["read", "plant", "remove"] {
+    for name in ["plant", "remove"] {
         let mut claim = base_claim(&engagement);
         claim.overrides.push(value(name, "operation.invoices.read"));
         let error = resolve_error(&claim, &engagement);
@@ -1313,6 +1338,69 @@ fn an_operator_override_of_a_property_slot_is_a_slot_conflict() {
         assert_eq!(error.code(), ErrorCode::SlotConflict);
         assert_eq!(error.exit_code(), 2);
     }
+}
+
+// -- bn-b9xy: a lead may name a documented read route ---------------------
+
+#[test]
+fn a_lead_names_the_propertys_read_route_and_records_it_as_the_leads() {
+    let engagement = manifest();
+    let mut claim = base_claim(&engagement);
+    claim
+        .lead_slots
+        .push(value("read", "operation.orders.read"));
+    let experiment = Templates::resolve(&claim, &engagement)
+        .unwrap()
+        .ready()
+        .expect("a documented read route resolves");
+    let read = &experiment.slots[&slot("read")];
+    assert_eq!(read.value.as_str(), "operation.orders.read");
+    assert_eq!(read.source, SlotSource::Lead);
+    assert_eq!(read.supplied_by.as_str(), "L-worker");
+    // The supplier is bound, so the lead's choice is a distinct experiment.
+    assert_ne!(digest_of(&experiment), digest_of(&frozen(&engagement)));
+}
+
+#[test]
+fn an_undocumented_read_route_is_refused_by_name_before_traffic() {
+    let engagement = manifest();
+    // A safe read the registry documents, but for another resource; an
+    // operation the registry does not know; and a value that is no operation.
+    for route in [
+        "operation.invoices.read",
+        "operation.orders.read.export",
+        "orders",
+    ] {
+        let mut claim = base_claim(&engagement);
+        claim.lead_slots.push(value("read", route));
+        let error = resolve_error(&claim, &engagement);
+        assert_eq!(error.code(), ErrorCode::MethodRefused, "{route}");
+        assert_eq!(error.exit_code(), 8);
+        if route == "operation.invoices.read" {
+            assert_eq!(
+                error,
+                ResolveError::UndocumentedReadRoute {
+                    operation: wire(route),
+                    resource: ResourceRef::from_str("resource.orders").unwrap(),
+                    documented: vec![OperationRef::from_str("operation.orders.read").unwrap()],
+                }
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("not documented for resource.orders")
+            );
+        }
+    }
+    // The operator's channel is held to the same registry.
+    let mut claim = base_claim(&engagement);
+    claim
+        .overrides
+        .push(value("read", "operation.invoices.read"));
+    assert!(matches!(
+        resolve_error(&claim, &engagement),
+        ResolveError::UndocumentedReadRoute { .. }
+    ));
 }
 
 #[test]
@@ -1785,7 +1873,7 @@ fn every_frozen_field_changes_the_experiment_digest() {
         experiment.template.id = wire("web-authz/state-change");
     });
     changes(&base, &reference, "template.version", |experiment| {
-        experiment.template.version = wire("2");
+        experiment.template.version = wire("3");
     });
     changes(&base, &reference, "engagement.revision", |experiment| {
         experiment.engagement.revision += 1;
@@ -1932,7 +2020,7 @@ fn refusal_codes_come_from_the_frozen_exit_table() {
     let mut conflict = base_claim(&engagement);
     conflict
         .lead_slots
-        .push(value("read", "operation.orders.read"));
+        .push(value("plant", "operation.orders.create"));
     let mut ambiguous = base_claim(&engagement);
     ambiguous.lead_slots.push(value("owner", "bob"));
     let mut usage = base_claim(&engagement);

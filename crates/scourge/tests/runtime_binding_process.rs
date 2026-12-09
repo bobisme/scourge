@@ -12,6 +12,7 @@ use std::{
 
 use scourge_core::{
     engagement::{EngagementDraft, PassPin},
+    operator_registry::{OperatorRegistry, ResourceDecl},
     rounds::TargetOrigin,
     teapot::BoundEngine,
     wire::{Custody, EnvironmentKind, TargetIsolation},
@@ -113,12 +114,19 @@ impl World {
     }
 
     fn with(declaration: &[u8]) -> Self {
+        Self::bound(declaration, None)
+    }
+
+    /// A workspace whose runtime pins `registry` as its operator entries.
+    fn bound(declaration: &[u8], registry: Option<OperatorRegistry>) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         let state = temporary.path().join("state");
         fs::create_dir(&state).unwrap();
+        let mut runtime = runtime(declaration);
+        runtime.registry = registry;
         let authority = Authority {
-            verifier_runtime: [("demo".to_owned(), runtime(declaration))].into(),
+            verifier_runtime: [("demo".to_owned(), runtime)].into(),
             ..Authority::default()
         };
         workspace::init(&workspace, &state, "demo", declaration, authority).unwrap();
@@ -440,4 +448,135 @@ fn a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records() {
     let (ok, runs) = world.json(&["--engagement", "demo", "list", "runs"]);
     assert!(ok, "{runs:#}");
     assert_eq!(runs["runs"], serde_json::json!([]), "{runs:#}");
+}
+
+// -- A lead-named read route (bn-b9xy) ------------------------------------
+
+/// An operator entry for the orders routes with one documented alternate
+/// read, `operation.ledger.read.lookup`; the engagement names it in place of
+/// the compiled orders entry.
+fn ledger_world() -> World {
+    let decls: std::collections::BTreeMap<String, ResourceDecl> =
+        serde_json::from_value(serde_json::json!({
+            "ledger": {
+                "fields": {"note": "note", "detail": "detail"},
+                "read": {"method": "GET", "path": "/app/api/orders/{id}"},
+                "create": {"method": "POST", "path": "/app/api/orders"},
+                "delete": {"method": "DELETE", "path": "/app/api/orders/{id}"},
+                "write": {"method": "PATCH", "path": "/app/api/orders/{id}",
+                          "fields": {"note": "note", "detail": "detail"}},
+                "alt_reads": {"lookup": {"method": "GET", "path": "/app/api/order-lookup/{id}"}}
+            }
+        }))
+        .unwrap();
+    let registry = OperatorRegistry::from_decls(None, decls).unwrap();
+    let declaration = std::str::from_utf8(DECLARATION)
+        .unwrap()
+        .replace("resource.orders", "resource.ledger")
+        .replace("operation.orders.", "operation.ledger.")
+        .replace("selector.orders.", "selector.ledger.");
+    World::bound(declaration.as_bytes(), Some(registry))
+}
+
+const ALTERNATE: &str = "operation.ledger.read.lookup";
+const PRIMARY: &str = "operation.ledger.read";
+
+fn read_slot(planned: &Value) -> Value {
+    planned["experiment"]["resolved_slots"]["read"].clone()
+}
+
+#[test]
+fn a_lead_names_a_documented_alternate_read_and_verify_plans_it() {
+    let world = ledger_world();
+    let lead = |extra: &[&str]| {
+        let mut args = vec![
+            "--engagement",
+            "demo",
+            "lead",
+            "add",
+            "Another account can read my order through the lookup",
+            "--class",
+            "web-authz/private-object-read",
+            "--property",
+            "orders",
+            "--slot",
+            "other=bob",
+        ];
+        args.extend_from_slice(extra);
+        world.json(&args)
+    };
+    let (ok, added) = lead(&["--slot", &format!("read={ALTERNATE}")]);
+    assert!(ok, "{added:#}");
+    let id = added["lead"]["id"].as_str().unwrap().to_owned();
+
+    // The plan accepts the documented alternate and records it as the
+    // lead's, with nothing missing.
+    let (ok, planned) = world.json(&["--engagement", "demo", "verify", &id, "--plan"]);
+    assert!(ok, "{planned:#}");
+    assert_eq!(planned["experiment"]["complete"], true, "{planned:#}");
+    let read = read_slot(&planned);
+    assert_eq!(read["value"], ALTERNATE, "{planned:#}");
+    assert_eq!(read["source"], "lead", "{planned:#}");
+
+    // A route the bound registry does not document is refused by name,
+    // with the documented routes listed; nothing is stored.
+    let (ok, refused) = lead(&["--slot", "read=operation.ledger.read.export"]);
+    assert!(!ok);
+    assert_eq!(refused["error"]["code"], "METHOD_REFUSED", "{refused:#}");
+    let route = &refused["refused_read_route"];
+    assert_eq!(route["reason"], "read_route_undocumented");
+    assert_eq!(route["value"], "operation.ledger.read.export");
+    assert_eq!(route["documented"], serde_json::json!([PRIMARY, ALTERNATE]));
+    assert_eq!(refused["effects"], "none");
+
+    // `lead set` moves the route both ways, each time re-checked.
+    let (ok, plain) = lead(&[]);
+    assert!(ok, "{plain:#}");
+    let plain = plain["lead"]["id"].as_str().unwrap().to_owned();
+    let (ok, planned) = world.json(&["--engagement", "demo", "verify", &plain, "--plan"]);
+    assert!(ok, "{planned:#}");
+    let read = read_slot(&planned);
+    assert_eq!(read["value"], PRIMARY, "{planned:#}");
+    assert_eq!(read["source"], "engagement", "{planned:#}");
+    for (target, route) in [(&plain, ALTERNATE), (&id, PRIMARY)] {
+        let slot = format!("read={route}");
+        let (ok, set) = world.json(&[
+            "--engagement",
+            "demo",
+            "lead",
+            "set",
+            target,
+            "--slot",
+            &slot,
+        ]);
+        assert!(ok, "{set:#}");
+        let (ok, planned) = world.json(&["--engagement", "demo", "verify", target, "--plan"]);
+        assert!(ok, "{planned:#}");
+        let read = read_slot(&planned);
+        assert_eq!(read["value"], route, "{planned:#}");
+        assert_eq!(read["source"], "lead", "{planned:#}");
+    }
+    let (ok, refused) = world.json(&[
+        "--engagement",
+        "demo",
+        "lead",
+        "set",
+        &id,
+        "--slot",
+        "read=operation.orders.read",
+    ]);
+    assert!(!ok);
+    assert_eq!(refused["error"]["code"], "METHOD_REFUSED", "{refused:#}");
+    assert_eq!(
+        refused["refused_read_route"]["reason"],
+        "read_route_undocumented"
+    );
+
+    // The handoff names the documented route a lead chose.
+    let (ok, handoff) = world.json(&["--engagement", "demo", "handoff"]);
+    assert!(ok, "{handoff:#}");
+    assert!(
+        handoff.to_string().contains(ALTERNATE),
+        "the handoff omits the lead's read route: {handoff:#}"
+    );
 }

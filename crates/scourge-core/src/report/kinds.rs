@@ -615,6 +615,25 @@ fn write_reproduction(out: &mut String, finding: &ReproductionFinding) {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0),
         );
+        // bn-b9xy: the registered read route the URL expands, and whether
+        // the lead chose it. An exposure written before it has none.
+        if let Some(route) = held
+            .get("read_route")
+            .and_then(|route| route.get("operation"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let chosen = held
+                .get("read_route")
+                .and_then(|route| route.get("source"))
+                .and_then(serde_json::Value::as_str)
+                == Some("lead");
+            let _ = writeln!(
+                out,
+                "  - Read route {}{}",
+                code(route),
+                if chosen { ", named by the lead" } else { "" }
+            );
+        }
         for field in held
             .get("fields")
             .and_then(serde_json::Value::as_array)

@@ -141,6 +141,17 @@ own run, with the same DELETE and confirming owner read as `C`. No predicate
 changes: cleanup is recorded separately and never changes a result. See
 [verified-reproduction](verified-reproduction.md).
 
+### Read route (bn-b9xy)
+
+The object-read flows F0 to F4 read through one registered route. This is the
+property's `read`, or a documented alternate (`alt_reads`) that the lead named
+as the template's `read` selector. The route changes only the URL of those
+reads. The flows, the predicates, the reason codes and the oracle digest do not
+change, so the oracle version stays `1`. A flaw that only an alternate route
+shows is `true` through that route and `false` through the item read. The
+registry admits only routes that it documents for the resource, so the verifier
+never reads through a route that the operator did not register.
+
 ## Qualification and revisit triggers
 
 Each released version is compiled into the verifier and is qualified only when

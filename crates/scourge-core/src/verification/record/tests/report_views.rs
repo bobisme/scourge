@@ -928,7 +928,8 @@ fn a_reproduction_cites_only_a_verified_findings_object_that_is_still_held() {
         "round": 1,
         "oracle": "web.private-object-read.v1",
         "object_key": "held-object-1",
-        "read_url": "http://127.0.0.1:9/app/api/orders/held-object-1",
+        "read_url": "http://127.0.0.1:9/app/api/order-lookup/held-object-1",
+        "read_route": {"operation": "operation.orders.read.lookup", "source": "lead"},
         "reader": "cross_principal",
         "fields": [{"field": "note", "canary": "held-canary-1"}],
     });
@@ -939,6 +940,7 @@ fn a_reproduction_cites_only_a_verified_findings_object_that_is_still_held() {
         session: "alice_verify".to_owned(),
         removal_url: "http://127.0.0.1:9/app/api/orders/held-object-1".to_owned(),
         read_url: "http://127.0.0.1:9/app/api/orders/held-object-1".to_owned(),
+        confirm_url: Some("http://127.0.0.1:9/app/api/orders/held-object-1".to_owned()),
         exposure,
         releasable: false,
         release_run: None,
@@ -967,6 +969,11 @@ fn a_reproduction_cites_only_a_verified_findings_object_that_is_still_held() {
         "{markdown}"
     );
     assert!(markdown.contains("Field `note` holds canary `held-canary-1`"));
+    // bn-b9xy: the route the lead named is shown with the URL it expands.
+    assert!(
+        markdown.contains("Read route `operation.orders.read.lookup`, named by the lead"),
+        "{markdown}"
+    );
     let json: serde_json::Value = serde_json::from_slice(&shown.render_json().unwrap()).unwrap();
     assert_eq!(json["schema"], REPRODUCTION_SCHEMA);
     assert_eq!(json["findings"][0]["held_object"], exposure);

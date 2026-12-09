@@ -618,9 +618,30 @@ fn verify_refuses_unsupported_class_and_fixed_preview_before_any_adapter_or_rece
         supported.as_str(),
         "--plan",
         "--slot",
-        "read=operation.other.read",
+        "plant=operation.other.create",
     ]);
     assert_eq!(response.error.unwrap().code.as_str(), "SLOT_CONFLICT");
+    assert_eq!(value["effects"], "none");
+    assert!(!world.log.exists(), "an adapter was invoked before refusal");
+    // bn-b9xy: this workspace binds no verifier runtime, so no registry
+    // says which read routes are documented: a previewed read route is
+    // refused as unavailable, never checked against the compiled entries
+    // alone. runtime_binding_process covers a bound workspace.
+    let (_, response, value) = world.json(&[
+        "verify",
+        supported.as_str(),
+        "--plan",
+        "--slot",
+        "read=operation.orders.read",
+    ]);
+    assert_eq!(
+        response.error.unwrap().code.as_str(),
+        "CAPABILITY_UNAVAILABLE"
+    );
+    assert_eq!(
+        value["refused_read_route"]["reason"],
+        "registry_binding_missing"
+    );
     assert_eq!(value["effects"], "none");
     assert!(!world.log.exists(), "an adapter was invoked before refusal");
     let bound = workspace::select(&world.workspace, Some(&world.workspace), &world.state).unwrap();
@@ -704,13 +725,50 @@ fn fixed_slots_are_refused_before_teapot_and_history_is_attributed() {
         "--class",
         "web-authz/private-object-read",
         "--slot",
-        "read=orders",
+        "plant=orders",
     ]);
     assert_eq!(refused.status.code(), Some(2), "{value:#}");
     assert_eq!(response.error.unwrap().code.as_str(), "SLOT_CONFLICT");
     assert!(
         !world.log.exists(),
         "Teapot started before fixed-slot refusal"
+    );
+    assert!(listener.accept().is_err());
+
+    // bn-b9xy: `read` is lead-suppliable, but only as a read route the
+    // bound registry documents. With no runtime binding there is no such
+    // registry, so even the property's own read is refused, before Teapot.
+    // runtime_binding_process covers the documented and undocumented cases.
+    let (refused, response, value) = world.json(&[
+        "lead",
+        "add",
+        "x",
+        "--flow",
+        "12",
+        "--class",
+        "web-authz/private-object-read",
+        "--property",
+        "orders",
+        "--slot",
+        "read=operation.orders.read",
+    ]);
+    assert_eq!(
+        response.error.unwrap().code.as_str(),
+        "CAPABILITY_UNAVAILABLE",
+        "{value:#}"
+    );
+    assert_ne!(refused.status.code(), Some(0));
+    assert_eq!(
+        value["refused_read_route"]["reason"],
+        "registry_binding_missing"
+    );
+    assert_eq!(
+        value["refused_read_route"]["value"],
+        "operation.orders.read"
+    );
+    assert!(
+        !world.log.exists(),
+        "Teapot started before the read-route refusal"
     );
     assert!(listener.accept().is_err());
 

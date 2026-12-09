@@ -8,6 +8,7 @@ use scourge_core::{
     domain::{LeadEvent, LeadEventKind, LeadOrigin, LeadRevision},
     engagement::EngagementDraft,
     ids::{EngagementId, LeadId, WireText},
+    operator_registry::OperatorRegistry,
     planning::{BoundVerificationPlan, SamplingFailure, SamplingStage, bound_verification_plan},
     preflight::RegisteredExecutionPlan,
     response::Context,
@@ -17,7 +18,7 @@ use scourge_core::{
         Environment, ExecutableKind, native_session,
         passive::{PassiveError, PassiveTeapot},
     },
-    template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates},
+    template::{ClaimClass, SlotKind, SlotName, SlotValue, SuppliedBy, Templates, property_fills},
     verification::CompiledOracle,
     wire::{
         AbsolutePath, ActionEffect, Advice, AdviceLevel, CommitStatus, Custody, Effect, ErrorCode,
@@ -46,7 +47,7 @@ pub struct LeadAddArgs {
     /// An operator-declared engagement property.
     #[arg(long, value_name = "PROPERTY")]
     pub property: Option<String>,
-    /// A lead-supplied template slot as NAME=VALUE.
+    /// A lead-supplied template slot as NAME=VALUE. read=OPERATION names a documented read route.
     #[arg(long = "slot", value_name = "NAME=VALUE")]
     pub slots: Vec<String>,
     /// A proposed policy statement. It is not admitted policy.
@@ -206,9 +207,13 @@ pub fn add(
         .map(|name| name.as_str().to_owned())
         .collect::<BTreeSet<_>>();
     let mut class = args.class.clone();
-    if let Err(refusal) =
-        validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
-    {
+    if let Err(refusal) = validate_binding(
+        &draft,
+        bound_registry(workspace, &engagement),
+        class.as_deref(),
+        args.property.as_deref(),
+        &slots,
+    ) {
         return binding_failure(&context, &draft, refusal);
     }
     // Flow intake can select the sole shipped class before it stores anything,
@@ -269,9 +274,13 @@ pub fn add(
                 .as_ref()
                 .map(|value| value.as_str().to_owned());
         }
-        if let Err(refusal) =
-            validate_binding(&draft, class.as_deref(), args.property.as_deref(), &slots)
-        {
+        if let Err(refusal) = validate_binding(
+            &draft,
+            bound_registry(workspace, &engagement),
+            class.as_deref(),
+            args.property.as_deref(),
+            &slots,
+        ) {
             return binding_failure(&context, &draft, refusal);
         }
         origin = LeadOrigin::Teapot;
@@ -368,9 +377,13 @@ pub fn add(
                 "The flow does not select one declared principal.",
             );
         }
-        if let Err(refusal) =
-            validate_binding(&draft, class.as_deref(), property.as_deref(), &slots)
-        {
+        if let Err(refusal) = validate_binding(
+            &draft,
+            bound_registry(workspace, &engagement),
+            class.as_deref(),
+            property.as_deref(),
+            &slots,
+        ) {
             return binding_failure(&context, &draft, refusal);
         }
         let template = registered_template(class.as_deref().expect("flow selected a class"))
@@ -397,7 +410,13 @@ pub fn add(
         flow_ids.push(flow_id);
     }
 
-    if let Err(refusal) = validate_binding(&draft, class.as_deref(), property.as_deref(), &slots) {
+    if let Err(refusal) = validate_binding(
+        &draft,
+        bound_registry(workspace, &engagement),
+        class.as_deref(),
+        property.as_deref(),
+        &slots,
+    ) {
         return binding_failure(&context, &draft, refusal);
     }
     let Some(text) = text else {
@@ -542,7 +561,13 @@ pub fn set(
         .property
         .as_deref()
         .or_else(|| current.lead.property.as_ref().map(WireText::as_str));
-    if let Err(refusal) = validate_binding(&draft, class, property, &replacements) {
+    if let Err(refusal) = validate_binding(
+        &draft,
+        bound_registry(workspace, &engagement),
+        class,
+        property,
+        &replacements,
+    ) {
         return binding_failure(&context, &draft, refusal);
     }
     let mut next = current.lead.clone();
@@ -565,6 +590,7 @@ pub fn set(
     }
     if let Err(refusal) = validate_binding(
         &draft,
+        bound_registry(workspace, &engagement),
         next.class.as_ref().map(WireText::as_str),
         next.property.as_ref().map(WireText::as_str),
         &next.slots,
@@ -876,13 +902,26 @@ pub fn plan(
             }
         }
     }
+    // A previewed `read=` is held to the documented routes here too, so the
+    // static form never shows a route verify would refuse (bn-b9xy).
+    let mut checked = current.lead.slots.clone();
+    for slot in preview_slots
+        .iter()
+        .filter(|slot| slot.name.as_str() == "read")
+    {
+        checked.insert(
+            wire(slot.name.as_str()).expect("registered slot name"),
+            json!(slot.value.as_str()),
+        );
+    }
     if let Err(refusal) = validate_binding(
         &draft,
+        bound_registry(workspace, &engagement),
         current.lead.class.as_ref().map(WireText::as_str),
         current.lead.property.as_ref().map(WireText::as_str),
-        &current.lead.slots,
+        &checked,
     ) {
-        if refusal.code == ErrorCode::CapabilityUnavailable {
+        if refusal.code == ErrorCode::CapabilityUnavailable && refusal.unknown.is_none() {
             return unavailable_oracle(&context);
         }
         return binding_failure(&context, &draft, refusal);
@@ -1354,6 +1393,17 @@ enum Unknown {
         /// needed.
         anonymous_tested: Option<&'static str>,
     },
+    /// A `read=` route the registry does not document for the resource.
+    ReadRoute {
+        value: String,
+        resources: Vec<String>,
+        documented: Vec<String>,
+    },
+    /// A `read=` route, but no runtime binding resolves for the engagement,
+    /// so no registry says which routes are documented.
+    ReadRouteUnbound {
+        value: String,
+    },
 }
 
 /// Spellings a cold agent uses for an unauthenticated caller.
@@ -1388,6 +1438,7 @@ impl From<ErrorCode> for BindingRefusal {
 
 fn validate_binding(
     engagement: &EngagementDraft,
+    registry: BoundRegistry<'_>,
     class: Option<&str>,
     property: Option<&str>,
     slots: &BTreeMap<WireText, Value>,
@@ -1421,6 +1472,13 @@ fn validate_binding(
             || !declaration.supplied_by.contains(&SuppliedBy::Lead)
         {
             return Err(ErrorCode::SlotConflict.into());
+        }
+        if declaration.kind == SlotKind::Selector && name.as_str() == "read" {
+            let Some(value) = value.as_str() else {
+                return Err(ErrorCode::SlotConflict.into());
+            };
+            check_read_route(engagement, registry, property, value)?;
+            continue;
         }
         if declaration.kind == SlotKind::Principal {
             let Some(value) = value.as_str() else {
@@ -1456,9 +1514,77 @@ fn validate_binding(
     Ok(())
 }
 
+/// bn-b9xy: a lead's `read=` names one of the read routes the registry
+/// documents for the property's resource (its item read or an `alt_reads`
+/// entry). With no property named yet, any declared property's documented
+/// route is accepted here; verify checks it against the property it runs.
+fn check_read_route(
+    engagement: &EngagementDraft,
+    registry: BoundRegistry<'_>,
+    property: Option<&str>,
+    value: &str,
+) -> Result<(), BindingRefusal> {
+    // Without the runtime binding the operator's registry entries are
+    // unknown, so the documented routes are too. Refuse rather than check
+    // against the compiled entries alone (bn-b9xy).
+    let BoundRegistry::Bound(registry) = registry else {
+        return Err(BindingRefusal {
+            code: ErrorCode::CapabilityUnavailable,
+            unknown: Some(Unknown::ReadRouteUnbound {
+                value: value.to_owned(),
+            }),
+        });
+    };
+    let resources = engagement
+        .properties()
+        .iter()
+        .filter(|(label, _)| property.is_none_or(|property| label.as_str() == property))
+        .map(|(_, declared)| declared.resource.as_str().to_owned())
+        .collect::<BTreeSet<_>>();
+    let documented = resources
+        .iter()
+        .flat_map(|resource| scourge_core::documented_reads(registry, resource))
+        .collect::<Vec<_>>();
+    if documented.iter().any(|route| route == value) {
+        return Ok(());
+    }
+    Err(BindingRefusal {
+        code: ErrorCode::MethodRefused,
+        unknown: Some(Unknown::ReadRoute {
+            value: value.to_owned(),
+            resources: resources.into_iter().collect(),
+            documented,
+        }),
+    })
+}
+
+/// What a lead's `read` route is checked against.
+#[derive(Clone, Copy, Debug)]
+enum BoundRegistry<'a> {
+    /// The engagement's runtime binding resolved: the compiled entries plus
+    /// its operator entries, if any.
+    Bound(Option<&'a OperatorRegistry>),
+    /// No runtime binding resolves for the engagement, so its documented
+    /// read routes are unknown.
+    Missing,
+}
+
+/// The operator registry bound to an engagement's verifier runtime.
+fn bound_registry<'a>(
+    workspace: &'a BoundWorkspace,
+    engagement: &EngagementId,
+) -> BoundRegistry<'a> {
+    workspace
+        .resolve_verifier_runtime(engagement.as_str())
+        .map_or(BoundRegistry::Missing, |binding| {
+            BoundRegistry::Bound(binding.registry.as_ref())
+        })
+}
+
 /// Project a binding refusal. An undeclared property or principal names the
 /// value it did not find, lists the declared names, and points at the setup
-/// catalog; the error code stays `OBJECT_NOT_FOUND`.
+/// catalog; the error code stays `OBJECT_NOT_FOUND`. An undocumented read
+/// route is `METHOD_REFUSED` and lists the documented routes instead.
 fn binding_failure(
     context: &Context,
     engagement: &EngagementDraft,
@@ -1483,6 +1609,36 @@ fn binding_failure(
                 json!({"kind": "property", "value": value, "declared": declared}),
             )
         }
+        Unknown::ReadRoute {
+            value,
+            resources,
+            documented,
+        } => (
+            "The read route is not one the registry documents for the property's resource; nothing was stored.",
+            format!(
+                "--slot read={value} is not a documented read route of {}. Documented read routes: {}.",
+                resources.join(", "),
+                documented.join(", ")
+            ),
+            json!({
+                "kind": "read_route",
+                "reason": "read_route_undocumented",
+                "value": value,
+                "resources": resources,
+                "documented": documented,
+            }),
+        ),
+        Unknown::ReadRouteUnbound { value } => (
+            "The engagement has no bound verifier runtime, so its documented read routes are unknown; nothing was stored.",
+            format!(
+                "--slot read={value} cannot be checked: the engagement's verifier runtime binding is missing. Bind the runtime (scourge engagement check names the repair), or omit read to use the property's own read."
+            ),
+            json!({
+                "kind": "read_route",
+                "reason": "registry_binding_missing",
+                "value": value,
+            }),
+        ),
         Unknown::Principal { slot, value, .. } => {
             let declared = engagement
                 .principals()
@@ -1500,14 +1656,23 @@ fn binding_failure(
         }
     };
     let mut response = fail(context, refusal.code, message);
+    let (advice_type, extension, advice) = if matches!(unknown, Unknown::ReadRoute { .. }) {
+        ("read-route-undocumented", "refused_read_route", advice)
+    } else if matches!(unknown, Unknown::ReadRouteUnbound { .. }) {
+        ("verifier-runtime-unbound", "refused_read_route", advice)
+    } else {
+        (
+            "object-not-found",
+            "not_found",
+            format!("{advice} scourge status --details setup lists them."),
+        )
+    };
     response.advice.push(Advice {
         level: AdviceLevel::Warn,
-        r#type: "object-not-found".parse().expect("valid advice type"),
-        message: format!("{advice} scourge status --details setup lists them.")
-            .parse()
-            .expect("valid advice text"),
+        r#type: advice_type.parse().expect("valid advice type"),
+        message: advice.parse().expect("valid advice text"),
     });
-    response.extensions.insert("not_found".into(), detail);
+    response.extensions.insert(extension.into(), detail);
     if let Unknown::Principal {
         slot,
         anonymous_tested: Some(treatment),
@@ -1553,13 +1718,16 @@ pub(crate) fn missing_slots(
             .template
             .slots
             .iter()
-            .filter(|(name, declaration)| match declaration.kind {
-                SlotKind::Property => lead.property.is_none(),
-                _ => {
-                    !operator.contains_key(*name)
-                        && !lead
-                            .slots
-                            .contains_key(&wire(name.as_str()).expect("registered slot"))
+            .filter(|(name, declaration)| {
+                let supplied = operator.contains_key(*name)
+                    || lead
+                        .slots
+                        .contains_key(&wire(name.as_str()).expect("registered slot"));
+                match declaration.kind {
+                    SlotKind::Property => lead.property.is_none(),
+                    // An unsupplied read route is the property's own read.
+                    _ if property_fills(name, declaration) => lead.property.is_none() && !supplied,
+                    _ => !supplied,
                 }
             })
             .map(|(name, _)| name.as_str().to_owned())

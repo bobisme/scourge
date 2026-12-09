@@ -96,6 +96,13 @@ extended registry does not resolve, naming the stanza. An entry cannot replace
 a compiled resource, a read must be `GET`, and the binding pins the entries
 with a digest that the frozen execution plan and every run step carry.
 
+An entry's `alt_reads.NAME` registers `operation.NAME.read.ALT` as another read
+route of the same object. A property may name it as its `read`. A
+private-object-read lead may also name it as its `read` slot (bn-b9xy), so a
+flaw on one route needs no property per route. The declaration grammar does
+not change. Only the registry decides which routes are documented for a
+resource.
+
 ## Evidence and revisit trigger
 
 `just schema-check` validates the example against the schema, checks that

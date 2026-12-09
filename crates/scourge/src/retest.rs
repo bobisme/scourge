@@ -201,13 +201,7 @@ fn run_against(
 ) -> ResponseV1 {
     let current = match current_experiment(workspace, &engagement, lead) {
         Ok(value) => value,
-        Err(code) => {
-            return fail(
-                &context,
-                code,
-                "The experiment a retest would run could not be resolved.",
-            );
-        }
+        Err(refusal) => return experiment_refused(&context, refusal),
     };
     if args.mode == Mode::Sequential && check_sequential(baseline, &current).is_err() {
         // F-19: the plan names why, and `--mode paired` as the way forward.
@@ -360,13 +354,7 @@ fn plan_against(
 ) -> ResponseV1 {
     let current = match current_experiment(workspace, &engagement, lead) {
         Ok(value) => value,
-        Err(code) => {
-            return fail(
-                &context,
-                code,
-                "The experiment a retest would run could not be resolved.",
-            );
-        }
+        Err(refusal) => return experiment_refused(&context, refusal),
     };
     let sequential = check_sequential(baseline, &current);
     let rounds = match round_plan(baseline, current.miss_threshold, args.rounds) {
@@ -608,6 +596,25 @@ fn advice(level: AdviceLevel, kind: &str, message: &str) -> Advice {
         r#type: kind.parse().expect("valid advice type"),
         message: message.parse().expect("valid advice text"),
     }
+}
+
+/// The experiment a retest would run could not be resolved. An undocumented
+/// read route names itself, as it does on `verify` (bn-b9xy).
+fn experiment_refused(
+    context: &Context,
+    refusal: scourge_core::planning::retest::ExperimentRefusal,
+) -> ResponseV1 {
+    let mut response = fail(
+        context,
+        refusal.code,
+        "The experiment a retest would run could not be resolved.",
+    );
+    if let Some(refused) = refusal.refused_read_route {
+        response
+            .extensions
+            .insert("refused_read_route".into(), refused);
+    }
+    response
 }
 
 fn fail(context: &Context, code: ErrorCode, message: &'static str) -> ResponseV1 {

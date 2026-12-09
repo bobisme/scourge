@@ -1,7 +1,7 @@
 {
   "schema_version": "scourge.claim-template.v1",
   "claim_class": "web-authz/private-object-read",
-  "template_version": 1,
+  "template_version": 2,
   "slots": {
     "owner": {
       "kind": "principal",
@@ -18,9 +18,10 @@
       ]
     },
     "read": {
-      "kind": "property",
+      "kind": "selector",
       "supplied_by": [
-        "operator"
+        "operator",
+        "lead"
       ]
     },
     "plant": {

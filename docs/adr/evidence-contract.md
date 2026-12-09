@@ -196,6 +196,15 @@ the leader's status was observed, the redaction and length bound of the
 diagnostic, and descriptor release across repeated failing calls. A live
 backend exit that the pinned binary cannot reproduce is not claimed here.
 
+## Lead-named read route (bn-b9xy)
+
+The record shape does not change. The read route a run used is the frozen
+experiment's `read` slot: its value is the operation reference, its
+`slot_source` is `lead` when the lead named it, and the experiment digest binds
+it. The read flows carry that route's URL. A held reproduction names the same
+route as `read_route`. Cleanup's confirming reads carry the resource's item
+route instead, whatever route the treatment read.
+
 ## M2.5.2 Bundle export
 
 A reproduction bundle uses only this bridge's `read` and `record`. It reads

@@ -581,7 +581,9 @@ class Contracts(unittest.TestCase):
     def test_claim_template_rejections(self):
         recipe = self.template["recipe"]
         cases = (
-            (("slots", "read", "supplied_by"), ["lead", "operator"],
+            (("slots", "plant", "supplied_by"), ["lead", "operator"],
+             "a property slot may not be supplied by a lead"),
+            (("slots", "read", "kind"), "property",
              "a property slot may not be supplied by a lead"),
             (("slots", "read", "kind"), "artifact", None),
             (("slots", "read", "supplied_by"), [], "too few entries"),

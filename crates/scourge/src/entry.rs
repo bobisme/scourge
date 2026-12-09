@@ -167,7 +167,8 @@ pub(crate) fn lead_template_words(
         words.extend(["--property".to_owned(), "PROPERTY".to_owned()]);
     }
     for (name, declaration) in slots {
-        if declaration.kind != SlotKind::Property
+        // An optional read route (bn-b9xy) is not part of the minimal form.
+        if !scourge_core::template::property_fills(name, declaration)
             && declaration.supplied_by.contains(&SuppliedBy::Lead)
             && !operator.contains_key(name)
         {
@@ -204,8 +205,23 @@ pub(crate) fn lead_add_after_help() -> &'static str {
             .collect::<Vec<_>>();
         supplied.sort_unstable();
         supplied.dedup();
+        // A selector the declared property fills when no one supplies it
+        // (`read`, bn-b9xy) is optional for a lead: say what it chooses.
+        let route = Templates::registry()
+            .iter()
+            .flat_map(|template| template.template.slots.iter())
+            .any(|(name, declaration)| {
+                declaration.kind == SlotKind::Selector
+                    && declaration.supplied_by.contains(&SuppliedBy::Lead)
+                    && scourge_core::template::property_fills(name, declaration)
+            });
+        let route = if route {
+            " read is optional: without it the verifier reads through the property's own read route. A flaw reachable only on another read route of the same object (an export or page the operator registry documents as alt_reads) needs --slot read=operation.RESOURCE.read.NAME; a route the registry does not document for the property's resource is refused with METHOD_REFUSED, and refused_read_route lists the documented ones."
+        } else {
+            ""
+        };
         format!(
-            "Example:\n  scourge lead add \"what you saw\" {}\n\nA lead may supply only these slots: {}. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot.\n\nscourge status --details setup lists the declared classes, properties and principals. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.",
+            "Example:\n  scourge lead add \"what you saw\" {}\n\nA lead may supply only these slots: {}. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot.{route}\n\nscourge status --details setup lists the declared classes, properties and principals. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.",
             words.join(" "),
             supplied.join(", ")
         )
@@ -1390,13 +1406,26 @@ mod tests {
         for lead in ["other=PRINCIPAL", "owner=PRINCIPAL"] {
             assert!(help.contains(&format!("--slot {lead}")), "{help}");
         }
-        for operator_only in ["read", "plant", "remove"] {
+        for operator_only in ["plant", "remove"] {
             assert!(
                 !help.contains(&format!("--slot {operator_only}=")),
                 "{help}"
             );
         }
-        assert!(help.contains("only these slots: other, owner."), "{help}");
+        // Template v2 lets a lead name a documented read route (bn-b9xy).
+        // It is optional, so the example line leaves it out, and the help
+        // says what it chooses and how an undocumented one is refused.
+        assert!(
+            help.contains("only these slots: other, owner, read."),
+            "{help}"
+        );
+        let example = help.lines().nth(1).unwrap();
+        assert!(!example.contains("read="), "{help}");
+        assert!(
+            help.contains("--slot read=operation.RESOURCE.read.NAME"),
+            "{help}"
+        );
+        assert!(help.contains("METHOD_REFUSED"), "{help}");
         assert!(help.contains("runtime-bound"), "{help}");
         assert!(help.contains("INPUT_AMBIGUOUS"), "{help}");
         assert!(!help.contains("[--slot"), "{help}");

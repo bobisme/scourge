@@ -15,6 +15,7 @@ use scourge_core::{
     domain::LeadRevision,
     engagement::EngagementDraft,
     ids::{EngagementId, RunId},
+    operator_registry::OperatorRegistry,
     response::Context,
     store::{StoreError, read::Scope},
     template::{ClaimClass, SlotKind, Templates},
@@ -90,8 +91,15 @@ struct Gathered {
     first_action: Option<(String, &'static str, Action)>,
 }
 
-/// The parts of a lead's claim that are structural and declared.
-fn claim_fields(lead: &LeadRevision, draft: &EngagementDraft) -> Map<String, Value> {
+/// The parts of a lead's claim that are structural and declared. `reads` is
+/// the operator registry of the engagement's runtime binding, `None` when no
+/// binding resolves: a lead's read route is shown only when the bound
+/// registry documents it for the declared property's resource (bn-b9xy).
+fn claim_fields(
+    lead: &LeadRevision,
+    draft: &EngagementDraft,
+    reads: Option<Option<&OperatorRegistry>>,
+) -> Map<String, Value> {
     let mut fields = Map::new();
     let template = lead
         .class
@@ -102,26 +110,29 @@ fn claim_fields(lead: &LeadRevision, draft: &EngagementDraft) -> Map<String, Val
         return fields;
     };
     fields.insert("class".into(), class.as_str().into());
-    if let Some(property) = &lead.property
-        && draft
+    let resource = lead.property.as_ref().and_then(|property| {
+        draft
             .properties()
-            .keys()
-            .any(|name| name.as_str() == property.as_str())
-    {
+            .iter()
+            .find(|(name, _)| name.as_str() == property.as_str())
+            .map(|(_, declared)| declared.resource.as_str().to_owned())
+    });
+    if let (Some(property), Some(_)) = (&lead.property, &resource) {
         fields.insert("property".into(), property.as_str().into());
     }
-    let slots: Map<String, Value> = template
+    let lead_value = |name: &str| {
+        lead.slots
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .and_then(|(_, value)| value.as_str())
+    };
+    let mut slots: Map<String, Value> = template
         .template
         .slots
         .iter()
         .filter(|(_, declaration)| declaration.kind == SlotKind::Principal)
         .filter_map(|(name, _)| {
-            let value = lead
-                .slots
-                .iter()
-                .find(|(key, _)| key.as_str() == name.as_str())?
-                .1;
-            let value = value.as_str()?;
+            let value = lead_value(name.as_str())?;
             draft
                 .principals()
                 .keys()
@@ -129,6 +140,18 @@ fn claim_fields(lead: &LeadRevision, draft: &EngagementDraft) -> Map<String, Val
                 .then(|| (name.as_str().to_owned(), value.into()))
         })
         .collect();
+    // A lead-named read route is a registered operation reference, never
+    // target content: it is shown when the bound registry documents it.
+    if template.template.slots.iter().any(|(name, declaration)| {
+        name.as_str() == "read" && declaration.kind == SlotKind::Selector
+    }) && let (Some(value), Some(resource), Some(registry)) =
+        (lead_value("read"), &resource, reads)
+        && scourge_core::documented_reads(registry, resource)
+            .iter()
+            .any(|route| route == value)
+    {
+        slots.insert("read".into(), value.into());
+    }
     if !slots.is_empty() {
         fields.insert("slots".into(), Value::Object(slots));
     }
@@ -143,6 +166,7 @@ fn gather(
         scourge_core::template::SlotName,
         scourge_core::workspace::TrustedPrincipalSlot,
     >,
+    reads: Option<Option<&OperatorRegistry>>,
 ) -> Result<Gathered, StoreError> {
     let (snapshot, suggestions) = next::suggestions(context, scope, operator)?;
     let first_action = suggestions
@@ -169,7 +193,7 @@ fn gather(
         // verifier compiled: a registered class, a declared property and
         // declared principals in the template's slots.
         item.insert("text_withheld".into(), true.into());
-        let claim = claim_fields(&detail.lead, draft);
+        let claim = claim_fields(&detail.lead, draft, reads);
         for (key, value) in claim {
             item.insert(key, value);
         }
@@ -345,9 +369,13 @@ pub(crate) fn dispatch(
         return crate::workspace_failure(&context, WorkspaceError::InvalidEngagement);
     };
     let operator = entry::operator_slots(Some(workspace), engagement.as_str());
+    let reads = workspace
+        .resolve_verifier_runtime(engagement.as_str())
+        .ok()
+        .map(|binding| binding.registry.as_ref());
     let gathered = store.snapshot(|snapshot| {
         let scope = snapshot.scope(engagement.clone())?;
-        gather(&context, &draft, &scope, &operator)
+        gather(&context, &draft, &scope, &operator, reads)
     });
     let gathered = match gathered {
         Ok(gathered) => gathered,

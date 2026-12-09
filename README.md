@@ -692,6 +692,22 @@ path   = "/api/projects/{id}/notes.json?format=full"
   may name one; the verifier then reads every object through it (the item
   `read` route stays registered for the lead-read safe-method guard). A
   route with no `{id}` is sent as written.
+- A private-object-read lead may name one too, without a property per route:
+  `scourge lead add ... --property notes --slot read=operation.notes.read.export`.
+  The treatment reads go through that route only, so a flaw that only the
+  export shows is verified there. The value must be the item read or an
+  `alt_reads` route of the property's own resource; anything else is refused
+  with `METHOD_REFUSED` and `refused_read_route` lists the documented routes.
+  The bound runtime's registry decides what is documented: with no runtime
+  binding, a supplied `read` is `CAPABILITY_UNAVAILABLE`. A verified lead's
+  held reproduction names the route it used (`read_route`).
+- Every read that confirms a removal (cleanup and `run release`) goes to the
+  resource's item `read` route, never to a property's or lead's alternate, so
+  a cached or lagging export cannot block or fake a removal (INV-40).
+- The private-object-read template is version 2 from bn-b9xy. A lead verified
+  under version 1 has a different experiment digest, so a sequential retest of
+  it is refused as `experiment_changed`; retest it with `--mode paired`
+  (which needs `paired_baseline_origin` in the runtime file).
 - `identity.subject` is the JSON pointer of the subject in the identity probe
   response; `identity.path` is as before.
 

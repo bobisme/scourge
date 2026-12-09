@@ -26,6 +26,9 @@ use crate::{
 /// `run_held_reproduction` exists from this schema version.
 pub(super) const HELD_SCHEMA_VERSION: usize = 28;
 
+/// `run_held_reproduction.confirm_url` exists from this schema version.
+const CONFIRM_URL_SCHEMA_VERSION: usize = 30;
+
 /// The request command of an operator's release of a held object.
 pub const RELEASE_COMMAND: &str = "run release";
 
@@ -40,7 +43,12 @@ pub struct HeldReproduction {
     /// The owner session the removal is sent under.
     pub session: String,
     pub removal_url: String,
+    /// Where a third party replays the finding: the route the run read.
     pub read_url: String,
+    /// Where the release confirms its removal: the item route (bn-b9xy).
+    /// `None` for a hold written before migration 30, whose `read_url` was
+    /// the confirming read.
+    pub confirm_url: Option<String>,
     /// Written only after the record is published and the finding verified.
     pub exposure: Option<Value>,
     /// A reproduction report citing the object was written.
@@ -80,6 +88,7 @@ impl ExecutionStore<'_> {
         session: &str,
         removal_url: &str,
         read_url: &str,
+        confirm_url: &str,
     ) -> Result<u64> {
         self.check_run(run)?;
         let tx = self
@@ -96,14 +105,15 @@ impl ExecutionStore<'_> {
         }
         one(tx.execute(
             "INSERT INTO run_held_reproduction
-                 (run_id, round, object, session, removal_url, read_url, outcome)
-             VALUES (?1, ?2, 'primary', ?3, ?4, ?5, 'owed')",
+                 (run_id, round, object, session, removal_url, read_url, confirm_url, outcome)
+             VALUES (?1, ?2, 'primary', ?3, ?4, ?5, ?6, 'owed')",
             params![
                 run.as_str(),
                 round.to_string(),
                 session,
                 removal_url,
-                read_url
+                read_url,
+                confirm_url
             ],
         )?)?;
         let revision = advance(&tx, "run.held.hold", run.as_str())?;
@@ -368,6 +378,7 @@ type HeldRow = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<String>,
 );
 
 pub(super) fn held_rows(
@@ -379,16 +390,21 @@ pub(super) fn held_rows(
     if schema_version < HELD_SCHEMA_VERSION {
         return Ok(Vec::new());
     }
-    let mut query = db.prepare(
+    let confirm = if schema_version >= CONFIRM_URL_SCHEMA_VERSION {
+        "h.confirm_url"
+    } else {
+        "NULL"
+    };
+    let mut query = db.prepare(&format!(
         "SELECT h.run_id, h.round, h.session, h.removal_url, h.read_url, h.exposure,
                 h.releasable, h.release_run, h.outcome, h.response_status, h.confirm_status,
-                c.object_id
+                c.object_id, {confirm}
          FROM run_held_reproduction h
          JOIN run_cleanup c ON c.run_id = h.run_id AND c.round = h.round AND c.object = h.object
          JOIN runs r ON r.id = h.run_id
          WHERE (?1 IS NULL OR h.run_id = ?1) AND (?2 IS NULL OR r.engagement_id = ?2)
-         ORDER BY h.run_id, CAST(h.round AS INTEGER)",
-    )?;
+         ORDER BY h.run_id, CAST(h.round AS INTEGER)"
+    ))?;
     let rows = query
         .query_map(
             params![run.map(RunId::as_str), engagement.map(EngagementId::as_str)],
@@ -406,6 +422,7 @@ pub(super) fn held_rows(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )?
@@ -438,5 +455,6 @@ fn decode(row: HeldRow) -> Result<HeldReproduction> {
         response_status: status(row.9)?,
         confirm_status: status(row.10)?,
         object_id: row.11.ok_or(StoreError::Decode)?,
+        confirm_url: row.12,
     })
 }

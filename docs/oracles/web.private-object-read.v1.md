@@ -31,6 +31,13 @@ and failure-code cells below are an exact projection of the frozen contract.
 | `I4` | `other` | `identity_probe` | other subject stayed stable | `SESSION_DRIFT` |
 | `C` | `owner` | remove both run-owned objects | record cleanup separately | — |
 
+F0 through F4 read through one registered read route: the property's own
+`read`, or a documented alternate route (`alt_reads`) that the lead named with
+`--slot read=` (template version 2). The route changes only the URL of these
+reads. The flows, the predicates and the reason codes are the same for every
+route. A route that the registry does not document for the property's resource
+is refused with `METHOD_REFUSED` before any traffic.
+
 ## Result predicate
 
 The primary canary is the current canary planted in P, matched in the decoded

@@ -26,9 +26,14 @@
 //!   operation — the slot named `read` declared with kind `selector` and the
 //!   `lead` supplier — the resolved method must be `GET` or `HEAD`; any other
 //!   method, and any operation the trusted registry does not know, is
-//!   `METHOD_REFUSED` before traffic (F-39). The shipped template declares
-//!   `read` as an operator-only property slot, so it can never reach that
-//!   guard.
+//!   `METHOD_REFUSED` before traffic (F-39). The object-read template
+//!   (version 2) declares `read` that way; the state-change template keeps it
+//!   an operator-only property slot.
+//! * bn-b9xy: a supplied read selector must also be a read route the trusted
+//!   registry documents for the declared property's resource (its item read or
+//!   an `alt_reads` entry). Any other value is `METHOD_REFUSED` before traffic
+//!   ([`ResolveError::UndocumentedReadRoute`]). Unsupplied, the selector is the
+//!   property's own `read`, so a lead that names no route is unchanged.
 //! * INV-40: cleanup removes only objects this run created, so the template's
 //!   cleanup step carries the `plant` effect class.
 //! * §6.2 and §6.9: the record says who supplied each slot, and the experiment
@@ -374,6 +379,18 @@ fn property_operation<'a>(property: &'a Property, slot: &SlotName) -> Option<&'a
         "write" => property.write.as_ref().map(|write| &write.operation),
         _ => None,
     }
+}
+
+/// Whether the declared property fills this slot when no channel supplies
+/// it: every property slot, and the `read` selector (bn-b9xy), which a lead
+/// may instead set to another documented read route.
+///
+/// This assumes `read` is the only selector a property can fill: it is the
+/// one read operation a property names. A template that adds another
+/// property-backed selector must extend this, and `property_operation`.
+pub fn property_fills(name: &SlotName, declaration: &SlotDeclaration) -> bool {
+    declaration.kind == SlotKind::Property
+        || (declaration.kind == SlotKind::Selector && name.as_str() == READ_SLOT)
 }
 
 // A template's exact canonical bytes are a frozen artifact, so it is hashed
@@ -742,7 +759,10 @@ fn private_object_read() -> ClaimTemplate {
     ClaimTemplate {
         schema_version: TemplateSchemaVersion::V1,
         claim_class: claim_class("web-authz/private-object-read"),
-        template_version: 1,
+        // Version 2 (bn-b9xy): `read` is a selector either side may supply,
+        // so a lead can name a read route the registry documents for the
+        // property's resource. Unsupplied, it is the property's own `read`.
+        template_version: 2,
         slots: BTreeMap::from([
             (
                 slot_name("owner"),
@@ -761,8 +781,8 @@ fn private_object_read() -> ClaimTemplate {
             (
                 slot_name("read"),
                 SlotDeclaration {
-                    kind: SlotKind::Property,
-                    supplied_by: operator_only.to_vec(),
+                    kind: SlotKind::Selector,
+                    supplied_by: either.to_vec(),
                 },
             ),
             (
@@ -1228,13 +1248,18 @@ impl Templates {
         check_supplier(template, name, SuppliedBy::Lead)
     }
 
-    /// Resolve a lead's claim against an accepted engagement revision. The
-    /// shipped template permits no lead-supplied read selector, so no operation
-    /// registry is consulted; a future template that does permit one is
-    /// refused rather than assumed safe ([`Templates::resolve_with`] takes the
-    /// trusted projection).
+    /// Resolve a lead's claim against an accepted engagement revision. A
+    /// supplied read selector is checked against the trusted registry of that
+    /// revision (compiled entries plus the operator entries bound to it): it
+    /// must be a safe read (INV-37) the registry documents for the property's
+    /// resource (bn-b9xy). The registry is inert data; nothing is sent.
     pub fn resolve(claim: &Claim, manifest: &ManifestRevision) -> Result<Resolution, ResolveError> {
-        Self::resolve_in(Self::registry(), claim, manifest, &NoMethods)
+        Self::resolve_in(
+            Self::registry(),
+            claim,
+            manifest,
+            &crate::operations::Registry::of(manifest),
+        )
     }
 
     /// Resolve against the trusted operation registry's read-only projection.
@@ -1314,9 +1339,21 @@ impl Templates {
         let mut slots: BTreeMap<SlotName, SlotBinding> = BTreeMap::new();
         let mut missing = Vec::new();
         let mut principal_labels: BTreeMap<SlotName, Label> = BTreeMap::new();
+        let mut read_supplied = false;
         for (name, declaration) in &template.slots {
             let entered = supply(claim, &lead, &operator, name);
-            if declaration.kind == SlotKind::Property {
+            // A read selector nobody supplied is the declared property's own
+            // read, exactly as a property slot would fix it (bn-b9xy).
+            let defaulted = declaration.kind == SlotKind::Selector
+                && entered.is_none()
+                && property_fills(name, declaration);
+            if declaration.kind == SlotKind::Selector
+                && entered.is_some()
+                && name.as_str() == READ_SLOT
+            {
+                read_supplied = true;
+            }
+            if declaration.kind == SlotKind::Property || defaulted {
                 let fixed = property.and_then(|property| property_operation(property, name));
                 let Some(fixed) = fixed else {
                     missing.push(MissingSlot {
@@ -1400,7 +1437,10 @@ impl Templates {
             }
         }
 
-        check_read_method(template, &slots, methods)?;
+        if read_supplied {
+            check_read_method(template, &slots, methods)?;
+            check_read_route(&slots, property, methods)?;
+        }
 
         if !missing.is_empty() {
             return Ok(Resolution::Incomplete(MissingSlots {
@@ -1502,6 +1542,33 @@ fn supply<'a>(
 fn property_digest(property: &Property) -> Result<Sha256Digest, ResolveError> {
     let bytes = canonical::to_vec(property)?;
     Ok(Sha256Digest::of(&bytes))
+}
+
+/// bn-b9xy. A supplied read selector must name a read route the trusted
+/// registry documents for the declared property's resource: its item read or
+/// one of its `alt_reads`. Any other operation, even a safe read of another
+/// resource, is refused before traffic. With no property selected there is
+/// no resource to check yet; the claim stays incomplete until there is.
+fn check_read_route(
+    slots: &BTreeMap<SlotName, SlotBinding>,
+    property: Option<&Property>,
+    methods: &dyn OperationMethods,
+) -> Result<(), ResolveError> {
+    let (Some(property), Some(binding)) = (property, slots.get(&slot_name(READ_SLOT))) else {
+        return Ok(());
+    };
+    let documented = methods.read_routes(&property.resource);
+    if documented
+        .iter()
+        .any(|route| route.as_str() == binding.value.as_str())
+    {
+        return Ok(());
+    }
+    Err(ResolveError::UndocumentedReadRoute {
+        operation: binding.value.clone(),
+        resource: property.resource.clone(),
+        documented,
+    })
 }
 
 /// INV-37. A template that declares its `read` slot as a lead-supplied selector
@@ -1737,6 +1804,13 @@ pub enum ResolveError {
     EffectNotAllowed { effect: ActionEffect },
     /// INV-37: the resolved read method is not safe, or is not established.
     MethodRefused { slot: SlotName },
+    /// bn-b9xy: the supplied read route is not one the registry documents
+    /// for the property's resource. `documented` lists the routes it does.
+    UndocumentedReadRoute {
+        operation: WireText,
+        resource: ResourceRef,
+        documented: Vec<OperationRef>,
+    },
     /// The declared property could not be encoded canonically.
     Canonical(JsonError),
 }
@@ -1756,13 +1830,35 @@ impl ResolveError {
             Self::EngagementMismatch { .. } | Self::EffectNotAllowed { .. } => {
                 ErrorCode::ScopeRefused
             }
-            Self::MethodRefused { .. } => ErrorCode::MethodRefused,
+            Self::MethodRefused { .. } | Self::UndocumentedReadRoute { .. } => {
+                ErrorCode::MethodRefused
+            }
             Self::Canonical(_) => ErrorCode::IntegrityFailure,
         }
     }
 
     pub fn exit_code(&self) -> u8 {
         self.code().exit_code()
+    }
+
+    /// The `refused_read_route` response extension for an undocumented read
+    /// route (bn-b9xy): the value, the resource and the documented routes.
+    pub fn refused_read_route(&self) -> Option<serde_json::Value> {
+        let Self::UndocumentedReadRoute {
+            operation,
+            resource,
+            documented,
+        } = self
+        else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "kind": "read_route",
+            "reason": "read_route_undocumented",
+            "value": operation,
+            "resources": [resource],
+            "documented": documented,
+        }))
     }
 }
 
@@ -1834,6 +1930,17 @@ impl fmt::Display for ResolveError {
                 "slot {} does not resolve to a safe read method, so the run is refused",
                 slot.as_str()
             ),
+            Self::UndocumentedReadRoute {
+                operation,
+                resource,
+                documented,
+            } => write!(
+                formatter,
+                "read route {} is not documented for {}, so the run is refused; documented read routes: {}",
+                operation.as_str(),
+                resource.as_str(),
+                join(documented.iter().map(|route| route.as_str()))
+            ),
             Self::Canonical(error) => {
                 write!(formatter, "the declared property is not canonical: {error}")
             }
@@ -1892,10 +1999,17 @@ impl Method {
 /// register answers `None`, and the guard refuses rather than assuming safety.
 pub trait OperationMethods {
     fn method(&self, operation: &OperationRef) -> Option<Method>;
+
+    /// The read routes the registry documents for one resource: its item
+    /// read, then each `alt_reads` route, as operation references. Empty for
+    /// a resource it does not register.
+    fn read_routes(&self, _resource: &ResourceRef) -> Vec<OperationRef> {
+        Vec::new()
+    }
 }
 
-/// No registered operation is known. The shipped template never consults this,
-/// because it permits no lead-supplied read selector.
+/// No registered operation is known, so every supplied read selector is
+/// refused.
 pub struct NoMethods;
 
 impl OperationMethods for NoMethods {

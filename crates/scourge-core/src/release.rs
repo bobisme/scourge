@@ -47,7 +47,8 @@ pub fn exposable(status: Option<FindingStatus>) -> bool {
 }
 
 /// The reproduction a verified lead exposes for its held object: where to
-/// read it, as whom, and the values Scourge left there. `round` is the held
+/// read it, through which registered read route, as whom, and the values
+/// Scourge left there. `round` is the held
 /// round as acquired. The round is evaluated again here, so the reader is the
 /// held round's own exposure, never the record's, and a round that is not
 /// `true` exposes nothing.
@@ -109,6 +110,13 @@ pub fn exposure(
         .iter()
         .map(|(field, canary)| json!({"field": field, "canary": canary}))
         .collect::<Vec<_>>();
+    // The registered read route `read_url` expands: the property's own read,
+    // or the documented alternate the lead named (bn-b9xy), and who chose it.
+    let read = experiment
+        .slots
+        .iter()
+        .find(|(name, _)| name.as_str() == "read")
+        .map(|(_, binding)| binding)?;
     Some(json!({
         "schema": REPRODUCTION_SCHEMA,
         "name": held.name(),
@@ -117,6 +125,7 @@ pub fn exposure(
         "oracle": oracle,
         "object_key": held.object_id,
         "read_url": held.read_url,
+        "read_route": {"operation": read.value, "source": read.source},
         "reader": reader,
         "fields": fields,
     }))
@@ -319,7 +328,15 @@ where
     };
     let (Ok(removal), Ok(read), Ok(session)) = (
         WireText::try_from(held.removal_url.clone()),
-        WireText::try_from(held.read_url.clone()),
+        // The removal is confirmed on the item route recorded at hold time,
+        // never on a lead-chosen replay route (bn-b9xy). A hold from before
+        // migration 30 has no separate one: its read URL was the item route
+        // or the property's own read.
+        WireText::try_from(
+            held.confirm_url
+                .clone()
+                .unwrap_or_else(|| held.read_url.clone()),
+        ),
         held.session.parse::<SessionName>(),
     ) else {
         return Err(ReleaseFailure::Origin);

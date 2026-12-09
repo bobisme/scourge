@@ -435,9 +435,14 @@ pub(crate) struct RegisteredOperations {
     pub collection: String,
     /// The request grammar of the property's resource.
     pub shape: Shape,
-    /// The read route template the property names: the item read or an
-    /// alternate read of the same object.
+    /// The read route template the treatment reads (F0 to F4) and a replay
+    /// use: the property's own read, or the documented alternate the lead
+    /// named (bn-b9xy).
     pub read_path: String,
+    /// The resource's item read. Every read that confirms a removal goes
+    /// here, never to a lead-chosen route, so a cached or lagging alternate
+    /// can neither block nor fake a removal's confirmation (INV-40).
+    pub confirm_path: String,
     /// Other read routes to the same objects, in registry order.
     pub alternates: Vec<String>,
     /// The identity probe route (`GET`).
@@ -697,6 +702,40 @@ impl crate::template::OperationMethods for Registry {
     fn method(&self, operation: &crate::engagement::OperationRef) -> Option<Method> {
         self.method_of(operation.as_str())
     }
+
+    fn read_routes(
+        &self,
+        resource: &crate::engagement::ResourceRef,
+    ) -> Vec<crate::engagement::OperationRef> {
+        self.documented_reads(resource.as_str())
+            .into_iter()
+            .filter_map(|route| route.parse().ok())
+            .collect()
+    }
+}
+
+impl Registry {
+    /// The read routes this registry documents for one resource, as
+    /// operation references: the item read, then each `alt_reads` entry in
+    /// registry order. Empty for an unregistered resource.
+    pub(crate) fn documented_reads(&self, resource: &str) -> Vec<String> {
+        self.spec(resource).map_or_else(Vec::new, |spec| {
+            std::iter::once(spec.read.clone())
+                .chain(
+                    spec.alt_reads
+                        .iter()
+                        .map(|(reference, _)| reference.clone()),
+                )
+                .collect()
+        })
+    }
+}
+
+/// The read routes the registry of a workspace documents for `resource`: the
+/// compiled entries plus the operator entries bound to the engagement. A lead
+/// may name only one of these as its read route (bn-b9xy).
+pub fn documented_reads(operator: Option<&OperatorRegistry>, resource: &str) -> Vec<String> {
+    Registry::extended(operator).documented_reads(resource)
 }
 
 pub(crate) use crate::operator_registry::operator_macro;
@@ -732,7 +771,18 @@ impl RegisteredOperations {
         validate_property(property, spec)?;
         let mut shape = spec.shape.clone();
         let recipe = Recipe::of(experiment)?;
-        validate_slot(experiment, "read", property.read.as_str())?;
+        // The run reads through the route its frozen `read` slot names: the
+        // property's own read, or a route the lead chose (bn-b9xy). Either
+        // way it must be one this registry documents for the resource, so
+        // the verifier never reads through an undocumented route.
+        let read_operation = slot_value(experiment, "read")?;
+        if recipe == Recipe::StateChange && read_operation != property.read.as_str() {
+            return Err(RegistryError::Unsupported);
+        }
+        let read_path = spec
+            .read_path(read_operation)
+            .ok_or(RegistryError::Unsupported)?
+            .to_owned();
         validate_slot(experiment, "plant", &spec.plant)?;
         validate_slot(experiment, "remove", &spec.remove)?;
         if recipe == Recipe::StateChange {
@@ -759,10 +809,6 @@ impl RegisteredOperations {
         validate_probe(owner)?;
         validate_probe(other)?;
 
-        let read_path = spec
-            .read_path(property.read.as_str())
-            .ok_or(RegistryError::Unsupported)?
-            .to_owned();
         let alternates = retest_alternates(spec, &read_path);
         Ok(Self {
             recipe,
@@ -776,6 +822,7 @@ impl RegisteredOperations {
             collection: spec.collection.clone(),
             shape,
             read_path,
+            confirm_path: spec.shape.item.clone(),
             alternates,
             identity_path: registry.identity_path.clone(),
             macro_name: spec
@@ -937,18 +984,21 @@ fn resource_suffix(resource: &str) -> &str {
         .expect("registered resource has a prefix")
 }
 
+fn slot_value<'a>(experiment: &'a FrozenExperiment, name: &str) -> Result<&'a str, RegistryError> {
+    experiment
+        .slots
+        .iter()
+        .find(|(slot, _)| slot.as_str() == name)
+        .map(|(_, binding)| binding.value.as_str())
+        .ok_or(RegistryError::Unsupported)
+}
+
 fn validate_slot(
     experiment: &FrozenExperiment,
     name: &str,
     expected: &str,
 ) -> Result<(), RegistryError> {
-    let binding = experiment
-        .slots
-        .iter()
-        .find(|(slot, _)| slot.as_str() == name)
-        .map(|(_, binding)| binding)
-        .ok_or(RegistryError::Unsupported)?;
-    (binding.value.as_str() == expected)
+    (slot_value(experiment, name)? == expected)
         .then_some(())
         .ok_or(RegistryError::Unsupported)
 }

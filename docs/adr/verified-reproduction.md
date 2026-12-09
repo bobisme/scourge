@@ -37,7 +37,13 @@ The held round is evaluated again for the block, so its reader is that
 round's own exposure, never the record's.
 The block holds the run ID and round, the object key (as the plant response
 names it, the same `object_key` the record cites), and the read route from the
-operator registry. It holds the reader as a role (`cross_principal` or
+operator registry: `read_url`, and `read_route` with the operation reference
+that it expands and the slot's source (`lead` when the lead named a documented
+alternate, bn-b9xy). A replay therefore reads where the flaw was verified.
+The held row also fixes `confirm_url` (migration 30), the resource's item read
+route: the release confirms its removal there, never on a lead-chosen route. A
+hold written before migration 30 has no `confirm_url`, and its `read_url` is
+the confirming read, as before. It holds the reader as a role (`cross_principal` or
 `unauthenticated`), never a credential. It also holds each planted field with
 its canary: P's per-field canaries for a read, or the value the forbidden write
 left: the one the owner's last read (R3) shows, V3 when the anonymous write

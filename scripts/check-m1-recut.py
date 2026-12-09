@@ -313,11 +313,17 @@ def main() -> None:
         (ROOT / "fixtures/target/schema-examples/claim-template-private-object-read.json").read_text()
     )
     assert template_example["schema_version"] == "scourge.claim-template.v1"
-    for slot in ("read", "plant", "remove"):
+    for slot in ("plant", "remove"):
         assert template_example["slots"][slot] == {
             "kind": "property",
             "supplied_by": ["operator"],
         }
+    # Template v2 (bn-b9xy): a lead may name a documented read route.
+    assert template_example["template_version"] == 2
+    assert template_example["slots"]["read"] == {
+        "kind": "selector",
+        "supplied_by": ["operator", "lead"],
+    }
 
     oracle_registry = json.loads(
         (ROOT / "docs/contracts/oracle-specifications.v1.json").read_text()

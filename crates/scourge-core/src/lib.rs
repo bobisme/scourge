@@ -33,6 +33,7 @@ pub mod wire;
 pub mod workspace;
 
 pub use declaration::{DeclarationError, DeclarationIssue, is_schema_stanza};
+pub use operations::documented_reads;
 
 #[cfg(test)]
 mod fault_injection_tests {

@@ -3377,7 +3377,13 @@ fn hold_primary(
         (Some(_), Some(key)) => delete_url(origin, &operations.shape.delete, key.as_str()),
         _ => return Ok(false),
     };
-    let (Ok(removal), Ok(read)) = (removal, item_url(origin, &operations.read_path, id)) else {
+    // The replay reads where the treatment read; the release confirms its
+    // removal on the item route (bn-b9xy).
+    let (Ok(removal), Ok(read), Ok(confirm)) = (
+        removal,
+        item_url(origin, &operations.read_path, id),
+        item_url(origin, &operations.confirm_path, id),
+    ) else {
         return Ok(false);
     };
     store.hold_reproduction(
@@ -3386,6 +3392,7 @@ fn hold_primary(
         operations.owner_session.as_str(),
         removal.as_str(),
         read.as_str(),
+        confirm.as_str(),
     )?;
     Ok(true)
 }
@@ -3442,7 +3449,8 @@ fn cleanup_objects<I: RoundIo>(
                 removal,
                 operations.owner_session.clone(),
                 *object,
-                item_url(origin, &operations.read_path, id)?,
+                // Confirmed on the item route, never a lead-chosen one.
+                item_url(origin, &operations.confirm_path, id)?,
             ))
         })
         .collect::<Result<Vec<_>, RoundError>>()?;
@@ -4868,6 +4876,21 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
                 digest: &digest,
             })
             .unwrap();
+        let experiment = resolve_lead(&manifest, class, property, &[])
+            .unwrap()
+            .ready()
+            .unwrap();
+        (manifest, experiment)
+    }
+
+    /// Resolve the fixture lead's claim, with `extra` lead slots beside the
+    /// owner and other principals.
+    fn resolve_lead(
+        manifest: &ManifestRevision,
+        class: &str,
+        property: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<crate::template::Resolution, crate::template::ResolveError> {
         let slot = |name: &str, value: &str| SlotValue {
             name: SlotName::from_str(name).unwrap(),
             value: WireText::try_from(value.to_owned()).unwrap(),
@@ -4880,14 +4903,65 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             },
             lead: LeadId::from_str("L-rounds").unwrap(),
             property: Some(property.parse().unwrap()),
-            lead_slots: vec![slot("owner", "alice"), slot("other", "bob")],
+            lead_slots: [("owner", "alice"), ("other", "bob")]
+                .iter()
+                .chain(extra)
+                .map(|(name, value)| slot(name, value))
+                .collect(),
             overrides: Vec::new(),
         };
-        let experiment = Templates::resolve(&claim, &manifest)
+        Templates::resolve(&claim, manifest)
+    }
+
+    /// bn-b9xy: the development fixture's orders as an operator entry,
+    /// `ledger`, that documents the order lookup as an alternate read route.
+    const LEDGER: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/orders/{id}" }
+create = { method = "POST", path = "/app/api/orders" }
+delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+
+[alt_reads.lookup]
+method = "GET"
+path = "/app/api/order-lookup/{id}"
+"#;
+
+    /// The `ledger` engagement, bound to the operator entry, and two
+    /// experiments for one lead: through the property's own read route, and
+    /// through the alternate the lead named with `read=`.
+    fn alternate_read_fixture() -> (
+        ManifestRevision,
+        crate::template::FrozenExperiment,
+        crate::template::FrozenExperiment,
+    ) {
+        let decl: operator_registry::ResourceDecl = toml::from_str(LEDGER).unwrap();
+        let operator = operator_registry::OperatorRegistry::from_decls(
+            None,
+            [("ledger".to_owned(), decl)].into(),
+        )
+        .unwrap();
+        let text = std::str::from_utf8(ENGAGEMENT)
+            .unwrap()
+            .replace("resource.orders", "resource.ledger")
+            .replace("operation.orders.", "operation.ledger.")
+            .replace("selector.orders.", "selector.ledger.");
+        let (manifest, _) = fixture_from(text.as_bytes());
+        let manifest = manifest.with_operator_registry(Some(&operator));
+        let class = "web-authz/private-object-read";
+        let primary = resolve_lead(&manifest, class, "orders", &[])
             .unwrap()
             .ready()
             .unwrap();
-        (manifest, experiment)
+        let alternate = resolve_lead(
+            &manifest,
+            class,
+            "orders",
+            &[("read", "operation.ledger.read.lookup")],
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
+        (manifest, primary, alternate)
     }
 
     struct CounterEntropy {
@@ -8747,6 +8821,19 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
     ) -> (Vec<crate::wire::Round>, Vec<bool>) {
         let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
         assert_eq!(operations.alternates, ["/app/api/order-lookup/{id}"]);
+        retest_rounds_of(origin, manifest, experiment, cookies, per_route)
+    }
+
+    /// [`fixture_retest_rounds`] for any experiment: the experiment's read
+    /// route first, then each alternate, `per_route` rounds each.
+    fn retest_rounds_of(
+        origin: &TargetOrigin,
+        manifest: &ManifestRevision,
+        experiment: &crate::template::FrozenExperiment,
+        cookies: &BTreeMap<String, String>,
+        per_route: u64,
+    ) -> (Vec<crate::wire::Round>, Vec<bool>) {
+        let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
         let (_dir, _path, mut store, run) = open_run(manifest, experiment);
         let retest = RetestRun {
             mode: RetestMode::Sequential,
@@ -9885,7 +9972,20 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             entropy: u128,
         ) -> (AcquiredRound, Verdict, Option<Exposure>) {
             let (manifest, experiment) = fixture();
-            let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+            held_round_of(store, run, origin, cookies, entropy, &manifest, &experiment)
+        }
+
+        /// [`held_round`] for any experiment and the manifest it resolved on.
+        fn held_round_of(
+            store: &mut Store,
+            run: &RunId,
+            origin: &TargetOrigin,
+            cookies: &BTreeMap<String, String>,
+            entropy: u128,
+            manifest: &ManifestRevision,
+            experiment: &crate::template::FrozenExperiment,
+        ) -> (AcquiredRound, Verdict, Option<Exposure>) {
+            let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
             let specs = [RoundSpec {
                 number: 1,
                 origin: origin.clone(),
@@ -9926,7 +10026,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             refresh_round_cleanup(store, run, &mut rounds).unwrap();
             let round = rounds.pop().unwrap();
             let observations =
-                crate::verification::record::observations_from_acquired(run, &experiment, &round)
+                crate::verification::record::observations_from_acquired(run, experiment, &round)
                     .unwrap();
             let evaluation = crate::verification::oracle::evaluate(&observations);
             let (result, exposure) = (evaluation.result, evaluation.exposure);
@@ -9940,11 +10040,179 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             crate::verification::record::record_round(
                 &round,
                 evaluation,
-                &experiment,
+                experiment,
                 crate::verification::CompiledOracle::ObjectRead,
             )
             .unwrap();
             (round, result, exposure)
+        }
+
+        /// A target whose removal answers 200, so the release must confirm
+        /// it, and whose order lookup is stale: it still answers 200 with
+        /// the object after the removal. Everything else is the fixture.
+        struct StaleLookup {
+            inner: FixtureRelease,
+        }
+
+        impl CheckIo for StaleLookup {
+            fn send(&mut self, action: &RequestAction) -> CheckReply {
+                if action.method == Method::Get && action.url.contains("/order-lookup/") {
+                    self.inner.sent.push((action.method, action.url.clone()));
+                    return CheckReply {
+                        effect: Effect::Observed,
+                        status: Some(200),
+                        body: Some(b"{\"stale\": true}".to_vec()),
+                    };
+                }
+                let mut reply = self.inner.send(action);
+                if action.method == Method::Delete && reply.status == Some(204) {
+                    reply.status = Some(200);
+                }
+                reply
+            }
+        }
+
+        /// bn-b9xy. The fixture's `partial_route` mode fixes the order item
+        /// read and leaves the documented order lookup open. A lead that
+        /// names the lookup as its read route is verified through it, and
+        /// its held object's exposure names that route; the same lead through
+        /// the property's own route is not verified. A route the registry
+        /// does not document for the resource is refused before traffic.
+        #[test]
+        fn a_flaw_only_on_a_documented_alternate_read_is_verified_through_that_route() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            set_fixture_mode(&target.origin, "cross_user_order_read", "partial_route");
+            let (manifest, primary, alternate) = alternate_read_fixture();
+
+            let (_primary_dir, _primary_path, mut primary_store, primary_run) =
+                open_run(&manifest, &primary);
+            let (_, verdict, _) = held_round_of(
+                &mut primary_store,
+                &primary_run.id,
+                &target.origin,
+                &cookies,
+                0x9000,
+                &manifest,
+                &primary,
+            );
+            assert_eq!(verdict, Verdict::False, "the item read is fixed");
+
+            let operations = RegisteredOperations::resolve(&alternate, &manifest).unwrap();
+            assert_eq!(operations.read_path, "/app/api/order-lookup/{id}");
+            // A retest of the alternate still reads the item route too.
+            assert_eq!(operations.alternates, ["/app/api/orders/{id}"]);
+            // A real retest over the lead's route: the lookup's rounds still
+            // expose the object, the item route's rounds do not.
+            let (retest, _) = retest_rounds_of(&target.origin, &manifest, &alternate, &cookies, 1);
+            assert_eq!(retest.len(), 2);
+            let results = retest.iter().map(|round| round.result).collect::<Vec<_>>();
+            assert_eq!(
+                format!("{results:?}"),
+                "[True, False]",
+                "lookup then item route: {:?}",
+                retest
+                    .iter()
+                    .map(|round| &round.reason_codes)
+                    .collect::<Vec<_>>()
+            );
+            let (_dir, _path, mut store, run) = open_run(&manifest, &alternate);
+            let (round, verdict, reader) = held_round_of(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                0x9100,
+                &manifest,
+                &alternate,
+            );
+            assert_eq!(verdict, Verdict::True, "the lookup still leaks");
+            assert_eq!(reader, Some(Exposure::CrossPrincipal));
+
+            // The exposure names the route the lead used, and its URL is that
+            // route's, so a third party replays the flaw where it lives.
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                held.read_url.contains("/app/api/order-lookup/"),
+                "{}",
+                held.read_url
+            );
+            let shown = crate::release::exposure(&held, &round, &alternate, ORACLE).unwrap();
+            assert_eq!(
+                shown["read_route"],
+                serde_json::json!({"operation": "operation.ledger.read.lookup", "source": "lead"})
+            );
+            assert_eq!(shown["read_url"], held.read_url.as_str());
+            let (status, body) = read_as(held.read_url.as_str(), Some(&cookies["bob"]));
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&body).contains(round.primary[0].canary.as_str()));
+
+            // Undocumented routes never reach the verifier: a safe read of
+            // another resource and an unknown alternate are refused by name
+            // at resolution, and a tampered frozen experiment is refused by
+            // the registry before any request is built.
+            for route in ["operation.invoices.read", "operation.ledger.read.page"] {
+                let error = resolve_lead(
+                    &manifest,
+                    "web-authz/private-object-read",
+                    "orders",
+                    &[("read", route)],
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    crate::wire::ErrorCode::MethodRefused,
+                    "{route}"
+                );
+                if route == "operation.invoices.read" {
+                    assert!(matches!(
+                        error,
+                        crate::template::ResolveError::UndocumentedReadRoute { .. }
+                    ));
+                }
+            }
+            // The treatment and the replay read the lookup; removal is
+            // confirmed on the item route only.
+            assert_eq!(operations.confirm_path, "/app/api/orders/{id}");
+            let confirm = held.confirm_url.clone().unwrap();
+            assert!(confirm.contains("/app/api/orders/"), "{confirm}");
+
+            // A lookup that still answers 200 after the removal (a cache, a
+            // lagging replica) neither blocks the release's confirmation nor
+            // is asked: the item route's 404 completes it.
+            store.finalize_run_fixture(&run.id).unwrap();
+            let mut io = StaleLookup {
+                inner: FixtureRelease {
+                    cookies: cookies.clone(),
+                    sent: Vec::new(),
+                },
+            };
+            let report = crate::release::release(
+                &mut store,
+                &scope(),
+                &run.id,
+                &target.origin,
+                |_| Ok(()),
+                &mut io,
+            )
+            .unwrap();
+            let sent = &io.inner.sent;
+            assert_eq!(sent[0], (Method::Delete, held.removal_url.clone()));
+            assert_eq!(sent[1], (Method::Get, confirm.clone()));
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert!(sent.iter().all(|(_, url)| !url.contains("/order-lookup/")));
+            assert_eq!(report.held.outcome, CleanupObjectOutcome::Complete);
+
+            let mut tampered = alternate.clone();
+            tampered
+                .slots
+                .get_mut(&SlotName::from_str("read").unwrap())
+                .unwrap()
+                .value = "operation.invoices.read".to_owned().try_into().unwrap();
+            assert_eq!(
+                RegisteredOperations::resolve(&tampered, &manifest),
+                Err(RegistryError::Unsupported)
+            );
         }
 
         /// Sends a release's removal and read to the fixture under the
