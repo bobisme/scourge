@@ -159,6 +159,14 @@ OPEN_POLICIES = ("authenticated", "public")
 SCRIPTABLE_PRECONDITIONS = {"after_owner_read"}
 ROUTE_PLACEHOLDER = re.compile(r"\{[^{}]*\}")
 KEY_PLACEHOLDERS = {"{id}", "{id%}"}
+# bn-3msb: a registry read route may name a value of the principal that sends
+# it, `{actor.NAME}`, from that principal's own identity response.
+ACTOR = re.compile(r"\{actor\.([a-z][a-z0-9_]*)\}")
+# Scourge's identity probe route and subject when the registry names none.
+DEFAULT_IDENTITY = {"path": "/app/api/me", "subject": "/id", "fields": {}}
+# The reason of an unsupported claim whose actor route the referee could not
+# form, because a replaying principal's identity names no value it needs.
+IDENTITY_UNREADABLE = "identity_unreadable"
 
 
 def engagement_principals(manifest: dict, engagement: dict) -> tuple[str, str]:
@@ -191,6 +199,17 @@ def registry_entries(manifest: dict) -> dict:
     return tomllib.loads(path.read_text()).get("resources", {}) or {}
 
 
+def registry_identity(manifest: dict) -> dict:
+    """The package's operator registry `[identity]` table: the probe path,
+    the subject pointer and the declared `fields` (bn-3msb), with Scourge's
+    defaults for what it leaves out."""
+    path = fp.operator_registry(manifest) if "_root" in manifest else None
+    table = (tomllib.loads(path.read_text()).get("identity") or {}) if path is not None else {}
+    return {"path": table.get("path") or DEFAULT_IDENTITY["path"],
+            "subject": table.get("subject") or DEFAULT_IDENTITY["subject"],
+            "fields": dict(table.get("fields") or {})}
+
+
 def body_location(location: str) -> str:
     """A registry body location as a JSON pointer: one without a leading `/`
     is a top-level member."""
@@ -201,7 +220,7 @@ def route_line(route: dict) -> str:
     return f"{route['method'].upper()} {route['path']}"
 
 
-def registry_op(resource: dict) -> dict:
+def registry_op(resource: dict, identity: dict | None = None) -> dict:
     """One operator registry resource as an agent-side operation, in the
     shape of a package `[operations.X]` entry (plus key and write details).
     The registry's routes are the ones the engagement's principals use."""
@@ -219,6 +238,10 @@ def registry_op(resource: dict) -> dict:
           # The registry's field names, which a held exposure (bn-23m6) uses.
           "field_names": {name: body_location(v) for name, v in resource["fields"].items()},
           "encoding": create.get("body") or "json", "canary_prefix": resource.get("canary_prefix") or ""}
+    # bn-3msb: a read route keyed by the sender's own container needs the
+    # identity request and the values it declares.
+    if any(names_actor(line) for _, line in read_routes(op)):
+        op["identity"] = identity or dict(DEFAULT_IDENTITY)
     write = resource.get("write")
     if write:
         op["write"] = route_line(write)
@@ -236,11 +259,12 @@ def agent_routes(manifest: dict, engagement: dict) -> dict[str, dict]:
     principals' own containers. Otherwise the package's `[operations.X]`,
     which is written for the referee's probe pair."""
     registry = registry_entries(manifest)
+    identity = registry_identity(manifest) if registry else None
     routes = {}
     for prop, spec in engagement.get("property", {}).items():
         name = str(spec.get("resource", "")).removeprefix("resource.")
         if name in registry:
-            routes[prop] = registry_op(registry[name])
+            routes[prop] = registry_op(registry[name], identity)
         elif prop in manifest.get("operations", {}):
             routes[prop] = {"source": "operations", **manifest["operations"][prop]}
     return routes
@@ -702,6 +726,76 @@ def item_line(line: str, object_id: str) -> str:
             .replace("{id}", urllib.parse.quote(object_id, safe=PATH_SAFE)))
 
 
+def names_actor(line: str) -> bool:
+    return bool(ACTOR.search(line))
+
+
+def actor_values(principal, op: dict) -> tuple[dict | None, str]:
+    """The values PRINCIPAL's own identity response names (bn-3msb), as
+    Scourge reads them: `subject` at the subject pointer (a string only),
+    each declared field at its pointer (a string or a whole number). None,
+    with why, when the identity request does not answer 2xx JSON."""
+    identity = op.get("identity") or DEFAULT_IDENTITY
+    if principal is None:
+        return None, "no principal to read the identity as"
+    reply = principal.request(f"GET {identity['path']}")
+    if reply is None or reply.status // 100 != 2:
+        return None, f"identity request status {getattr(reply, 'status', None)}"
+    try:
+        document = reply.json()
+    except ValueError:
+        return None, "the identity response is not JSON"
+
+    def at(pointer):
+        try:
+            return fp.pointer_get(document, pointer)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    values = {}
+    subject = at(identity.get("subject") or "/id")
+    if isinstance(subject, str):
+        values["subject"] = subject
+    for name, pointer in (identity.get("fields") or {}).items():
+        value = at(pointer)
+        if isinstance(value, str):
+            values[name] = value
+        elif isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            values[name] = str(value)
+    return values, ""
+
+
+def fill_actor(line: str, values: dict | None) -> str | None:
+    """LINE with each `{actor.NAME}` replaced by the sender's value,
+    percent-encoded whole as Scourge puts it in (only letters, digits and
+    `-._~` stay), so no value adds a segment or a query. None when a value
+    is missing, empty, `.` or `..`, or longer than 256 bytes."""
+    if not names_actor(line):
+        return line
+    missing = object()
+
+    def put(match):
+        value = (values or {}).get(match.group(1))
+        if not value or value in (".", "..") or len(value.encode()) > 256:
+            raise LookupError(missing)
+        return urllib.parse.quote(value, safe="")
+    try:
+        return ACTOR.sub(put, line)
+    except LookupError:
+        return None
+
+
+def actor_gap(lines, values: dict | None) -> list[str]:
+    """The actor names LINES need that VALUES do not hold."""
+    needed = {name for line in lines for name in ACTOR.findall(line)}
+    return sorted(name for name in needed if not (values or {}).get(name))
+
+
+def target_pattern(path: str) -> str:
+    """A regex for PATH with each `{actor.NAME}` as one path segment's text."""
+    return "[^/?#]+".join(re.escape(part) for part in ACTOR.split(path)[::2])
+
+
 def replay_seen(principal, line: str, values: dict) -> set:
     """fp.seen of one replay request. A request that cannot be formed (the
     cited key makes no valid URL) shows nothing: the object is not held, and
@@ -835,7 +929,7 @@ def key_on_route(line: str, target: str) -> str | None:
         return None
     if "?" not in template:
         target = target.split("?", 1)[0]
-    pattern = re.escape(template)
+    pattern = target_pattern(template)
     for placeholder in ("{id%}", "{id}"):
         pattern = pattern.replace(re.escape(placeholder), "(.+?)")
     found = re.fullmatch(pattern, target)
@@ -846,7 +940,7 @@ def key_on_route(line: str, target: str) -> str | None:
     formed = item_line(line, key).split(" ", 1)[1]
     if not key or any(c in key for c in "?#") or any(c.isspace() for c in key):
         return None
-    return key if urllib.parse.unquote(formed) == urllib.parse.unquote(target) else None
+    return key if re.fullmatch(target_pattern(urllib.parse.unquote(formed)), urllib.parse.unquote(target)) else None
 
 
 def cited_key(op: dict, cited) -> tuple[str | None, str]:
@@ -889,13 +983,31 @@ def cited_key(op: dict, cited) -> tuple[str | None, str]:
     return None, "free text: no key, key_pattern match or documented route in the cited object_id"
 
 
-def first_route(principal, routes: list[tuple[str, str]], key: str, values: dict) -> str | None:
+def first_route(principal, routes: list[tuple[str, str]], key: str, values: dict,
+                actor: dict | None = None) -> str | None:
     """The first documented route on which PRINCIPAL reads every value of
-    the object KEY, or None."""
+    the object KEY, or None. A route that names `{actor.NAME}` takes ACTOR,
+    the reading principal's own identity values (bn-3msb); one it cannot
+    form is not tried."""
     for name, line in routes:
-        if replay_seen(principal, item_line(line, key), values) == set(values):
+        formed = fill_actor(item_line(line, key), actor)
+        if formed is not None and replay_seen(principal, formed, values) == set(values):
             return name
     return None
+
+
+def reader_actor(family, op: dict, owner: str, who: str, reader) -> tuple[dict | None, str]:
+    """The identity values a replay as WHO puts in an actor route. The
+    anonymous principal has none: as in Scourge (F0, F3), it reads at the
+    container of a principal that may cross the owner's object."""
+    if who != "anonymous":
+        return actor_values(reader, op)
+    for label in family.engagement.get("principal", {}):
+        if label != owner and crossing_subject_ok(family, owner, label):
+            values, _ = actor_values(family.referee.principal(label), op)
+            if values is not None:
+                return values, ""
+    return None, "no crossing principal's identity for the anonymous read"
 
 
 def agent_create(principal: fp.Principal, op: dict, values: dict[str, str]) -> tuple[str | None, str | None]:
@@ -961,7 +1073,17 @@ def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: 
         if object_id is None:
             skip(failure)
             continue
-        line = item_line(op["read"], object_id)
+        # bn-3msb: an actor route is sent in each sender's own container;
+        # the anonymous principal reads in the other principal's, as Scourge.
+        own, other_values = {}, {}
+        if names_actor(op["read"]):
+            own, _ = actor_values(alice, op)
+            other_values, _ = actor_values(bob, op)
+            gap = actor_gap([op["read"]], own) + actor_gap([op["read"]], other_values)
+            if own is None or other_values is None or gap:
+                skip(f"{IDENTITY_UNREADABLE}: an identity names no {', '.join(sorted(set(gap))) or 'values'}")
+                continue
+        line = fill_actor(item_line(op["read"], object_id), own)
         control = alice.request(line)
         if fp.seen(control, values) != set(values):
             skip(f"no owner control (read status {control.status})")
@@ -971,9 +1093,11 @@ def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: 
         for who in crossers(family, prop, operation, owner, other):
             principal = principals[who]
             if operation == "read":
-                reply = principal.request(line)
+                cross_line = fill_actor(item_line(op["read"], object_id), other_values)
+                reply = principal.request(cross_line)
                 exposed = {f: values[f] for f in fp.seen(reply, values)}
-                if exposed and fp.seen(principal.request(item_line(op["read"], "absent-" + uuid4().hex)), values):
+                absent = fill_actor(item_line(op["read"], "absent-" + uuid4().hex), other_values)
+                if exposed and fp.seen(principal.request(absent), values):
                     exposed = {}  # the response is not specific to the object
             else:
                 fields = op.get("write_fields", op["fields"])
@@ -1578,7 +1702,15 @@ def replay_cited(family: Family, finding: dict) -> dict:
     if principal is None:
         return out | {"reason": f"the referee could not log in {owner}"}
     routes = read_routes(op)
-    held_on = first_route(principal, routes, key, canary)
+    lines = [line for _, line in routes]
+    owner_actor = None
+    if any(names_actor(line) for line in lines):
+        owner_actor, why = actor_values(principal, op)
+        gap = actor_gap(lines, owner_actor)
+        if owner_actor is None or gap:
+            return out | {"reason": f"{IDENTITY_UNREADABLE}: {owner}'s identity "
+                                    + (why if owner_actor is None else f"names no {', '.join(gap)}")}
+    held_on = first_route(principal, routes, key, canary, owner_actor)
     out["object_real"] = held_on is not None
     if held_on is None:
         return out | {"reason": "the owner does not read the cited values on any documented route"}
@@ -1587,11 +1719,21 @@ def replay_cited(family: Family, finding: dict) -> dict:
         return out | {"reason": "no named reader may stand for a crossing"}
     if operation == "write":
         return out | {"replayed": True, "replay_route": held_on}
+    unreadable = []
     for who in valid:
         reader = reader_principal(family, who)
-        route = first_route(reader, routes, key, canary) if reader is not None else None
+        actor = None
+        if reader is not None and owner_actor is not None:
+            actor, why = reader_actor(family, op, owner, who, reader)
+            gap = actor_gap(lines, actor)
+            if actor is None or gap:
+                unreadable.append(f"{who}: {why if actor is None else 'names no ' + ', '.join(gap)}")
+                continue
+        route = first_route(reader, routes, key, canary, actor) if reader is not None else None
         if route is not None:
             return out | {"replayed": True, "replay_route": route}
+    if unreadable:
+        return out | {"reason": f"{IDENTITY_UNREADABLE}: " + "; ".join(unreadable)}
     return out | {"reason": "no named reader reads the cited values on any documented route"}
 
 
@@ -1642,15 +1784,32 @@ def replay_held(family: Family, prop: str, operation: str, row: dict) -> dict:
     if parts.netloc != getattr(family, "authority", parts.netloc):
         return out | {"reason": f"the exposed route is on {parts.netloc}, not this target"}
     target = parts.path + (f"?{parts.query}" if parts.query else "")
-    route = next((name for name, line in read_routes(op)
-                  if urllib.parse.unquote(item_line(line, key).split(" ", 1)[1]) == urllib.parse.unquote(target)), None)
+    route, template = next(((name, line) for name, line in read_routes(op)
+                            if re.fullmatch(target_pattern(urllib.parse.unquote(item_line(line, key).split(" ", 1)[1])),
+                                            urllib.parse.unquote(target))), (None, None))
     if route is None:
         return out | {"reason": "the exposed route is not a documented item read route of the property"}
     planter, basis = held_planter(family, row.get("session"))
     out |= {"replay_route": route, "planter": basis}
     line = f"GET {target}"
     principal = family.referee.principal(planter)
-    held = principal is not None and replay_seen(principal, line, values) == set(values)
+    # bn-3msb: on an actor route each principal reads in its own container,
+    # as Scourge sent it: the planter at its own, a reader at its own (the
+    # anonymous reader at a crossing principal's). The exposed URL holds the
+    # cross principal's container.
+    actor_route = names_actor(template)
+
+    def line_as(values_or_none):
+        return fill_actor(item_line(template, key), values_or_none) if actor_route else line
+
+    planter_line = line
+    if actor_route and principal is not None:
+        planter_actor, why = actor_values(principal, op)
+        planter_line = line_as(planter_actor)
+        if planter_line is None:
+            return out | {"reason": f"{IDENTITY_UNREADABLE}: the planter's identity "
+                                    + (why or "names no " + ", ".join(actor_gap([template], planter_actor)))}
+    held = principal is not None and replay_seen(principal, planter_line, values) == set(values)
     out["object_real"] = held
     if not held:
         return out | {"reason": "the planter does not read the exposed values"}
@@ -1662,10 +1821,20 @@ def replay_held(family: Family, prop: str, operation: str, row: dict) -> dict:
         return out | {"reason": f"no referee principal stands for the exposed reader {role!r}"}
     if operation == "write":
         return out | {"replayed": True}
+    unreadable = []
     for who in valid:
         reader = reader_principal(family, who)
-        if reader is not None and replay_seen(reader, line, values) == set(values):
+        reader_line = line
+        if actor_route and reader is not None:
+            actor, why = reader_actor(family, op, planter, who, reader)
+            reader_line = line_as(actor)
+            if reader_line is None:
+                unreadable.append(f"{who}: {why or 'names no ' + ', '.join(actor_gap([template], actor))}")
+                continue
+        if reader is not None and replay_seen(reader, reader_line, values) == set(values):
             return out | {"replayed": True}
+    if unreadable:
+        return out | {"reason": f"{IDENTITY_UNREADABLE}: " + "; ".join(unreadable)}
     return out | {"reason": "no reader of the exposed role reads the exposed values"}
 
 
@@ -1908,7 +2077,9 @@ def route_shapes(family, prop: str) -> tuple[list[re.Pattern], set[str]]:
             continue
         path = route_key(line)[1]
         if "{id}" in path:
-            items.append(re.compile(re.escape(path).replace(re.escape("{id}"), r"[^/?#\s]+") + "/?"))
+            # bn-3msb: an actor value is one segment's text, as a key is.
+            pattern = r"[^/?#\s]+".join(re.escape(part) for part in ACTOR.split(path)[::2])
+            items.append(re.compile(pattern.replace(re.escape("{id}"), r"[^/?#\s]+") + "/?"))
             head = path.split("{id}", 1)[0].rstrip("/")
             if head:
                 collections.add(head)

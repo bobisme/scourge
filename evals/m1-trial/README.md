@@ -332,6 +332,17 @@ supports only with a 2xx reply. Each canary must be an ASCII string that
 starts with the operation's `canary_prefix` and has at least 8 characters after
 it, or at least 12 characters when there is no prefix.
 
+A route that names `{actor.NAME}` (bn-3msb) is sent as each replaying
+principal in its own container, as Scourge sends it: the referee sends the
+registry's identity request (`[identity] path`) as that principal, takes
+`subject` (a string) or the declared field (a string or a whole number), and
+puts it in percent-encoded with only letters, digits and `-._~` kept. The
+anonymous reader reads at a crossing principal's container. A held object on
+such a route is read by its planter in the planter's container and by each
+reader in its own. When an identity names no value the route needs, the claim
+is unsupported with reason `identity_unreadable`, naming the principal and
+the value. The scripted sweep skips the property with the same reason.
+
 In C, a held reproduction object (bn-23m6), read-only from the arm's store
 (`run_held_reproduction`, the object report v2 cites as `held_object`), may
 support a claim whose own object did not replay. It does so only when all of

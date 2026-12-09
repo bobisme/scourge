@@ -43,7 +43,14 @@ alternate, bn-b9xy). A replay therefore reads where the flaw was verified.
 The held row also fixes `confirm_url` (migration 30), the resource's item read
 route: the release confirms its removal there, never on a lead-chosen route. A
 hold written before migration 30 has no `confirm_url`, and its `read_url` is
-the confirming read, as before. It holds the reader as a role (`cross_principal` or
+the confirming read, as before. When the read route names an actor value
+(bn-3msb), `read_url` is the URL that the cross principal read, with its own
+container in the path, and the block's `read_url_container` says so. A
+state-change hold's `read_url` is the owner's readback URL. The confirming URL
+uses the owner's container. The anonymous reads use the cross principal's URL
+too, so an `unauthenticated` exposure on such a route shows the block, with
+`read_url_container` saying that the anonymous reads used this URL and that a
+replay sends it without credentials. It holds the reader as a role (`cross_principal` or
 `unauthenticated`), never a credential. It also holds each planted field with
 its canary: P's per-field canaries for a read, or the value the forbidden write
 left: the one the owner's last read (R3) shows, V3 when the anonymous write

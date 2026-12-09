@@ -28,12 +28,14 @@ use crate::{
     engagement::{EngagementSettings, Label, ManifestRevision, Principal, Property},
     ids::{SessionName, WireText},
     operations::{self, CheckResource, FieldSpec, IDENTITY_OPERATION, PropertyGap, Registry},
+    operator_registry::{names_actor, put_actor},
     request::Invocation,
     rounds::{
         CanaryMint, OsEntropy, PlantCreate, RequestAction, RoundError, TargetOrigin,
-        combine_effect, confirmed_removal_outcome, delete_url, identity_subject_at, item_url,
-        plant_canaries, plant_delete_key, plant_key, plant_ownership, plant_response_id,
-        removal_needs_confirmation, removal_outcome, teapot_dispatch, teapot_read,
+        actor_item_url, actor_values_of, combine_effect, confirmed_removal_outcome, delete_url,
+        identity_subject_at, item_url, plant_canaries, plant_delete_key, plant_key,
+        plant_ownership, plant_response_id, removal_needs_confirmation, removal_outcome,
+        teapot_dispatch, teapot_read,
     },
     store::{CheckCleanup, ENGAGEMENT_CHECK_COMMAND, RequestScope, RunAcceptance, Store},
     teapot::{FlowReference, FlowRole, GateRefusal, Teapot},
@@ -722,6 +724,9 @@ where
     let mut unusable = plan.unusable.clone();
     let mut probes = Vec::new();
     let mut subjects: BTreeMap<String, String> = BTreeMap::new();
+    // Each principal's own probe response: a confirming read keyed by the
+    // owner's container takes the owner's values from it (bn-3msb).
+    let mut identities: BTreeMap<Label, Vec<u8>> = BTreeMap::new();
     let identity = origin.join(&plan.identity_path);
     for probe in &plan.probes {
         let reply = match &identity {
@@ -741,6 +746,9 @@ where
             .body
             .as_deref()
             .and_then(|body| identity_subject_at(body, &plan.identity_subject));
+        if let Some(body) = &reply.body {
+            identities.insert(probe.principal.clone(), body.clone());
+        }
         match &subject {
             None => unusable.push(StanzaFinding::new(
                 &probe.stanza,
@@ -770,6 +778,23 @@ where
     let mut mint = CanaryMint::new(OsEntropy);
     let mut properties = Vec::new();
     for property in &plan.properties {
+        // A read route keyed by the owner's own container needs the owner's
+        // values from its probe; without them nothing is planted, so no
+        // object is left that its confirming read could not reach.
+        let owner_actor = actor_values_of(
+            &property.shape,
+            identities.get(&property.owner).map(Vec::as_slice),
+        );
+        if names_actor(&property.read_path)
+            && put_actor(&property.read_path, &owner_actor).is_none()
+        {
+            unusable.push(StanzaFinding::new(
+                &property.stanza,
+                Unusable::IdentityUnestablished,
+                ErrorCode::IdentityUnestablished,
+            ));
+            continue;
+        }
         // A create that names `{nonce}` is sent, and its key read, with a
         // fresh nonce put in, as a verify's plant is.
         let plant = PlantCreate::of(&property.shape, &property.collection, origin, &mut mint);
@@ -867,7 +892,7 @@ where
                 // repeated. The object stays in flight until it answers.
                 let mut confirm = None;
                 if removal_needs_confirmation(reply.effect, reply.status, reply.body.is_some()) {
-                    let read = item_url(origin, &property.read_path, &id)
+                    let read = actor_item_url(origin, &property.read_path, &id, &owner_actor)
                         .map(|url| RequestAction::send(Method::Get, url, property.session.clone()));
                     let answer = match &read {
                         Ok(action) => io.send(action),

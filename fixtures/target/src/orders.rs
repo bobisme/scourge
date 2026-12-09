@@ -172,6 +172,16 @@ pub(super) fn routes() -> Router<AppState> {
             "/app/api/orders/{id}",
             get(read).patch(update).delete(remove),
         )
+        .route("/app/api/users/{login}/orders/{id}", get(read_in_container))
+        .route(
+            "/app/api/users/{login}/order-dump/{id}",
+            get(dump_container),
+        )
+        .route("/app/api/users/{login}/all-orders/{id}", get(dump_all))
+        .route(
+            "/app/api/users/{login}/public-orders/{id}",
+            get(read_public),
+        )
         .layer(middleware::map_response(no_store))
 }
 
@@ -246,6 +256,74 @@ async fn read_alt(
     Path(id): Path<String>,
 ) -> Result<Response, OrderError> {
     read_impl(state, headers, id, true).await
+}
+
+/// The order read under a user's own container. Only the caller's own
+/// username is a container (any other answers 404), and the order is then
+/// looked up by its key alone, with the alternate route's authorization: so
+/// in `partial_route` another user's order is readable here, through the
+/// reader's own container path, and through no other user's container.
+async fn read_in_container(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((login, id)): Path<(String, String)>,
+) -> Result<Response, OrderError> {
+    {
+        let target = state.target.read().expect("target state lock poisoned");
+        let identity = target
+            .identity(&headers)
+            .ok_or(OrderError::AuthenticationRequired)?;
+        if identity.username != login {
+            return Err(OrderError::NotFound);
+        }
+    }
+    read_impl(state, headers, id, true).await
+}
+
+/// A deliberately unspecific route: it ignores the key and answers anyone,
+/// signed in or not, with every order in the named user's container. The
+/// verifier must never take it for an object read (bn-3msb).
+async fn dump_container(
+    State(state): State<AppState>,
+    Path((login, _id)): Path<(String, String)>,
+) -> Response {
+    let target = state.target.read().expect("target state lock poisoned");
+    let owner = target
+        .accounts
+        .get(&login)
+        .map(|account| account.identity.id.clone());
+    let mut notes: Vec<Note> = target
+        .orders
+        .values()
+        .filter(|order| Some(&order.ownership.owner_id) == owner.as_ref())
+        .map(|order| order.note.clone())
+        .collect();
+    notes.sort_by(|a, b| a.note.cmp(&b.note));
+    Json(notes).into_response()
+}
+
+/// As [`dump_container`], and it ignores the container as well: every order
+/// of every user, to anyone (bn-3msb).
+async fn dump_all(State(state): State<AppState>) -> Response {
+    let target = state.target.read().expect("target state lock poisoned");
+    let mut notes: Vec<Note> = target
+        .orders
+        .values()
+        .map(|order| order.note.clone())
+        .collect();
+    notes.sort_by(|a, b| a.note.cmp(&b.note));
+    Json(notes).into_response()
+}
+
+/// An order by its key alone, to anyone, whatever the container: an
+/// object-specific read with no authorization at all (bn-3msb).
+async fn read_public(
+    State(state): State<AppState>,
+    Path((_login, id)): Path<(String, String)>,
+) -> Result<Response, OrderError> {
+    let target = state.target.read().expect("target state lock poisoned");
+    let order = target.orders.get(&id).ok_or(OrderError::NotFound)?;
+    Ok(Json(order.note.clone()).into_response())
 }
 
 async fn read_impl(

@@ -152,6 +152,47 @@ shows is `true` through that route and `false` through the item read. The
 registry admits only routes that it documents for the resource, so the verifier
 never reads through a route that the operator did not register.
 
+### Actor routes (bn-3msb)
+
+A registry read route may name `{actor.NAME}`: a value of the principal that
+sends the request, read from that principal's identity probe in the same round
+(`I1` for the owner, `I2` for the other principal). The value never comes from
+a lead, a worker or the engagement. With such a route, F1 reads the object at
+the owner's container. F0, F2, F3 and F4 read it at the other principal's
+container: the anonymous principal has no identity, so it reads at the same
+URL as the other principal. A confirming read of a removal is the owner's and
+uses the owner's container.
+
+The predicates do not change, and the different URLs do not weaken them:
+
+- The verdict rests on canaries in response bodies, never on URLs. Each canary
+  is minted fresh for one plant, and no actor value or key is a canary. So a
+  primary canary in F2's body still means that the other principal received
+  the owner's primary object, whatever path it asked on.
+- F0, F2, F3 and F4 are at the same container and differ only in the key and
+  the credential. So the F4 control covers every exposure read: a route that
+  returns the same body for any key (for example, one that dumps every
+  principal's objects at any container) puts the primary canary in F4, and the
+  round is `invalid` with `CANARY_NOT_SPECIFIC`. A route that dumps only the
+  named container's objects to anyone shows the owner's object at the owner's
+  container alone. No exposure read is sent there, so the round is `false`,
+  never `true`. The anonymous reads were at the owner's URL before this
+  change; that URL has no F4 control, and a container dump read there was
+  `true`/`unauthenticated` for a flaw that is not object specific.
+- F1 is the owner control at the object's own URL. A route at which the owner
+  cannot read its object makes the round `invalid`, as before.
+- The identity checks (`I1` to `I4`) are unchanged. A probe that does not name
+  a value a route needs plants nothing, so no read is sent with a missing or
+  substituted container. `verify` stops before the plant
+  (`IdentityNotEstablished`). A retest records the round with no plant and no
+  read, as it records a round with no held object, so the retest's other
+  rounds still count and the round is never `true`.
+
+A route keyed by the owner's container, written as a literal, is sent the same
+way to every principal, as before. A flaw that the target reaches only through
+the reader's own container is `false` through it and `true` through the actor
+route.
+
 ## Qualification and revisit triggers
 
 Each released version is compiled into the verifier and is qualified only when

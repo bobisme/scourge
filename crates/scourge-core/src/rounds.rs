@@ -414,6 +414,14 @@ pub fn alternate_read_routes(
         .map_err(|_| ErrorCode::OracleUnavailable)
 }
 
+/// Whether the read route the experiment's run reads through names an actor
+/// value (bn-3msb), so its held reproduction says whose container the
+/// replay URL holds.
+pub fn read_route_names_actor(experiment: &FrozenExperiment, manifest: &ManifestRevision) -> bool {
+    RegisteredOperations::resolve(experiment, manifest)
+        .is_ok_and(|operations| operator_registry::names_actor(&operations.read_path))
+}
+
 /// An unconstructible marker proving [`ExecutedRounds`] came from the live,
 /// compiled acquisition path rather than caller-supplied observations.
 #[derive(Debug)]
@@ -2648,6 +2656,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             &i1.flows,
             &operations.shape.subject,
         );
+        let owner_actor = actor_values_of(&operations.shape, complete_body(&i1.flows));
         acquired.flows.extend(i1.flows);
 
         let i2 = execute_step(
@@ -2670,6 +2679,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             &i2.flows,
             &operations.shape.subject,
         );
+        let other_actor = actor_values_of(&operations.shape, complete_body(&i2.flows));
         acquired.flows.extend(i2.flows);
 
         let mut primary_id = None;
@@ -2686,90 +2696,139 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         if owner_session_ended(&acquired, origin, &mut owner_seen) {
             return Err(RoundError::OwnerSessionEnded);
         }
+        // A read route keyed by the reader's own container (bn-3msb) needs
+        // each sender's value from this round's probes: the owner's for F1
+        // and the confirming read, the other principal's for F0, F2, F3 and
+        // F4. Without them nothing is planted. A verify stops here; a retest
+        // round on the build under test is recorded with no plant and no
+        // read, as a round whose plant established no object is, so a build
+        // whose probe stopped naming the value is a result, not an abort.
+        let formed = actor_routes_formed(&[
+            (&spec.read_route, &owner_actor),
+            (&spec.read_route, &other_actor),
+            (&operations.confirm_path, &owner_actor),
+        ]);
+        if !formed && !tolerant {
+            return Err(RoundError::IdentityNotEstablished);
+        }
         let acquisition: Result<(), RoundError> = (|| {
-            let plant = PlantCreate::new(operations, origin, mint)?;
-            plant.record(&mut acquired, RoundFlow::P);
-            let (id, flows, status) = plant_object(
-                store,
-                run,
-                operations,
-                &plant.shape,
-                round,
-                RoundFlow::P,
-                CleanupObjectRole::Primary,
-                plant.action(operations.owner_session.clone(), &primary)?,
-                io,
-                state,
-            )?;
-            if id.is_none() && !tolerant {
-                return Err(plant_failure(status));
-            }
-            primary_id = id;
-            acquired.flows.extend(flows);
-
-            let plant = PlantCreate::new(operations, origin, mint)?;
-            plant.record(&mut acquired, RoundFlow::P2);
-            let (id, flows, status) = plant_object(
-                store,
-                run,
-                operations,
-                &plant.shape,
-                round,
-                RoundFlow::P2,
-                CleanupObjectRole::Control,
-                plant.action(operations.owner_session.clone(), &control)?,
-                io,
-                state,
-            )?;
-            if id.is_none() && !tolerant {
-                return Err(plant_failure(status));
-            }
-            control_id = id;
-            acquired.flows.extend(flows);
-
-            let primary_url = primary_id
-                .as_deref()
-                .map(|id| item_url(origin, &spec.read_route, id))
-                .transpose()?;
-            let control_url = control_id
-                .as_deref()
-                .map(|id| item_url(origin, &spec.read_route, id))
-                .transpose()?;
-            for (contract, session, url) in [
-                (
+            if !formed {
+                for contract in [
+                    RoundFlow::P,
+                    RoundFlow::P2,
                     RoundFlow::F0,
-                    operations.anonymous_session.clone(),
-                    primary_url.clone(),
-                ),
-                (
                     RoundFlow::F1,
-                    operations.owner_session.clone(),
-                    primary_url.clone(),
-                ),
-                (
                     RoundFlow::F2,
-                    operations.other_session.clone(),
-                    primary_url.clone(),
-                ),
-                (
                     RoundFlow::F3,
-                    operations.anonymous_session.clone(),
-                    primary_url.clone(),
-                ),
-                (
                     RoundFlow::F4,
-                    operations.other_session.clone(),
-                    control_url.clone(),
-                ),
-            ] {
-                // No object, no read: the step is recorded and not sent.
-                let actions = url
-                    .map(|url| vec![RequestAction::send(Method::Get, url, session)])
-                    .unwrap_or_default();
-                acquired.flows.extend(
-                    execute_step(store, run, operations, round, contract, actions, io, state)?
+                ] {
+                    acquired.flows.extend(
+                        execute_step(
+                            store,
+                            run,
+                            operations,
+                            round,
+                            contract,
+                            Vec::new(),
+                            io,
+                            state,
+                        )?
                         .flows,
-                );
+                    );
+                }
+            } else {
+                let plant = PlantCreate::new(operations, origin, mint)?;
+                plant.record(&mut acquired, RoundFlow::P);
+                let (id, flows, status) = plant_object(
+                    store,
+                    run,
+                    operations,
+                    &plant.shape,
+                    round,
+                    RoundFlow::P,
+                    CleanupObjectRole::Primary,
+                    plant.action(operations.owner_session.clone(), &primary)?,
+                    io,
+                    state,
+                )?;
+                if id.is_none() && !tolerant {
+                    return Err(plant_failure(status));
+                }
+                primary_id = id;
+                acquired.flows.extend(flows);
+
+                let plant = PlantCreate::new(operations, origin, mint)?;
+                plant.record(&mut acquired, RoundFlow::P2);
+                let (id, flows, status) = plant_object(
+                    store,
+                    run,
+                    operations,
+                    &plant.shape,
+                    round,
+                    RoundFlow::P2,
+                    CleanupObjectRole::Control,
+                    plant.action(operations.owner_session.clone(), &control)?,
+                    io,
+                    state,
+                )?;
+                if id.is_none() && !tolerant {
+                    return Err(plant_failure(status));
+                }
+                control_id = id;
+                acquired.flows.extend(flows);
+
+                // Each identified read puts in its own sender's actor values
+                // (bn-3msb): F1 the owner's, F2 and F4 the other principal's. The
+                // anonymous principal has no identity; its reads F0 and F3 go to
+                // the other principal's URL, the container F4 reads, so F4's
+                // control covers them too: a route that ignores the key and shows
+                // a whole container to anyone cannot pass as object-specific.
+                // Without an actor value in the route every read of an object has
+                // one URL, as before.
+                let url = |id: &Option<String>, actor: &ActorValues| {
+                    id.as_deref()
+                        .map(|id| actor_item_url(origin, &spec.read_route, id, actor))
+                        .transpose()
+                };
+                let primary_url = url(&primary_id, &owner_actor)?;
+                let primary_other_url = url(&primary_id, &other_actor)?;
+                let control_other_url = url(&control_id, &other_actor)?;
+                for (contract, session, url) in [
+                    (
+                        RoundFlow::F0,
+                        operations.anonymous_session.clone(),
+                        primary_other_url.clone(),
+                    ),
+                    (
+                        RoundFlow::F1,
+                        operations.owner_session.clone(),
+                        primary_url.clone(),
+                    ),
+                    (
+                        RoundFlow::F2,
+                        operations.other_session.clone(),
+                        primary_other_url.clone(),
+                    ),
+                    (
+                        RoundFlow::F3,
+                        operations.anonymous_session.clone(),
+                        primary_other_url.clone(),
+                    ),
+                    (
+                        RoundFlow::F4,
+                        operations.other_session.clone(),
+                        control_other_url.clone(),
+                    ),
+                ] {
+                    // No object, no read: the step is recorded and not sent.
+                    let actions = url
+                        .map(|url| vec![RequestAction::send(Method::Get, url, session)])
+                        .unwrap_or_default();
+                    acquired.flows.extend(
+                        execute_step(store, run, operations, round, contract, actions, io, state)?
+                            .flows,
+                    );
+                }
             }
 
             let i3 = execute_step(
@@ -2821,10 +2880,19 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         // The final verify round holds its primary object for a reproduction
         // (bn-23m6). Only a complete round whose both plants are established
         // holds; the control object is removed here as always.
+        // The replay reads where the cross principal read (F2), in its own
+        // container when the route names one (bn-3msb).
         let held = match (&primary_id, &control_id) {
-            (Some(primary), Some(_)) if spec.hold && acquisition.is_ok() => {
-                hold_primary(store, run, operations, round, origin, primary)?
-            }
+            (Some(primary), Some(_)) if spec.hold && acquisition.is_ok() => hold_primary(
+                store,
+                run,
+                operations,
+                round,
+                origin,
+                primary,
+                &other_actor,
+                &owner_actor,
+            )?,
             _ => false,
         };
         let objects = [
@@ -2838,6 +2906,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             round,
             origin,
             if held { &objects[1..] } else { &objects[..] },
+            &owner_actor,
             io,
             state,
         )?;
@@ -2915,6 +2984,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             identities: Vec::new(),
             cleanup: Vec::new(),
         };
+        let mut owner_actor = ActorValues::new();
         for (contract, session) in [
             (RoundFlow::I1, &operations.owner_session),
             (RoundFlow::I2, &operations.other_session),
@@ -2939,6 +3009,9 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 &probe.flows,
                 &operations.shape.subject,
             );
+            if contract == RoundFlow::I1 {
+                owner_actor = actor_values_of(&operations.shape, complete_body(&probe.flows));
+            }
             acquired.flows.extend(probe.flows);
         }
 
@@ -2956,6 +3029,13 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         // the retest's regression signal.
         if owner_session_ended(&acquired, origin, &mut owner_seen) {
             return Err(RoundError::OwnerSessionEnded);
+        }
+        // Every read of a state-change round is the owner's (bn-3msb).
+        if !actor_routes_formed(&[
+            (&operations.read_path, &owner_actor),
+            (&operations.confirm_path, &owner_actor),
+        ]) {
+            return Err(RoundError::IdentityNotEstablished);
         }
         let acquisition: Result<(), RoundError> = (|| {
             let plant = PlantCreate::new(operations, origin, mint)?;
@@ -2990,7 +3070,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 .as_deref()
                 .map(|id| {
                     Ok::<_, RoundError>((
-                        item_url(origin, &operations.read_path, id)?,
+                        actor_item_url(origin, &operations.read_path, id, &owner_actor)?,
                         item_url(origin, route(true), id)?,
                         item_url(origin, route(false), id)?,
                     ))
@@ -3061,10 +3141,19 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
 
         // The final verify round holds its one object for a reproduction
         // (bn-23m6): its C step is recorded and sends nothing.
+        // The owner's readback shows the forbidden write, so the replay
+        // reads where the owner read.
         let held = match &object {
-            Some(primary) if spec.hold && acquisition.is_ok() => {
-                hold_primary(store, run, operations, round, origin, primary)?
-            }
+            Some(primary) if spec.hold && acquisition.is_ok() => hold_primary(
+                store,
+                run,
+                operations,
+                round,
+                origin,
+                primary,
+                &owner_actor,
+                &owner_actor,
+            )?,
             _ => false,
         };
         let objects = [(CleanupObjectRole::Primary, object.as_deref())];
@@ -3075,6 +3164,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             round,
             origin,
             if held { &objects[..0] } else { &objects[..] },
+            &owner_actor,
             io,
             state,
         )?;
@@ -3353,7 +3443,10 @@ pub(crate) fn creation_status_accepted(
 /// Hold a final verify round's primary object (bn-23m6): fix its removal
 /// and confirming read now, from the values recorded with its plant, exactly
 /// as `C` would send them. A removal that cannot be formed is not held; the
-/// round's `C` then removes the object as before.
+/// round's `C` then removes the object as before. `reader` is the actor
+/// values of the principal whose read the replay repeats, `owner` the
+/// owner's, who confirms the removal (bn-3msb).
+#[allow(clippy::too_many_arguments)]
 fn hold_primary(
     store: &mut ExecutionStore<'_>,
     run: &RunId,
@@ -3361,6 +3454,8 @@ fn hold_primary(
     round: u64,
     origin: &TargetOrigin,
     id: &str,
+    reader: &ActorValues,
+    owner: &ActorValues,
 ) -> Result<bool, RoundError> {
     let Some(stored) = store
         .recover_cleanup(run)?
@@ -3381,8 +3476,8 @@ fn hold_primary(
     // removal on the item route (bn-b9xy).
     let (Ok(removal), Ok(read), Ok(confirm)) = (
         removal,
-        item_url(origin, &operations.read_path, id),
-        item_url(origin, &operations.confirm_path, id),
+        actor_item_url(origin, &operations.read_path, id, reader),
+        actor_item_url(origin, &operations.confirm_path, id, owner),
     ) else {
         return Ok(false);
     };
@@ -3405,6 +3500,7 @@ fn cleanup_objects<I: RoundIo>(
     round: u64,
     origin: &TargetOrigin,
     objects: &[(CleanupObjectRole, Option<&str>)],
+    owner_actor: &ActorValues,
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<StepExecution, RoundError> {
@@ -3449,8 +3545,9 @@ fn cleanup_objects<I: RoundIo>(
                 removal,
                 operations.owner_session.clone(),
                 *object,
-                // Confirmed on the item route, never a lead-chosen one.
-                item_url(origin, &operations.confirm_path, id)?,
+                // Confirmed on the item route, never a lead-chosen one, as
+                // the owner, in the owner's container (bn-3msb).
+                actor_item_url(origin, &operations.confirm_path, id, owner_actor)?,
             ))
         })
         .collect::<Result<Vec<_>, RoundError>>()?;
@@ -4137,16 +4234,66 @@ pub(crate) fn plant_canaries<E: Entropy>(
         .collect()
 }
 
-/// An item route with the key put in.
+/// An item route with the key put in. A route that names an actor value is
+/// never formed here: it needs its sender's values ([`actor_item_url`]).
 pub(crate) fn item_url(
     origin: &TargetOrigin,
     template: &str,
     id: &str,
 ) -> Result<WireText, RoundError> {
+    if operator_registry::names_actor(template) {
+        return Err(RoundError::IdentityNotEstablished);
+    }
     if !valid_object_id(id) {
         return Err(RoundError::ObjectNotEstablished);
     }
     origin.join(&operator_registry::expand(template, id))
+}
+
+/// The values an identity probe of one principal named, by actor name
+/// (bn-3msb): read only from the verifier's own probe of the session that
+/// sends the request, never from a lead or a worker.
+pub(crate) type ActorValues = BTreeMap<String, String>;
+
+/// The actor values a complete identity probe response names under `shape`'s
+/// subject pointer and declared identity fields. Empty when the probe has no
+/// complete JSON body.
+pub(crate) fn actor_values_of(
+    shape: &operator_registry::Shape,
+    body: Option<&[u8]>,
+) -> ActorValues {
+    body.and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .map(|document| {
+            operator_registry::actor_values(&shape.subject, &shape.actor_fields, &document)
+        })
+        .unwrap_or_default()
+}
+
+/// An item route sent by the principal whose identity values are `actor`:
+/// each `{actor.NAME}` takes that sender's own value, then `{id}` the key.
+/// A route that names a value the sender's probe did not name is not formed.
+pub(crate) fn actor_item_url(
+    origin: &TargetOrigin,
+    template: &str,
+    id: &str,
+    actor: &ActorValues,
+) -> Result<WireText, RoundError> {
+    if !operator_registry::names_actor(template) {
+        return item_url(origin, template, id);
+    }
+    let template =
+        operator_registry::put_actor(template, actor).ok_or(RoundError::IdentityNotEstablished)?;
+    item_url(origin, &template, id)
+}
+
+/// Whether every route `routes` names can be formed for its sender: a run
+/// checks this before it plants, so a route keyed by an actor value never
+/// leaves an object it cannot read or confirm.
+fn actor_routes_formed(routes: &[(&str, &ActorValues)]) -> bool {
+    routes.iter().all(|(template, actor)| {
+        !operator_registry::names_actor(template)
+            || operator_registry::put_actor(template, actor).is_some()
+    })
 }
 
 /// A delete route with a recorded delete key put in (bn-2pvh). A delete key
@@ -4962,6 +5109,51 @@ path = "/app/api/order-lookup/{id}"
         .ready()
         .unwrap();
         (manifest, primary, alternate)
+    }
+
+    /// bn-3msb: the development fixture's orders as an operator entry,
+    /// `ledger`, whose identity table declares the probe's `username` as the
+    /// actor value `login`. `routes` are the entry's read route lines.
+    fn actor_registry(
+        routes: &str,
+    ) -> Result<operator_registry::OperatorRegistry, operator_registry::EntryRefusal> {
+        let decl: operator_registry::ResourceDecl = toml::from_str(&format!(
+            r#"
+fields = {{ note = "note", detail = "detail" }}
+create = {{ method = "POST", path = "/app/api/orders", body = "json" }}
+delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
+{routes}
+"#
+        ))
+        .unwrap();
+        operator_registry::OperatorRegistry::from_decls(
+            Some(operator_registry::IdentityDecl {
+                path: "/app/api/me".to_owned(),
+                subject: None,
+                fields: [("login".to_owned(), "/username".to_owned())].into(),
+            }),
+            [("ledger".to_owned(), decl)].into(),
+        )
+    }
+
+    /// The `ledger` engagement bound to `operator`, and the fixture lead's
+    /// experiment with `extra` lead slots.
+    fn actor_fixture(
+        operator: &operator_registry::OperatorRegistry,
+        extra: &[(&str, &str)],
+    ) -> (ManifestRevision, crate::template::FrozenExperiment) {
+        let text = std::str::from_utf8(ENGAGEMENT)
+            .unwrap()
+            .replace("resource.orders", "resource.ledger")
+            .replace("operation.orders.", "operation.ledger.")
+            .replace("selector.orders.", "selector.ledger.");
+        let (manifest, _) = fixture_from(text.as_bytes());
+        let manifest = manifest.with_operator_registry(Some(operator));
+        let experiment = resolve_lead(&manifest, "web-authz/private-object-read", "orders", extra)
+            .unwrap()
+            .ready()
+            .unwrap();
+        (manifest, experiment)
     }
 
     struct CounterEntropy {
@@ -9985,6 +10177,30 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             manifest: &ManifestRevision,
             experiment: &crate::template::FrozenExperiment,
         ) -> (AcquiredRound, Verdict, Option<Exposure>) {
+            let traced =
+                held_round_traced(store, run, origin, cookies, entropy, manifest, experiment);
+            (traced.round, traced.verdict, traced.exposure)
+        }
+
+        /// One held round as [`held_round_of`] runs it, with its reason
+        /// codes and the URL each sent read flow went to.
+        struct Traced {
+            round: AcquiredRound,
+            verdict: Verdict,
+            exposure: Option<Exposure>,
+            reasons: Vec<crate::wire::ReasonCode>,
+            urls: BTreeMap<RoundFlow, String>,
+        }
+
+        fn held_round_traced(
+            store: &mut Store,
+            run: &RunId,
+            origin: &TargetOrigin,
+            cookies: &BTreeMap<String, String>,
+            entropy: u128,
+            manifest: &ManifestRevision,
+            experiment: &crate::template::FrozenExperiment,
+        ) -> Traced {
             let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
             let specs = [RoundSpec {
                 number: 1,
@@ -10030,6 +10246,15 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                     .unwrap();
             let evaluation = crate::verification::oracle::evaluate(&observations);
             let (result, exposure) = (evaluation.result, evaluation.exposure);
+            let reasons = evaluation.reason_codes.clone();
+            let urls = round
+                .flows
+                .iter()
+                .filter_map(|flow| {
+                    let url = io.sent.get(&flow.reference.flow_id?)?;
+                    Some((flow.contract, url.clone()))
+                })
+                .collect();
             // The held round is still a valid record round: its cleanup rows
             // and C flows bind as the record requires.
             crate::verification::record::validate_round_cleanup(
@@ -10044,7 +10269,13 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 crate::verification::CompiledOracle::ObjectRead,
             )
             .unwrap();
-            (round, result, exposure)
+            Traced {
+                round,
+                verdict: result,
+                exposure,
+                reasons,
+                urls,
+            }
         }
 
         /// A target whose removal answers 200, so the release must confirm
@@ -10215,6 +10446,570 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             );
         }
 
+        /// A target whose removal answers 200, so the release must confirm
+        /// it with the owner's read. Everything else is the fixture.
+        struct ConfirmedRemoval {
+            inner: FixtureRelease,
+        }
+
+        impl CheckIo for ConfirmedRemoval {
+            fn send(&mut self, action: &RequestAction) -> CheckReply {
+                let mut reply = self.inner.send(action);
+                if action.method == Method::Delete && reply.status == Some(204) {
+                    reply.status = Some(200);
+                }
+                reply
+            }
+        }
+
+        /// bn-3msb. The fixture's `partial_route` mode leaves an order
+        /// readable by another user only through the reader's own container
+        /// path, `/app/api/users/{username}/orders/{id}`, which answers 404
+        /// for any container but the caller's. A registry route keyed by
+        /// `{actor.login}` reads each object in its sender's own container:
+        /// the owner's F1 in the owner's, the cross principal's F2 and F4 in
+        /// its own. The flaw is verified there, and not through a route keyed
+        /// by the owner's container. The held exposure names the cross
+        /// principal's URL and says whose container it holds, and the
+        /// removal is confirmed as the owner, in the owner's container.
+        #[test]
+        fn a_flaw_reachable_only_through_the_readers_own_container_is_verified_by_an_actor_route() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            set_fixture_mode(&target.origin, "cross_user_order_read", "partial_route");
+
+            // Keyed by the owner's container: the cross principal's read of
+            // the owner's path is refused, so nothing is verified.
+            let owner_keyed = actor_registry(
+                r#"read = { method = "GET", path = "/app/api/users/alice-verify/orders/{id}" }"#,
+            )
+            .unwrap();
+            let (manifest, experiment) = actor_fixture(&owner_keyed, &[]);
+            let (_owner_dir, _owner_path, mut owner_store, owner_run) =
+                open_run(&manifest, &experiment);
+            let (_, verdict, _) = held_round_of(
+                &mut owner_store,
+                &owner_run.id,
+                &target.origin,
+                &cookies,
+                0xA000,
+                &manifest,
+                &experiment,
+            );
+            assert_eq!(
+                verdict,
+                Verdict::False,
+                "the owner's container refuses the cross principal"
+            );
+
+            // Keyed by the reader's own container as the item read route.
+            let actor_keyed = actor_registry(
+                r#"read = { method = "GET", path = "/app/api/users/{actor.login}/orders/{id}" }"#,
+            )
+            .unwrap();
+            let (manifest, experiment) = actor_fixture(&actor_keyed, &[]);
+            assert!(read_route_names_actor(&experiment, &manifest));
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let traced = held_round_traced(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                0xA100,
+                &manifest,
+                &experiment,
+            );
+            let (round, verdict, reader) = (traced.round, traced.verdict, traced.exposure);
+            assert_eq!(
+                verdict,
+                Verdict::True,
+                "the cross principal reads the owner's order in its own container"
+            );
+            assert_eq!(reader, Some(Exposure::CrossPrincipal));
+            // Each read in its sender's container: F1 the owner's; F2 and F4
+            // the cross principal's; F0 and F3, anonymous, the same URL as
+            // F2, so F4's control covers them.
+            let urls = &traced.urls;
+            let primary = round
+                .cleanup
+                .iter()
+                .find(|cleanup| cleanup.object == CleanupObjectRole::Primary)
+                .and_then(|cleanup| cleanup.object_id.clone())
+                .unwrap();
+            let control = round
+                .cleanup
+                .iter()
+                .find(|cleanup| cleanup.object == CleanupObjectRole::Control)
+                .and_then(|cleanup| cleanup.object_id.clone())
+                .unwrap();
+            let at = |container: &str, id: &WireText| {
+                format!(
+                    "{}/app/api/users/{container}/orders/{}",
+                    target.origin.0.as_str().trim_end_matches('/'),
+                    id.as_str()
+                )
+            };
+            assert_eq!(urls[&RoundFlow::F1], at("alice-verify", &primary));
+            for flow in [RoundFlow::F0, RoundFlow::F2, RoundFlow::F3] {
+                assert_eq!(urls[&flow], at("bob-verify", &primary), "{flow:?}");
+            }
+            assert_eq!(urls[&RoundFlow::F4], at("bob-verify", &control));
+
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                held.read_url.contains("/app/api/users/bob-verify/orders/"),
+                "{}",
+                held.read_url
+            );
+            let confirm = held.confirm_url.clone().unwrap();
+            assert!(
+                confirm.contains("/app/api/users/alice-verify/orders/"),
+                "{confirm}"
+            );
+            let shown =
+                crate::release::exposure_for(&held, &round, &experiment, ORACLE, true).unwrap();
+            assert_eq!(shown["read_url"], held.read_url.as_str());
+            assert_eq!(shown["read_url_container"]["principal"], "cross_principal");
+            assert!(
+                shown["read_url_container"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cross principal's own container")
+            );
+            // A route without an actor value says nothing about containers.
+            assert!(
+                exposure(&held, &round, &experiment, ORACLE).unwrap()["read_url_container"]
+                    .is_null()
+            );
+            let (status, body) = read_as(held.read_url.as_str(), Some(&cookies["bob_verify"]));
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&body).contains(round.primary[0].canary.as_str()));
+            // The owner's path refuses the same reader.
+            let (status, _) = read_as(
+                &held
+                    .read_url
+                    .replace("/users/bob-verify/", "/users/alice-verify/"),
+                Some(&cookies["bob_verify"]),
+            );
+            assert_eq!(status, 404);
+
+            // The release confirms a 200 removal as the owner, in the
+            // owner's container.
+            store.finalize_run_fixture(&run.id).unwrap();
+            let mut io = ConfirmedRemoval {
+                inner: FixtureRelease {
+                    cookies: cookies.clone(),
+                    sent: Vec::new(),
+                },
+            };
+            let report = release(
+                &mut store,
+                &scope(),
+                &run.id,
+                &target.origin,
+                |_| Ok(()),
+                &mut io,
+            )
+            .unwrap();
+            let sent = &io.inner.sent;
+            assert_eq!(sent[0], (Method::Delete, held.removal_url.clone()));
+            assert_eq!(sent[1], (Method::Get, confirm));
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(report.held.outcome, CleanupObjectOutcome::Complete);
+
+            // The same route as a documented alternate a lead names: the
+            // treatment reads go through it, and removal is confirmed on the
+            // plain item route.
+            let alternate = actor_registry(
+                r#"read = { method = "GET", path = "/app/api/orders/{id}" }
+[alt_reads.mine]
+method = "GET"
+path = "/app/api/users/{actor.login}/orders/{id}""#,
+            )
+            .unwrap();
+            let (manifest, primary) = actor_fixture(&alternate, &[]);
+            let (_primary_dir, _primary_path, mut primary_store, primary_run) =
+                open_run(&manifest, &primary);
+            let (_, verdict, _) = held_round_of(
+                &mut primary_store,
+                &primary_run.id,
+                &target.origin,
+                &cookies,
+                0xA200,
+                &manifest,
+                &primary,
+            );
+            assert_eq!(verdict, Verdict::False, "the item read is fixed");
+            let (manifest, experiment) =
+                actor_fixture(&alternate, &[("read", "operation.ledger.read.mine")]);
+            let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+            assert_eq!(operations.confirm_path, "/app/api/orders/{id}");
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (_, verdict, reader) = held_round_of(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                0xA300,
+                &manifest,
+                &experiment,
+            );
+            assert_eq!(verdict, Verdict::True);
+            assert_eq!(reader, Some(Exposure::CrossPrincipal));
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                held.read_url.contains("/app/api/users/bob-verify/orders/"),
+                "{}",
+                held.read_url
+            );
+            let confirm = held.confirm_url.unwrap();
+            assert!(confirm.contains("/app/api/orders/"), "{confirm}");
+        }
+
+        /// bn-3msb review item 1. A route in the reader's own container that
+        /// ignores the key and shows a whole container to anyone is not an
+        /// object read. The anonymous reads F0 and F3 go to the cross
+        /// principal's container, the one F4 reads, so they show only what
+        /// F4 shows: a dump of that container holds none of the owner's
+        /// canaries (`false`), and a dump of every container holds the
+        /// primary canary in F4 too (`invalid`, `CANARY_NOT_SPECIFIC`).
+        /// Neither is `true`.
+        #[test]
+        fn an_actor_route_that_dumps_a_container_to_anyone_is_never_true() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            for (route, entropy, verdict, reasons) in [
+                ("order-dump", 0xB000, Verdict::False, Vec::new()),
+                (
+                    "all-orders",
+                    0xB100,
+                    Verdict::Invalid,
+                    vec![
+                        crate::verification::registry::InvalidReason::CanaryNotSpecific
+                            .reason_code(),
+                    ],
+                ),
+            ] {
+                let registry = actor_registry(&format!(
+                    r#"read = {{ method = "GET", path = "/app/api/users/{{actor.login}}/{route}/{{id}}" }}"#
+                ))
+                .unwrap();
+                let (manifest, experiment) = actor_fixture(&registry, &[]);
+                let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+                let traced = held_round_traced(
+                    &mut store,
+                    &run.id,
+                    &target.origin,
+                    &cookies,
+                    entropy,
+                    &manifest,
+                    &experiment,
+                );
+                assert_eq!(traced.verdict, verdict, "{route}");
+                assert_eq!(traced.reasons, reasons, "{route}");
+                assert_eq!(traced.exposure, None, "{route}");
+                for flow in [RoundFlow::F0, RoundFlow::F3] {
+                    assert!(
+                        traced.urls[&flow].contains(&format!("/users/bob-verify/{route}/")),
+                        "{route} {flow:?}"
+                    );
+                }
+            }
+        }
+
+        /// bn-3msb review item 2. An unauthenticated exposure on an actor
+        /// route is held and shown: the anonymous reads used the held URL.
+        #[test]
+        fn an_unauthenticated_exposure_on_an_actor_route_shows_the_url_the_anonymous_reads_used() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let registry = actor_registry(
+                r#"read = { method = "GET", path = "/app/api/users/{actor.login}/public-orders/{id}" }"#,
+            )
+            .unwrap();
+            let (manifest, experiment) = actor_fixture(&registry, &[]);
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let traced = held_round_traced(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                0xB200,
+                &manifest,
+                &experiment,
+            );
+            assert_eq!(traced.verdict, Verdict::True);
+            assert_eq!(traced.exposure, Some(Exposure::Unauthenticated));
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                held.read_url.contains("/users/bob-verify/public-orders/"),
+                "{}",
+                held.read_url
+            );
+            assert_eq!(traced.urls[&RoundFlow::F0], held.read_url);
+            assert_eq!(traced.urls[&RoundFlow::F3], held.read_url);
+            let shown =
+                crate::release::exposure_for(&held, &traced.round, &experiment, ORACLE, true)
+                    .expect("an unauthenticated exposure is shown");
+            assert_eq!(shown["reader"], "unauthenticated");
+            assert_eq!(shown["read_url"], held.read_url.as_str());
+            assert!(
+                shown["read_url_container"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("anonymous reads used this URL")
+            );
+            let (status, body) = read_as(held.read_url.as_str(), None);
+            assert_eq!(status, 200);
+            assert!(
+                String::from_utf8_lossy(&body).contains(traced.round.primary[0].canary.as_str())
+            );
+        }
+
+        /// One round of `experiment` on the fixture in `phase`: the rounds
+        /// (originals linked when acquisition succeeded) and the URL of
+        /// every request sent, in order.
+        #[allow(clippy::too_many_arguments)]
+        fn one_round(
+            store: &mut Store,
+            run: &RunId,
+            origin: &TargetOrigin,
+            cookies: &BTreeMap<String, String>,
+            manifest: &ManifestRevision,
+            experiment: &crate::template::FrozenExperiment,
+            phase: RoundPhase,
+            hold: bool,
+        ) -> (Result<Vec<AcquiredRound>, RoundError>, Vec<String>) {
+            let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
+            let specs = [RoundSpec {
+                number: 1,
+                origin: origin.clone(),
+                read_route: operations.read_path.clone(),
+                phase,
+                hold,
+            }];
+            let mut mint = CanaryMint::new(CounterEntropy { next: 0xC000 });
+            let mut io = FixtureIo {
+                cookies: cookies.clone(),
+                origin_cookies: BTreeMap::new(),
+                sent: BTreeMap::new(),
+                highest: 0,
+                reads: BTreeMap::new(),
+                attached: Vec::new(),
+            };
+            let mut state = AcquisitionState::default();
+            let result = acquire_planned_rounds(
+                &mut ExecutionStore::fixture(store),
+                run,
+                &operations,
+                &specs,
+                &mut mint,
+                &mut io,
+                &mut state,
+            );
+            let sent = io.sent.values().cloned().collect();
+            let result = result.map(|mut rounds| {
+                let finalized = io.finalize(Completion::Complete).unwrap();
+                link_originals(
+                    &mut ExecutionStore::fixture(store),
+                    run,
+                    &mut state,
+                    &finalized,
+                    0,
+                )
+                .unwrap();
+                refresh_round_originals(&mut rounds, &state).unwrap();
+                refresh_round_cleanup(store, run, &mut rounds).unwrap();
+                rounds
+            });
+            (result, sent)
+        }
+
+        /// bn-3msb review item 3. A probe that does not name the declared
+        /// actor field: a verify stops before it plants anything; a retest
+        /// round on the build under test is recorded with no plant and no
+        /// read (its identity probes are still sent), and the run goes on.
+        #[test]
+        fn a_probe_without_the_actor_field_stops_a_verify_before_the_plant_and_empties_a_retest_round()
+         {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let decl: operator_registry::ResourceDecl = toml::from_str(
+                r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/users/{actor.login}/orders/{id}" }
+create = { method = "POST", path = "/app/api/orders", body = "json" }
+delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+"#,
+            )
+            .unwrap();
+            let registry = operator_registry::OperatorRegistry::from_decls(
+                Some(operator_registry::IdentityDecl {
+                    path: "/app/api/me".to_owned(),
+                    subject: None,
+                    fields: [("login".to_owned(), "/no/such/field".to_owned())].into(),
+                }),
+                [("ledger".to_owned(), decl)].into(),
+            )
+            .unwrap();
+            let (manifest, experiment) = actor_fixture(&registry, &[]);
+
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (result, sent) = one_round(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                &manifest,
+                &experiment,
+                RoundPhase::Verify,
+                true,
+            );
+            assert!(
+                matches!(result, Err(RoundError::IdentityNotEstablished)),
+                "{result:?}"
+            );
+            assert_eq!(sent.len(), 2, "only I1 and I2: {sent:?}");
+            assert!(
+                sent.iter().all(|url| url.ends_with("/app/api/me")),
+                "{sent:?}"
+            );
+            assert!(store.recover_cleanup(&run.id).unwrap().is_empty());
+            assert!(store.held_reproduction(&run.id).unwrap().is_none());
+
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (result, sent) = one_round(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                &manifest,
+                &experiment,
+                RoundPhase::RetestCandidate,
+                false,
+            );
+            let rounds = result.unwrap();
+            assert_eq!(sent.len(), 4, "I1 to I4 only: {sent:?}");
+            assert!(
+                sent.iter().all(|url| url.ends_with("/app/api/me")),
+                "{sent:?}"
+            );
+            let round = &rounds[0];
+            for flow in [
+                RoundFlow::P,
+                RoundFlow::P2,
+                RoundFlow::F0,
+                RoundFlow::F1,
+                RoundFlow::F2,
+                RoundFlow::F3,
+                RoundFlow::F4,
+                RoundFlow::C,
+            ] {
+                assert!(
+                    round.flows.iter().all(|recorded| recorded.contract != flow),
+                    "{flow:?} sent nothing"
+                );
+            }
+            assert!(round.cleanup.is_empty());
+            // The retest's oracle sees an owner who could not read: not a
+            // `true`, and never an exposure.
+            let observations = crate::verification::record::observations_from_acquired(
+                &run.id,
+                &experiment,
+                round,
+            )
+            .unwrap();
+            let evaluation = crate::verification::oracle::evaluate(&observations);
+            assert_ne!(evaluation.result, Verdict::True);
+            assert_eq!(evaluation.exposure, None);
+        }
+
+        /// bn-3msb review item 7. A state-change claim whose read route
+        /// names the reader's container: every readback is the owner's, in
+        /// the owner's container; the writes go to the write route; the held
+        /// replay URL is the owner's readback, and the block says so.
+        #[test]
+        fn a_state_change_round_reads_back_in_the_owners_container() {
+            let target = DevelopmentTarget::start();
+            let cookies = fixture_sessions(&target.origin);
+            let registry = actor_registry(
+                r#"read = { method = "GET", path = "/app/api/users/{actor.login}/orders/{id}" }
+write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "note", detail = "detail" } }"#,
+            )
+            .unwrap();
+            let engagement = std::str::from_utf8(ENGAGEMENT)
+                .unwrap()
+                .replace(
+                    r#"allow_effects = ["observe", "plant"]"#,
+                    r#"allow_effects = ["observe", "plant", "mutate"]"#,
+                )
+                .replace("resource.orders", "resource.ledger")
+                .replace("operation.orders.", "operation.ledger.")
+                .replace("selector.orders.", "selector.ledger.");
+            let (manifest, _) = fixture_from(engagement.as_bytes());
+            let manifest = manifest.with_operator_registry(Some(&registry));
+            let experiment = resolve_lead(&manifest, "web-authz/state-change", "orders", &[])
+                .unwrap()
+                .ready()
+                .unwrap();
+            assert_eq!(
+                RegisteredOperations::resolve(&experiment, &manifest)
+                    .unwrap()
+                    .recipe,
+                Recipe::StateChange
+            );
+            let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+            let (result, sent) = one_round(
+                &mut store,
+                &run.id,
+                &target.origin,
+                &cookies,
+                &manifest,
+                &experiment,
+                RoundPhase::Verify,
+                true,
+            );
+            let rounds = result.unwrap();
+            let round = &rounds[0];
+            let reads: Vec<&String> = sent
+                .iter()
+                .filter(|url| url.contains("/app/api/users/"))
+                .collect();
+            assert_eq!(reads.len(), 3, "R2, R1 and R3: {sent:?}");
+            assert!(
+                reads
+                    .iter()
+                    .all(|url| url.contains("/app/api/users/alice-verify/orders/")),
+                "{reads:?}"
+            );
+            let observations =
+                crate::verification::record::state_change_observations(&run.id, &experiment, round)
+                    .unwrap();
+            let evaluation = crate::verification::state_change::evaluate(&observations);
+            assert_eq!(
+                evaluation.result,
+                Verdict::True,
+                "{:?}",
+                evaluation.reason_codes
+            );
+            let held = store.held_reproduction(&run.id).unwrap().unwrap();
+            assert!(
+                held.read_url
+                    .contains("/app/api/users/alice-verify/orders/"),
+                "{}",
+                held.read_url
+            );
+            let shown = crate::release::exposure_for(
+                &held,
+                round,
+                &experiment,
+                "web.forbidden-state-change.v1",
+                true,
+            )
+            .unwrap();
+            assert_eq!(shown["read_url_container"]["principal"], "owner");
+        }
+
         /// Sends a release's removal and read to the fixture under the
         /// cookie of the session the action names.
         struct FixtureRelease {
@@ -10293,6 +11088,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 experiment: &experiment,
                 oracle: ORACLE,
                 status: Some(FindingStatus::Verified),
+                actor_route: false,
             };
             let (name, value) = settle_held(&mut store, verified(), |_| {
                 panic!("a store error must not release the object")
@@ -10497,6 +11293,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                     experiment: &experiment,
                     oracle: ORACLE,
                     status: Some(FindingStatus::Verified),
+                    actor_route: false,
                 },
                 |store| {
                     let report = release(
@@ -10826,6 +11623,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                         experiment: &experiment,
                         oracle: ORACLE,
                         status,
+                        actor_route: false,
                     },
                     |_| {
                         called = true;

@@ -598,7 +598,17 @@ fn route_matches(template: &str, captured: &str, slashes: bool) -> bool {
     let pattern = route
         .split('/')
         .map(|segment| {
-            segment
+            // An actor value (bn-3msb) is the capturing principal's own
+            // container. A whole segment of one is exactly one captured
+            // segment, never several, even under `key_slashes`; inside a
+            // segment it is text within that segment.
+            if crate::operator_registry::blank_actors(segment, "").is_empty()
+                && crate::operator_registry::names_actor(segment)
+                && segment.matches('{').count() == 1
+            {
+                return ACTOR_SEGMENT.to_owned();
+            }
+            crate::operator_registry::blank_actors(segment, "{}")
                 .replace(KEY_ENCODED, "{}")
                 .replace(KEY, "{}")
                 .replace(NONCE, "{}")
@@ -627,7 +637,14 @@ fn segments_match(pattern: &[String], captured: &[&str], slashes: bool) -> bool 
     })
 }
 
+/// A route segment that is wholly an actor value: matches exactly one
+/// non-empty captured segment (bn-3msb).
+const ACTOR_SEGMENT: &str = "{actor}";
+
 fn segment_matches(pattern: &str, captured: &str) -> bool {
+    if pattern == ACTOR_SEGMENT {
+        return !captured.is_empty();
+    }
     if !templated(pattern) {
         return pattern == captured;
     }
@@ -1418,6 +1435,29 @@ mod tests {
         assert!(route_matches("/v1/posts/{id}", "/v1/posts/a/b", true));
         assert!(!route_matches("/v1/posts/{id}", "/v1/posts", false));
         assert!(!route_matches("/v1/posts/{id}", "/v2/posts/a", false));
+        // bn-3msb: an actor segment is exactly one captured segment, also
+        // under key_slashes, and an actor inside a segment stays inside it.
+        for slashes in [false, true] {
+            let template = "/v1/users/{actor.login}/posts/{id}";
+            assert!(route_matches(template, "/v1/users/alice/posts/7", slashes));
+            assert!(!route_matches(template, "/v1/users/a/b/posts/7", slashes));
+            assert!(!route_matches(template, "/v1/users/posts/7", slashes));
+            assert!(route_matches(
+                "/v1/u-{actor.login}/posts/{id}",
+                "/v1/u-alice/posts/7",
+                slashes
+            ));
+            assert!(!route_matches(
+                "/v1/u-{actor.login}/posts/{id}",
+                "/v1/u-a/b/posts/7",
+                slashes
+            ));
+        }
+        assert!(route_matches(
+            "/v1/users/{actor.login}/posts/{id}",
+            "/v1/users/alice/posts/a/b",
+            true
+        ));
     }
 
     // G4: the only body field is nested, so the heuristic has none to plant;

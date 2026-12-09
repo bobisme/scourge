@@ -66,6 +66,23 @@ pub fn exposure(
     experiment: &FrozenExperiment,
     oracle: &str,
 ) -> Option<Value> {
+    exposure_for(held, round, experiment, oracle, false)
+}
+
+/// [`exposure`] for a run whose read route names an actor value when
+/// `actor_route` is set (bn-3msb). The held `read_url` is then the URL of the
+/// principal whose read the replay repeats, with that principal's own
+/// container in its path: the cross principal's for a read, the owner's for
+/// a state change's readback. The block says so in `read_url_container`.
+/// A read round's anonymous reads (F0, F3) went to that same cross
+/// principal's URL, so an `unauthenticated` exposure replays it too.
+pub fn exposure_for(
+    held: &HeldReproduction,
+    round: &AcquiredRound,
+    experiment: &FrozenExperiment,
+    oracle: &str,
+    actor_route: bool,
+) -> Option<Value> {
     if round.number != held.round {
         return None;
     }
@@ -106,6 +123,21 @@ pub fn exposure(
     if planted.is_empty() {
         return None;
     }
+    let container = match (actor_route, round.writes.is_empty(), reader) {
+        (false, _, _) => None,
+        (true, true, Exposure::CrossPrincipal) => Some(json!({
+            "principal": "cross_principal",
+            "note": "The read_url path holds the cross principal's own container, taken from that principal's identity probe, not the owner's; the object is the owner's. Replay it as the cross principal.",
+        })),
+        (true, true, _) => Some(json!({
+            "principal": "cross_principal",
+            "note": "The read_url path holds the cross principal's own container, taken from that principal's identity probe, not the owner's; the object is the owner's. The anonymous reads used this URL. Replay it without credentials.",
+        })),
+        (true, false, _) => Some(json!({
+            "principal": "owner",
+            "note": "The read_url path holds the owner's own container, taken from the owner's identity probe. Replay it as the owner.",
+        })),
+    };
     let fields = planted
         .iter()
         .map(|(field, canary)| json!({"field": field, "canary": canary}))
@@ -117,7 +149,7 @@ pub fn exposure(
         .iter()
         .find(|(name, _)| name.as_str() == "read")
         .map(|(_, binding)| binding)?;
-    Some(json!({
+    let mut block = json!({
         "schema": REPRODUCTION_SCHEMA,
         "name": held.name(),
         "run_id": held.run_id,
@@ -128,7 +160,11 @@ pub fn exposure(
         "read_route": {"operation": read.value, "source": read.source},
         "reader": reader,
         "fields": fields,
-    }))
+    });
+    if let Some(container) = container {
+        block["read_url_container"] = container;
+    }
+    Some(block)
 }
 
 /// The verify run whose final round held an object, as `verify` settles it.
@@ -139,6 +175,8 @@ pub struct HeldRound<'a> {
     pub oracle: &'a str,
     /// The published finding's status.
     pub status: Option<FindingStatus>,
+    /// Whether the run's read route names an actor value (bn-3msb).
+    pub actor_route: bool,
 }
 
 /// What `verify` does with the object its final round held, once the record
@@ -165,7 +203,9 @@ pub fn settle_held(
             held.rounds
                 .iter()
                 .find(|round| round.number == hold.round)
-                .and_then(|round| exposure(&hold, round, held.experiment, held.oracle))
+                .and_then(|round| {
+                    exposure_for(&hold, round, held.experiment, held.oracle, held.actor_route)
+                })
         })
         .flatten();
     if let Some(exposure) = exposure {

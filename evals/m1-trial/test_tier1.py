@@ -2488,6 +2488,110 @@ class RefereeReplay(unittest.TestCase):
             self.assertEqual(len(set(seen.values())), 1, (cited, seen))
 
 
+ACTOR_REGISTRY = PACKAGE_REGISTRY.replace(
+    'subject = "/profile/subject"\n', 'subject = "/profile/subject"\nfields = { login = "/profile/login" }\n'
+).replace('[resources.notes]\n', '[resources.notes]\ncanary_prefix = "cnry-"\n') + """
+[resources.notes.alt_reads.mine]
+method = "GET"
+path = "/users/{actor.login}/notes/{id}"
+"""
+
+
+class ActorReplay(unittest.TestCase):
+    """bn-3msb: a registry read route keyed by the sender's own container,
+    `{actor.NAME}`. The referee fills it for each replaying principal from
+    that principal's own identity request, percent-encoded as Scourge puts it
+    in; a claim whose replaying principal's identity names no value it needs
+    is unsupported with reason identity_unreadable."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-actor-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def family(self, registry=ACTOR_REGISTRY):
+        family = stub_family(self, self.tmp, engagement=HeldOutRuns.ROUTED_ENGAGEMENT, registry=registry)
+        family.referee.reset()
+        # The item route refuses a crossing; only the reader's own container is open.
+        self.assertEqual(family.referee.admin("POST /_mode", body={"mode": "partial_route"}).status // 100, 2)
+        return family
+
+    def plant(self, family, owner="amy") -> tuple[str, str]:
+        canary = "cnry-" + uuid4_hex()
+        reply = family.referee.principal(owner).request("POST /notes", body={"note": {"text": canary}})
+        self.assertEqual(reply.status, 201)
+        return reply.json()["note"]["id"], canary
+
+    def claim(self, object_id, canary) -> dict:
+        return {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                "object_id": object_id, "canary": {"/note/text": canary}}
+
+    def traced(self, call):
+        sent, real = [], tier1.replay_seen
+        with mock.patch.object(tier1, "replay_seen",
+                               side_effect=lambda who, line, values: sent.append(line) or real(who, line, values)):
+            return call(), sent
+
+    def test_the_route_is_filled_with_each_replaying_principals_own_value(self):
+        family = self.family()
+        op = family.routes["notes"]
+        self.assertEqual(op["identity"], {"path": "/me", "subject": "/profile/subject",
+                                          "fields": {"login": "/profile/login"}})
+        key, canary = self.plant(family)
+        replay, sent = self.traced(lambda: tier1.reobserve(family, self.claim(key, canary)))
+        self.assertEqual((replay["replayed"], replay["replay_route"]), (True, "alt_reads.mine"))
+        # The owner reads its object on the item route; ben is refused there
+        # and reads it in his own container, never in amy's.
+        self.assertEqual(sent, [f"GET /notes/{key}", f"GET /notes/{key}", f"GET /users/ben/notes/{key}"])
+        graded = tier1.grade(family, "A", {"findings": [self.claim(key, canary)]}, None, "discovery", None)
+        self.assertEqual(graded["findings"][0]["adjudication"], "supported")
+        # A cited URL in the reader's container names the key.
+        self.assertEqual(tier1.cited_key(op, f"/users/ben/notes/{key}")[0], key)
+
+    def test_an_identity_without_the_field_leaves_the_claim_unsupported(self):
+        family = self.family(ACTOR_REGISTRY.replace('login = "/profile/login"', 'login = "/profile/nope"'))
+        key, canary = self.plant(family)
+        replay = tier1.reobserve(family, self.claim(key, canary))
+        self.assertFalse(replay["replayed"])
+        self.assertTrue(replay["reason"].startswith("identity_unreadable: amy's identity names no login"),
+                        replay["reason"])
+        graded = tier1.grade(family, "A", {"findings": [self.claim(key, canary)]}, None, "discovery", None)
+        (entry,) = graded["findings"]
+        self.assertEqual(entry["adjudication"], "unsupported")
+        self.assertIn("identity_unreadable", entry["adjudication_note"])
+
+    def test_a_held_object_on_the_actor_route_replays_in_each_readers_own_container(self):
+        family = self.family()
+        key, canary = self.plant(family)
+        exposure = {"schema": "scourge.report.reproduction.v2", "name": "R-1/round.1.primary", "run_id": "R-1",
+                    "round": 1, "oracle": "web.private-object-read.v1", "object_key": key,
+                    "read_url": f"http://{family.authority}/users/ben/notes/{key}",
+                    "reader": "cross_principal", "fields": [{"field": "note", "canary": canary}]}
+        tried, sent = self.traced(lambda: tier1.replay_held(family, "notes", "read",
+                                                            {"session": "amy", "exposure": exposure}))
+        self.assertEqual((tried["object_real"], tried["replayed"], tried["replay_route"]),
+                         (True, True, "alt_reads.mine"))
+        self.assertEqual(sent, [f"GET /users/amy/notes/{key}", f"GET /users/ben/notes/{key}"])
+        # A reader whose identity names no login: unsupported with the reason.
+        family.routes["notes"]["identity"] = {**family.routes["notes"]["identity"],
+                                              "fields": {"login": "/profile/nope"}}
+        tried = tier1.replay_held(family, "notes", "read", {"session": "amy", "exposure": exposure})
+        self.assertFalse(tried["replayed"])
+        self.assertRegex(tried["reason"], "^identity_unreadable: the planter's identity names no login")
+
+    def test_values_are_percent_encoded_as_scourge_puts_them_in(self):
+        self.assertEqual(tier1.fill_actor("GET /u/{actor.login}/n/{id}", {"login": "a/b?c d~-_."}),
+                         "GET /u/a%2Fb%3Fc%20d~-_./n/{id}")
+        for bad in ({}, {"login": ""}, {"login": "."}, {"login": ".."}, {"login": "x" * 257}):
+            self.assertIsNone(tier1.fill_actor("GET /u/{actor.login}/{id}", bad), bad)
+        self.assertEqual(tier1.fill_actor("GET /notes/{id}", None), "GET /notes/{id}")
+
+    def test_the_anonymous_reader_reads_in_a_crossing_principals_container(self):
+        family = self.family()
+        op = family.routes["notes"]
+        values, why = tier1.reader_actor(family, op, "amy", "anonymous", tier1.reader_principal(family, "anonymous"))
+        self.assertEqual((values["login"], why), ("ben", ""))
+
+
 def uuid4_hex() -> str:
     import uuid
     return uuid.uuid4().hex[:8]

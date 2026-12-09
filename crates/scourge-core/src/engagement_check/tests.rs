@@ -1375,6 +1375,7 @@ create = {{ method = "POST", path = "/edge/v2/purchases", key = "/purchase/id" }
         Some(crate::operator_registry::IdentityDecl {
             path: "/edge/v2/whoami".to_owned(),
             subject: None,
+            fields: std::collections::BTreeMap::new(),
         }),
         [("purchases".to_owned(), decl)].into(),
     )
@@ -1461,7 +1462,12 @@ impl CheckIo for ByNameTarget {
                 reply(200, String::new())
             }
             Method::Get => {
-                let id = path.strip_prefix("/edge/v2/purchases/").unwrap();
+                let id = path
+                    .strip_prefix("/edge/v2/purchases/")
+                    .unwrap()
+                    .split('?')
+                    .next()
+                    .unwrap();
                 if self.live.values().any(|live| live == id) {
                     reply(200, r#"{"memo":"still here"}"#.to_owned())
                 } else {
@@ -1737,5 +1743,98 @@ fn a_confirming_read_that_still_finds_the_object_is_not_complete() {
     assert!(
         statuses.iter().all(|row| row == "failed 403 -"),
         "{statuses:?}"
+    );
+}
+
+// -- Actor routes (bn-3msb) ---------------------------------------------------
+
+/// The by-name purchases whose read route names the reader's own identity
+/// value: the subject, and a declared field at `pointer`.
+fn actor_entries(route: &str, pointer: &str) -> crate::operator_registry::OperatorRegistry {
+    let text = format!(
+        r#"
+fields = {{ note = "memo", detail = "remarks" }}
+read = {{ method = "GET", path = "/edge/v2/purchases/{{id}}?as={route}" }}
+create = {{ method = "POST", path = "/edge/v2/purchases", key = "/purchase/id" }}
+delete = {{ method = "DELETE", path = "/edge/v2/drive/root:/{{id}}:", key = "/purchase/name" }}
+"#
+    );
+    let decl: crate::operator_registry::ResourceDecl = toml::from_str(&text).unwrap();
+    crate::operator_registry::OperatorRegistry::from_decls(
+        Some(crate::operator_registry::IdentityDecl {
+            path: "/edge/v2/whoami".to_owned(),
+            subject: None,
+            fields: [("role".to_owned(), pointer.to_owned())].into(),
+        }),
+        [("purchases".to_owned(), decl)].into(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_actor_routes_confirming_read_is_the_owners_in_the_owners_container() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = actor_entries("{actor.subject}", "/role");
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = ByNameTarget::new(harness.path.clone());
+    let report = run_by_name(&mut harness, &manifest, &plan, &mut target).unwrap();
+    let orders = orders(&report);
+    let delete = target
+        .inner
+        .sends
+        .iter()
+        .position(|(method, url, _, _)| *method == Method::Delete && url.contains("/drive/"))
+        .unwrap();
+    let (method, url, session, _) = &target.inner.sends[delete + 1];
+    assert_eq!(*method, Method::Get);
+    assert_eq!(
+        url,
+        &format!("{ORIGIN}/edge/v2/purchases/p-1?as=user-alice-verify")
+    );
+    assert_eq!(session, "alice_verify");
+    assert_eq!(
+        orders.remove.as_ref().unwrap().outcome,
+        CleanupObjectOutcome::Complete
+    );
+    assert!(
+        report
+            .unusable
+            .iter()
+            .all(|finding| finding.stanza != "property.orders")
+    );
+}
+
+#[test]
+fn an_actor_route_whose_owner_probe_lacks_the_field_plants_nothing() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = actor_entries("{actor.role}", "/no/such/field");
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = ByNameTarget::new(harness.path.clone());
+    let report = run_by_name(&mut harness, &manifest, &plan, &mut target).unwrap();
+    assert!(
+        report
+            .unusable
+            .iter()
+            .any(|finding| finding.stanza == "property.orders"
+                && finding.reason == Unusable::IdentityUnestablished),
+        "{:?}",
+        report.unusable
+    );
+    assert!(
+        report
+            .properties
+            .iter()
+            .all(|outcome| outcome.stanza != "property.orders")
+    );
+    assert!(
+        target
+            .inner
+            .sends
+            .iter()
+            .all(|(_, url, _, _)| !url.contains("/edge/v2/purchases")
+                && !url.contains("/edge/v2/drive/")),
+        "nothing planted or removed for the actor route"
     );
 }

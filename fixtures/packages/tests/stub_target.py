@@ -165,7 +165,7 @@ def main():
             if who is None:
                 return self.reply(401)
             if path == "/me":
-                return self.reply(200, {"profile": {"subject": who}})
+                return self.reply(200, {"profile": {"subject": who, "login": who.removeprefix("s-")}})
             if args.auth == "web_api" and (method != "GET") != path.startswith("/api/"):
                 return self.reply(403)  # web routes read; the API alone changes state
             path = path.removeprefix("/api") if args.auth == "web_api" else path
@@ -177,6 +177,17 @@ def main():
                 shown = [{"id": i, "text": n["text"]} for i, n in state["notes"].items()
                          if n["owner"] == who or state["mode"] != "real"]
                 return self.reply(200, {"notes": shown})
+            # A note read under the caller's own container (bn-3msb): any
+            # other container is 404; the note is then fetched by its key
+            # alone, open as the export route is.
+            parts = path.strip("/").split("/")
+            if method == "GET" and len(parts) == 4 and parts[0] == "users" and parts[2] == "notes":
+                note = state["notes"].get(parts[3])
+                if parts[1] != who.removeprefix("s-") or note is None:
+                    return self.reply(404)
+                if note["owner"] == who or state["mode"] in ("vulnerable", "partial_route"):
+                    return self.reply(200, {"note": {"text": note["text"]}})
+                return self.reply(404)
             kind, _, note_id = path.strip("/").partition("/")
             note = state["notes"].get(note_id)
             if kind not in ("notes", "export") or note is None:

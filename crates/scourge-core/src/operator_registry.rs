@@ -53,6 +53,19 @@ pub const KEY_LOCATION: &str = "location";
 /// for a target whose create response names no key at all (VAmPI's
 /// `POST /books/v1` answers only a status message; bn-di4p).
 pub const KEY_SENT: &str = "sent:";
+/// How a read route names a value of the principal that sends the request:
+/// `{actor.NAME}`, where `NAME` is `subject` (the identity subject) or a
+/// field the `identity` table declares in `fields` (bn-3msb). Each request
+/// puts in its own sender's value, read from that sender's identity probe in
+/// the same round, so a route can be keyed by the reader's own container
+/// (`/users/{actor.login}/orders/{id}`). Nothing else supplies the value.
+pub const ACTOR_PREFIX: &str = "{actor.";
+/// The actor name of the identity subject.
+pub const ACTOR_SUBJECT: &str = "subject";
+const MAX_ACTOR_FIELDS: usize = 4;
+const MAX_ACTOR_VALUE: usize = 256;
+/// What an `{actor.NAME}` stands as while a template is checked.
+const ACTOR_STAND_IN: &str = "actor";
 
 /// One operator-declared route: the HTTP method and the path template. The
 /// only placeholder is a final `{id}` segment.
@@ -87,6 +100,10 @@ pub struct OperatorRegistry {
     /// Absent means the compiled top-level `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_subject: Option<String>,
+    /// Further identity values a read route may name as `{actor.NAME}`:
+    /// name to JSON pointer into the identity response (bn-3msb).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identity_fields: BTreeMap<String, String>,
     /// Vocabulary beyond the classic route shape, by resource name. A
     /// resource with no entry here has exactly the classic shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -240,6 +257,10 @@ pub struct IdentityDecl {
     pub path: String,
     #[serde(default)]
     pub subject: Option<String>,
+    /// Values a read route may name as `{actor.NAME}`: name to JSON pointer
+    /// into the identity response.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
 }
 
 /// The Teapot dry-run macro installed for an operator resource.
@@ -282,10 +303,29 @@ impl OperatorRegistry {
         resources: BTreeMap<String, Resource>,
         extended: BTreeMap<String, Extended>,
     ) -> Result<Self, EntryRefusal> {
+        Self::build_with_actor(
+            identity_path,
+            identity_subject,
+            BTreeMap::new(),
+            resources,
+            extended,
+        )
+    }
+
+    /// As [`OperatorRegistry::build_extended`], with the identity fields a
+    /// read route may name as `{actor.NAME}`.
+    pub fn build_with_actor(
+        identity_path: Option<String>,
+        identity_subject: Option<String>,
+        identity_fields: BTreeMap<String, String>,
+        resources: BTreeMap<String, Resource>,
+        extended: BTreeMap<String, Extended>,
+    ) -> Result<Self, EntryRefusal> {
         let mut registry = Self {
             identity_path,
             resources,
             identity_subject,
+            identity_fields,
             extended,
             digest: Sha256Digest::of(b""),
         };
@@ -311,11 +351,11 @@ impl OperatorRegistry {
             }
             resources.insert(name, resource);
         }
-        let (path, subject) = match identity {
-            Some(identity) => (Some(identity.path), identity.subject),
-            None => (None, None),
+        let (path, subject, fields) = match identity {
+            Some(identity) => (Some(identity.path), identity.subject, identity.fields),
+            None => (None, None, BTreeMap::new()),
         };
-        Self::build_extended(path, subject, resources, extended)
+        Self::build_with_actor(path, subject, fields, resources, extended)
     }
 
     /// The executable request grammar of one operator resource.
@@ -365,6 +405,7 @@ impl OperatorRegistry {
                 })
                 .unwrap_or_default(),
             delete_key: ext.and_then(|ext| ext.delete_key.clone()),
+            actor_fields: self.identity_fields.clone(),
             lenient: true,
         })
     }
@@ -400,6 +441,17 @@ impl OperatorRegistry {
         if let Some(subject) = &self.identity_subject {
             text.push_str(&format!("\nsubject={subject}"));
         }
+        // Absent for a registry with no actor fields, so its digest is the
+        // one it always had.
+        if !self.identity_fields.is_empty() {
+            let fields = self
+                .identity_fields
+                .iter()
+                .map(|(name, pointer)| format!("{name}={pointer}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            text.push_str(&format!("\nactor={fields}"));
+        }
         for (name, ext) in &self.extended {
             // Struct fields serialize in declaration order and the maps are
             // sorted, so this text is the same for the same entry.
@@ -427,6 +479,29 @@ impl OperatorRegistry {
                 "identity.subject",
                 "must be a JSON pointer such as /user/name",
             ));
+        }
+        if self.identity_fields.len() > MAX_ACTOR_FIELDS {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                "identity.fields",
+                "declares too many identity fields",
+            ));
+        }
+        for (name, pointer) in &self.identity_fields {
+            if !valid_actor_name(name) || name == ACTOR_SUBJECT {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "identity.fields.*",
+                    "is not an identity field name of lowercase letters, digits and '_' (subject is the identity subject and is always declared)",
+                ));
+            }
+            if !valid_pointer(pointer, false) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    format!("identity.fields.{name}"),
+                    "must be a JSON pointer into the identity response such as /user/login",
+                ));
+            }
         }
         if let Some(name) = self
             .extended
@@ -508,6 +583,37 @@ impl OperatorRegistry {
         at: &dyn Fn(&str) -> String,
     ) -> Result<(), EntryRefusal> {
         check_safe_read(&resource.read, &at("read.method"))?;
+        // Only a read route names an actor value: a create, delete or write
+        // is always sent by one fixed principal (bn-3msb).
+        let mut senders = vec![
+            (&resource.create.path, at("create.path")),
+            (&resource.delete.path, at("delete.path")),
+        ];
+        for (role, write) in ext
+            .write
+            .iter()
+            .map(|write| ("write".to_owned(), write))
+            .chain(
+                ext.alt_writes
+                    .iter()
+                    .map(|(alt, write)| (format!("alt_writes.{}", shown(alt)), write)),
+            )
+        {
+            senders.push((&write.path, at(&format!("{role}.path"))));
+            if let Some(owner) = &write.owner_path {
+                senders.push((owner, at(&format!("{role}.owner_path"))));
+            }
+        }
+        for (path, field) in senders {
+            if path.contains(ACTOR_PREFIX) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "names an actor value; only a read route (read or alt_reads) may name {actor.NAME}",
+                ));
+            }
+        }
+        let read_path = self.actor_template(&resource.read.path, &at("read.path"))?;
         if !matches!(resource.create.method.as_str(), "POST" | "PUT") {
             return Err(refuse(
                 ErrorCode::SchemaInvalid,
@@ -529,7 +635,7 @@ impl OperatorRegistry {
             0,
             &at("create.path"),
         )?;
-        template(&resource.read.path, 1, 1, &at("read.path"))?;
+        template(&read_path, 1, 1, &at("read.path"))?;
         template(&resource.delete.path, 1, 1, &at("delete.path"))?;
         if resource.fields.is_empty() || resource.fields.len() > MAX_FIELDS {
             return Err(refuse(
@@ -605,6 +711,13 @@ impl OperatorRegistry {
             }
         } else if let Some(key) = &ext.key {
             check_placeholders(key, &at("create.key"))?;
+            if key == KEY_LOCATION && resource.read.path.contains(ACTOR_PREFIX) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("create.key"),
+                    "is location, which is matched against the read template, and the read template names an actor value",
+                ));
+            }
             if key != KEY_LOCATION && !valid_pointer(&key.replace(NONCE, NONCE_STAND_IN), true) {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
@@ -652,7 +765,8 @@ impl OperatorRegistry {
                 ));
             }
             check_safe_read(route, &at(&format!("alt_reads.{alt}.method")))?;
-            template(&route.path, 0, 1, &at(&format!("alt_reads.{alt}.path")))?;
+            let field = at(&format!("alt_reads.{alt}.path"));
+            template(&self.actor_template(&route.path, &field)?, 0, 1, &field)?;
         }
         if let Some(write) = &ext.write {
             check_write(write, resource, "write", at)?;
@@ -687,6 +801,45 @@ impl OperatorRegistry {
             }
         }
         Ok(())
+    }
+
+    /// A read template with every `{actor.NAME}` checked against the
+    /// identity values this registry declares and replaced by a stand-in, for
+    /// the template grammar check. An actor name the identity table does not
+    /// declare is refused here, at load, naming the route.
+    fn actor_template(&self, path: &str, field: &str) -> Result<String, EntryRefusal> {
+        let mut checked = String::new();
+        let mut rest = path;
+        while let Some(start) = rest.find(ACTOR_PREFIX) {
+            checked.push_str(&rest[..start]);
+            let after = &rest[start + ACTOR_PREFIX.len()..];
+            let Some(end) = after.find('}') else {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "names a malformed actor value; write {actor.NAME}",
+                ));
+            };
+            let name = &after[..end];
+            if !valid_actor_name(name) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "names a malformed actor value; write {actor.NAME}",
+                ));
+            }
+            if name != ACTOR_SUBJECT && !self.identity_fields.contains_key(name) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    field,
+                    "names an actor value the identity table does not declare; declare it in identity.fields or use {actor.subject}",
+                ));
+            }
+            checked.push_str(ACTOR_STAND_IN);
+            rest = &after[end + 1..];
+        }
+        checked.push_str(rest);
+        Ok(checked)
     }
 
     fn check_resource(
@@ -935,6 +1088,87 @@ fn check_placeholders(text: &str, field: &str) -> Result<(), EntryRefusal> {
 /// `text` with every `{nonce}` replaced by `nonce`.
 pub fn put_nonce(text: &str, nonce: &str) -> String {
     text.replace(NONCE, nonce)
+}
+
+/// An actor name: a lowercase letter, then lowercase letters, digits and
+/// `_`, at most 40 bytes.
+fn valid_actor_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Whether a route template names an actor value.
+pub fn names_actor(template: &str) -> bool {
+    template.contains(ACTOR_PREFIX)
+}
+
+/// `text` with every `{actor.NAME}` replaced by `with`, for matching a
+/// captured path against a template.
+pub fn blank_actors(text: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(ACTOR_PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + ACTOR_PREFIX.len()..];
+        match after.find('}') {
+            Some(end) => {
+                out.push_str(with);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The actor values one identity probe response names: `subject` exactly as
+/// the identity check reads it ([`extract_subject`]: a string only), and
+/// each declared field at its pointer (a string, or a whole number as its
+/// digits). A value the response does not name is left out, so a route that
+/// needs it cannot be formed.
+pub fn actor_values(
+    subject: &str,
+    fields: &BTreeMap<String, String>,
+    document: &serde_json::Value,
+) -> BTreeMap<String, String> {
+    let mut values: BTreeMap<String, String> = fields
+        .iter()
+        .filter_map(|(name, pointer)| Some((name.clone(), key_text(document.pointer(pointer)?)?)))
+        .collect();
+    if let Some(value) = extract_subject(subject, document) {
+        values.insert(ACTOR_SUBJECT.to_owned(), value);
+    }
+    values
+}
+
+/// A read template with each `{actor.NAME}` replaced by the sender's value,
+/// percent-encoded, so no value can add a segment, a query or a fragment.
+/// `None` when a named value is missing, empty, too long, or `.` or `..`.
+pub fn put_actor(template: &str, values: &BTreeMap<String, String>) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find(ACTOR_PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + ACTOR_PREFIX.len()..];
+        let end = after.find('}')?;
+        let value = values.get(&after[..end])?;
+        if value.is_empty() || value.len() > MAX_ACTOR_VALUE || value == "." || value == ".." {
+            return None;
+        }
+        out.push_str(&percent(value));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// A key pattern: literal text, `{key}` once.
@@ -1558,6 +1792,9 @@ pub struct Shape {
     /// delete route takes in place of the object key. `None` deletes by the
     /// object key.
     pub delete_key: Option<DeleteKey>,
+    /// The identity fields a read route may name as `{actor.NAME}`, besides
+    /// `subject` (at `subject`): name to JSON pointer (bn-3msb).
+    pub actor_fields: BTreeMap<String, String>,
     /// Set for an operator entry: the create response may carry members
     /// besides the key. The compiled fixture's response is exactly `{"id"}`.
     pub lenient: bool,
@@ -1628,6 +1865,7 @@ impl Shape {
             }),
             alt_reads: Vec::new(),
             delete_key: None,
+            actor_fields: BTreeMap::new(),
             lenient: false,
         }
     }
@@ -1819,8 +2057,8 @@ fn split_decl(
         })
         .collect();
     // Naming any of body, extra, key, canary_prefix, write or alt_reads (or a
-    // JSON pointer for a canary field) moves the entry to the extended
-    // grammar. An entry that names none keeps the classic rules exactly.
+    // JSON pointer for a canary field, or an actor value in the read route)
+    // moves the entry to the extended grammar. An entry that names none keeps the classic rules exactly.
     let explicit = decl.create.body.is_some()
         || !decl.create.extra.is_empty()
         || decl.create.key.is_some()
@@ -1832,6 +2070,7 @@ fn split_decl(
         || decl.create.key_slashes.is_some()
         || decl.create.path.contains(NONCE)
         || delete_key.is_some()
+        || decl.read.path.contains(ACTOR_PREFIX)
         || decl.fields.values().any(|field| field.starts_with('/'));
     let ext = Extended {
         body,
@@ -2133,6 +2372,7 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
             Some(IdentityDecl {
                 path: "/me".into(),
                 subject: Some("/data/login".into()),
+                fields: BTreeMap::new(),
             }),
             [("notes".to_owned(), decl(NOTES))].into(),
         )
@@ -2141,6 +2381,7 @@ delete = { method = "DELETE", path = "/a/notes/{id}" }
             Some(IdentityDecl {
                 path: "/me".into(),
                 subject: Some("/data/name".into()),
+                fields: BTreeMap::new(),
             }),
             [("notes".to_owned(), decl(NOTES))].into(),
         )
@@ -2717,6 +2958,7 @@ fields = { note = "/text" }
                 Some(IdentityDecl {
                     path: path.to_owned(),
                     subject: None,
+                    fields: BTreeMap::new(),
                 }),
                 BTreeMap::new(),
             )
@@ -3048,5 +3290,190 @@ delete = { method = "DELETE", path = "/api/items/root:/{id}:", key = "/items/upl
             .collect::<Vec<_>>()
             .join("\n");
         assert!(toml::from_str::<ResourceDecl>(&no_create).is_err());
+    }
+
+    // -- Actor values (bn-3msb) -----------------------------------------------
+
+    const ACTOR: &str = r#"
+fields = { note = "note" }
+read = { method = "GET", path = "/api/users/{actor.login}/notes/{id}" }
+create = { method = "POST", path = "/api/notes" }
+delete = { method = "DELETE", path = "/api/notes/{id}" }
+
+[alt_reads.mine]
+method = "GET"
+path = "/api/u-{actor.subject}/notes/{id}"
+"#;
+
+    fn with_identity(
+        text: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<OperatorRegistry, EntryRefusal> {
+        OperatorRegistry::from_decls(
+            Some(IdentityDecl {
+                path: "/api/me".to_owned(),
+                subject: Some("/data/id".to_owned()),
+                fields: fields
+                    .iter()
+                    .map(|(name, pointer)| ((*name).to_owned(), (*pointer).to_owned()))
+                    .collect(),
+            }),
+            [("notes".to_owned(), decl(text))].into(),
+        )
+    }
+
+    #[test]
+    fn a_read_route_names_a_declared_actor_value_and_the_digest_covers_it() {
+        let registry = with_identity(ACTOR, &[("login", "/data/login")]).unwrap();
+        let shape = registry.shape("notes").unwrap();
+        assert_eq!(shape.item, "/api/users/{actor.login}/notes/{id}");
+        assert_eq!(shape.actor_fields["login"], "/data/login");
+        let other = with_identity(ACTOR, &[("login", "/data/name")]).unwrap();
+        assert_ne!(registry.digest, other.digest);
+        // A registry that declares no field keeps the digest it always had.
+        let plain = extended(NOTES).unwrap();
+        let mut stored = plain.clone();
+        stored.identity_fields.clear();
+        assert_eq!(plain.digest, stored.compute_digest());
+        assert!(registry.intact());
+    }
+
+    /// A registry that declares no identity fields keeps the exact digest
+    /// it had before bn-3msb: this hex is the SHA-256 of the digest text the
+    /// previous build wrote for it (computed independently of this code).
+    #[test]
+    fn a_registry_without_identity_fields_keeps_its_stored_digest() {
+        let registry = OperatorRegistry::from_decls(
+            Some(IdentityDecl {
+                path: "/api/me".to_owned(),
+                subject: Some("/data/id".to_owned()),
+                fields: BTreeMap::new(),
+            }),
+            [(
+                "gadgets".to_owned(),
+                decl(
+                    r#"
+fields = { note = "memo" }
+read = { method = "GET", path = "/api/gadgets/{id}" }
+create = { method = "POST", path = "/api/gadgets" }
+delete = { method = "DELETE", path = "/api/gadgets/{id}" }
+"#,
+                ),
+            )]
+            .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.digest.as_str().trim_start_matches("sha256:"),
+            "14aaef5e1691296aa8985e0504be24d447d2adc20261a3fb3189e44129c23b82"
+        );
+        // A stored binding from before has no identity_fields member and
+        // still reads back intact.
+        let stored = serde_json::to_value(&registry).unwrap();
+        assert!(stored.get("identity_fields").is_none());
+        let read: OperatorRegistry = serde_json::from_value(stored).unwrap();
+        assert!(read.intact());
+    }
+
+    #[test]
+    fn an_actor_value_the_identity_probe_does_not_declare_is_refused_at_load() {
+        let refused = with_identity(ACTOR, &[]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SchemaInvalid);
+        assert_eq!(refused.field, "resources.notes.read.path");
+        assert!(
+            refused.problem.contains("does not declare"),
+            "{}",
+            refused.problem
+        );
+        let alt = ACTOR.replace("{actor.subject}", "{actor.email}");
+        let refused = with_identity(&alt, &[("login", "/data/login")]).unwrap_err();
+        assert_eq!(refused.field, "resources.notes.alt_reads.mine.path");
+        // Without any identity table only {actor.subject} is declared.
+        let refused = extended(ACTOR).unwrap_err();
+        assert_eq!(refused.field, "resources.notes.read.path");
+        let subject_only = ACTOR.replace("{actor.login}", "{actor.subject}");
+        assert!(extended(&subject_only).is_ok());
+        for (bad, field) in [
+            ("{actor.Login}", "resources.notes.read.path"),
+            ("{actor.login", "resources.notes.read.path"),
+        ] {
+            let text = ACTOR.replace("{actor.login}", bad);
+            let refused = with_identity(&text, &[("login", "/data/login")]).unwrap_err();
+            assert_eq!(refused.field, field, "{bad}");
+        }
+        for (name, pointer, field) in [
+            ("subject", "/data/x", "identity.fields.*"),
+            ("Login", "/data/x", "identity.fields.*"),
+            ("login", "data", "identity.fields.login"),
+        ] {
+            let refused = with_identity(ACTOR, &[(name, pointer)]).unwrap_err();
+            assert_eq!(refused.field, field, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_read_route_names_an_actor_value() {
+        let fields = [("login", "/data/login")];
+        for (from, to, field) in [
+            (
+                r#"delete = { method = "DELETE", path = "/api/notes/{id}" }"#,
+                r#"delete = { method = "DELETE", path = "/api/users/{actor.login}/notes/{id}" }"#,
+                "resources.notes.delete.path",
+            ),
+            (
+                r#"create = { method = "POST", path = "/api/notes" }"#,
+                r#"create = { method = "POST", path = "/api/users/{actor.login}/notes" }"#,
+                "resources.notes.create.path",
+            ),
+            (
+                r#"create = { method = "POST", path = "/api/notes" }"#,
+                r#"create = { method = "POST", path = "/api/notes", key = "location" }"#,
+                "resources.notes.create.key",
+            ),
+            (
+                r#"create = { method = "POST", path = "/api/notes" }"#,
+                r#"create = { method = "POST", path = "/api/notes" }
+write = { method = "PUT", path = "/api/users/{actor.login}/notes/{id}", fields = { note = "note" } }"#,
+                "resources.notes.write.path",
+            ),
+        ] {
+            let text = ACTOR.replace(from, to);
+            let refused = with_identity(&text, &fields).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::SchemaInvalid, "{field}");
+            assert_eq!(refused.field, field);
+        }
+    }
+
+    #[test]
+    fn an_actor_value_is_put_in_percent_encoded_and_never_changes_the_route_shape() {
+        let document: serde_json::Value =
+            serde_json::from_str(r#"{"data":{"id":7,"uid":"u-7","num":42,"login":"a/b?c"}}"#)
+                .unwrap();
+        let fields = [
+            ("login".to_owned(), "/data/login".to_owned()),
+            ("num".to_owned(), "/data/num".to_owned()),
+        ]
+        .into();
+        // `{actor.subject}` takes the types the identity check takes: a
+        // numeric subject names no subject there, and no actor value here.
+        let values = actor_values("/data/id", &fields, &document);
+        assert_eq!(extract_subject("/data/id", &document), None);
+        assert!(!values.contains_key("subject"));
+        assert_eq!(values["num"], "42");
+        let values = actor_values("/data/uid", &fields, &document);
+        assert_eq!(
+            values.get("subject").cloned(),
+            extract_subject("/data/uid", &document)
+        );
+        assert_eq!(
+            put_actor("/u/{actor.login}/n/{id}", &values).unwrap(),
+            "/u/a%2Fb%3Fc/n/{id}"
+        );
+        assert_eq!(put_actor("/u/{actor.email}/{id}", &values), None);
+        for bad in ["", ".", ".."] {
+            let values = [("login".to_owned(), bad.to_owned())].into();
+            assert_eq!(put_actor("/u/{actor.login}/{id}", &values), None, "{bad:?}");
+        }
+        assert_eq!(blank_actors("/u/{actor.login}/{id}", "{}"), "/u/{}/{id}");
     }
 }

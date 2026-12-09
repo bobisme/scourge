@@ -908,6 +908,10 @@ pub(crate) fn live(
             experiment: execution.experiment(),
             run: &record.run_id,
             oracle: &oracle,
+            actor_route: scourge_core::rounds::read_route_names_actor(
+                execution.experiment(),
+                &manifest,
+            ),
         },
     );
     response
@@ -923,6 +927,8 @@ struct HeldContext<'a> {
     experiment: &'a scourge_core::template::FrozenExperiment,
     run: &'a scourge_core::ids::RunId,
     oracle: &'a str,
+    /// Whether the read route names an actor value (bn-3msb).
+    actor_route: bool,
 }
 
 /// A verify's final round holds its primary object (bn-23m6,
@@ -943,6 +949,7 @@ fn held_reproduction(response: &mut ResponseV1, store: &mut Store, held: HeldCon
         experiment,
         run,
         oracle,
+        actor_route,
     } = held;
     let settled = scourge_core::release::settle_held(
         store,
@@ -952,6 +959,7 @@ fn held_reproduction(response: &mut ResponseV1, store: &mut Store, held: HeldCon
             experiment,
             oracle,
             status,
+            actor_route,
         },
         |store| scourge_core::release::release_live(store, scope, run, teapot, origin, requirement),
     );

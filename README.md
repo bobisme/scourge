@@ -710,6 +710,45 @@ path   = "/api/projects/{id}/notes.json?format=full"
   (which needs `paired_baseline_origin` in the runtime file).
 - `identity.subject` is the JSON pointer of the subject in the identity probe
   response; `identity.path` is as before.
+- A read route may name a value of the principal that sends it, for a flaw
+  that is reached through the reader's own container path with another
+  principal's object key (the server ignores the container and fetches by
+  key). `{actor.subject}` is the identity subject; `{actor.NAME}` is a field
+  that `identity.fields` declares as a JSON pointer into the identity probe
+  response (at most four; a string or whole number):
+
+  ```toml
+  [identity]
+  path   = "/api/v1/me"
+  fields = { login = "/data/login" }
+
+  [resources.orders]
+  read = { method = "GET", path = "/api/v1/users/{actor.login}/orders/{id}" }
+  # or as an alternate: [resources.orders.alt_reads.mine] path = "/api/v1/users/{actor.login}/orders/{id}"
+  ```
+
+  Each request takes its own sender's value from that sender's identity
+  probe (`I1`, `I2`) in the same round, never from a lead, a worker or the
+  engagement. The owner's read (`F1`) and every read that confirms a removal
+  go to the owner's container. Every other read (`F0`, `F2`, `F3`, `F4`) goes
+  to the cross principal's container: the anonymous principal has no identity,
+  so it reads at the same URL as the cross principal, and the `F4` control at
+  that container covers all four. The value is put in percent-encoded, so it
+  cannot add a segment or a query. In `verify`, a probe that does not name a
+  value a route needs plants nothing and stops the run
+  (`IdentityNotEstablished`). In a retest it records a round with no plant and
+  no read, as when no object is held. `engagement check` lists the property as
+  `identity-unestablished`. A held reproduction's `read_url` is the URL the
+  cross principal read, and also the URL the anonymous reads used; its
+  `read_url_container` says that its path holds the cross principal's own
+  container. Both `cross_principal` and `unauthenticated` exposures show the
+  reproduction. Registry load
+  refuses, with `SCHEMA_INVALID` naming the route: an `{actor.NAME}` that the
+  identity table does not declare, a malformed one, an actor value in a create,
+  delete or write route (each always has one sender), and `create.key =
+  "location"` with an actor value in the `read` route. An actor value in the
+  `read` route moves the entry to this grammar. The digest covers
+  `identity.fields`.
 
 Round 2 additions, all optional and all in the digest. An entry without them
 means what it did before.

@@ -634,6 +634,24 @@ fn write_reproduction(out: &mut String, finding: &ReproductionFinding) {
                 if chosen { ", named by the lead" } else { "" }
             );
         }
+        // bn-3msb: a route keyed by the reader's own container.
+        if let Some(principal) = held
+            .get("read_url_container")
+            .and_then(|container| container.get("principal"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let _ = writeln!(
+                out,
+                "  - {}",
+                if principal == "owner" {
+                    "The URL's path holds the owner's own container; replay it as the owner"
+                } else if text("reader") == "unauthenticated" {
+                    "The URL's path holds the cross principal's own container, not the owner's; replay it without credentials"
+                } else {
+                    "The URL's path holds the cross principal's own container, not the owner's; replay it as the cross principal"
+                }
+            );
+        }
         for field in held
             .get("fields")
             .and_then(serde_json::Value::as_array)

@@ -38,6 +38,12 @@ reads. The flows, the predicates and the reason codes are the same for every
 route. A route that the registry does not document for the property's resource
 is refused with `METHOD_REFUSED` before any traffic.
 
+A route may name `{actor.NAME}`, a value from the identity probe of the
+principal that sends the read (bn-3msb). F1 then reads at the owner's
+container, and F0, F2, F3 and F4 at the other principal's container, so the F4
+control covers every exposure read. The predicates do not change. See
+[oracle-specifications](../adr/oracle-specifications.md#actor-routes-bn-3msb).
+
 ## Result predicate
 
 The primary canary is the current canary planted in P, matched in the decoded
