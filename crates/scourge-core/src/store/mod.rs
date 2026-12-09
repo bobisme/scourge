@@ -80,6 +80,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("026_delete_key.sql"),
     include_str!("027_confirm_status.sql"),
     include_str!("028_held_reproduction.sql"),
+    include_str!("029_check_confirm_status.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -4462,6 +4463,10 @@ pub(super) const DELETE_KEY_SCHEMA_VERSION: usize = 26;
 /// The schema that records a confirming read's status (migration 27,
 /// bn-37lp).
 pub(super) const CONFIRM_STATUS_SCHEMA_VERSION: usize = 27;
+
+/// The schema that records a check removal's statuses (migration 29,
+/// bn-2pfw).
+pub(super) const CHECK_CONFIRM_SCHEMA_VERSION: usize = 29;
 
 fn cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<RunCleanup>> {
     cleanup_objects_at(db, run, MIGRATIONS.len())

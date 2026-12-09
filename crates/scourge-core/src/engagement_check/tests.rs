@@ -465,6 +465,19 @@ fn run_with_removal(delete_status: u16, read_status: u16) -> (FakeTarget, CheckP
     (target, plan, report)
 }
 
+/// The same run, with the durable `run_check_cleanup` statuses read back
+/// before the store goes away (bn-2pfw).
+fn statuses_after_removal(delete_status: u16, read_status: u16) -> Vec<String> {
+    let mut harness = Harness::new();
+    let manifest = manifest(ENGAGEMENT);
+    let plan = plan(&manifest);
+    let mut target = FakeTarget::new(harness.path.clone());
+    target.delete_status = delete_status;
+    target.read_status = read_status;
+    harness.run(&manifest, &plan, &mut target).unwrap();
+    durable_statuses(&harness.path)
+}
+
 /// The sends after each property's DELETE: the owner reads of the removed
 /// object, by the property's read route.
 fn confirming_reads(target: &FakeTarget, plan: &CheckPlan, report: &CheckReport) -> usize {
@@ -502,6 +515,23 @@ fn confirming_reads(target: &FakeTarget, plan: &CheckPlan, report: &CheckReport)
         }
     }
     reads
+}
+
+/// Every `run_check_cleanup` row's `outcome removal-status read-status`, read
+/// through a second connection (bn-2pfw).
+fn durable_statuses(store: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(store).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT outcome || ' ' || COALESCE(response_status, '-') || ' ' ||
+                    COALESCE(confirm_status, '-') FROM run_check_cleanup",
+        )
+        .unwrap();
+    query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
 }
 
 #[test]
@@ -1670,4 +1700,42 @@ fn a_check_killed_between_plant_and_removal_keeps_the_recorded_delete_key_for_re
     ] {
         assert!(db.execute(sql, []).is_err(), "{sql}");
     }
+}
+
+/// bn-2pfw: the live check records the removal's status and its confirming
+/// read's status on the obligation, and the store holds a removal complete
+/// only on a 204 or on a 404 or 410 read.
+#[test]
+fn a_non_204_removal_confirmed_by_a_404_is_complete_and_carries_the_read_status() {
+    for gone in [404, 410] {
+        let statuses = statuses_after_removal(200, gone);
+        assert_eq!(statuses.len(), 12);
+        assert!(
+            statuses
+                .iter()
+                .all(|row| *row == format!("complete 200 {gone}")),
+            "{statuses:?}"
+        );
+    }
+    let statuses = statuses_after_removal(204, 404);
+    assert!(
+        statuses.iter().all(|row| row == "complete 204 -"),
+        "{statuses:?}"
+    );
+}
+
+#[test]
+fn a_confirming_read_that_still_finds_the_object_is_not_complete() {
+    let statuses = statuses_after_removal(200, 200);
+    assert_eq!(statuses.len(), 12);
+    assert!(
+        statuses.iter().all(|row| row == "unknown 200 200"),
+        "{statuses:?}"
+    );
+    // A refused removal sends no read and records only its own status.
+    let statuses = statuses_after_removal(403, 404);
+    assert!(
+        statuses.iter().all(|row| row == "failed 403 -"),
+        "{statuses:?}"
+    );
 }

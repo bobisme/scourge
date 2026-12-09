@@ -271,6 +271,19 @@ impl Store {
         ) {
             return Err(StoreError::Conflict);
         }
+        // A removal is complete only as an observed 204 with no read, or a
+        // 2xx other than 204 whose read answered 404 or 410 (bn-37lp).
+        let confirmed = match (response_status, confirm_status) {
+            (Some(204), None) => true,
+            (Some(status), Some(404 | 410)) => (200..300).contains(&status),
+            _ => false,
+        };
+        if (outcome == CleanupObjectOutcome::Complete && !confirmed)
+            || (confirm_status.is_some()
+                && !response_status.is_some_and(|s| (200..300).contains(&s) && s != 204))
+        {
+            return Err(StoreError::Conflict);
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

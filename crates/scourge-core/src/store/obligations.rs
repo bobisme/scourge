@@ -12,8 +12,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 use super::{
-    DELETE_KEY_SCHEMA_VERSION, ENGAGEMENT_CHECK_COMMAND, MIGRATIONS, Result, Store, StoreError,
-    advance, cleanup_objects_at, exists, json, load_run, one, tag, tag_value,
+    CHECK_CONFIRM_SCHEMA_VERSION, DELETE_KEY_SCHEMA_VERSION, ENGAGEMENT_CHECK_COMMAND, MIGRATIONS,
+    Result, Store, StoreError, advance, cleanup_objects_at, exists, json, load_run, one, tag,
+    tag_value,
 };
 use crate::{
     domain::{CleanupObjectOutcome, CleanupOwnership},
@@ -40,6 +41,13 @@ pub struct CheckCleanup {
     pub delete_key: Option<String>,
     pub ownership: CleanupOwnership,
     pub outcome: CleanupObjectOutcome,
+    /// The removal's own status, recorded with the outcome that settles it
+    /// (bn-2pfw).
+    pub response_status: Option<u16>,
+    /// The status of the owner read that confirms a removal answered with a
+    /// 2xx other than `204`. A complete such removal carries `404` or `410`;
+    /// rows recorded before the read's status was kept have none.
+    pub confirm_status: Option<u16>,
 }
 
 impl CheckCleanup {
@@ -51,6 +59,8 @@ impl CheckCleanup {
             delete_key: None,
             ownership: CleanupOwnership::Pending,
             outcome: CleanupObjectOutcome::Owed,
+            response_status: None,
+            confirm_status: None,
         }
     }
 
@@ -68,8 +78,21 @@ impl CheckCleanup {
             }
             None => true,
         };
+        let in_range = |status: Option<u16>| status.is_none_or(|s| (100..600).contains(&s));
+        // A read's status is kept only on a removal answered with a 2xx other
+        // than 204 that its read settled; a removal status only on a removal.
+        let statuses = in_range(self.response_status)
+            && in_range(self.confirm_status)
+            && (self.response_status.is_none() || self.ownership == Ownership::Established)
+            && self.confirm_status.is_none_or(|_| {
+                matches!(self.outcome, Outcome::Complete | Outcome::Unknown)
+                    && self
+                        .response_status
+                        .is_some_and(|s| (200..300).contains(&s) && s != 204)
+            });
         object_id
             && delete_key
+            && statuses
             && match self.ownership {
                 Ownership::Pending | Ownership::Unknown => self.outcome == Outcome::Owed,
                 Ownership::NotCreated => self.outcome == Outcome::NotRequired,
@@ -97,7 +120,30 @@ impl CheckCleanup {
                         Outcome::Complete | Outcome::Failed | Outcome::Unknown
                     )
             );
-        object_id && ownership && outcome
+        // Each status is written once with the outcome that settles the row
+        // and never changes (the read is never repeated).
+        let statuses = (before.response_status.is_none()
+            || before.response_status == self.response_status)
+            && (before.confirm_status.is_none() || before.confirm_status == self.confirm_status);
+        object_id && ownership && outcome && statuses
+    }
+
+    /// A removal this write newly completes carries what shows it gone: an
+    /// observed `204` with no read, or a 2xx other than `204` confirmed by a
+    /// `404` or `410` read (bn-37lp). A row completed before the statuses
+    /// were recorded may be written again unchanged.
+    fn completes_confirmed(&self, before: &Self) -> bool {
+        if self.outcome != CleanupObjectOutcome::Complete {
+            return true;
+        }
+        if before.outcome == CleanupObjectOutcome::Complete {
+            return self == before;
+        }
+        match (self.response_status, self.confirm_status) {
+            (Some(204), None) => true,
+            (Some(status), Some(404 | 410)) => (200..300).contains(&status) && status != 204,
+            _ => false,
+        }
     }
 }
 
@@ -199,6 +245,8 @@ impl Store {
             tag(cleanup.ownership)?,
             tag(cleanup.outcome)?,
             cleanup.delete_key.as_deref(),
+            cleanup.response_status.map(|value| value.to_string()),
+            cleanup.confirm_status.map(|value| value.to_string()),
         ];
         match stored {
             None if *cleanup == CheckCleanup::intent(cleanup.property.clone()) => {
@@ -206,13 +254,20 @@ impl Store {
                     "INSERT INTO run_check_cleanup
                          (run_id, property, object_id, ownership, outcome, delete_key)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    values,
+                    params![
+                        run.as_str(),
+                        cleanup.property.as_str(),
+                        cleanup.object_id.as_deref(),
+                        tag(cleanup.ownership)?,
+                        tag(cleanup.outcome)?,
+                        cleanup.delete_key.as_deref(),
+                    ],
                 )?)?;
             }
-            Some(stored) if cleanup.follows(&stored) => {
+            Some(stored) if cleanup.follows(&stored) && cleanup.completes_confirmed(&stored) => {
                 one(tx.execute(
                     "UPDATE run_check_cleanup SET object_id=?3, ownership=?4, outcome=?5,
-                         delete_key=?6
+                         delete_key=?6, response_status=?7, confirm_status=?8
                      WHERE run_id=?1 AND property=?2",
                     values,
                 )?)?;
@@ -355,7 +410,15 @@ pub(super) fn durable_check_summary(db: &Connection, run: &RunId) -> Result<Clea
     Ok(check_cleanup_summary(&check_cleanup_objects(db, run)?))
 }
 
-type CheckRow = (String, Option<String>, String, String, Option<String>);
+type CheckRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
     Ok((
@@ -364,6 +427,8 @@ fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
         row.get(2)?,
         row.get(3)?,
         row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
     ))
 }
 
@@ -374,11 +439,19 @@ fn decode_check(row: CheckRow) -> Result<CheckCleanup> {
         delete_key: row.4,
         ownership: tag_value(&row.2)?,
         outcome: tag_value(&row.3)?,
+        response_status: status_value(row.5)?,
+        confirm_status: status_value(row.6)?,
     };
     if !decoded.coherent() {
         return Err(StoreError::Decode);
     }
     Ok(decoded)
+}
+
+fn status_value(value: Option<String>) -> Result<Option<u16>> {
+    value
+        .map(|value| value.parse().map_err(|_| StoreError::Decode))
+        .transpose()
 }
 
 fn check_cleanup_object(
@@ -387,8 +460,9 @@ fn check_cleanup_object(
     property: &Label,
 ) -> Result<Option<CheckCleanup>> {
     db.query_row(
-        "SELECT property, object_id, ownership, outcome, delete_key FROM run_check_cleanup
-         WHERE run_id=?1 AND property=?2",
+        "SELECT property, object_id, ownership, outcome, delete_key, response_status,
+                confirm_status
+         FROM run_check_cleanup WHERE run_id=?1 AND property=?2",
         params![run.as_str(), property.as_str()],
         check_row,
     )
@@ -413,9 +487,15 @@ fn check_cleanup_objects_at(
     } else {
         "NULL"
     };
+    let (response_status, confirm_status) = if schema_version >= CHECK_CONFIRM_SCHEMA_VERSION {
+        ("response_status", "confirm_status")
+    } else {
+        ("NULL", "NULL")
+    };
     let mut query = db.prepare(&format!(
-        "SELECT property, object_id, ownership, outcome, {delete_key} FROM run_check_cleanup
-         WHERE run_id=?1 ORDER BY property"
+        "SELECT property, object_id, ownership, outcome, {delete_key}, {response_status},
+                {confirm_status}
+         FROM run_check_cleanup WHERE run_id=?1 ORDER BY property"
     ))?;
     query
         .query_map([run.as_str()], check_row)?

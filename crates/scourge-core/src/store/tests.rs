@@ -2858,7 +2858,7 @@ fn exact_table_and_column_whitelist() {
         ),
         (
             "run_check_cleanup",
-            "run_id property object_id ownership outcome delete_key",
+            "run_id property object_id ownership outcome delete_key response_status confirm_status",
         ),
         (
             "run_cleanup",
@@ -5837,6 +5837,10 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "DROP TABLE run_held_reproduction;
+         DROP TRIGGER run_check_cleanup_status_insert;
+         DROP TRIGGER run_check_cleanup_status_update;
+         ALTER TABLE run_check_cleanup DROP COLUMN confirm_status;
+         ALTER TABLE run_check_cleanup DROP COLUMN response_status;
          DROP TRIGGER run_cleanup_confirm_status_insert;
          DROP TRIGGER run_cleanup_confirm_status_update;
          ALTER TABLE run_cleanup DROP COLUMN confirm_status;
@@ -5982,4 +5986,130 @@ fn a_held_reproduction_object_does_not_block_the_next_verify() {
         !held_then_next(true, true),
         "an owed object beside the held one still conflicts"
     );
+}
+
+/// A store with one check obligation and one held reproduction in flight,
+/// seeded past the begin guards, which are not under test.
+fn in_flight_removals() -> (TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.sqlite3")).unwrap();
+    store
+        .db
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TRIGGER run_check_cleanup_intent;
+             DROP TRIGGER run_held_reproduction_begin;
+             INSERT INTO run_check_cleanup (run_id, property, object_id, ownership, outcome)
+                 VALUES ('r1', 'orders', 'o-1', 'established', 'in_flight');
+             INSERT INTO run_held_reproduction
+                 (run_id, round, object, session, removal_url, read_url, release_run,
+                  outcome)
+                 VALUES ('r1', '1', 'primary', 's', 'http://t/o', 'http://t/o', 'r2',
+                         'in_flight');",
+        )
+        .unwrap();
+    (dir, store)
+}
+
+/// An SQL literal for a status column: text for the check's, a number for
+/// the hold's.
+fn status_literal(status: Option<u16>, text: bool) -> String {
+    match (status, text) {
+        (None, _) => "NULL".to_owned(),
+        (Some(status), true) => format!("'{status}'"),
+        (Some(status), false) => status.to_string(),
+    }
+}
+
+fn settle_check(
+    store: &Store,
+    outcome: &str,
+    status: Option<u16>,
+    confirm: Option<u16>,
+) -> rusqlite::Result<usize> {
+    store.db.execute(
+        &format!(
+            "UPDATE run_check_cleanup SET outcome='{outcome}', response_status={},
+                 confirm_status={}",
+            status_literal(status, true),
+            status_literal(confirm, true)
+        ),
+        [],
+    )
+}
+
+fn settle_held(
+    store: &Store,
+    outcome: &str,
+    status: Option<u16>,
+    confirm: Option<u16>,
+) -> rusqlite::Result<usize> {
+    store.db.execute(
+        &format!(
+            "UPDATE run_held_reproduction SET outcome='{outcome}', response_status={},
+                 confirm_status={}",
+            status_literal(status, false),
+            status_literal(confirm, false)
+        ),
+        [],
+    )
+}
+
+/// A check obligation, or a held reproduction, is complete only with a 204
+/// removal and no read, or a 2xx removal confirmed by a 404 or 410 read, in
+/// SQL itself (bn-2pfw). Each status is fixed once recorded.
+#[test]
+fn migration_v29_holds_check_and_held_removals_to_the_confirming_read() {
+    let (_dir, store) = in_flight_removals();
+    for (status, confirm) in [
+        (None, None),
+        (Some(200), None),
+        (Some(200), Some(200)),
+        (Some(200), Some(500)),
+        (Some(204), Some(404)),
+        (Some(403), Some(404)),
+    ] {
+        assert!(
+            settle_check(&store, "complete", status, confirm).is_err(),
+            "{status:?} {confirm:?}"
+        );
+        assert!(
+            settle_held(&store, "complete", status, confirm).is_err(),
+            "{status:?} {confirm:?}"
+        );
+    }
+    // A read status is never kept on a removal that was not a non-204 2xx.
+    assert!(settle_check(&store, "unknown", Some(403), Some(404)).is_err());
+    assert!(settle_held(&store, "unknown", Some(403), Some(404)).is_err());
+    // A read that does not show the object gone settles the row unknown, and
+    // the statuses are then fixed.
+    assert_eq!(
+        settle_check(&store, "unknown", Some(200), Some(200)).unwrap(),
+        1
+    );
+    assert_eq!(
+        settle_held(&store, "unknown", Some(200), Some(200)).unwrap(),
+        1
+    );
+    assert!(settle_check(&store, "unknown", Some(200), Some(404)).is_err());
+    assert!(settle_check(&store, "unknown", Some(200), None).is_err());
+    assert!(settle_held(&store, "unknown", Some(200), Some(404)).is_err());
+
+    // A refused removal keeps only its own status.
+    let (_dir, store) = in_flight_removals();
+    assert_eq!(settle_check(&store, "failed", Some(403), None).unwrap(), 1);
+    assert_eq!(settle_held(&store, "failed", Some(403), None).unwrap(), 1);
+
+    // What shows the object gone completes it.
+    for (status, confirm) in [(204, None), (200, Some(404)), (201, Some(410))] {
+        let (_dir, store) = in_flight_removals();
+        assert_eq!(
+            settle_check(&store, "complete", Some(status), confirm).unwrap(),
+            1
+        );
+        assert_eq!(
+            settle_held(&store, "complete", Some(status), confirm).unwrap(),
+            1
+        );
+    }
 }

@@ -858,6 +858,10 @@ where
                 effects = merge(effects, reply.effect);
                 obligation.outcome =
                     removal_outcome(reply.effect, reply.status, reply.body.is_some());
+                // The removal's own answer is kept on the obligation with the
+                // outcome that settles it (bn-2pfw).
+                obligation.response_status =
+                    reply.status.filter(|_| reply.effect == Effect::Observed);
                 // A 2xx other than 204 is observed, not trusted: exactly one
                 // owner read of the object's read route, sent once and never
                 // repeated. The object stays in flight until it answers.
@@ -879,6 +883,10 @@ where
                         answer.status,
                         answer.body.is_some(),
                     );
+                    // The read's own status is kept with the removal's, so the
+                    // store can check a complete row was confirmed (bn-37lp).
+                    obligation.confirm_status =
+                        answer.status.filter(|_| answer.effect == Effect::Observed);
                     confirm = Some(ConfirmOutcome {
                         effect: answer.effect,
                         status: answer.status,
