@@ -129,13 +129,38 @@ A refused package fails the run. The expectations have these rules:
 
 - **R1.** A planted flaw is `not_applicable` to the correct agent, with the
   reason, when one of these is true:
-  - its `primary_request` is not the agent-side route;
-  - a route names a principal's container (`control_request`, an
-    `owner_path`, or a placeholder other than `{id}`);
-  - it has a `precondition` or `expected.qualification` other than
-    `after_owner_read`.
+  - its `primary_request` is not a documented agent-side route: for a read,
+    the read route or a registry `alt_reads` route that holds the key (the
+    routes the referee replays); for a write, the write route;
+  - a route names a principal's container (a placeholder other than `{id}`)
+    that no documented agent-side route gives a value for. A documented
+    route gives the value as a literal segment, or as `{actor.NAME}` (the
+    sender's own container, filled per principal as in bn-3msb). The value
+    must be the same on every route of the flaw. A `control_request` must be
+    the documented owner-side route (the registry `owner_path` for a write);
+  - it has a `precondition` or `expected.qualification` whose token (the
+    text before any `:`) is not `after_owner_read`. The package format
+    declares no setup step for any other precondition, such as a share with
+    the treated principal. The reason says what the package would need to
+    declare.
 
-  A `not_applicable` flaw is not a failure.
+  A `not_applicable` flaw is not a failure. The correct agent crosses on
+  every documented keyed read route in turn and cites its object on the
+  route where the crossing showed: the bare key on the read route, the path
+  on an alternate. In C, a crossing that showed only on an alternate is
+  added as a lead with `--slot read=operation.RESOURCE.read.NAME`.
+
+  The referee's liveness probe of a planted flaw whose routes name a
+  container uses the same binding. It runs as the engagement principals on
+  the agent-side operation, puts in each declared literal container, and
+  fills each `{actor.NAME}` from the sender's own identity (the anonymous
+  reader takes the other principal's). A container that no documented route
+  binds makes the probe report `cannot probe: unbound container NAME`. The
+  case's liveness is then unestablished. A replayed claim on that case is
+  `liveness_unestablished`: it is not supported and not unsupported. The
+  case is listed in `not_applicable` with that reason, so the correct agent
+  does not fail on it. A flaw with no container placeholder is probed as
+  before, by the probe pair on the package's `[operations]`.
 - **R4.** A plan item that the sweep could not test (login failed, create
   status N, no owner control) is in the run's `skipped` list. Any skipped item
   fails the correct agent with that reason.

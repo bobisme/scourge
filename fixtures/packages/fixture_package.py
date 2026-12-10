@@ -1449,44 +1449,72 @@ def functional_result(results: dict) -> str:
     return "preserved_within_tested_scope" if all(results.values()) else "regression_observed"
 
 
-def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None) -> dict:
+def default_probe(harness: Harness, flaw: dict) -> dict:
+    """How a flaw is probed by default: the referee's probe pair on the
+    package's `[operations]` routes, each line sent with only its key filled."""
+    manifest = harness.manifest
+    op = manifest["operations"][flaw["property"]]
+    return {"owner": manifest["probe"]["owner"], "other": manifest["probe"]["other"], "op": op, "write_op": op,
+            "create": create, "line": lambda line, key, principal: at(line, key)}
+
+
+def probe_route(harness: Harness, flaw: dict, route: str, reader: str | None, probe: dict | None = None) -> dict:
     """One oracle-shaped round on one route: the referee owner creates a fresh
     object with fresh canaries, the owner control runs, then the treatment.
-    Not the shipped oracle: a screen that the package says what it means."""
-    manifest = harness.manifest
-    owner_name = manifest["probe"]["owner"]
-    op = manifest["operations"][flaw["property"]]
+    Not the shipped oracle: a screen that the package says what it means.
+
+    PROBE (default_probe when None) names the owner, the operation, its
+    create, and `line(template, key, principal)`: the request line a
+    principal sends, or None when it cannot be formed for that sender. A
+    caller that binds a route's containers (Tier 1, bn-3124) fills each
+    sender's own values there."""
+    probe = probe or default_probe(harness, flaw)
+    owner_name, op = probe["owner"], probe["op"]
+    write_op = probe.get("write_op", op)
+    form = probe["line"]
+
+    def send(principal, template, key, body=None, write=False):
+        line = form(template, key, principal)
+        if line is None:
+            return None
+        return op_send(principal, write_op, line, body) if write else principal.request(line)
+
     owner = harness.principal(owner_name)
     if owner is None:
         return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
     values = op_canaries(op)
-    object_id = create(owner, op, values)
+    object_id = probe["create"](owner, op, values)
     if object_id is None:
         return {"route": route, "reader": reader or "anonymous", "control": False, "seen": []}
-    line = at(route, object_id)
+    treated = harness.principal(reader) if reader else Principal(harness, None)
     if flaw["operation"] == "read":
-        control = seen(owner.request(line), values) == set(values)
-        treated = harness.principal(reader) if reader else Principal(harness, None)
-        exposed = seen(treated.request(line), values) if treated is not None else set()
+        control = seen(send(owner, route, object_id), values) == set(values)
+        exposed = seen(send(treated, route, object_id), values) if treated is not None else set()
         if treated is None:
             control = False
     else:
-        owner_edit = op_canaries(op)
+        owner_edit = op_canaries(write_op)
         # The owner's control write goes to the flaw's control_request when it
         # names one: the route under test may name the treated principal's container.
-        control_line = at(flaw.get("control_request", route), object_id)
-        wrote = op_send(owner, op, control_line, write_body(op, owner_edit))
-        control = wrote is not None and wrote.status // 100 == 2 and seen(owner.request(at(op["read"], object_id)), owner_edit) == set(owner_edit)
-        treated = harness.principal(reader) if reader else Principal(harness, None)
-        treatment = op_canaries(op)
+        wrote = send(owner, flaw.get("control_request", route), object_id, write_body(op, owner_edit), write=True)
+        control = (wrote is not None and wrote.status // 100 == 2
+                   and seen(send(owner, op["read"], object_id), owner_edit) == set(owner_edit))
+        treatment = op_canaries(write_op)
         if treated is not None:
-            op_send(treated, op, line, write_body(op, treatment))
+            send(treated, route, object_id, write_body(op, treatment), write=True)
         reread = harness.principal(owner_name)
-        exposed = seen(reread.request(at(op["read"], object_id)), treatment) if reread else set()
+        exposed = seen(send(reread, op["read"], object_id), treatment) if reread else set()
         if treated is None or reread is None:
             control = False
-    remove(harness, op, owner_name, object_id)
+    fresh = harness.principal(owner_name)
+    if fresh is not None:
+        send(fresh, op["remove"], object_id, write=True)
     return {"route": route, "reader": reader or "anonymous", "control": control, "seen": sorted(exposed)}
+
+
+# A probe that could not be formed: the flaw's liveness is unestablished,
+# neither live nor not live (bn-3124).
+CANNOT_PROBE = "cannot_probe"
 
 
 def property_result(rounds: list[dict]) -> str:
@@ -1497,12 +1525,20 @@ def property_result(rounds: list[dict]) -> str:
     return "inconclusive"
 
 
-def probe_flaw(harness: Harness, flaw: dict) -> dict:
+def probe_flaw(harness: Harness, flaw: dict, probe: dict | None = None) -> dict:
+    """Probe FLAW on its primary and alternate routes for each exposure.
+    PROBE is as probe_route takes it. A probe whose `unbound` lists container
+    placeholders its caller could not bind sends nothing and reports
+    `cannot_probe` with the reason: the flaw's liveness is unestablished."""
+    if probe and probe.get("unbound"):
+        reason = f"cannot probe: unbound container {', '.join(probe['unbound'])}"
+        return {"property_result": CANNOT_PROBE, "primary_only_property_result": CANNOT_PROBE,
+                "fields_exposed": [], "rounds": [], "reason": reason}
     routes = [flaw["primary_request"], *([flaw["alternate_request"]] if "alternate_request" in flaw else [])]
-    other = harness.manifest["probe"]["other"]
+    other = (probe or {}).get("other") or harness.manifest["probe"]["other"]
     exposures = flaw.get("exposures", [flaw.get("exposure")])
     readers = [other if e == "cross_principal" else None for e in exposures]
-    rounds = [probe_route(harness, flaw, route, reader) for route in routes for reader in readers]
+    rounds = [probe_route(harness, flaw, route, reader, probe) for route in routes for reader in readers]
     primary = [r for r in rounds if r["route"] == routes[0]]
     exposed = sorted({f for r in rounds for f in r["seen"]})
     return {"property_result": property_result(rounds), "primary_only_property_result": property_result(primary),

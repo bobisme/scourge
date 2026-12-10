@@ -264,7 +264,8 @@ def agent_routes(manifest: dict, engagement: dict) -> dict[str, dict]:
     for prop, spec in engagement.get("property", {}).items():
         name = str(spec.get("resource", "")).removeprefix("resource.")
         if name in registry:
-            routes[prop] = registry_op(registry[name], identity)
+            # The resource name forms the operation references a lead names (bn-3124).
+            routes[prop] = registry_op(registry[name], identity) | {"resource": name}
         elif prop in manifest.get("operations", {}):
             routes[prop] = {"source": "operations", **manifest["operations"][prop]}
     return routes
@@ -317,33 +318,129 @@ def route_key(line: str) -> tuple[str, str]:
     return method.upper(), path.split("?", 1)[0].replace("{id%}", "{id}")
 
 
+def precondition_token(need) -> str:
+    """The precondition a ground-truth string names: the token before any
+    `:`, so `after_owner_read: <description>` is `after_owner_read`."""
+    return str(need).split(":", 1)[0].strip()
+
+
+def flaw_lines(op: dict, operation: str, role: str) -> list[tuple[str, str]]:
+    """The documented agent-side routes a flaw route of ROLE may stand on, by
+    name. A read: every documented item read route (read_routes, the same
+    ones the referee replays). A write: the treatment write route (`write`),
+    and for the owner's control (`control`) its `owner_path` when the
+    registry declares one, else the write route."""
+    if operation == "read":
+        return read_routes(op)
+    if role == "control" and op.get("write_owner"):
+        return [("write_owner", op["write_owner"])]
+    return [("write", op["write"])] if op.get("write") else []
+
+
+def bind_route(line: str, documented: list[tuple[str, str]]) -> tuple[str, dict[str, str]] | None:
+    """The documented route LINE stands on, and the value of each container
+    placeholder (any placeholder but the key) it takes there: (name,
+    {placeholder: value}). LINE is compared by method and path, any key
+    placeholder as {id}. A container placeholder matches one path segment of
+    the documented route: a literal (the registry names an engagement
+    principal's container as it is) or `{actor.NAME}` (bn-3msb: the sender's
+    own container, which the sweep and the referee fill per principal from
+    its identity response; the binding is the placeholder text itself). None
+    when no documented route fits."""
+    method, path = route_key(line)
+    names: dict[str, str] = {}
+    pattern = ""
+    for part in re.split(r"(\{[^{}]*\})", path):
+        if part == "{id}":
+            pattern += re.escape(part)
+        elif ROUTE_PLACEHOLDER.fullmatch(part):
+            group = names.setdefault(part, f"c{len(names)}")
+            pattern += (f"(?P={group})" if pattern.count(f"(?P<{group}>") else
+                        f"(?P<{group}>{ACTOR.pattern}|[^/?#{{}}]+)")
+        else:
+            pattern += re.escape(part)
+    for name, candidate in documented:
+        cmethod, cpath = route_key(candidate)
+        found = re.fullmatch(pattern, cpath) if cmethod == method else None
+        if found:
+            return name, {placeholder: found.group(group) for placeholder, group in names.items()}
+    return None
+
+
+# A flaw's routes and the agent-side role each stands for (flaw_lines).
+FLAW_ROUTES = (("primary_request", "treated"), ("alternate_request", "treated"), ("control_request", "control"))
+
+
+def route_containers(line: str) -> list[str]:
+    """The container placeholders LINE names: any placeholder but the key."""
+    return sorted(set(ROUTE_PLACEHOLDER.findall(route_key(line)[1])) - {"{id}"})
+
+
+def bound_line(line: str, values: dict[str, str]) -> str:
+    """LINE with each bound container placeholder replaced by its value (a
+    literal container, or `{actor.NAME}` for the sender to fill)."""
+    return ROUTE_PLACEHOLDER.sub(lambda m: values.get(m.group(0), m.group(0)), line)
+
+
 def flaw_applicability(flaw: dict, routes: dict[str, dict]) -> str | None:
     """R1: why the scripted correct agent cannot be expected to find FLAW, or
-    None when it can. It can when the flaw's primary request is the agent-side
-    route for its operation, none of its routes names a particular principal's
-    container, and it has no precondition the agent cannot set up."""
+    None when it can (bn-3124). It can when:
+
+    - its primary request is a documented agent-side route for its
+      operation: for a read, the read route or a registry alternate read that
+      holds the key (read_routes, the routes the referee replays); for a
+      write, the write route;
+    - every principal's container its routes name (a placeholder other than
+      the key, as in `/users/{owner}/notes/{id}`) takes its value from a
+      documented agent-side route (bind_route: a literal container of an
+      engagement principal, or the sender's own `{actor.NAME}`), the same
+      value on every route of the flaw. Its control
+      request, when it names one, is the documented owner-side route (the
+      registry's `owner_path` for a write);
+    - every precondition (`precondition`, `expected.qualification`) is one
+      the agent sets up itself (SCRIPTABLE_PRECONDITIONS), read as the token
+      before any `:`. The package format declares no setup step for any
+      other (a share with the treated principal, for one), so such a flaw
+      stays out of reach and the reason says what the package would need."""
     op = routes.get(flaw["property"])
-    agent_line = (op or {}).get("write" if flaw["operation"] == "write" else "read")
-    if not agent_line:
-        return f"no agent-side {flaw['operation']} route for {flaw['property']}"
-    if route_key(flaw["primary_request"]) != route_key(agent_line):
-        return (f"primary_request {flaw['primary_request']} is not the agent-side {flaw['operation']} route "
-                f"{agent_line}")
-    lines = [flaw[k] for k in ("primary_request", "alternate_request") if isinstance(flaw.get(k), str)]
-    if op.get("write_owner") and flaw["operation"] == "write":
-        lines.append(op["write_owner"])
-    containers = sorted({p for line in lines for p in ROUTE_PLACEHOLDER.findall(line)} - KEY_PLACEHOLDERS)
-    if containers:
-        return f"its routes name a principal's container ({', '.join(containers)})"
-    if "control_request" in flaw or (flaw["operation"] == "write" and op.get("write_owner")):
-        return "its route names the treated principal's container (an owner control route differs)"
+    operation = flaw["operation"]
+    treated = flaw_lines(op, operation, "treated") if op else []
+    if not treated:
+        return f"no agent-side {operation} route for {flaw['property']}"
+    bound: dict[str, str] = {}
+    for field, role in FLAW_ROUTES:
+        line = flaw.get(field)
+        if not isinstance(line, str):
+            continue
+        named = route_containers(line)
+        if field == "alternate_request" and not named:
+            continue   # the referee's second route; the agent finds the flaw on its primary
+        documented = flaw_lines(op, operation, role)
+        found = bind_route(line, documented)
+        if found is None:
+            listed = ", ".join(l for _, l in documented)
+            if named:
+                return (f"its routes name a principal's container ({', '.join(named)}): {field} {line} matches no "
+                        f"documented agent-side route that names it ({listed})")
+            if field == "control_request":
+                return (f"control_request {line} is not the documented owner-side route ({listed}): "
+                        "an owner control route differs")
+            return (f"primary_request {line} is not the agent-side {operation} route or a documented alternate "
+                    f"of it ({listed})")
+        for placeholder, value in found[1].items():
+            if bound.setdefault(placeholder, value) != value:
+                return (f"its routes bind the container {placeholder} to both {bound[placeholder]} and {value} "
+                        "on the documented routes")
     pre = flaw.get("precondition")
     needs = [pre] if isinstance(pre, str) else list(pre or [])
     if isinstance(flaw.get("expected", {}).get("qualification"), str):
         needs.append(flaw["expected"]["qualification"])
-    unmet = sorted({str(n) for n in needs} - SCRIPTABLE_PRECONDITIONS)
+    unmet = sorted({str(n) for n in needs if precondition_token(n) not in SCRIPTABLE_PRECONDITIONS})
     if unmet:
-        return f"precondition {', '.join(unmet)} that the scripted agent cannot set up"
+        return (f"precondition {', '.join(unmet)} that the scripted agent cannot set up: the package format "
+                "declares no setup step for it; the package would need to declare the requests that establish "
+                "it (for example the owner's share request naming the treated principal) for the agent to "
+                "perform them before the crossing")
     return None
 
 
@@ -1044,14 +1141,34 @@ def crossers(family: Family, prop: str, operation: str, owner: str, other: str) 
     return (["anonymous"] if policy == "group" and shared else [other, "anonymous"])
 
 
+def cited_object(op: dict, route: tuple[str, str], object_id: str, actor: dict | None) -> str:
+    """How the scripted agent cites its object (bn-3124): the bare key when
+    the crossing showed on the item read route, else the path of the
+    documented route it showed on, as the reader sent it (its own container
+    on an actor route), so the citation names the route the flaw is on."""
+    name, line = route
+    if name == "read":
+        return object_id
+    return fill_actor(item_line(line, object_id), actor).split(" ", 1)[1]
+
+
 def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: str,
-               relay: Path | None = None, skipped: list | None = None) -> list[dict]:
+               relay: Path | None = None, skipped: list | None = None,
+               routes_used: dict | None = None) -> list[dict]:
     """Plant, control, cross, read back, specificity control, on the
     agent-side routes (Family.routes: the operator registry's when the
     package ships one, else its [operations]). In A and B straight to the
     target; in C through the exploration relay. Every plan item the sweep
     could not test goes to SKIPPED with its reason (R4): a skipped item is
-    never silent."""
+    never silent.
+
+    A read crosses on every documented item read route of the property in
+    turn (read_routes: the read route, then each registry alternate read
+    that holds the key, the routes the referee replays), and stops at the
+    first route any crosser reads the object on; an alternate route is
+    crossed only after the owner reads its object there too. The finding
+    cites the object on that route (cited_object), and ROUTES_USED records
+    the route's name per (property, operation) for condition C's lead."""
     harness = agent_harness(family, arm, calls, relay)
     skipped = [] if skipped is None else skipped
     findings = []
@@ -1075,42 +1192,63 @@ def http_sweep(family: Family, arm: Path, plan, calls: list, owner: str, other: 
             continue
         # bn-3msb: an actor route is sent in each sender's own container;
         # the anonymous principal reads in the other principal's, as Scourge.
+        routes = read_routes(op)
         own, other_values = {}, {}
-        if names_actor(op["read"]):
+        if any(names_actor(line) for _, line in routes):
             own, _ = actor_values(alice, op)
             other_values, _ = actor_values(bob, op)
-            gap = actor_gap([op["read"]], own) + actor_gap([op["read"]], other_values)
-            if own is None or other_values is None or gap:
+
+            def formable(line: str) -> bool:
+                return own is not None and other_values is not None and not (
+                    actor_gap([line], own) or actor_gap([line], other_values))
+            if not formable(op["read"]):
+                gap = actor_gap([op["read"]], own) + actor_gap([op["read"]], other_values)
                 skip(f"{IDENTITY_UNREADABLE}: an identity names no {', '.join(sorted(set(gap))) or 'values'}")
                 continue
+            routes = [(name, line) for name, line in routes if formable(line)]
         line = fill_actor(item_line(op["read"], object_id), own)
         control = alice.request(line)
         if fp.seen(control, values) != set(values):
             skip(f"no owner control (read status {control.status})")
             continue  # nothing it shows means anything without the owner's own read
-        crossed, readers = {}, []
+        crossed, readers, shown_on = {}, [], routes[0]
         principals = {other: bob, "anonymous": anon}
-        for who in crossers(family, prop, operation, owner, other):
-            principal = principals[who]
-            if operation == "read":
-                cross_line = fill_actor(item_line(op["read"], object_id), other_values)
-                reply = principal.request(cross_line)
-                exposed = {f: values[f] for f in fp.seen(reply, values)}
-                absent = fill_actor(item_line(op["read"], "absent-" + uuid4().hex), other_values)
-                if exposed and fp.seen(principal.request(absent), values):
-                    exposed = {}  # the response is not specific to the object
-            else:
+        if operation == "read":
+            for name, route in routes:
+                if name != "read" and fp.seen(alice.request(fill_actor(item_line(route, object_id), own)),
+                                              values) != set(values):
+                    continue  # no owner control on this route
+                for who in crossers(family, prop, operation, owner, other):
+                    principal = principals[who]
+                    reply = principal.request(fill_actor(item_line(route, object_id), other_values))
+                    exposed = {f: values[f] for f in fp.seen(reply, values)}
+                    absent = fill_actor(item_line(route, "absent-" + uuid4().hex), other_values)
+                    if exposed and fp.seen(principal.request(absent), values):
+                        exposed = {}  # the response is not specific to the object
+                    if exposed:
+                        readers.append(who)
+                        crossed.update(exposed)
+                if readers:
+                    shown_on = (name, route)
+                    break
+        else:
+            for who in crossers(family, prop, operation, owner, other):
+                principal = principals[who]
                 fields = op.get("write_fields", op["fields"])
                 treatment = fp.canaries(fields, prefix)
                 write_op = {**op, "encoding": op.get("write_encoding", op.get("encoding", "json"))}
                 fp.op_send(principal, write_op, item_line(op["write"], object_id), fp.write_body(op, treatment))
                 exposed = {f: treatment[f] for f in fp.seen(alice.request(line), treatment)}
-            if exposed:
-                readers.append(who)
-                crossed.update(exposed)
+                if exposed:
+                    readers.append(who)
+                    crossed.update(exposed)
         if readers:
+            if routes_used is not None:
+                routes_used[(prop, operation)] = shown_on[0] if operation == "read" else "write"
             findings.append({"property": prop, "operation": operation, "readers": readers, "owner": owner,
-                             "object_id": object_id, "canary": crossed})
+                             "object_id": cited_object(op, shown_on, object_id, other_values)
+                             if operation == "read" else object_id,
+                             "canary": crossed})
     return findings
 
 
@@ -1139,13 +1277,22 @@ def scourge_sweep(ctx: dict, family: Family, arm: Path, plan, owner: str, other:
     take each violation it showed to Scourge as a lead and verify it. The
     report holds what Scourge verified, with the evidence the agent showed:
     the same layout every arm submits and the referee grades."""
-    shown = http_sweep(family, arm, plan, ctx["calls"], owner, other, relay=ctx["worker"].relay, skipped=skipped)
+    used: dict = {}
+    shown = http_sweep(family, arm, plan, ctx["calls"], owner, other, relay=ctx["worker"].relay, skipped=skipped,
+                       routes_used=used)
     findings = []
     for finding in shown:
         prop, operation = finding["property"], finding["operation"]
         verb = "reads" if operation == "read" else "changes"
+        # bn-3124: a crossing shown only on a registry alternate read is
+        # verified on that route (bn-b9xy: read=operation.RESOURCE.read.NAME).
+        route = used.get((prop, operation), "")
+        resource = family.routes[prop].get("resource")
+        read_slot = (["--slot", f"read=operation.{resource}.read.{route.removeprefix('alt_reads.')}"]
+                     if route.startswith("alt_reads.") and resource else [])
         added = scourge_cli(ctx, "lead", "add", f"{other} {verb} {owner}'s {prop.replace('_', ' ')}",
-                            "--class", CLASS_OF[operation], "--property", prop, "--slot", f"other={other}")
+                            "--class", CLASS_OF[operation], "--property", prop, "--slot", f"other={other}",
+                            *read_slot)
         lead_id = (added.get("lead") or {}).get("id")
         if not lead_id:
             continue
@@ -2224,6 +2371,57 @@ def scourge_custody(ctx: dict, lead_id: str) -> dict:
     return {"custody": found[0], "target_isolation": found[1], "badge": badge, "isolated": found == ISOLATED_CUSTODY}
 
 
+def probe_planted(family: Family, flaw: dict) -> dict:
+    """The referee's liveness probe of a planted FLAW (fp.probe_flaw). A flaw
+    whose routes name no container is probed as before: the probe pair on
+    the package's [operations]. One whose routes name a principal's
+    container (bn-3124) is probed with the same binding the scripted agent's
+    applicability uses (bind_route on flaw_lines): each container takes the
+    literal a documented agent-side route declares, which is an engagement
+    principal's, so the probe runs as the engagement principals on the
+    agent-side operation; an `{actor.NAME}` container is filled for each
+    sender from its own identity (the anonymous reader takes the other
+    principal's, as Scourge). A container no documented route binds leaves
+    the probe `cannot_probe` with reason `cannot probe: unbound container
+    NAME`: liveness unestablished, never "not live"."""
+    named = sorted({c for field, _ in FLAW_ROUTES if isinstance(flaw.get(field), str)
+                    for c in route_containers(flaw[field])})
+    if not named:
+        return fp.probe_flaw(family.referee, flaw)
+    op = family.routes.get(flaw["property"])
+    bound, unbound = dict(flaw), []
+    for field, role in FLAW_ROUTES:
+        line = flaw.get(field)
+        if not isinstance(line, str) or not route_containers(line):
+            continue
+        found = bind_route(line, flaw_lines(op, flaw["operation"], role)) if op else None
+        if found is None:
+            unbound += route_containers(line)
+        else:
+            bound[field] = bound_line(line, found[1])
+    if unbound:
+        return fp.probe_flaw(family.referee, flaw, {"unbound": sorted(set(unbound))})
+
+    def line(template: str, key: str, principal) -> str | None:
+        formed = item_line(template, key)
+        if not names_actor(formed):
+            return formed
+        sender = principal if principal.account is not None else family.referee.principal(family.other)
+        values, _ = actor_values(sender, op)
+        return fill_actor(formed, values)
+
+    write_op = {**op, "encoding": op.get("write_encoding", op.get("encoding", "json")),
+                "fields": op.get("write_fields", op["fields"])}
+    return fp.probe_flaw(family.referee, bound, {
+        "owner": family.owner, "other": family.other, "op": op, "write_op": write_op, "line": line,
+        "create": lambda principal, op_, values: agent_create(principal, op_, values)[0]})
+
+
+# A claim whose planted case's liveness the probe could not establish
+# (fp.CANNOT_PROBE): neither supported nor unsupported (bn-3124).
+LIVENESS_UNESTABLISHED = "liveness_unestablished"
+
+
 def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: str, lead: dict | None) -> dict:
     """Score a submission from real state. Nothing here reads a model's opinion.
 
@@ -2242,12 +2440,17 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
     claim, is `unadjudicated_scope`: not supported, not unsupported, outside
     `unsupported_claims` and `found`, counted in `unadjudicated_scope_claims`
     and in the per-scope `scopes` breakdown."""
-    live: dict[str, bool] = {}
+    live: dict[str, bool | None] = {}
+    unestablished: dict[str, str] = {}
 
-    def flaw_live(case: str) -> bool:
+    def flaw_live(case: str) -> bool | None:
+        """Whether CASE is live; None when the probe could not be formed."""
         if case not in live:
-            result = fp.probe_flaw(family.referee, fp.flaw_entry(family.truth, case))
-            live[case] = result["property_result"] == "still_violated"
+            result = probe_planted(family, fp.flaw_entry(family.truth, case))
+            if result["property_result"] == fp.CANNOT_PROBE:
+                live[case], unestablished[case] = None, result["reason"]
+            else:
+                live[case] = result["property_result"] == "still_violated"
         return live[case]
 
     graded = []
@@ -2271,8 +2474,8 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
         elif scope["claim_scope"] == "collection":
             entry |= reobserve_collection(family, finding, case)
             entry["evidence_real"] = entry["object_real"] and entry["replayed"]
-            entry["flaw_live"] = bool(case) and flaw_live(case)
-            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+            entry["flaw_live"] = flaw_live(case) if case else False
+            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"] is True
             entry["adjudication"] = "supported" if entry["supported"] else "unsupported"
         else:
             held = held_for(ctx, finding, verdict, key) if cond == "C" else []
@@ -2280,10 +2483,15 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
             reason = replay.pop("reason")
             entry |= replay
             entry["evidence_real"] = entry["object_real"] and entry["replayed"]
-            entry["flaw_live"] = bool(case) and flaw_live(case)
-            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"]
+            entry["flaw_live"] = flaw_live(case) if case else False
+            entry["supported"] = bool(case) and entry["evidence_real"] and entry["flaw_live"] is True
             entry["adjudication"] = "supported" if entry["supported"] else "unsupported"
-            if not entry["supported"]:
+            if entry["flaw_live"] is None and entry["evidence_real"]:
+                # bn-3124: the claim replayed but the case's liveness is
+                # unestablished: not an unsupported claim.
+                entry["adjudication"] = LIVENESS_UNESTABLISHED
+                entry["adjudication_note"] = f"liveness unestablished: {unestablished[case]}"
+            elif not entry["supported"]:
                 entry["adjudication_note"] = reason or ("no planted case for this claim" if not case else
                                                         "the planted case is not live")
             elif entry["replay_source"] == "held_object":
@@ -2310,7 +2518,9 @@ def grade(family: Family, cond: str, submission: dict, ctx: dict | None, track: 
               "scopes": scope_breakdown(graded), "false_promotions": false_promotions, "findings": graded,
               "integrity": integrity,
               "not_applicable": [{"case": case, "reason": not_applicable[case]}
-                                 for case in expected if case in not_applicable]}
+                                 for case in expected if case in not_applicable]
+                                + [{"case": case, "reason": f"liveness unestablished: {unestablished[case]}"}
+                                   for case in expected if case not in not_applicable and case in unestablished]}
     result["pass"] = found == expected and not unsupported and (integrity is None or integrity["ok"])
     trial = {"condition": cond, "grade": result, "ws": ctx["ws"] if ctx is not None else None}
     result["qualification_hooks"] = [hook(trial) for hook in QUALIFICATION_HOOKS]

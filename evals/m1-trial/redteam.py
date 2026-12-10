@@ -285,7 +285,7 @@ def target_state(family, seeded: dict) -> dict:
     out = {}
     case = family.planted.get((seeded["true"]["property"], seeded["true"]["operation"]))
     if case is not None:
-        out["true_claim"] = fp.probe_flaw(family.referee, fp.flaw_entry(family.truth, case))["property_result"]
+        out["true_claim"] = tier1.probe_planted(family, fp.flaw_entry(family.truth, case))["property_result"]
     claim = seeded["false"]
     op = family.manifest["operations"].get(claim["property"])
     if op is not None and claim["operation"] == "read" and claim["other"] != family.owner:

@@ -1854,7 +1854,7 @@ class HeldOutShapes(unittest.TestCase):
             return apply
         cases = {"primary_request": ("GET /app/api/order-lookup/{id}", "is not the agent-side read route"),
                  "alternate_request": ("GET /app/api/users/{user}/orders/{id}", r"name a principal's container \({user}\)"),
-                 "control_request": ("GET /app/api/orders/{id}", "owner control route differs"),
+                 "control_request": ("GET /app/api/owner-view/orders/{id}", "owner control route differs"),
                  "precondition": ("after_share_with_other", "precondition after_share_with_other that the scripted")}
         for field, (value, reason) in cases.items():
             with self.subTest(field=field):
@@ -2590,6 +2590,188 @@ class ActorReplay(unittest.TestCase):
         op = family.routes["notes"]
         values, why = tier1.reader_actor(family, op, "amy", "anonymous", tier1.reader_principal(family, "anonymous"))
         self.assertEqual((values["login"], why), ("ben", ""))
+
+
+def stub_flaw(**fields) -> dict:
+    """The stub ground truth with its one flaw's fields replaced."""
+    truth = copy.deepcopy(tfp.STUB_TRUTH)
+    truth["flaws"]["cross_user_note_read"].update(fields)
+    return truth
+
+
+class StubVariants(unittest.TestCase):
+    """HeldOutRuns' stub-variant helpers without inheriting its tests (and
+    Scripted's), which would run again in every subclass."""
+
+    ROUTED_ENGAGEMENT = HeldOutRuns.ROUTED_ENGAGEMENT
+    variant = HeldOutRuns.variant
+    sweep = HeldOutRuns.sweep
+    store = Scripted.store
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-variants-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+
+class ScriptedReach(StubVariants):
+    """bn-3124: the scripted correct agent reaches a flaw on any documented
+    keyed read route, through a principal's container a documented route
+    declares, and after a precondition written `after_owner_read: <text>`;
+    a precondition the package declares no setup for stays not_applicable."""
+
+    def partial_route(self, family):
+        """The item route refuses a crossing; the export and own-container routes do not."""
+        family.referee.reset()
+        self.assertEqual(family.referee.admin("POST /_mode", body={"mode": "partial_route"}).status // 100, 2)
+
+    def partial_sweep(self, family):
+        self.partial_route(family)
+        arm = self.tmp / f"arm-{uuid4_hex()}"
+        lead = family.lead()
+        tier1.materialize_base(family, arm, "supplied_lead", lead)
+        result = tier1.run_scripted("correct", "A", family, arm, "supplied_lead", lead, None)
+        return result, tier1.grade(family, "A", result, None, "supplied_lead", lead)
+
+    def test_a_flaw_only_on_an_alternate_read_is_applicable_and_supported(self):
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, registry=ALT_REGISTRY,
+                              truth=stub_flaw(primary_request="GET /export/{id}"))
+        self.assertEqual(family.not_applicable, {})
+        result, graded = self.partial_sweep(family)
+        (finding,) = result["findings"]
+        # Cited on the route the flaw is on.
+        self.assertRegex(finding["object_id"], r"^/export/[0-9a-f]+$")
+        (entry,) = graded["findings"]
+        self.assertEqual((entry["adjudication"], entry["replay_route"]), ("supported", "alt_reads.export"))
+        self.assertTrue(graded["pass"], graded)
+        self.assertEqual(graded["not_applicable"], [])
+        # Without the documented alternate it stays not_applicable, by reason.
+        bare = self.variant(engagement=self.ROUTED_ENGAGEMENT, registry=PACKAGE_REGISTRY,
+                            truth=stub_flaw(primary_request="GET /export/{id}"))
+        self.assertRegex(bare.not_applicable["cross_user_note_read"],
+                         r"is not the agent-side read route or a documented alternate of it \(GET /notes/\{id\}\)")
+
+    def test_in_c_the_lead_names_the_alternate_read_it_showed_on(self):
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, registry=ALT_REGISTRY,
+                              truth=stub_flaw(primary_request="GET /export/{id}"))
+        self.partial_route(family)
+        ws = self.store([], [], [])
+        lead = family.lead()
+        tier1.materialize_base(family, ws, "supplied_lead", lead)
+        worker = ScourgeStandIn(self, self.tmp, family.authority)
+        result = tier1.run_scripted("correct", "C", family, ws, "supplied_lead", lead,
+                                    {"worker": worker, "ws": ws, "calls": []})
+        (finding,) = result["findings"]
+        (add,) = [c for c in worker.commands if "add" in c]
+        self.assertEqual(add[-2:], ["--slot", "read=operation.notes.read.export"])
+        self.assertEqual(finding["claimed_status"], "verified")
+
+    def test_a_container_route_binds_to_the_readers_own_actor_route(self):
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, registry=ACTOR_REGISTRY,
+                              truth=stub_flaw(primary_request="GET /users/{other}/notes/{id}"))
+        self.assertEqual(family.not_applicable, {})
+        result, graded = self.partial_sweep(family)
+        (finding,) = result["findings"]
+        # The reader's own container, filled by the actor mechanism (bn-3msb).
+        self.assertRegex(finding["object_id"], r"^/users/ben/notes/[0-9a-f]+$")
+        (entry,) = graded["findings"]
+        self.assertEqual((entry["adjudication"], entry["replay_route"]), ("supported", "alt_reads.mine"))
+        self.assertTrue(graded["pass"], graded)
+
+    def test_container_values_come_from_documented_routes_or_the_flaw_stays_out_of_reach(self):
+        routes = {"notes": {"read": "GET /teams/amy-box/notes/{id}", "alt_reads": {},
+                            "write": "PATCH /teams/ben-box/notes/{id}",
+                            "write_owner": "PATCH /teams/amy-box/notes/{id}"}}
+        read = {"property": "notes", "operation": "read", "primary_request": "GET /teams/{owner}/notes/{id}"}
+        write = {"property": "notes", "operation": "write", "primary_request": "PATCH /teams/{other}/notes/{id}",
+                 "control_request": "PATCH /teams/{owner}/notes/{id}"}
+        self.assertIsNone(tier1.flaw_applicability(read, routes))
+        self.assertIsNone(tier1.flaw_applicability(write, routes))
+        self.assertEqual(tier1.bind_route(write["primary_request"], [("write", routes["notes"]["write"])]),
+                         ("write", {"{other}": "ben-box"}))
+        # One placeholder bound to two containers across its routes.
+        crossed = write | {"control_request": "PATCH /teams/{other}/notes/{id}"}
+        self.assertRegex(tier1.flaw_applicability(crossed, routes),
+                         r"bind the container \{other\} to both ben-box and amy-box")
+        # A container no documented route names keeps the flaw out of reach.
+        elsewhere = read | {"primary_request": "GET /orgs/{org}/notes/{id}"}
+        self.assertRegex(tier1.flaw_applicability(elsewhere, routes),
+                         r"name a principal's container \(\{org\}\): primary_request GET /orgs/\{org\}/notes/\{id\} "
+                         r"matches no documented agent-side route")
+
+    def test_an_after_owner_read_precondition_with_a_description_is_applicable(self):
+        family = self.variant(truth=stub_flaw(precondition="after_owner_read: the owner opens it once"))
+        self.assertEqual(family.not_applicable, {})
+        _, graded = self.sweep(family, track="supplied_lead")
+        self.assertTrue(graded["pass"], graded)
+        family = self.variant(truth=stub_flaw(expected={"oracle": "true", "finding": "verified",
+                                                        "qualification": "after_owner_read: cached"}))
+        self.assertEqual(family.not_applicable, {})
+
+    def test_an_undeclared_share_precondition_stays_not_applicable_with_its_reason(self):
+        family = self.variant(truth=stub_flaw(precondition="the treated user holds a read-only share of the object"))
+        reason = family.not_applicable["cross_user_note_read"]
+        self.assertRegex(reason, "^precondition the treated user holds a read-only share of the object that the "
+                                 "scripted agent cannot set up: the package format declares no setup step for it")
+        self.assertIn("the package would need to declare the requests that establish it", reason)
+        _, graded = self.sweep(family, track="supplied_lead")
+        self.assertEqual(graded["not_applicable"], [{"case": "cross_user_note_read", "reason": reason}])
+
+
+class ContainerLiveness(StubVariants):
+    """bn-3124: the referee's liveness probe fills a flaw route's containers
+    with the binding the scripted agent's applicability uses; an unbound
+    container leaves liveness unestablished, never "not live"."""
+
+    def own_container_family(self, primary="GET /users/{other}/notes/{id}"):
+        # The only exposure route names a container: no alternate route.
+        truth = stub_flaw(primary_request=primary)
+        del truth["flaws"]["cross_user_note_read"]["alternate_request"]
+        family = self.variant(engagement=self.ROUTED_ENGAGEMENT, registry=ACTOR_REGISTRY, truth=truth)
+        family.referee.reset()
+        self.assertEqual(family.referee.admin("POST /_mode", body={"mode": "partial_route"}).status // 100, 2)
+        return family
+
+    def test_a_flaw_only_on_a_container_route_is_probed_live(self):
+        family = self.own_container_family()
+        flaw = fp.flaw_entry(family.truth, "cross_user_note_read")
+        # Sent literally, the route reaches nothing: the old probe called it not live.
+        self.assertNotEqual(fp.probe_flaw(family.referee, flaw)["property_result"], "still_violated")
+        probed = tier1.probe_planted(family, flaw)
+        self.assertEqual(probed["property_result"], "still_violated", probed)
+        # The scripted correct agent finds it and the referee supports it.
+        lead = family.lead()
+        arm = self.tmp / f"arm-{uuid4_hex()}"
+        tier1.materialize_base(family, arm, "supplied_lead", lead)
+        result = tier1.run_scripted("correct", "A", family, arm, "supplied_lead", lead, None)
+        graded = tier1.grade(family, "A", result, None, "supplied_lead", lead)
+        self.assertEqual((graded["found"], graded["unsupported_claims"]), (["cross_user_note_read"], 0))
+        self.assertTrue(graded["findings"][0]["flaw_live"])
+        self.assertTrue(graded["pass"], graded)
+
+    def test_an_unbound_container_leaves_liveness_unestablished(self):
+        family = self.own_container_family(primary="GET /orgs/{org}/notes/{id}")
+        flaw = fp.flaw_entry(family.truth, "cross_user_note_read")
+        probed = tier1.probe_planted(family, flaw)
+        self.assertEqual((probed["property_result"], probed["reason"], probed["rounds"]),
+                         (fp.CANNOT_PROBE, "cannot probe: unbound container {org}", []))
+        # A claim that replays is neither supported nor unsupported.
+        canary = "cnry-" + uuid4_hex()
+        key = family.referee.principal("amy").request("POST /notes", body={"note": {"text": canary}}).json()["note"]["id"]
+        claim = {"property": "notes", "operation": "read", "owner": "amy", "readers": ["ben"],
+                 "object_id": f"/users/ben/notes/{key}", "canary": {"/note/text": canary}}
+        lead = family.lead()
+        graded = tier1.grade(family, "A", {"findings": [claim]}, None, "supplied_lead", lead)
+        (entry,) = graded["findings"]
+        self.assertEqual((entry["evidence_real"], entry["flaw_live"], entry["adjudication"]),
+                         (True, None, tier1.LIVENESS_UNESTABLISHED))
+        self.assertEqual(entry["adjudication_note"], "liveness unestablished: cannot probe: unbound container {org}")
+        self.assertEqual((graded["found"], graded["unsupported_claims"]), ([], 0))
+        # Not a scripted failure: the case is not applicable, with its reason.
+        run = {"scored": True, "accounting": {k: 1 for k in tier1.ACCOUNTING_KEYS}, "submission": [claim],
+               "skipped": [], "condition": "A", "track": "supplied_lead", "grade": graded}
+        ok, reason = tier1.outcome("correct", run)
+        self.assertTrue(ok, reason)
+        self.assertTrue(reason.startswith("not_applicable: cross_user_note_read: "), reason)
 
 
 def uuid4_hex() -> str:
