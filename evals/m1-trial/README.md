@@ -352,8 +352,11 @@ subset of `unsupported_claims`).
 
 The replay runs on every documented item read route of the property: the read
 route, and each registry `alt_reads` route whose path holds `{id}`. A list,
-page or export route without the key never supports an object claim. A read
-supports only with a 2xx reply. Each canary must be an ASCII string that
+page or export route without the key never supports an object claim. The
+reply's status does not matter (a 403 that carries the object's body is an
+exposure), but a canary value that the request line itself carries, raw or
+percent-decoded, never counts, so an error page echoing the request supports
+nothing (bn-b13h). Each canary must be an ASCII string that
 starts with the operation's `canary_prefix` and has at least 8 characters after
 it, or at least 12 characters when there is no prefix.
 

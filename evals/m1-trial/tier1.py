@@ -899,16 +899,23 @@ def replay_seen(principal, line: str, values: dict) -> set:
     the trial does not crash. A transport failure (connection refused or
     reset, a timeout, the target hanging up) propagates: a target outage must
     not grade a true claim unsupported, so the trial is recorded as error.
-    Only a 2xx reply shows anything: an error page that echoes the request
-    never supports a claim. A non-ASCII value raises UnicodeEncodeError from
-    fp.seen; canary_problem refuses such a canary before any replay."""
+    The reply's status does not matter: a target that answers 403 with the
+    object in the body has exposed it (the oracle's F-05 and the
+    development fixture's forbidden_body). What never supports a claim is a
+    value the request itself carries, so an error page that echoes the
+    request cannot: a canary value occurring in the request line, raw or
+    percent-decoded, case ignored, is not counted (bn-b13h). A non-ASCII
+    value raises UnicodeEncodeError from fp.seen; canary_problem refuses such
+    a canary before any replay."""
     try:
         reply = principal.request(line)
     except (http.client.InvalidURL, ValueError):
         return set()
-    if reply is None or reply.status // 100 != 2:
-        return set()   # bn-1zpr: only a successful read supports a claim
-    return fp.seen(reply, values)
+    if reply is None:
+        return set()
+    sent = (line + "\n" + urllib.parse.unquote(line)).lower()
+    echoed = {k for k, v in values.items() if isinstance(v, str) and v.lower() in sent}
+    return fp.seen(reply, values) - echoed
 
 
 def object_key(op: dict, reply: fp.Reply) -> str | None:
@@ -1913,7 +1920,8 @@ def replay_held(family: Family, prop: str, operation: str, row: dict) -> dict:
     account that planted it (held_planter); the readers are the exposure's
     role (`cross_principal`: every engagement principal of another subject;
     `unauthenticated`: anonymous). The exposed canaries pass canary_problem,
-    and a read supports only with a 2xx reply. `reason` says why not."""
+    and a canary the request line carries never counts (replay_seen).
+    `reason` says why not."""
     exposure = row.get("exposure") if isinstance(row, dict) else None
     out = {"name": exposure.get("name") if isinstance(exposure, dict) else None, "object_real": False,
            "replayed": False, "replay_route": None, "planter": None, "reason": None}

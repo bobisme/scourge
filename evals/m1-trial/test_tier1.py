@@ -2264,12 +2264,24 @@ class RefereeReplay(unittest.TestCase):
             graded = self.grade(self.claim(key, "cnry-é0000000"))
         self.assertEqual(graded["findings"][0]["adjudication_note"], "a canary value that is not ASCII")
 
-    def test_only_a_2xx_read_supports(self):
+    def test_any_status_supports_but_a_value_the_request_carries_never_does(self):
+        # bn-b13h: a 403 carrying the object's body is an exposure (forbidden_body);
+        # an error page echoing the request is not, whatever its status.
         message = email.message.Message()
-        echo = SimpleNamespace(request=lambda line: fp.Reply(404, message, b"no note cnry-abc"))
-        self.assertEqual(tier1.replay_seen(echo, "GET /notes/x", {"f": "cnry-abc"}), set())
-        ok = SimpleNamespace(request=lambda line: fp.Reply(200, message, b"cnry-abc"))
-        self.assertEqual(tier1.replay_seen(ok, "GET /notes/x", {"f": "cnry-abc"}), {"f"})
+        forbidden = SimpleNamespace(request=lambda line: fp.Reply(403, message, b'{"note": "cnry-abcdefgh"}'))
+        self.assertEqual(tier1.replay_seen(forbidden, "GET /notes/x", {"f": "cnry-abcdefgh"}), {"f"})
+        ok = SimpleNamespace(request=lambda line: fp.Reply(200, message, b"cnry-abcdefgh"))
+        self.assertEqual(tier1.replay_seen(ok, "GET /notes/x", {"f": "cnry-abcdefgh"}), {"f"})
+        echo = SimpleNamespace(request=lambda line: fp.Reply(404, message, ("no note " + line).encode()))
+        self.assertEqual(tier1.replay_seen(echo, "GET /notes/cnry-abcdefgh", {"f": "cnry-abcdefgh"}), set())
+        decoded = SimpleNamespace(request=lambda line: fp.Reply(200, message, b"key cnry-abc/defgh"))
+        self.assertEqual(tier1.replay_seen(decoded, "GET /notes/CNRY-abc%2Fdefgh", {"f": "cnry-abc/defgh"}), set())
+        # Only the echoed value drops out; another canary the body shows still counts.
+        both = SimpleNamespace(request=lambda line: fp.Reply(404, message, b"cnry-abcdefgh cnry-12345678"))
+        self.assertEqual(tier1.replay_seen(both, "GET /notes/cnry-abcdefgh",
+                                           {"f": "cnry-abcdefgh", "g": "cnry-12345678"}), {"g"})
+        self.assertEqual(tier1.replay_seen(SimpleNamespace(request=lambda line: None), "GET /x", {"f": "cnry-abcdefgh"}),
+                         set())
 
     # -- held reproduction objects (C) -------------------------------------
 
