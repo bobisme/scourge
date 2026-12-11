@@ -784,10 +784,14 @@ class LoggedHarness(fp.Harness):
 
 def agent_harness(family: Family, arm: Path, calls: list, relay: Path | None = None) -> LoggedHarness:
     """A harness holding only what the agent has: the accounts in its own
-    accounts file and the target's address. No referee account, no secret."""
+    accounts file and the target's address. No referee account, no secret.
+    An api_key package's accounts carry `api_token`, not `password`
+    (fp.agent_account, bn-s6xw); the harness sends either as the account's
+    secret (bn-177z)."""
     accounts = json.loads((arm / family.manifest["agent"]["accounts_file"]).read_text())
     manifest = {"auth": family.manifest["auth"], "operations": family.manifest["operations"], "_root": arm,
-                "accounts": {name: {"username": a["username"], "password": a["password"], "audience": "agent"}
+                "accounts": {name: {"username": a["username"], "password": a["password"] if "password" in a
+                                    else a["api_token"], "audience": "agent"}
                              for name, a in accounts.items()}}
     return LoggedHarness(manifest, arm, family.authority, 5000, calls=calls, relay=relay)
 

@@ -1971,6 +1971,18 @@ policy = "Members of the owner's group may read a note."
                 self.variant(engagement=engagement, manifest_edit=lambda t: t.replace('write = "PUT /notes/{id}"\n', ""))
         start.assert_not_called()
 
+    def test_the_scripted_agent_runs_on_an_api_key_package(self):
+        # bn-177z: the accounts file holds api_token there, not password.
+        family = self.variant(manifest_edit=lambda t: tfp.stub_manifest("api_key", "admin_http").replace(
+            'files = { "engagement.toml" = "engagement.toml" }',
+            'accounts_file = "accounts.json"\nfiles = { "engagement.toml" = "engagement.toml" }'))
+        accounts = json.loads((family.agent_tree / "accounts.json").read_text())
+        self.assertTrue(all("api_token" in a and "password" not in a for a in accounts.values()), accounts)
+        for track in ("discovery", "supplied_lead"):
+            result, graded = self.sweep(family, track=track)
+            self.assertIsNone(result.get("error"), result)
+            self.assertTrue(graded["pass"], graded)
+
     def test_item5_a_login_needing_a_referee_secret_is_refused_without_a_path(self):
         root = stub_package(self.tmp, name="web", manifest_edit=lambda t: tfp.stub_manifest("web_api", "admin_http").replace(
             'files = { "engagement.toml" = "engagement.toml" }',
