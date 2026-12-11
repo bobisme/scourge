@@ -6,7 +6,6 @@
 2. **Avoid ceremony.** We're trying to build a kick-ass product, not formally prove it's the best. They can be critical, but too many trials, goldens, sign-offs, evals, etc will kill the project.
 
 <!-- edict:managed-start -->
-
 ## Edict Workflow
 
 Tools teach their own commands: bones `bn tldr` · maw `maw tldr` (`maw --help`) · seal `seal --help` · rite `rite tldr` · edict `edict protocol --help`. Some tool docs are out of date: where a tool's quick start differs from the Rules below, the Rules win. Identity: `$AGENT`, set by the launcher; manual sessions use `<project>-dev`.
@@ -57,5 +56,4 @@ Install locally after releasing: `just install`
 - [mission.md](.agents/edict/mission.md): Missions: split a parent bone across parallel workers
 - [coordination.md](.agents/edict/coordination.md): Coordinate with sibling workers inside a mission
 - [preflight.md](.agents/edict/preflight.md): Validate toolchain health before multi-agent work
-
 <!-- edict:managed-end -->
