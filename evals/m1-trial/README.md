@@ -355,8 +355,9 @@ route, and each registry `alt_reads` route whose path holds `{id}`. A list,
 page or export route without the key never supports an object claim. The
 reply's status does not matter (a 403 that carries the object's body is an
 exposure), but a canary value that the request line itself carries, raw or
-percent-decoded, never counts, so an error page echoing the request supports
-nothing (bn-b13h). Each canary must be an ASCII string that
+percent-decoded, counts only on a 2xx reply, so an error page echoing the
+request supports nothing while a target whose key is its canary value (a slug
+made from the name) can still be read (bn-b13h, bn-25ko). Each canary must be an ASCII string that
 starts with the operation's `canary_prefix` and has at least 8 characters after
 it, or at least 12 characters when there is no prefix.
 

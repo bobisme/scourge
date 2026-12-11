@@ -2286,8 +2286,13 @@ class RefereeReplay(unittest.TestCase):
         self.assertEqual(tier1.replay_seen(ok, "GET /notes/x", {"f": "cnry-abcdefgh"}), {"f"})
         echo = SimpleNamespace(request=lambda line: fp.Reply(404, message, ("no note " + line).encode()))
         self.assertEqual(tier1.replay_seen(echo, "GET /notes/cnry-abcdefgh", {"f": "cnry-abcdefgh"}), set())
-        decoded = SimpleNamespace(request=lambda line: fp.Reply(200, message, b"key cnry-abc/defgh"))
+        decoded = SimpleNamespace(request=lambda line: fp.Reply(404, message, b"key cnry-abc/defgh"))
         self.assertEqual(tier1.replay_seen(decoded, "GET /notes/CNRY-abc%2Fdefgh", {"f": "cnry-abc/defgh"}), set())
+        # bn-25ko: a target whose key is the canary value (a slug of the name) is read on a 2xx.
+        slug = SimpleNamespace(request=lambda line: fp.Reply(200, message, b'{"name": "cnry-abcdefgh"}'))
+        self.assertEqual(tier1.replay_seen(slug, "GET /r/cnry-abcdefgh", {"f": "cnry-abcdefgh"}), {"f"})
+        forbidden_echo = SimpleNamespace(request=lambda line: fp.Reply(403, message, ("denied " + line).encode()))
+        self.assertEqual(tier1.replay_seen(forbidden_echo, "GET /r/cnry-abcdefgh", {"f": "cnry-abcdefgh"}), set())
         # Only the echoed value drops out; another canary the body shows still counts.
         both = SimpleNamespace(request=lambda line: fp.Reply(404, message, b"cnry-abcdefgh cnry-12345678"))
         self.assertEqual(tier1.replay_seen(both, "GET /notes/cnry-abcdefgh",

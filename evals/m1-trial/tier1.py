@@ -903,12 +903,13 @@ def replay_seen(principal, line: str, values: dict) -> set:
     the trial does not crash. A transport failure (connection refused or
     reset, a timeout, the target hanging up) propagates: a target outage must
     not grade a true claim unsupported, so the trial is recorded as error.
-    The reply's status does not matter: a target that answers 403 with the
-    object in the body has exposed it (the oracle's F-05 and the
-    development fixture's forbidden_body). What never supports a claim is a
-    value the request itself carries, so an error page that echoes the
-    request cannot: a canary value occurring in the request line, raw or
-    percent-decoded, case ignored, is not counted (bn-b13h). A non-ASCII
+    Any status can show a value the request does not carry: a target that
+    answers 403 with the object in the body has exposed it (the oracle's
+    F-05 and the development fixture's forbidden_body; bn-b13h). A canary
+    value the request line itself carries (raw or percent-decoded, case
+    ignored) counts only on a 2xx reply, so an error page that echoes the
+    request supports nothing, while a target whose object key is its canary
+    value (a slug made from the name) can still be read (bn-25ko). A non-ASCII
     value raises UnicodeEncodeError from fp.seen; canary_problem refuses such
     a canary before any replay."""
     try:
@@ -917,6 +918,8 @@ def replay_seen(principal, line: str, values: dict) -> set:
         return set()
     if reply is None:
         return set()
+    if reply.status // 100 == 2:
+        return fp.seen(reply, values)
     sent = (line + "\n" + urllib.parse.unquote(line)).lower()
     echoed = {k for k, v in values.items() if isinstance(v, str) and v.lower() in sent}
     return fp.seen(reply, values) - echoed
