@@ -1309,6 +1309,14 @@ fn no_native_reads(fixture: &Fixture) {
         ),
         // `next` reads runs, chain and leads only from coordination metadata.
         (&["next"][..], "/suggestions/0/category", "unknown_effects"),
+        // `coverage` derives every cell from coordination metadata only: no
+        // lead here has a published true result, so no finding is read.
+        (&["coverage"][..], "/coverage/schema", "scourge.coverage.v1"),
+        (
+            &["coverage"][..],
+            "/coverage/disclosure",
+            "Coverage discloses what was examined. It is not a completeness claim.",
+        ),
         // `handoff` is built from the same read: it names the unknown effects.
         (&["handoff"][..], "/handoff/caveat/code", "unknown_effects"),
         (
@@ -1330,6 +1338,44 @@ fn no_native_reads(fixture: &Fixture) {
             "{args:?} {json}"
         );
     }
+    // Under the same guard, coverage derives real cells from the declaration
+    // and the leads, each with a state, and places the leads it cannot map.
+    let output = guarded(binary)
+        .args([
+            "--workspace",
+            root,
+            "--engagement",
+            SCOPE,
+            "--json",
+            "coverage",
+        ])
+        .output()
+        .unwrap();
+    let (view, json) = response(&output, 0);
+    assert!(view.ok);
+    let coverage = &json["coverage"];
+    let cells = coverage["cells"].as_array().unwrap();
+    assert!(!cells.is_empty(), "{json}");
+    assert_eq!(
+        coverage["counts"]["untested"].as_u64(),
+        Some(cells.len() as u64),
+        "{json}"
+    );
+    assert!(cells.iter().all(|cell| {
+        cell["state"] == "untested"
+            && cell["declared"] == true
+            && cell["resource"]
+                .as_str()
+                .is_some_and(|resource| resource.starts_with("resource."))
+    }));
+    assert!(
+        coverage["unmapped_leads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|lead| lead["lead"] == "L-0000"),
+        "{json}"
+    );
     let populated = guarded(binary)
         .args([
             "--workspace",

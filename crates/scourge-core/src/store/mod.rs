@@ -3,6 +3,7 @@
 //! a transaction that allocates its revision and appends its audit event.
 
 pub mod checks;
+pub mod coverage;
 pub mod entry;
 mod held;
 mod obligations;
@@ -82,6 +83,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("028_held_reproduction.sql"),
     include_str!("029_check_confirm_status.sql"),
     include_str!("030_held_confirm_url.sql"),
+    include_str!("031_coverage_cells.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -211,6 +213,11 @@ pub enum StoreError {
     RecordedLead,
     #[error("stored coordination metadata failed its integrity check")]
     Integrity,
+    /// A discovery-added coverage cell was refused before anything was
+    /// written: no reason, an undeclared principal, the same principal twice,
+    /// or a pair the declared audience allows.
+    #[error(transparent)]
+    CoverageCellRefused(crate::coverage::DiscoveryRefusal),
     #[error("coordination counter exceeds the SQLite integer range")]
     CounterRange,
     /// The store's file family is in a state no Scourge connection may read or
@@ -264,6 +271,12 @@ impl StoreError {
             Self::VerifyBudgetRefused => ErrorCode::BudgetRefused,
             Self::RecordedLead => ErrorCode::AuthorityRequired,
             Self::EngagementStopped => ErrorCode::AuthorityRequired,
+            Self::CoverageCellRefused(refusal) => match refusal {
+                crate::coverage::DiscoveryRefusal::ReasonRequired => ErrorCode::InputRequired,
+                crate::coverage::DiscoveryRefusal::UndeclaredPrincipal => ErrorCode::ObjectNotFound,
+                crate::coverage::DiscoveryRefusal::SamePrincipal => ErrorCode::UsageError,
+                crate::coverage::DiscoveryRefusal::AllowedByAudience => ErrorCode::ScopeRefused,
+            },
             Self::Conflict | Self::CancelRequested | Self::HeadMoved | Self::Busy => {
                 ErrorCode::ConflictingRun
             }

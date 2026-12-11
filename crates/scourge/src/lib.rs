@@ -25,6 +25,7 @@ use entry::ORIENTATION;
 mod boundary;
 mod broker;
 mod bundle;
+mod coverage;
 mod demo;
 mod doctor;
 mod engagement_check;
@@ -92,6 +93,9 @@ pub enum Command {
         after_help = "Examples:\n  scourge handoff\n  scourge handoff --engagement demo --format json\n\nNames the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing."
     )]
     Handoff(handoff::HandoffArgs),
+    /// List each coverage cell with its state and the leads and runs behind it.
+    #[command(after_help = coverage::AFTER_HELP)]
+    Coverage,
     /// Read the latest recorded checks for an engagement.
     #[command(
         after_help = "Examples:\n  scourge doctor\n  scourge doctor --engagement demo --format json\n\nAgent workflow: inspect the age, missing checks and recorded failures. Doctor runs no checks."
@@ -238,6 +242,7 @@ impl Command {
             Self::Doctor => "doctor",
             Self::Next => "next",
             Self::Handoff(_) => "handoff",
+            Self::Coverage => "coverage",
             Self::Version => "version",
             Self::Init { .. } => "init",
             Self::Demo(_) => "demo",
@@ -1158,6 +1163,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(error) => workspace_failure(&context, error),
         };
     }
+    if let Command::Coverage = &invocation.command {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(selected) => selected,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return coverage::dispatch(context, &selected, engagement, declaration);
+    }
     if let Command::Handoff(args) = &invocation.command {
         let (name, declaration) = match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
@@ -1418,6 +1436,7 @@ fn write_human(
             && !read::write_objects(response, format, stdout)?
             && !next::write_human(response, format, stdout)?
             && !handoff::write_human(response, format, stdout)?
+            && !coverage::write_human(response, format, stdout)?
         {
             if format == Format::Pretty {
                 writeln!(stdout, "{}: {}", command.as_str(), result.as_str())?;

@@ -405,6 +405,9 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // evidence, so it suggests that run.
                 "next" | "next --engagement demo --format json" => "next",
                 "handoff" | "handoff --engagement demo --format json" => "handoff",
+                // Coverage reads coordination metadata and derives every
+                // cell; it sends nothing and changes nothing.
+                "coverage" | "coverage --engagement demo --format json" => "covered",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -436,7 +439,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 20);
+    assert_eq!(seen.len(), 22);
     assert_eq!(demo_examples.len(), 2);
     assert_eq!(report_examples.len(), 5);
 }

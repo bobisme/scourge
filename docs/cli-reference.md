@@ -39,6 +39,7 @@ Commands:
   list        List a bounded page of IDs in the selected engagement
   next        Suggest up to three read-only actions with reasons, in a fixed order
   handoff     Print bounded continuation context for a successor agent
+  coverage    List each coverage cell with its state and the leads and runs behind it
   doctor      Read the latest recorded checks for an engagement
   version     Print the Scourge version
   init        Create a workspace bound to an engagement declaration
@@ -301,6 +302,39 @@ Examples:
   scourge handoff --engagement demo --format json
 
 Names the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing.
+```
+
+### `scourge coverage`
+
+```text
+List each coverage cell with its state and the leads and runs behind it
+
+Usage: scourge coverage [OPTIONS]
+
+Options:
+  -h, --help
+          Print help
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Examples:
+  scourge coverage
+  scourge coverage --engagement demo --format json
+
+A cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.
+
+States: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. No cell is explored in this build: exploration lands with the surface map.
+
+Coverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, and a failed read is blocked with finding_read_failed.
 ```
 
 ### `scourge doctor`

@@ -2818,6 +2818,10 @@ fn exact_table_and_column_whitelist() {
     let (_dir, store) = open();
     let expected = [
         ("audit_events", "revision operation subject recorded_at"),
+        (
+            "coverage_cells",
+            "id engagement_id resource operation owner actor reason added_by recorded_at",
+        ),
         ("engagement_closures", "engagement_id accepted"),
         (
             "engagement_revisions",
@@ -5836,7 +5840,8 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     // migration: the row has no read status.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE run_held_reproduction;
+        "DROP TABLE coverage_cells;
+         DROP TABLE run_held_reproduction;
          DROP TRIGGER run_check_cleanup_status_insert;
          DROP TRIGGER run_check_cleanup_status_update;
          ALTER TABLE run_check_cleanup DROP COLUMN confirm_status;

@@ -1865,6 +1865,109 @@ impl Scope<'_> {
         Ok(Some(codes))
     }
 
+    /// Every lead of the engagement with its events and linked runs, and
+    /// every discovery-added coverage cell, for one coverage derivation
+    /// ([`crate::coverage::derive`]). Run effects are derived as `run show`
+    /// derives them. A run counts only when every part 1..of is linked
+    /// ([`Self::run_records`]); its record's own bytes, when retained
+    /// locally, say what it tested. Reads only coordination metadata.
+    pub fn coverage_inputs(
+        &self,
+    ) -> Result<(
+        Vec<crate::coverage::LeadInput>,
+        Vec<crate::coverage::DiscoveredCell>,
+    )> {
+        use crate::coverage::{Publication, RecordFacts};
+        let mut leads = Vec::new();
+        for view in self.leads(u32::MAX, 0)? {
+            let detail = self.lead_detail(&view.id)?;
+            let mut runs = Vec::new();
+            for linked in super::coverage::linked_runs(
+                self.db,
+                &self.engagement,
+                &view.id,
+                self.schema_version >= REQUEST_KEYS_SCHEMA_VERSION,
+            )? {
+                let run = self.run(&linked.id)?.view;
+                let (publication, record) = match self.run_records(&linked.id) {
+                    Ok(records) => match records.last() {
+                        Some(last) => (Publication::Complete, Some(last.record_id.clone())),
+                        None => (Publication::Unpublished, None),
+                    },
+                    // A part missing, repeated or out of order: the run is
+                    // not wholly published and answers nothing.
+                    Err(StoreError::Integrity) => (Publication::Incomplete, None),
+                    Err(error) => return Err(error),
+                };
+                let facts = match &record {
+                    Some(record) => match self.record_document(record) {
+                        Ok(document) => document.map(|document| RecordFacts {
+                            kind: document.kind,
+                            property: document.property.id.map(|id| id.as_str().to_owned()),
+                            oracle: document.oracle.id.as_str().to_owned(),
+                            slots: document
+                                .slots
+                                .into_iter()
+                                .map(|slot| (slot.name.as_str().to_owned(), slot.digest))
+                                .collect(),
+                        }),
+                        // An unreadable record decides nothing; the run is
+                        // shown with no known pair.
+                        Err(StoreError::Integrity) => None,
+                        Err(error) => return Err(error),
+                    },
+                    None => None,
+                };
+                runs.push(crate::coverage::RunInput {
+                    id: linked.id,
+                    command: linked.command,
+                    state: run.run.state,
+                    oracle_result: run.run.oracle_result,
+                    cleanup: run.run.cleanup,
+                    effects: run.effects,
+                    publication,
+                    record,
+                    facts,
+                });
+            }
+            leads.push(crate::coverage::LeadInput {
+                lead: detail.lead,
+                events: detail.events,
+                runs,
+            });
+        }
+        let discovered =
+            super::coverage::discovered(self.db, &self.engagement, self.schema_version)?;
+        Ok((leads, discovered))
+    }
+
+    /// A published record's own document, read and checked as [`Self::record`]
+    /// reads it. `None` for an index-only record whose bytes predate staged
+    /// candidates.
+    pub fn record_document(
+        &self,
+        id: &VerificationId,
+    ) -> Result<Option<crate::wire::VerificationV1>> {
+        let view = self.record(id)?;
+        if view.reason_codes.is_none() {
+            return Ok(None);
+        }
+        let bytes: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT c.record_bytes FROM verifications v
+                 JOIN publication_candidates c ON c.intent_id=v.intent_id
+                 WHERE v.engagement_id=? AND v.record_id=?",
+                params![self.engagement.as_str(), id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::Integrity)?;
+        crate::canonical::from_digest(&bytes, &view.digest)
+            .map(Some)
+            .map_err(|_| StoreError::Integrity)
+    }
+
     /// The records a run was published as, in part order. A run of one
     /// record has one, part 1 of 1. The parts of a linked run must be parts 1
     /// to `of`, each once, on consecutive chain sequences; anything else is

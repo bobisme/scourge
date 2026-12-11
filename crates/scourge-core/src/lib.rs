@@ -2,6 +2,7 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod coverage;
 mod declaration;
 pub mod domain;
 pub mod engagement;
@@ -33,7 +34,7 @@ pub mod wire;
 pub mod workspace;
 
 pub use declaration::{DeclarationError, DeclarationIssue, is_schema_stanza};
-pub use operations::documented_reads;
+pub use operations::{documented_reads, read_route_path};
 
 #[cfg(test)]
 mod fault_injection_tests {

@@ -71,6 +71,25 @@ nothing. `next` reads only local coordination metadata, and when a run or
 the record chain needs attention its first action is the `Next` line of
 `scourge status`.
 
+`scourge coverage` lists every coverage cell of the engagement with its
+state and its basis: the lead IDs, run IDs and oracle results behind it. A
+cell is a resource class, an operation and a principal pair: each declared
+property's read, and its write when it declares one, for every pair (owner,
+then another principal or no login) that its declared `readers` or `writers`
+forbid. Pairs the audience allows are listed as excluded. The states are
+`untested`, `explored`, `tested_no_violation`, `tested_invalid`, `violated`,
+`blocked` and `not_applicable`, derived on every read from leads and runs and
+never stored. Only a published verify run's result counts, on the pair its
+record names: a visited URL, a sent request, an unpublished or partly
+published run, a retest or an invalid result never marks a cell tested.
+Closing a lead tests nothing; its published runs still count. A run that read
+through an alternate route, or one that names the actor, adds a caveat that
+its `false` covers that route only. No cell is `explored` in this build. Coverage discloses
+what was examined and is not a completeness claim: every answer names what
+was never inventoried, such as resource classes no property declares. It
+sends nothing and changes nothing. See the
+[coverage ADR](docs/adr/coverage-cells.md).
+
 A run whose reconciliation ends with its effects still unknown keeps its
 conflict keys, so every later `verify` or `retest` of the same pass, session
 or resource is refused with `CONFLICTING_RUN`. After checking the target, the
@@ -925,7 +944,7 @@ has. The plan names these, and this build does not have them:
 | `scourge schema`, `scourge guide TOPIC` and the `plumbing` commands (plan §8.3) | Not scheduled to a work package yet |
 | Tier 1 model-trial evaluation and its report | M2.10 (not run) |
 | Latency and WAL measurements | M2.9 |
-| Surface map, coverage, out-of-band canaries, browser adapter, parallel workers | M3 |
+| Surface map (and the `explored` coverage state it feeds), out-of-band canaries, browser adapter, parallel workers | M3 |
 | SIP and media verification through Sippycup | M4 |
 | Tier 2 evaluation, support matrix, backup and restore, packaging, release documentation | M5 |
 | Leads imported from Ward | Not on the v1 release path ([`plan.later.md`](notes/plan.later.md) §3) |

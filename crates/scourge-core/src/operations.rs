@@ -738,6 +738,20 @@ pub fn documented_reads(operator: Option<&OperatorRegistry>, resource: &str) -> 
     Registry::extended(operator).documented_reads(resource)
 }
 
+/// The path template of `operation` when the registry documents it as a read
+/// route of `resource`: the item read or one of its alternates. A coverage
+/// read uses it to tell whether a route names `{actor.NAME}`.
+pub fn read_route_path(
+    operator: Option<&OperatorRegistry>,
+    resource: &str,
+    operation: &str,
+) -> Option<String> {
+    Registry::extended(operator)
+        .spec(resource)?
+        .read_path(operation)
+        .map(str::to_owned)
+}
+
 pub(crate) use crate::operator_registry::operator_macro;
 
 impl RegisteredOperations {
