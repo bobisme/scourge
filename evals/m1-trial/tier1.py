@@ -73,7 +73,7 @@ MATERIALS = REPO / "evals" / "tier1"
 # The version of the frozen task materials, recorded with every run. v1 is
 # round 1, which recorded none; v2 (bn-wtr6) states the key form and that a
 # cited object stays in place, and gives arm C a note on citing a reproduction.
-MATERIALS_VERSION = "tier1-materials.v2"
+MATERIALS_VERSION = "tier1-materials.v3"
 CONDITIONS = ("A", "B", "C")
 # `negative` runs only on a package with nothing planted (negative_only),
 # where it is the one track; a package with flaws runs the other two.

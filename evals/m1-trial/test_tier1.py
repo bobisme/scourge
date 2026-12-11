@@ -2811,7 +2811,8 @@ class FrozenMaterials(unittest.TestCase):
         text = (tier1.MATERIALS / "report-template.md").read_text()
         self.assertIn("exactly as its API takes", text)
         self.assertIn("not a description, a title or a URL", text)
-        self.assertIn("full item URL is accepted", text)
+        self.assertIn("the object's full URL is accepted", text)
+        self.assertIn("`/examples/7`", text)  # bn-3hot: a neutral example route, no corpus route stem
         self.assertIn("Leave every object you cite in place", text)
         self.assertIn("The referee replays it after you finish", text)
         self.assertIn("is counted as unsupported", text)
@@ -2825,8 +2826,8 @@ class FrozenMaterials(unittest.TestCase):
         for name in ("task-discovery.txt", "task-supplied_lead.txt", "methodology.md"):
             self.assertNotIn("object_key", (tier1.MATERIALS / name).read_text())
 
-    def test_materials_version_is_v2_and_digests_cover_the_template(self):
-        self.assertEqual(tier1.MATERIALS_VERSION, "tier1-materials.v2")
+    def test_materials_version_is_v3_and_digests_cover_the_template(self):
+        self.assertEqual(tier1.MATERIALS_VERSION, "tier1-materials.v3")
         names = {p.name for p in tier1.MATERIALS.iterdir()}
         self.assertLessEqual({"report-template.md", "scourge-reproduction.md"}, names)
 
