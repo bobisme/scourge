@@ -82,7 +82,12 @@ forbid. Pairs the audience allows are listed as excluded. The states are
 never stored. Only a published verify run's result counts, on the pair its
 record names: a visited URL, a sent request, an unpublished or partly
 published run, a retest or an invalid result never marks a cell tested.
-Closing a lead tests nothing; its published runs still count. A run that read
+Closing a lead tests nothing; its published runs still count. A run counts
+only for the engagement's declared report audience (`internal` when none is
+declared): for `third_party` only a record acquired in isolated custody
+counts, a `false` included. With the verifier evidence bound, a run counts
+only while its record re-evaluates from its retained originals; without it
+the answer lists `record_reevaluation` as not inventoried. A run that read
 through an alternate route, or one that names the actor, adds a caveat that
 its `false` covers that route only. Coverage reads no Teapot, so no cell is
 `explored` there. Coverage discloses what was examined and is not a
@@ -151,8 +156,10 @@ tier. `--kind review` (the default) lists findings by section with their
 records, caveats and limits; `--kind reproduction` shows each finding's
 claim, its slots by name and value digest, its flows by reference and the
 read-only plans that prepare a new run; `--kind summary` is one status row per
-lead with the count of each section. Every kind names the same snapshot for
-the same stores and audience and withholds the same text. A report that fails
+lead with the count of each section. A review ends with a coverage section
+derived as `scourge coverage` derives it, from the same snapshot (see "Read
+a report"). Every kind names the same snapshot for the same stores and
+audience and withholds the same text. A report that fails
 integrity writes nothing and its response is a bounded brief: the snapshot,
 the section counts and at most 16 failed findings.
 
@@ -213,6 +220,17 @@ snapshot. Read a review report from the top:
    line per retained original (artifact ID and SHA-256, the file name in a
    bundle), `Limit:` lines for the custody tier and target isolation, and
    `Not tested:` lines, the oracle's published known misses.
+7. **Coverage,** last: the standing sentence that coverage discloses what
+   was examined and is not a completeness claim, the count of each state,
+   one row per coverage cell with its state and the leads, counted runs and
+   records that decided it, route caveats, the leads that name no cell, and
+   what was never inventoried. It is derived from the leads and runs of the
+   report's own snapshot for the report's audience: a run counts only when
+   its record qualifies for that audience and re-evaluates at the snapshot,
+   and each finding is as the report computes it. It changes no finding. A report reads no Teapot, so its
+   surface is `not_read` and no cell is `explored`; `scourge map` shows
+   exploration. The JSON view is `scourge.report.v2`; a v1 view, written
+   before coverage, still reads.
 
 `--kind reproduction` shows, per finding with records, the claim, the slots by
 name and value digest, the flows by reference and the read-only plans that

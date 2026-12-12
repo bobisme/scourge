@@ -1903,6 +1903,7 @@ impl Scope<'_> {
                     Some(record) => match self.record_document(record) {
                         Ok(document) => document.map(|document| RecordFacts {
                             kind: document.kind,
+                            custody: document.custody,
                             property: document.property.id.map(|id| id.as_str().to_owned()),
                             oracle: document.oracle.id.as_str().to_owned(),
                             slots: document
@@ -1928,6 +1929,7 @@ impl Scope<'_> {
                     publication,
                     record,
                     facts,
+                    standing: crate::coverage::Standing::Unchecked,
                 });
             }
             leads.push(crate::coverage::LeadInput {

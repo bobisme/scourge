@@ -550,6 +550,9 @@ pub(super) struct History {
     pub(super) lead: LeadRevision,
     manifest: ManifestRevision,
     records: Vec<(Artifact, VerificationV1)>,
+    /// Bind the `other` slot (bob) beside `owner` (alice) in each later
+    /// record, so the record names a declared pair for coverage.
+    pub(super) bind_other: bool,
 }
 
 impl History {
@@ -578,6 +581,7 @@ impl History {
             },
             manifest: manifest(rule, None),
             records: Vec::new(),
+            bind_other: false,
         };
         history.append_manifest();
         history
@@ -585,6 +589,11 @@ impl History {
             .append_lead_revision(&history.engagement, &history.lead)
             .unwrap();
         history
+    }
+
+    /// The engagement as currently admitted.
+    pub(super) fn manifest(&self) -> &ManifestRevision {
+        &self.manifest
     }
 
     fn append_manifest(&mut self) {
@@ -618,6 +627,18 @@ impl History {
         fixture.run = format!("R-status-{name}").parse().unwrap();
         fixture.experiment.engagement.revision = self.manifest.revision();
         fixture.experiment.engagement.digest = self.manifest.digest().clone();
+        if self.bind_other {
+            let value: crate::ids::WireText = "bob".parse().unwrap();
+            fixture.experiment.slots.insert(
+                "other".parse().unwrap(),
+                SlotBinding {
+                    digest: Sha256Digest::of(value.as_str().as_bytes()),
+                    value,
+                    source: SlotSource::Engagement,
+                    supplied_by: "operator".to_owned().try_into().unwrap(),
+                },
+            );
+        }
         let property = fixture.experiment.property.as_mut().unwrap();
         let declared = self.manifest.properties().get(&property.label).unwrap();
         property.digest = Sha256Digest::of(&crate::canonical::to_vec(declared).unwrap());

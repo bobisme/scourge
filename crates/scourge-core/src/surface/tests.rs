@@ -117,6 +117,7 @@ impl Fixture {
             principals: self.draft.principals(),
             operator_slots: BTreeMap::new(),
             registry: Some(&self.registry),
+            audience: crate::verification::status::Audience::Internal,
         }
     }
 

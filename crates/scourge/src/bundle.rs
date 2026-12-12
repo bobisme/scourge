@@ -153,7 +153,16 @@ pub(crate) fn execute_export(
         Ok(selection) => selection,
         Err(error) => return crate::report::read_failure(&context, error),
     };
-    let review = match report::build(report::Kind::Review, audience, &selection) {
+    // The report of the same snapshot, coverage included, as report writes it.
+    let Ok(coverage) =
+        crate::report::coverage(workspace, &engagement, declaration, audience, &selection)
+    else {
+        return fail(
+            ErrorCode::SchemaInvalid,
+            "The engagement declaration is invalid.",
+        );
+    };
+    let review = match report::build(report::Kind::Review, audience, &selection, &coverage) {
         Ok(review) => review,
         Err(_) => {
             return fail(

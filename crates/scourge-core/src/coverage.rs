@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     canonical::Sha256Digest,
@@ -29,9 +29,9 @@ use crate::{
     operator_registry::{OperatorRegistry, names_actor},
     verification::{
         scope::ClaimClass,
-        status::{LeadState, lead_state, refutation},
+        status::{Audience, LeadState, lead_state, qualifies, refutation},
     },
-    wire::{Cleanup, Effect, Exposure, FindingStatus, OracleResult, RecordKind, RunState},
+    wire::{Cleanup, Custody, Effect, Exposure, FindingStatus, OracleResult, RecordKind, RunState},
 };
 
 /// The versioned schema of the `coverage` response extension.
@@ -51,7 +51,7 @@ const UNMATCHED_NOTE: &str =
     "the finding's status record names no counted run of this lead: the finding is not placed";
 const WRITE_ORACLE: &str = "web.forbidden-state-change";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Read,
@@ -85,7 +85,7 @@ pub struct CellKey {
 }
 
 /// The states of plan §1.2.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CellState {
     Untested,
@@ -217,6 +217,9 @@ pub enum Publication {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordFacts {
     pub kind: RecordKind,
+    /// The custody the record was acquired in: under `third_party` only
+    /// `isolated` qualifies, as the status function rules.
+    pub custody: Custody,
     pub property: Option<String>,
     pub oracle: String,
     /// Slot name and the digest of its value.
@@ -240,6 +243,24 @@ pub struct RunInput {
     pub record: Option<VerificationId>,
     /// The record's own facts, when its bytes are retained locally.
     pub facts: Option<RecordFacts>,
+    /// What a re-evaluation of the record from its retained originals said
+    /// at the snapshot. The store alone cannot say: it reads `unchecked`
+    /// until a coherent read sets it.
+    pub standing: Standing,
+}
+
+/// A published record's re-evaluation from its retained originals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// Not re-evaluated: no coherent read of the verifier evidence.
+    #[default]
+    Unchecked,
+    Agrees,
+    /// Retracted evidence, or an oracle version this build cannot evaluate
+    /// or has revoked.
+    Stale,
+    IntegrityFailure,
 }
 
 /// One lead at one coordination snapshot.
@@ -248,6 +269,24 @@ pub struct LeadInput {
     pub lead: LeadRevision,
     pub events: Vec<LeadEvent>,
     pub runs: Vec<RunInput>,
+}
+
+/// Every lead and discovered cell of one engagement, read at one
+/// coordination snapshot by `Scope::coverage_inputs`.
+#[derive(Clone, Default)]
+pub struct Inputs {
+    pub leads: Vec<LeadInput>,
+    pub discovered: Vec<DiscoveredCell>,
+}
+
+/// Counts only: a lead revision's text is never printed.
+impl std::fmt::Debug for Inputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inputs")
+            .field("leads", &self.leads.len())
+            .field("discovered", &self.discovered.len())
+            .finish()
+    }
 }
 
 /// What the qualified finding read said for a lead with a published `true`
@@ -260,6 +299,9 @@ pub enum FindingRead {
     /// not an integrity failure (a busy store, a moved snapshot).
     ReadFailed,
     IntegrityFailure,
+    /// The snapshot is historical: the stores moved after it was named,
+    /// so it claims no current finding.
+    Historical,
     /// A `true` result that establishes no finding (for example a profile
     /// whose true rounds do not qualify).
     NotEstablished,
@@ -271,6 +313,28 @@ pub enum FindingRead {
     },
 }
 
+/// One qualified finding read as coverage maps it: a read that computes an
+/// integrity failure is an integrity failure; one that is not current is
+/// historical;
+/// a current read with no finding established none. `scourge coverage` and
+/// the report's coverage section both map through this function.
+pub fn finding_read(
+    current: bool,
+    integrity: bool,
+    finding: Option<(FindingStatus, Option<Exposure>, Option<VerificationId>)>,
+) -> FindingRead {
+    match (current, integrity, finding) {
+        (_, true, _) => FindingRead::IntegrityFailure,
+        (false, false, _) => FindingRead::Historical,
+        (true, false, Some((status, exposure, status_record))) => FindingRead::Finding {
+            status,
+            exposure,
+            status_record,
+        },
+        (true, false, None) => FindingRead::NotEstablished,
+    }
+}
+
 /// The declared inputs: the engagement's properties and principals, the
 /// slots the operator's runtime binds (`owner`, `other`) for a lead that
 /// names neither, and the bound operator registry for read routes.
@@ -279,6 +343,9 @@ pub struct Declared<'a> {
     pub principals: &'a BTreeMap<Label, Principal>,
     pub operator_slots: BTreeMap<String, String>,
     pub registry: Option<&'a OperatorRegistry>,
+    /// Whose records count: under `ThirdParty` only a record acquired in
+    /// isolated custody, as the status function rules.
+    pub audience: Audience,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -348,8 +415,11 @@ pub struct RunBasis {
     /// the record's digest. Absent for a write or an unread record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_route: Option<String>,
+    /// The record's re-evaluation at the snapshot.
+    pub standing: Standing,
     /// Whether this run's result decides anything: a complete, published
-    /// verify run whose record names a declared pair.
+    /// verify run whose record names a declared pair, qualifies for the
+    /// audience and is not stale or failed at the snapshot.
     pub counted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
@@ -405,6 +475,12 @@ const NOT_INVENTORIED: [NotInventoried; 5] = [
         detail: "No cell is explored here: coverage reads no exploration. scourge map reads Teapot's records and marks a cell explored.",
     },
 ];
+
+/// Stated when a counted run's record was not re-evaluated.
+pub const REEVALUATION_UNCHECKED: NotInventoried = NotInventoried {
+    kind: "record_reevaluation",
+    detail: "Some counted runs' records were not re-evaluated from their retained originals (no verifier evidence is bound, or no coherent read of it completed): a record stale at this snapshot is not detected and still counts.",
+};
 
 /// What a surface map that read Teapot says in place of the last two
 /// entries of [`NOT_INVENTORIED`].
@@ -521,7 +597,7 @@ pub fn needs_finding(declared: &Declared<'_>, input: &LeadInput) -> bool {
     })
 }
 
-fn note(run: &RunInput, pair_known: bool) -> Option<&'static str> {
+fn note(run: &RunInput, pair_known: bool, audience: Audience) -> Option<&'static str> {
     let verify_command = run
         .command
         .as_deref()
@@ -547,7 +623,14 @@ fn note(run: &RunInput, pair_known: bool) -> Option<&'static str> {
     if !pair_known {
         return Some("the record names no declared property and principal pair");
     }
-    None
+    if !qualifies(audience, facts.custody) {
+        return Some("shared custody: does not qualify for this audience");
+    }
+    match run.standing {
+        Standing::Stale => Some("record stale at this snapshot"),
+        Standing::IntegrityFailure => Some("record failed re-evaluation at this snapshot"),
+        Standing::Agrees | Standing::Unchecked => None,
+    }
 }
 
 /// Derive every cell's state from the declared cells, the discovered cells,
@@ -681,6 +764,22 @@ pub fn derive_explored(
                 );
             }
         }
+        // A run whose record names a declared pair is listed there even when
+        // it does not count (custody, a stale record, not a verify run): its
+        // basis shows why, and it decides nothing.
+        for run in runs.iter().filter(|run| !run.basis.counted) {
+            if let Some(pairs) = &run.pairs {
+                for key in pairs.both() {
+                    contribute(
+                        key,
+                        Contribution::new(
+                            CellState::Untested,
+                            "no counted result decides this pair",
+                        ),
+                    );
+                }
+            }
+        }
         // Each counted run decides the pairs its record names.
         for run in runs.iter().filter(|run| run.basis.counted) {
             let pairs = run.pairs.as_ref().expect("a counted run names its pairs");
@@ -743,6 +842,7 @@ pub fn derive_explored(
                 }
                 FindingRead::ReadFailed => (counted_true, None, blocked("finding_read_failed")),
                 FindingRead::IntegrityFailure => (counted_true, None, blocked("integrity_failure")),
+                FindingRead::Historical => (counted_true, None, blocked("historical_snapshot")),
                 FindingRead::NotEstablished => {
                     (counted_true, None, blocked("finding_not_established"))
                 }
@@ -888,6 +988,20 @@ pub fn derive_explored(
         }
     }
     let cells: Vec<Cell> = cells.into_values().collect();
+    let mut not_inventoried = NOT_INVENTORIED.to_vec();
+    // A counted run whose record no coherent read re-evaluated: a stale
+    // record would still count. The gap is stated, never hidden.
+    let unchecked = cells.iter().any(|cell| {
+        cell.basis.iter().any(|basis| {
+            basis
+                .runs
+                .iter()
+                .any(|run| run.counted && run.standing == Standing::Unchecked)
+        })
+    });
+    if unchecked {
+        not_inventoried.push(REEVALUATION_UNCHECKED);
+    }
     let mut counts: BTreeMap<&'static str, usize> = CellState::ALL
         .iter()
         .map(|state| (state.as_str(), 0))
@@ -902,7 +1016,7 @@ pub fn derive_explored(
         cells,
         excluded_pairs: excluded,
         unmapped_leads: unmapped,
-        not_inventoried: NOT_INVENTORIED.to_vec(),
+        not_inventoried,
     }
 }
 
@@ -1004,7 +1118,7 @@ fn map_lead(declared: &Declared<'_>, lead: &LeadRevision) -> Result<Pairs, &'sta
 fn examine<'a>(declared: &Declared<'_>, run: &'a RunInput) -> Examined<'a> {
     let tested = run.facts.as_ref().and_then(|facts| tested(declared, facts));
     let pairs = tested.as_ref().map(|(pairs, _, _)| pairs.clone());
-    let note = note(run, pairs.is_some());
+    let note = note(run, pairs.is_some(), declared.audience);
     let read_route = tested.as_ref().and_then(|(_, route, _)| route.clone());
     let caveat = match &tested {
         Some((_, Some(route), true)) if note.is_none() => Some(format!(
@@ -1024,6 +1138,7 @@ fn examine<'a>(declared: &Declared<'_>, run: &'a RunInput) -> Examined<'a> {
             cleanup: run.cleanup,
             effects: run.effects,
             read_route,
+            standing: run.standing,
             counted: note.is_none(),
             note,
         },

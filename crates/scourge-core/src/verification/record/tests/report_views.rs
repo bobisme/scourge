@@ -35,9 +35,30 @@ fn select(history: &History, audience: Audience) -> CoherentSelection {
     .unwrap()
 }
 
+/// The selection's coverage under a declaration of no property and no
+/// principal: zero cells, every lead listed as naming none.
+fn undeclared_coverage(selection: &CoherentSelection) -> crate::coverage::Coverage {
+    let properties = std::collections::BTreeMap::new();
+    let principals = std::collections::BTreeMap::new();
+    let declared = crate::coverage::Declared {
+        properties: &properties,
+        principals: &principals,
+        operator_slots: std::collections::BTreeMap::new(),
+        registry: None,
+        audience: Audience::Internal,
+    };
+    report::derive_coverage(&declared, selection)
+}
+
 /// Build the report and render both views; check that they agree.
 fn render(selection: &CoherentSelection, audience: Audience) -> (ReportV1, String, Vec<u8>) {
-    let report = report::build(Kind::Review, audience, selection).unwrap();
+    let report = report::build(
+        Kind::Review,
+        audience,
+        selection,
+        &undeclared_coverage(selection),
+    )
+    .unwrap();
     let markdown = report::render_markdown(&report);
     let json = report::render_json(&report).unwrap();
     // The JSON view is strict and closed: it decodes back to the same value.
@@ -1033,4 +1054,332 @@ fn a_reproduction_cites_only_a_verified_findings_object_that_is_still_held() {
     v1["schema"] = serde_json::json!(REPRODUCTION_SCHEMA_V1);
     assert!(v1["findings"][0].get("held_object").is_none());
     assert!(matches!(View::from_value(v1), Some(View::Reproduction(_))));
+}
+
+/// bn-242l: every review carries the coverage section, even with zero
+/// cells: the disclosure, the counts of every state, the unknown
+/// denominators and what was never inventoried, with the surface not read.
+/// The same stores give the same bytes, and a v1 review still decodes.
+#[test]
+fn the_coverage_section_is_always_present_and_its_bytes_are_deterministic() {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let selection = select(&history, Audience::Internal);
+    let (report, markdown, json) = render(&selection, Audience::Internal);
+    assert_eq!(report.schema, report::SCHEMA);
+    let coverage = report.coverage.as_ref().expect("a v2 review has coverage");
+    assert!(coverage.cells.is_empty());
+    assert_eq!(coverage.surface, report::SURFACE_NOT_READ);
+    assert_eq!(coverage.disclosure, crate::coverage::DISCLOSURE);
+    assert_eq!(coverage.counts.len(), crate::coverage::CellState::ALL.len());
+    assert!(coverage.counts.values().all(|count| *count == 0));
+    // The lead names a property no one declared: it is listed, not dropped.
+    assert_eq!(coverage.unmapped_leads.len(), 1);
+    assert_eq!(coverage.unmapped_leads[0].lead, history.lead.lead_id);
+    let kinds: Vec<&str> = coverage
+        .not_inventoried
+        .iter()
+        .map(|gap| gap.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "undeclared_resource_classes",
+            "undeclared_principals",
+            "other_operations",
+            "routes_and_parameters",
+            "exploration",
+        ]
+    );
+    assert!(markdown.contains("## Coverage (0 cells)\n"), "{markdown}");
+    assert!(markdown.contains(crate::coverage::DISCLOSURE));
+    assert!(markdown.contains("No cells.\n"));
+    assert!(markdown.contains("scourge map shows exploration"));
+    for gap in &coverage.not_inventoried {
+        assert!(markdown.contains(&format!("- `{}`: {}", gap.kind, gap.detail)));
+    }
+
+    // The section changes no finding: the lead's verified finding reads as
+    // it does without coverage, and coverage maps it as `scourge coverage`.
+    let verified = only(&report, SectionName::VerifiedOpen);
+    assert_eq!(verified.status, crate::bundle::manifest::Status::Verified);
+    let findings = report::coverage_findings(&selection);
+    assert!(matches!(
+        &findings[&history.lead.lead_id],
+        crate::coverage::FindingRead::Finding {
+            status: crate::wire::FindingStatus::Verified,
+            status_record: Some(record),
+            ..
+        } if *record == record_id("positive")
+    ));
+
+    // The same stores render the same bytes.
+    let (again, again_markdown, again_json) =
+        render(&select(&history, Audience::Internal), Audience::Internal);
+    assert_eq!(again, report);
+    assert_eq!(again_markdown, markdown);
+    assert_eq!(again_json, json);
+
+    // A v1 review, written before coverage, still decodes and renders.
+    let mut v1: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    v1.as_object_mut().unwrap().remove("coverage");
+    v1["schema"] = serde_json::json!(report::SCHEMA_V1);
+    let Some(View::Review(old)) = View::from_value(v1) else {
+        panic!("a v1 review decodes");
+    };
+    assert!(old.coverage.is_none());
+    assert!(!View::Review(old).render_markdown().contains("## Coverage"));
+}
+
+/// The history's admitted declaration, read for `audience`.
+fn declared_coverage(
+    history: &History,
+    selection: &CoherentSelection,
+    audience: Audience,
+) -> crate::coverage::Coverage {
+    let declared = crate::coverage::Declared {
+        properties: history.manifest().properties(),
+        principals: history.manifest().principals(),
+        operator_slots: std::collections::BTreeMap::new(),
+        registry: None,
+        audience,
+    };
+    report::derive_coverage(&declared, selection)
+}
+
+/// A history whose records name the declared pair alice>bob.
+fn paired() -> History {
+    let mut history = History::new(Rule::OwnerOnly);
+    history.bind_other = true;
+    history
+}
+
+/// The review for `audience` with coverage under the history's declaration.
+fn review(history: &History, audience: Audience) -> (ReportV1, crate::coverage::Coverage) {
+    let selection = select(history, audience);
+    let coverage = declared_coverage(history, &selection, audience);
+    let report = report::build(Kind::Review, audience, &selection, &coverage).unwrap();
+    // The section is the compact view of this very derivation.
+    assert_eq!(report.coverage, Some(report::ReportCoverage::of(&coverage)));
+    (report, coverage)
+}
+
+/// The orders read cell alice>`actor` in the report's coverage section.
+fn orders(report: &ReportV1, actor: Option<&str>) -> report::CoverageCell {
+    report
+        .coverage
+        .as_ref()
+        .unwrap()
+        .cells
+        .iter()
+        .find(|cell| {
+            cell.resource == "resource.orders"
+                && cell.operation == crate::coverage::Operation::Read
+                && cell.owner == "alice"
+                && cell.actor.as_deref() == actor
+        })
+        .cloned()
+        .unwrap()
+}
+
+/// The basis notes of every run on the orders read cell alice>bob.
+fn notes(coverage: &crate::coverage::Coverage) -> Vec<Option<&'static str>> {
+    coverage
+        .cells
+        .iter()
+        .find(|cell| {
+            cell.resource == "resource.orders"
+                && cell.operation == crate::coverage::Operation::Read
+                && cell.owner == "alice"
+                && cell.actor.as_deref() == Some("bob")
+        })
+        .unwrap()
+        .basis
+        .iter()
+        .flat_map(|basis| basis.runs.iter().map(|run| run.note))
+        .collect()
+}
+
+/// bn-242l review 1: under third_party only a record acquired in isolated
+/// custody counts, as the status function rules. A shared-custody `false`
+/// leaves the cell untested in a third-party report, with the reason in its
+/// basis; internally, and in isolated custody, the same `false` tests it.
+#[test]
+fn a_third_party_report_counts_no_shared_custody_false() {
+    use crate::coverage::CellState;
+
+    let mut shared = paired();
+    shared.publish("negative", RunKind::Negative, Custody::Shared, 0, 1);
+    let (internal, _) = review(&shared, Audience::Internal);
+    assert_eq!(
+        orders(&internal, Some("bob")).state,
+        CellState::TestedNoViolation
+    );
+    assert_eq!(orders(&internal, None).state, CellState::TestedNoViolation);
+    let (third, coverage) = review(&shared, Audience::ThirdParty);
+    assert!(!third.coverage.as_ref().unwrap().cells.is_empty());
+    for actor in [Some("bob"), None] {
+        let cell = orders(&third, actor);
+        assert_eq!(cell.state, CellState::Untested, "{cell:?}");
+        assert!(cell.runs.is_empty());
+    }
+    assert_eq!(
+        notes(&coverage),
+        [Some("shared custody: does not qualify for this audience")]
+    );
+    // Every counted run here re-evaluated: no gap is stated.
+    assert!(
+        coverage
+            .not_inventoried
+            .iter()
+            .all(|gap| gap.kind != "record_reevaluation")
+    );
+
+    let mut isolated = paired();
+    isolated.publish("negative", RunKind::Negative, Custody::Isolated, 0, 1);
+    let (third, _) = review(&isolated, Audience::ThirdParty);
+    let cell = orders(&third, Some("bob"));
+    assert_eq!(cell.state, CellState::TestedNoViolation);
+    assert_eq!(cell.records, [record_id("negative")]);
+}
+
+/// bn-242l review 5: a finding that does not qualify for a third party is
+/// never `violated` in its report; one that does qualify is, on the pair
+/// its exposure names.
+#[test]
+fn a_third_party_report_shows_violated_only_for_a_qualifying_finding() {
+    use crate::coverage::CellState;
+
+    let mut isolated = paired();
+    isolated.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let (third, _) = review(&isolated, Audience::ThirdParty);
+    let hit = orders(&third, Some("bob"));
+    assert_eq!(hit.state, CellState::Violated, "{hit:?}");
+    assert_eq!(hit.records, [record_id("positive")]);
+    assert_eq!(
+        third.coverage.as_ref().unwrap().counts[&CellState::Violated],
+        1
+    );
+
+    let mut shared = paired();
+    shared.publish("positive", RunKind::Positive, Custody::Shared, 0, 1);
+    let (internal, _) = review(&shared, Audience::Internal);
+    assert_eq!(orders(&internal, Some("bob")).state, CellState::Violated);
+    let (third, _) = review(&shared, Audience::ThirdParty);
+    only(&third, SectionName::NotQualifiedForAudience);
+    let coverage = third.coverage.as_ref().unwrap();
+    assert_eq!(coverage.counts[&CellState::Violated], 0);
+    assert!(
+        coverage
+            .cells
+            .iter()
+            .all(|cell| cell.state != CellState::Violated)
+    );
+}
+
+/// bn-242l review 2: a run counts only while its record re-evaluates at the
+/// snapshot. A retracted record is stale: its `false` is listed with its
+/// note and never counted.
+#[test]
+fn a_stale_record_never_marks_a_cell() {
+    use crate::coverage::CellState;
+
+    let mut history = paired();
+    history.publish("stale", RunKind::Negative, Custody::Isolated, 0, 1);
+    let (artifact, _) = history.record("stale").clone();
+    history.evidence.withdraw(&artifact);
+    let selection = select(&history, Audience::Internal);
+    let inputs = report::coverage_inputs(&selection);
+    let run = &inputs.leads[0].runs[0];
+    assert_eq!(run.standing, crate::coverage::Standing::Stale);
+    let (report, coverage) = review(&history, Audience::Internal);
+    assert_eq!(notes(&coverage), [Some("record stale at this snapshot")]);
+    let cell = orders(&report, Some("bob"));
+    assert_eq!(cell.state, CellState::Untested, "{cell:?}");
+    assert!(cell.runs.is_empty());
+}
+
+/// bn-242l review 5: the finding's integrity enters coverage. A status
+/// record whose original is missing fails integrity: coverage reads the
+/// finding as an integrity failure and counts no run of that record.
+#[test]
+fn a_findings_integrity_failure_reaches_coverage() {
+    use crate::coverage::{FindingRead, Standing};
+
+    let mut history = paired();
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    history.lose_original("positive");
+    let selection = select(&history, Audience::Internal);
+    assert_eq!(
+        report::coverage_findings(&selection)[&history.lead.lead_id],
+        FindingRead::IntegrityFailure
+    );
+    let inputs = report::coverage_inputs(&selection);
+    assert_eq!(inputs.leads[0].runs[0].standing, Standing::IntegrityFailure);
+    let coverage = declared_coverage(&history, &selection, Audience::Internal);
+    assert_eq!(
+        notes(&coverage),
+        [Some("record failed re-evaluation at this snapshot")]
+    );
+}
+
+/// bn-242l review 3: a historical snapshot claims no current finding. Its
+/// counted `true` run blocks the pair with `historical_snapshot`, not
+/// `integrity_failure`.
+#[test]
+fn a_historical_report_blocks_a_true_run_as_historical() {
+    use crate::coverage::{CellState, FindingRead};
+
+    let mut history = paired();
+    history.publish("positive", RunKind::Positive, Custody::Isolated, 0, 1);
+    let (_, head) = history.store.checkpoint(&history.engagement).unwrap();
+    let event = LeadEvent {
+        lead_id: history.lead.lead_id.clone(),
+        lead_revision: history.lead.revision,
+        kind: LeadEventKind::Objection {
+            chain_sequence: head.sequence,
+            chain_digest: head.record_digest,
+        },
+        actor: "reviewer".parse().unwrap(),
+        reason: "slow objection".parse().unwrap(),
+        evidence: Vec::new(),
+        recorded_at: "2026-11-24T00:01:00Z".parse().unwrap(),
+    };
+    let selection = {
+        let History {
+            read,
+            store,
+            evidence,
+            engagement,
+            ..
+        } = &mut history;
+        let writer = RefCell::new(store);
+        let committed = Cell::new(false);
+        collect(
+            read,
+            engagement,
+            Leads::All,
+            Audience::Internal,
+            1,
+            |_| Ok(Some(serde_json::json!({"sequence": 1}))),
+            |chain, lead| {
+                let captured = capture_linked_with(&*evidence, chain, lead);
+                if !committed.replace(true) {
+                    writer.borrow_mut().append_lead_event(&event).unwrap();
+                }
+                captured
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(selection.freshness, Freshness::Historical);
+    assert_eq!(
+        report::coverage_findings(&selection)[&history.lead.lead_id],
+        FindingRead::Historical
+    );
+    let coverage = declared_coverage(&history, &selection, Audience::Internal);
+    let report = report::build(Kind::Review, Audience::Internal, &selection, &coverage).unwrap();
+    let cell = orders(&report, Some("bob"));
+    assert_eq!(cell.state, CellState::Blocked);
+    assert_eq!(cell.reasons, ["historical_snapshot"]);
 }

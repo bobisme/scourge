@@ -17,7 +17,13 @@
 
 use std::fmt::Write as _;
 
+mod coverage;
 mod kinds;
+
+pub use coverage::{
+    CoverageCell, CoverageGap, CoverageUnmapped, ReportCoverage, SURFACE_NOT_READ,
+    coverage_findings, coverage_inputs, derive_coverage,
+};
 
 pub use kinds::{
     BRIEF_FINDINGS, BRIEF_RECORDS, BriefFailure, FailureBrief, REPRODUCTION_SCHEMA,
@@ -45,8 +51,11 @@ use crate::{
     },
 };
 
-/// Schema name of the strict JSON view.
-pub const SCHEMA: &str = "scourge.report.v1";
+/// Schema name of the review kind's strict JSON view. v2 adds the
+/// `coverage` section (bn-242l); a v1 view still decodes.
+pub const SCHEMA: &str = "scourge.report.v2";
+/// The review view before `coverage`.
+pub const SCHEMA_V1: &str = "scourge.report.v1";
 
 /// The report kinds (§8.3). Every kind is a view of the same named snapshot:
 /// `review` is the full report, `reproduction` the §10.1 reproduction view of
@@ -305,14 +314,20 @@ pub struct ReportV1 {
     pub sections: Vec<Section>,
     pub runs: ReportRuns,
     pub limits: Vec<String>,
+    /// What was examined: every coverage cell with its state, the unknown
+    /// denominators and what was never inventoried (bn-242l). Present in
+    /// every v2 view; absent from a v1 view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ReportCoverage>,
 }
 
 const NOT_SECURE: &str = "No verified finding is not a statement that the target is secure. A \
     negative or inconclusive run is bound to the conditions it tested, and this report is no \
     certificate (F-35).";
 const NONE_VERIFIED: &str = "No finding is verified for this audience within the tested scope.";
-const SCOPE: &str = "Only the leads recorded in this engagement were considered. Classes, \
-    properties, principals and routes that no lead names are outside this report.";
+const SCOPE: &str = "Findings cover only what leads name. The coverage section lists the \
+    declared cells, examined or not; classes, routes and principals that the engagement does \
+    not declare are outside this report.";
 const WITHHELD: &str = "Lead text, objection actors and reasons, slot values, instrument \
     confidence and evidence bytes are withheld. Records and originals are named by ID and \
     digest.";
@@ -329,11 +344,14 @@ const SHARED_CHAIN: &str = "Some records were acquired in shared custody. Their 
 const INSTRUMENT: &str = "What an instrument concludes is a lead here. An imported instrument \
     finding is listed as a lead whatever its own confidence or fixed state (INV-48).";
 
-/// Build the report from one coherent selection.
+/// Build the report from one coherent selection and the coverage derived
+/// from that selection's inputs ([`coverage_findings`]). Coverage is its own
+/// section: it changes no finding, section or limit.
 pub fn build(
     kind: Kind,
     audience: Audience,
     selection: &CoherentSelection,
+    coverage: &crate::coverage::Coverage,
 ) -> Result<ReportV1, JsonError> {
     let snapshot = snapshot(kind, audience, selection)?;
     let mut sections: Vec<Section> = SectionName::ORDER
@@ -415,6 +433,7 @@ pub fn build(
             disposed: selection.attention.disposed.clone(),
         },
         limits,
+        coverage: Some(ReportCoverage::of(coverage)),
     })
 }
 
@@ -795,6 +814,9 @@ pub fn render_markdown(report: &ReportV1) -> String {
         report.runs.owed_cleanup.len()
     );
     write_runs(&mut out, &report.runs.owed_cleanup);
+    if let Some(coverage) = &report.coverage {
+        coverage::write_coverage(&mut out, coverage);
+    }
     out
 }
 

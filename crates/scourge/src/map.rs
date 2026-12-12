@@ -47,7 +47,12 @@ pub(crate) fn dispatch(
     let Ok(draft) = coverage::parse_draft(declaration) else {
         return crate::workspace_failure(&context, WorkspaceError::InvalidEngagement);
     };
-    let declared = coverage::declared(workspace, &engagement, &draft);
+    let declared = coverage::declared(
+        workspace,
+        &engagement,
+        &draft,
+        coverage::declared_audience(&draft),
+    );
     let mut response = context.success("mapped");
     let observed = match read_teapot(workspace, &engagement, &draft) {
         Ok(observed) => Some(observed),

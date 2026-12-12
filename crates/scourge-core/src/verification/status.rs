@@ -22,6 +22,12 @@ pub enum Audience {
     Internal,
     ThirdParty,
 }
+
+/// Whether a record acquired in `custody` counts for `audience`: every
+/// record for `Internal`, only an isolated one for `ThirdParty`.
+pub fn qualifies(audience: Audience, custody: Custody) -> bool {
+    audience == Audience::Internal || custody == Custody::Isolated
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeadState {
     Open,
@@ -371,7 +377,7 @@ impl StatusComputer {
         }) {
             return integrity();
         }
-        let qualifies = |custody| audience == Audience::Internal || custody == Custody::Isolated;
+        let qualifies = |custody| qualifies(audience, custody);
         let s = records
             .iter()
             .rev()

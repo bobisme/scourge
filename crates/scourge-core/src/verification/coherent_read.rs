@@ -232,6 +232,10 @@ pub struct CoherentSelection {
     pub engagement_revision: Option<u64>,
     pub leads: Vec<SelectedRead>,
     pub attention: RunAttention,
+    /// Every lead's coverage inputs (its runs and their records' facts) and
+    /// the discovered cells, read in the same coordination transaction as
+    /// the leads, so a report's coverage names the report's snapshot.
+    pub coverage: crate::coverage::Inputs,
 }
 
 /// Read every lead of the engagement at one named snapshot through the
@@ -279,6 +283,7 @@ struct Collected {
     engagement_revision: Option<u64>,
     projections: Vec<(LeadId, LeadOrigin, Projection, Option<Vec<LinkedRecord>>)>,
     attention: RunAttention,
+    coverage: crate::coverage::Inputs,
 }
 
 /// Copy coordination rows before opening Evidence. An attempt is complete
@@ -298,40 +303,52 @@ pub(crate) fn collect(
     let result = assemble(
         attempts.min(3),
         || {
-            let (revision, chain_checkpoint, anchor, engagement_revision, chains, attention) =
-                store.snapshot(|snapshot| {
-                    let (revision, checkpoint) = snapshot.checkpoint(engagement)?;
-                    let scope = snapshot.scope(engagement.clone())?;
-                    let ids = match &leads {
-                        Leads::One(lead) => vec![(*lead).clone()],
-                        Leads::All => scope
-                            .leads(u32::MAX, 0)?
-                            .into_iter()
-                            .map(|view| view.id)
-                            .collect(),
-                    };
-                    let chains = ids
-                        .iter()
-                        .map(|id| scope.linked_chain(id))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let attention = if all {
-                        scope.run_attention()?
-                    } else {
-                        RunAttention::default()
-                    };
-                    let anchor = scope
-                        .manifest_anchor()?
-                        .map(|artifact| artifact.artifact_id);
-                    let engagement_revision = scope.latest_manifest_revision()?;
-                    Ok((
-                        revision,
-                        checkpoint,
-                        anchor,
-                        engagement_revision,
-                        chains,
-                        attention,
-                    ))
-                })?;
+            let (
+                revision,
+                chain_checkpoint,
+                anchor,
+                engagement_revision,
+                chains,
+                attention,
+                coverage,
+            ) = store.snapshot(|snapshot| {
+                let (revision, checkpoint) = snapshot.checkpoint(engagement)?;
+                let scope = snapshot.scope(engagement.clone())?;
+                let ids = match &leads {
+                    Leads::One(lead) => vec![(*lead).clone()],
+                    Leads::All => scope
+                        .leads(u32::MAX, 0)?
+                        .into_iter()
+                        .map(|view| view.id)
+                        .collect(),
+                };
+                let chains = ids
+                    .iter()
+                    .map(|id| scope.linked_chain(id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (attention, coverage) = if all {
+                    let (leads, discovered) = scope.coverage_inputs()?;
+                    (
+                        scope.run_attention()?,
+                        crate::coverage::Inputs { leads, discovered },
+                    )
+                } else {
+                    (RunAttention::default(), crate::coverage::Inputs::default())
+                };
+                let anchor = scope
+                    .manifest_anchor()?
+                    .map(|artifact| artifact.artifact_id);
+                let engagement_revision = scope.latest_manifest_revision()?;
+                Ok((
+                    revision,
+                    checkpoint,
+                    anchor,
+                    engagement_revision,
+                    chains,
+                    attention,
+                    coverage,
+                ))
+            })?;
             let Some(before) = checkpoint(anchor.as_ref())? else {
                 return Ok(None);
             };
@@ -382,6 +399,7 @@ pub(crate) fn collect(
                     engagement_revision,
                     projections,
                     attention,
+                    coverage,
                 },
             )))
         },
@@ -413,6 +431,7 @@ pub(crate) fn collect(
         engagement_revision: collected.engagement_revision,
         leads,
         attention: collected.attention,
+        coverage: collected.coverage,
     })
 }
 

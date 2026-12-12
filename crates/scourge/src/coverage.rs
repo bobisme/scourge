@@ -16,9 +16,10 @@ use std::{
 
 use scourge_core::{
     coverage::{self, Coverage, Declared, Exploration, FindingRead},
-    engagement::EngagementDraft,
+    engagement::{EngagementDraft, ReportAudience},
     evidence::EvidenceError,
     ids::{EngagementId, LeadId, VerificationId, WireText},
+    report,
     response::Context,
     store::read::ReadStore,
     verification::{
@@ -34,7 +35,7 @@ use serde_json::Value;
 
 use crate::{Format, entry};
 
-pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge coverage\n  scourge coverage --engagement demo --format json\n\nA cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.\n\nStates: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. Coverage reads no exploration, so no cell is explored here; scourge map reads Teapot's records and marks a cell explored when nothing above untested decides it.\n\nCoverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, and a failed read is blocked with finding_read_failed.";
+pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge coverage\n  scourge coverage --engagement demo --format json\n\nA cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.\n\nStates: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run counts only for the engagement's declared report audience (internal when none is declared): under third_party only a record acquired in isolated custody counts, a false included. With the verifier evidence bound, coverage makes the report's coherent read and counts a run only while its record re-evaluates from its retained originals; a stale record is listed and never counted. Without it no record is re-evaluated, and the answer lists record_reevaluation as not inventoried. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. Coverage reads no exploration, so no cell is explored here; scourge map reads Teapot's records and marks a cell explored when nothing above untested decides it.\n\nCoverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, a failed read is blocked with finding_read_failed, and a read of a snapshot the stores moved past is blocked with historical_snapshot.";
 
 pub(crate) fn dispatch(
     mut context: Context,
@@ -53,7 +54,7 @@ pub(crate) fn dispatch(
         Ok(draft) => draft,
         Err(()) => return crate::workspace_failure(&context, WorkspaceError::InvalidEngagement),
     };
-    let declared = declared(workspace, &engagement, &draft);
+    let declared = declared(workspace, &engagement, &draft, declared_audience(&draft));
     let mut response = context.success("covered");
     match derive(
         &context,
@@ -90,12 +91,22 @@ pub(crate) fn parse_draft(declaration: &[u8]) -> Result<EngagementDraft, ()> {
     draft.map_err(|_| ())
 }
 
+/// The engagement's declared report audience. A declaration that names
+/// none declares `internal`, the schema's default.
+pub(crate) fn declared_audience(draft: &EngagementDraft) -> Audience {
+    match draft.settings().audience {
+        ReportAudience::Internal => Audience::Internal,
+        ReportAudience::ThirdParty => Audience::ThirdParty,
+    }
+}
+
 /// The declared inputs of coverage: properties, principals, the operator's
-/// bound slots and the bound operator registry.
+/// bound slots, the bound operator registry, and whose records count.
 pub(crate) fn declared<'a>(
     workspace: &'a BoundWorkspace,
     engagement: &EngagementId,
     draft: &'a EngagementDraft,
+    audience: Audience,
 ) -> Declared<'a> {
     let operator_slots = entry::operator_slots(Some(workspace), engagement.as_str())
         .into_iter()
@@ -112,6 +123,7 @@ pub(crate) fn declared<'a>(
         principals: draft.principals(),
         operator_slots,
         registry: binding.and_then(|binding| binding.registry.as_ref()),
+        audience,
     }
 }
 
@@ -146,6 +158,25 @@ pub(crate) fn derive(
     explored: &[Exploration],
     response: &mut ResponseV1,
 ) -> Result<Coverage, Box<ResponseV1>> {
+    // With the verifier evidence bound, one coherent read gives every lead,
+    // run, record re-evaluation and finding at one named snapshot, as the
+    // report reads them. Otherwise, or when no coherent read completes, the
+    // records are not re-evaluated and the derivation states that gap.
+    if let Ok(evidence) = workspace.open_verifier_evidence(engagement)
+        && let Ok(selection) =
+            coherent_read::read_selection_qualified(store, &evidence, declared.audience, 3)
+    {
+        let inputs = report::coverage_inputs(&selection);
+        let findings = report::coverage_findings(&selection);
+        historical_advice(&findings, response);
+        return Ok(coverage::derive_explored(
+            declared,
+            &inputs.leads,
+            &inputs.discovered,
+            &findings,
+            explored,
+        ));
+    }
     let inputs = store.snapshot(|snapshot| snapshot.scope(engagement.clone())?.coverage_inputs());
     let (leads, discovered) = match inputs {
         Ok(inputs) => inputs,
@@ -168,10 +199,11 @@ pub(crate) fn derive(
         .filter(|input| coverage::needs_finding(declared, input))
     {
         let lead = &input.lead.lead_id;
-        let outcome = finding_outcome(workspace, store, engagement, lead);
+        let outcome = finding_outcome(workspace, store, engagement, lead, declared.audience);
         findings.insert(lead.clone(), map_finding(outcome));
     }
     let derived = coverage::derive_explored(declared, &leads, &discovered, &findings, explored);
+    historical_advice(&findings, response);
     if findings
         .values()
         .any(|finding| *finding == FindingRead::Unavailable)
@@ -203,6 +235,18 @@ pub(crate) fn derive(
     Ok(derived)
 }
 
+fn historical_advice(findings: &BTreeMap<LeadId, FindingRead>, response: &mut ResponseV1) {
+    if findings
+        .values()
+        .any(|finding| *finding == FindingRead::Historical)
+    {
+        response.advice.push(advice(
+            "finding-historical",
+            "The stores moved while coverage read them: the snapshot is historical and claims no current finding. Cells a true result reaches are blocked with historical_snapshot; run coverage again.",
+        ));
+    }
+}
+
 /// One qualified finding read, reduced to what coverage maps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FindingOutcome {
@@ -223,6 +267,7 @@ fn finding_outcome(
     store: &ReadStore,
     engagement: &EngagementId,
     lead: &LeadId,
+    audience: Audience,
 ) -> FindingOutcome {
     let evidence = match workspace.open_verifier_evidence(engagement) {
         Ok(evidence) => evidence,
@@ -241,7 +286,7 @@ fn finding_outcome(
             };
         }
     };
-    match coherent_read::read_qualified(store, &evidence, lead, Audience::Internal, 3) {
+    match coherent_read::read_qualified(store, &evidence, lead, audience, 3) {
         Ok(view) => FindingOutcome::Read {
             current: view.freshness == Freshness::Current,
             integrity: view.computed.status == Status::IntegrityFailure,
@@ -257,27 +302,19 @@ fn finding_outcome(
 }
 
 /// Not bound is unavailable; a failed read is read_failed unless its cause
-/// is integrity; a read that is not current (historical) or computes an
-/// integrity failure is an integrity failure; a current read with no
-/// finding established none.
+/// is integrity; a read that computes an integrity failure is one; a read
+/// that is not current is historical; a current read with no finding
+/// established none.
 pub(crate) fn map_finding(outcome: FindingOutcome) -> FindingRead {
     match outcome {
         FindingOutcome::NotBound => FindingRead::Unavailable,
         FindingOutcome::Failed { integrity: true } => FindingRead::IntegrityFailure,
         FindingOutcome::Failed { integrity: false } => FindingRead::ReadFailed,
-        FindingOutcome::Read { current: false, .. }
-        | FindingOutcome::Read {
-            integrity: true, ..
-        } => FindingRead::IntegrityFailure,
         FindingOutcome::Read {
-            finding: Some((status, exposure, status_record)),
-            ..
-        } => FindingRead::Finding {
-            status,
-            exposure,
-            status_record,
-        },
-        FindingOutcome::Read { finding: None, .. } => FindingRead::NotEstablished,
+            current,
+            integrity,
+            finding,
+        } => coverage::finding_read(current, integrity, finding),
     }
 }
 
@@ -471,11 +508,21 @@ mod tests {
             Some(Exposure::CrossPrincipal),
             Some("V-1".parse().unwrap()),
         ));
-        // A historical read is never current evidence for coverage.
+        // A historical read is never current evidence for coverage, and it
+        // is not an integrity failure either.
         assert_eq!(
             map_finding(FindingOutcome::Read {
                 current: false,
                 integrity: false,
+                finding: verified.clone(),
+            }),
+            FindingRead::Historical
+        );
+        // An integrity failure outranks a historical read.
+        assert_eq!(
+            map_finding(FindingOutcome::Read {
+                current: false,
+                integrity: true,
                 finding: verified.clone(),
             }),
             FindingRead::IntegrityFailure

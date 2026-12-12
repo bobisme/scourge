@@ -7,7 +7,7 @@ traffic. Work in the directory that holds this file.
 
 ```text
 bundle/report/<snapshot>.md    the report to read
-bundle/report/<snapshot>.json  the same report as strict JSON (scourge.report.v1)
+bundle/report/<snapshot>.json  the same report as strict JSON (scourge.report.v2; v1 also reads)
 bundle/manifest.json           the bundle's manifest (scourge.bundle-manifest.v2; v1 also checks)
 bundle/files/sha256/           the evidence files, named by their SHA-256
 checker/scourge           the checker
@@ -79,6 +79,12 @@ Under it:
 
 "No verified finding" never means "secure": a report speaks only about what it
 tested.
+
+The `Coverage` section at the end lists what was examined: each coverage cell
+(a resource class, an operation and an owner and actor pair) with its state
+and the leads, runs and records behind it, the count of each state, and what
+was never inventoried. Coverage is a disclosure, not a completeness claim. The
+checker does not re-check it.
 
 ## 3. Compare the three results
 

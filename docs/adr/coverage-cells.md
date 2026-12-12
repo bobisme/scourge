@@ -42,7 +42,22 @@ record's property, oracle, and `owner` and `other` slot digests, matched
 against the digests of the declared principal labels. The lead's later
 revisions and the operator's current bindings never move a run's result. A
 run whose record bytes are not retained, or name no declared pair, is shown
-but not counted. A lead with no counted run is placed on its current pair:
+but not counted.
+
+A run also counts only for the audience its record qualifies for, by the
+status function's rule: every record for `internal`, only one acquired in
+isolated custody for `third_party`. Under `third_party` a shared-custody run
+counts for nothing, a `false` included; its basis says `shared custody: does
+not qualify for this audience`. And it counts only while its record
+re-evaluates from its retained originals at the snapshot: a stale record
+(retracted evidence, or an oracle version this build cannot evaluate or has
+revoked) or one that fails re-evaluation is listed with that note and never
+counted. A run whose record names a declared pair is listed on that pair
+even when it does not count. Where no coherent read re-evaluated a counted
+run's record, it still counts, and the answer lists `record_reevaluation`
+as not inventoried: a stale record there is not detected.
+
+A lead with no counted run is placed on its current pair:
 its `owner` and `other` slots, or the operator's bound values for the ones
 it omits.
 
@@ -53,7 +68,7 @@ carries a caveat: a `false` covers that route only.
 | State | From |
 |---|---|
 | `violated` | A `true` run whose finding is `verified`, on the pair its status record's run tested and its exposure names. |
-| `blocked` (finding) | A `true` run whose finding is conditional, disputed, needs review or integrity failure; whose read is not current (`integrity_failure`); or whose status was not read: no verifier evidence (`finding_status_unavailable`), or a read that failed for another cause (`finding_read_failed`). A finding whose status record names none of the lead's counted runs is not placed: every counted `true` run's pairs are blocked with `finding_record_unmatched`, and `violated` only ever comes from the run the finding names. |
+| `blocked` (finding) | A `true` run whose finding is conditional, disputed, needs review or integrity failure; whose snapshot is historical (`historical_snapshot`); or whose status was not read: no verifier evidence (`finding_status_unavailable`), or a read that failed for another cause (`finding_read_failed`). A finding whose status record names none of the lead's counted runs is not placed: every counted `true` run's pairs are blocked with `finding_record_unmatched`, and `violated` only ever comes from the run the finding names. |
 | `not_applicable` | A refutation event (the admitted policy allows the access) on its pair, or a `refuted` finding. |
 | `tested_no_violation` | A valid `false` run. The reason names the run and record. |
 | `tested_invalid` | Only `invalid` or `error` runs. |
@@ -75,12 +90,18 @@ operations, routes and parameters, and exploration.
 
 ## Consequences
 
-- `scourge coverage` reads leads, runs and records at one coordination
-  snapshot. For a lead with a published `true` run it then reads the
-  qualified finding status as `show finding:LEAD --depth full` does, at that
-  read's own snapshot of both stores. A finding can therefore be newer than
-  the coordination snapshot, never older: a read that is not current maps to
-  `integrity_failure`.
+- `scourge coverage` (and `scourge map`) counts for the engagement's
+  declared report audience; a declaration that names none declares
+  `internal`. With the verifier evidence bound it makes the report's coherent
+  read: every lead, run, record re-evaluation and finding at one named
+  snapshot. Without it, or when no coherent read completes, it reads leads,
+  runs and records at one coordination snapshot with no record
+  re-evaluated (the `record_reevaluation` gap), and for a lead with a
+  published `true` run reads the qualified finding as `show finding:LEAD
+  --depth full` does, at that read's own snapshot of both stores. A finding
+  can then be newer than the coordination snapshot, never older: a read
+  that is not current maps to `historical_snapshot`, and one that fails
+  integrity to `integrity_failure`.
 - M3.2b (surface map) produces `explored`; it adds no cells, because `map`
   has no effects. Discovery still adds a cell only through
   `Store::add_coverage_cell`.
@@ -125,3 +146,31 @@ test result or a finding, and a visited route never makes a cell tested.
 Each cell lists the matrix rows that explored it, with the route, the
 column, the reference and the state, whatever its state. `scourge coverage`
 reads no Teapot and never marks a cell `explored`.
+
+## The report (M3.2c)
+
+The review report (`scourge.report.v2`, bn-242l) ends with a coverage
+section. It is a compact view of `derive`: per cell its key, state, reasons,
+caveats and the IDs of its leads, counted runs and their records; the count
+of each state; the number of excluded pairs; the leads that name no cell;
+what was never inventoried; and the disclosure. v1 had no such field and
+`deny_unknown_fields` on every report type, so the field needs a new schema
+name; a v1 view still decodes.
+
+- **Same snapshot.** The coherent selection reads `coverage_inputs` in the
+  coordination transaction that reads the leads, so the section names the
+  report's snapshot.
+- **Same derivation.** `report::derive_coverage` runs `derive` over the
+  selection's inputs for the report's audience. Each run carries the
+  standing of its linked record at the snapshot, and each finding enters
+  through `finding_read`, the function `scourge coverage` maps its own read
+  with, as the report computes it. For `third_party` a shared-custody run
+  counts for nothing, so a finding that does not qualify is never
+  `violated`. A historical snapshot claims no current finding: its counted
+  `true` runs read `historical_snapshot`.
+- **No Teapot.** A report needs only the stores and the bound evidence, and
+  `report` opens no instrument. It therefore reads no Teapot: no cell is
+  `explored`, the section's surface is `not_read`, and it points at
+  `scourge map` for exploration.
+- The section changes no finding, section or limit. `bundle export` writes
+  the same review, coverage included.

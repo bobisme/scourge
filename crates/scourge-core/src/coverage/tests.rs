@@ -64,6 +64,7 @@ struct Fixture {
     draft: EngagementDraft,
     operator_slots: BTreeMap<String, String>,
     registry: OperatorRegistry,
+    audience: Audience,
 }
 
 fn text(value: &str) -> WireText {
@@ -129,6 +130,7 @@ struct Tested {
     other: Option<String>,
     read: Option<String>,
     kind: &'static str,
+    custody: &'static str,
 }
 
 impl Tested {
@@ -148,6 +150,7 @@ impl Tested {
             other: slot("other"),
             read: None,
             kind: "verify",
+            custody: "shared",
         }
     }
 
@@ -158,6 +161,11 @@ impl Tested {
 
     fn other(mut self, other: &str) -> Self {
         self.other = Some(other.to_owned());
+        self
+    }
+
+    fn custody(mut self, custody: &'static str) -> Self {
+        self.custody = custody;
         self
     }
 
@@ -194,6 +202,7 @@ impl Fixture {
             draft: EngagementDraft::parse_toml(declaration.as_bytes()).unwrap(),
             operator_slots: BTreeMap::new(),
             registry: registry(),
+            audience: Audience::Internal,
         }
     }
 
@@ -203,6 +212,7 @@ impl Fixture {
             principals: self.draft.principals(),
             operator_slots: self.operator_slots.clone(),
             registry: Some(&self.registry),
+            audience: self.audience,
         }
     }
 
@@ -395,6 +405,7 @@ impl Fixture {
                 )
             };
             record["oracle"] = json!({"id": id, "version": version, "digest": digest});
+            record["custody"] = json!(tested.custody);
             record["limitations"] = json!(misses);
             if tested.kind == "retest" {
                 record["retest"] = json!({
@@ -469,6 +480,7 @@ impl Fixture {
             principals: self.draft.principals(),
             operator_slots: self.operator_slots.clone(),
             registry: Some(&self.registry),
+            audience: self.audience,
         };
         self.store.add_coverage_cell(cell, &declared)
     }
@@ -501,11 +513,21 @@ impl Fixture {
     }
 
     fn coverage(&self, findings: &BTreeMap<LeadId, FindingRead>) -> Coverage {
+        let inputs = self.inputs();
+        derive(
+            &self.declared(),
+            &inputs.leads,
+            &inputs.discovered,
+            findings,
+        )
+    }
+
+    fn inputs(&self) -> Inputs {
         let reader = ReadStore::open(&self.dir.path().join("state.sqlite3")).unwrap();
         let (leads, discovered) = reader
             .snapshot(|snapshot| snapshot.scope(self.engagement.clone())?.coverage_inputs())
             .unwrap();
-        derive(&self.declared(), &leads, &discovered, findings)
+        Inputs { leads, discovered }
     }
 }
 
@@ -1605,4 +1627,298 @@ fn explored_never_outranks_a_state_a_lead_or_run_decides() {
         pair(&coverage, "resource.tenant-notes", "alice", Some("bob")).state,
         CellState::Explored
     );
+}
+
+/// bn-242l: the report's coverage section is the compact view of this
+/// derivation over a store with every derivable state. Its counts are the
+/// derivation's, each cell names the leads, counted runs and records that
+/// decided it, and the disclosure and the not-inventoried list are present.
+#[test]
+fn the_reports_coverage_section_counts_each_state_of_a_mixed_store() {
+    use crate::report::{ReportCoverage, SURFACE_NOT_READ};
+
+    let mut fixture = Fixture::new();
+    fixture.read_lead("L-untested", "orders");
+    let negative = fixture.read_lead("L-false", "invoices");
+    let false_run = fixture.run(&negative, OracleResult::False, Cleanup::Complete, true);
+    let invalid = fixture.read_lead("L-invalid", "private_reports");
+    fixture.run(&invalid, OracleResult::Invalid, Cleanup::Complete, true);
+    let blocked = fixture.read_lead("L-blocked", "cached_reports");
+    fixture.event(
+        &blocked,
+        LeadEventKind::Blocked {
+            code: text("model_refused"),
+        },
+    );
+    let violated = fixture.lead("L-violated", WRITE_CLASS, "stale_reports", "alice", "bob");
+    let true_run = fixture.run(&violated, OracleResult::True, Cleanup::Complete, true);
+    // `notes` reads through a route that names the actor: a caveat.
+    let actor = fixture.read_lead("L-actor", "notes");
+    fixture.run(&actor, OracleResult::False, Cleanup::Complete, true);
+    let findings = BTreeMap::from([(
+        violated.lead_id.clone(),
+        verified(Exposure::CrossPrincipal, fixture.record_of(&true_run)),
+    )]);
+    let coverage = fixture.coverage(&findings);
+    let section = ReportCoverage::of(&coverage);
+
+    // Every state is counted, as the derivation counts it.
+    assert_eq!(section.counts.len(), CellState::ALL.len());
+    for state in CellState::ALL {
+        assert_eq!(
+            section.counts[&state],
+            coverage.counts[state.as_str()],
+            "{state:?}"
+        );
+    }
+    assert_eq!(section.counts.values().sum::<usize>(), section.cells.len());
+    assert_eq!(section.counts[&CellState::Violated], 1);
+    assert_eq!(section.counts[&CellState::Explored], 0);
+    assert!(section.counts[&CellState::TestedNoViolation] >= 2);
+    assert!(section.counts[&CellState::TestedInvalid] >= 1);
+    assert!(section.counts[&CellState::Blocked] >= 2);
+    assert!(section.counts[&CellState::Untested] > 0);
+    assert_eq!(section.surface, SURFACE_NOT_READ);
+    assert_eq!(section.disclosure, DISCLOSURE);
+    assert_eq!(section.excluded_pairs, coverage.excluded_pairs.len());
+
+    let find = |resource: &str, operation: Operation, actor: Option<&str>| {
+        section
+            .cells
+            .iter()
+            .find(|cell| {
+                cell.resource == resource
+                    && cell.operation == operation
+                    && cell.owner == "alice"
+                    && cell.actor.as_deref() == actor
+            })
+            .unwrap()
+    };
+    let tested = find("resource.invoices", Operation::Read, Some("bob"));
+    assert_eq!(tested.state, CellState::TestedNoViolation);
+    assert_eq!(tested.leads, std::slice::from_ref(&negative.lead_id));
+    assert_eq!(tested.runs, std::slice::from_ref(&false_run.id));
+    assert_eq!(tested.records, [fixture.record_of(&false_run).unwrap()]);
+    let hit = find("resource.stale-reports", Operation::Write, Some("bob"));
+    assert_eq!(hit.state, CellState::Violated);
+    assert_eq!(hit.runs, std::slice::from_ref(&true_run.id));
+    assert_eq!(
+        find("resource.cached-reports", Operation::Read, Some("bob")).reasons,
+        ["model_refused"]
+    );
+    let mirrored = find("resource.notes", Operation::Read, Some("bob"));
+    assert_eq!(mirrored.caveats.len(), 1, "{mirrored:?}");
+
+    let markdown = section.render_markdown();
+    assert!(
+        markdown.starts_with(&format!(
+            "## Coverage ({} cells)\n\n{DISCLOSURE}\n",
+            section.cells.len()
+        )),
+        "{markdown}"
+    );
+    let counts = CellState::ALL
+        .iter()
+        .map(|state| format!("{} {}", state.as_str(), section.counts[state]))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        markdown.contains(&format!("- Counts: {counts}\n")),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("scourge map shows exploration"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("Route caveats:"), "{markdown}");
+    // A caveat is shown as code: nothing in it can break the Markdown.
+    assert!(
+        markdown.contains(&format!("`{}`\n", mirrored.caveats[0])),
+        "{markdown}"
+    );
+    assert_eq!(
+        markdown.matches("| `resource.").count(),
+        section.cells.len(),
+        "one row per cell"
+    );
+    for gap in &section.not_inventoried {
+        assert!(markdown.contains(&format!("- `{}`: {}", gap.kind, gap.detail)));
+    }
+    assert!(
+        !markdown.contains("coverage witness"),
+        "lead text is withheld"
+    );
+
+    // The strict JSON is closed and decodes back to the same section, and
+    // a second derivation of the same store gives the same bytes.
+    let json = crate::canonical::encode(&serde_json::to_value(&section).unwrap(), None).unwrap();
+    let decoded: ReportCoverage = crate::canonical::from_canonical_slice(&json).unwrap();
+    assert_eq!(decoded, section);
+    let again = ReportCoverage::of(&fixture.coverage(&findings));
+    let again_json =
+        crate::canonical::encode(&serde_json::to_value(&again).unwrap(), None).unwrap();
+    assert_eq!(again_json, json);
+    assert_eq!(again.render_markdown(), markdown);
+}
+
+/// bn-242l: an invalid or error run, or an unpublished false, never shows a
+/// cell as tested in the report: the section shows `tested_invalid` and
+/// counts no `tested_no_violation`.
+#[test]
+fn an_invalid_run_never_shows_a_cell_tested_in_the_report() {
+    use crate::report::ReportCoverage;
+
+    let mut fixture = Fixture::new();
+    let lead = fixture.read_lead("L-invalid", "orders");
+    let invalid = fixture.run(&lead, OracleResult::Invalid, Cleanup::Complete, true);
+    fixture.run(&lead, OracleResult::Error, Cleanup::Complete, true);
+    let unpublished = fixture.run(&lead, OracleResult::False, Cleanup::Complete, false);
+    let section = ReportCoverage::of(&fixture.coverage(&BTreeMap::new()));
+
+    assert_eq!(section.counts[&CellState::TestedNoViolation], 0);
+    let cell = section
+        .cells
+        .iter()
+        .find(|cell| {
+            cell.resource == "resource.orders"
+                && cell.operation == Operation::Read
+                && cell.owner == "alice"
+                && cell.actor.as_deref() == Some("bob")
+        })
+        .unwrap();
+    assert_eq!(cell.state, CellState::TestedInvalid);
+    assert!(cell.runs.contains(&invalid.id));
+    // The unpublished run sent requests and decides nothing: it is not
+    // among the counted runs.
+    assert!(!cell.runs.contains(&unpublished.id));
+    let markdown = section.render_markdown();
+    assert!(markdown.contains("| tested_invalid |"), "{markdown}");
+    assert!(!markdown.contains("| tested_no_violation |"), "{markdown}");
+}
+
+/// bn-242l review 1: whose records count follows the audience, as the
+/// status function rules. Under `third_party` a shared-custody run counts
+/// for nothing, a `false` included; an isolated one counts. Internally
+/// every custody counts.
+#[test]
+fn under_third_party_only_an_isolated_record_counts() {
+    let mut fixture = Fixture::new();
+    let shared = fixture.read_lead("L-shared", "orders");
+    let shared_run = fixture.run(&shared, OracleResult::False, Cleanup::Complete, true);
+    let isolated = fixture.read_lead("L-isolated", "invoices");
+    fixture.run_with(
+        &isolated,
+        OracleResult::False,
+        Cleanup::Complete,
+        Publish::Yes(Tested::of(&isolated).custody("isolated")),
+        "verify",
+    );
+
+    let internal = fixture.coverage(&BTreeMap::new());
+    for resource in ["resource.orders", "resource.invoices"] {
+        assert_eq!(
+            cell(&internal, resource, Operation::Read, Some("bob")).state,
+            CellState::TestedNoViolation
+        );
+    }
+
+    fixture.audience = Audience::ThirdParty;
+    let third = fixture.coverage(&BTreeMap::new());
+    for actor in [Some("bob"), None] {
+        let orders = cell(&third, "resource.orders", Operation::Read, actor);
+        assert_eq!(orders.state, CellState::Untested, "{orders:?}");
+        let run = &orders.basis[0].runs[0];
+        assert_eq!(run.run, shared_run.id);
+        assert!(!run.counted);
+        assert_eq!(
+            run.note,
+            Some("shared custody: does not qualify for this audience")
+        );
+    }
+    assert_eq!(
+        cell(&third, "resource.invoices", Operation::Read, Some("bob")).state,
+        CellState::TestedNoViolation
+    );
+}
+
+/// bn-242l review 2: a run counts only when its record re-evaluates at the
+/// snapshot. A stale record or one that failed re-evaluation is listed with
+/// its note and counts for nothing; one that agrees counts. A counted run no
+/// coherent read re-evaluated (`unchecked`) still counts, and the answer
+/// says what that leaves unknown.
+#[test]
+fn a_record_that_does_not_reevaluate_never_counts() {
+    let mut fixture = Fixture::new();
+    let lead = fixture.read_lead("L-false", "orders");
+    fixture.run(&lead, OracleResult::False, Cleanup::Complete, true);
+    let unchecked = fixture.coverage(&BTreeMap::new());
+    assert_eq!(
+        cell(&unchecked, "resource.orders", Operation::Read, Some("bob")).state,
+        CellState::TestedNoViolation
+    );
+    assert_eq!(
+        unchecked.not_inventoried.last(),
+        Some(&REEVALUATION_UNCHECKED)
+    );
+
+    for (standing, state, note) in [
+        (Standing::Agrees, CellState::TestedNoViolation, None),
+        (
+            Standing::Stale,
+            CellState::Untested,
+            Some("record stale at this snapshot"),
+        ),
+        (
+            Standing::IntegrityFailure,
+            CellState::Untested,
+            Some("record failed re-evaluation at this snapshot"),
+        ),
+    ] {
+        let mut inputs = fixture.inputs();
+        inputs.leads[0].runs[0].standing = standing;
+        let coverage = derive(
+            &fixture.declared(),
+            &inputs.leads,
+            &inputs.discovered,
+            &BTreeMap::new(),
+        );
+        let orders = cell(&coverage, "resource.orders", Operation::Read, Some("bob"));
+        assert_eq!(orders.state, state, "{standing:?}");
+        let run = &orders.basis[0].runs[0];
+        assert_eq!(run.standing, standing);
+        assert_eq!(run.note, note);
+        assert_eq!(run.counted, note.is_none());
+        // Every run was re-evaluated: no gap is stated.
+        assert!(!coverage.not_inventoried.contains(&REEVALUATION_UNCHECKED));
+    }
+}
+
+/// bn-242l review 3: a historical snapshot claims no current finding; its
+/// counted `true` run blocks the pair with `historical_snapshot`. An
+/// integrity failure still reads as one, historical or not.
+#[test]
+fn a_historical_finding_blocks_as_historical_not_integrity() {
+    assert_eq!(finding_read(false, false, None), FindingRead::Historical);
+    assert_eq!(
+        finding_read(false, true, None),
+        FindingRead::IntegrityFailure
+    );
+    assert_eq!(
+        finding_read(true, true, None),
+        FindingRead::IntegrityFailure
+    );
+    assert_eq!(finding_read(true, false, None), FindingRead::NotEstablished);
+
+    let mut fixture = Fixture::new();
+    let lead = fixture.read_lead("L-true", "orders");
+    fixture.run(&lead, OracleResult::True, Cleanup::Complete, true);
+    let coverage = fixture.coverage(&BTreeMap::from([(
+        lead.lead_id.clone(),
+        FindingRead::Historical,
+    )]));
+    for actor in [Some("bob"), None] {
+        let orders = cell(&coverage, "resource.orders", Operation::Read, actor);
+        assert_eq!(orders.state, CellState::Blocked);
+        assert_eq!(orders.reasons, ["historical_snapshot"]);
+    }
 }

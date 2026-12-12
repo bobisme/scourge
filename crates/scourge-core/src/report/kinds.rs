@@ -236,7 +236,9 @@ impl View {
     /// Decode a view by its schema name.
     pub fn from_value(value: serde_json::Value) -> Option<Self> {
         match value.get("schema")?.as_str()? {
-            super::SCHEMA => serde_json::from_value(value).ok().map(Self::Review),
+            super::SCHEMA | super::SCHEMA_V1 => {
+                serde_json::from_value(value).ok().map(Self::Review)
+            }
             REPRODUCTION_SCHEMA | REPRODUCTION_SCHEMA_V1 => {
                 serde_json::from_value(value).ok().map(Self::Reproduction)
             }

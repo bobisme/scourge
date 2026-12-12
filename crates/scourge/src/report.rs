@@ -25,7 +25,7 @@ use scourge_core::{
     report::{self, Integrity, Kind, View},
     response::Context,
     verification::{
-        coherent_read::{self, ReadError},
+        coherent_read::{self, CoherentSelection, ReadError},
         status::Audience,
     },
     wire::{CommitStatus, Effect, ErrorCode, ResponseV1},
@@ -35,7 +35,7 @@ use serde_json::json;
 
 use crate::Format;
 
-pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge report\n  scourge report --kind summary\n  scourge report --kind reproduction --audience third_party --format json\n\nReads every lead of the engagement at one named snapshot of the coordination store, the evidence store and the oracle registry, computes each finding's status for the audience with the same function status and show use, and re-evaluates every linked record from its retained originals. Opens no instrument and sends no traffic. Writes the Markdown and strict JSON views to .scourge/generated/reports/ and returns the JSON view; text output prints the Markdown.\n\nThe audience defaults to the engagement's declared audience. For third_party only records acquired in isolated custody make a finding verified or fixed; others are shown beside it with their tier. A record whose re-evaluation fails or whose original is missing is an integrity failure (exit 6), shown without its stored oracle result. If the stores move while the report collects, it presents the last complete named snapshot as historical, or says no coherent report could be assembled.\n\nreview lists findings by section with their records, caveats and limits. reproduction shows, for each finding with linked records, the claim, the slots by name and value digest, the flows by reference and the read-only plans that prepare a new run. summary is one status row per lead and the count of each section. Every kind names the same snapshot for the same stores, registry and audience, withholds lead text, objection actors and reasons, slot values and evidence bytes, and writes <snapshot>.md and .json (review) or <snapshot>.<kind>.md and .json. A report that fails integrity writes nothing and returns a bounded brief: the snapshot, the section counts and the failed findings.";
+pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge report\n  scourge report --kind summary\n  scourge report --kind reproduction --audience third_party --format json\n\nReads every lead of the engagement at one named snapshot of the coordination store, the evidence store and the oracle registry, computes each finding's status for the audience with the same function status and show use, and re-evaluates every linked record from its retained originals. Opens no instrument and sends no traffic. Writes the Markdown and strict JSON views to .scourge/generated/reports/ and returns the JSON view; text output prints the Markdown.\n\nThe audience defaults to the engagement's declared audience. For third_party only records acquired in isolated custody make a finding verified or fixed; others are shown beside it with their tier. A record whose re-evaluation fails or whose original is missing is an integrity failure (exit 6), shown without its stored oracle result. If the stores move while the report collects, it presents the last complete named snapshot as historical, or says no coherent report could be assembled.\n\nreview lists findings by section with their records, caveats and limits, then the coverage section: every coverage cell with its state and the leads, counted runs and records that decided it, the count of each state, route caveats, the leads that name no cell and what was never inventoried. It is derived as scourge coverage derives it, from the leads and runs of the same snapshot for the report's audience: a run counts only when its record qualifies for the audience and re-evaluates at the snapshot, and each finding is as this report computes it; it changes no finding. Coverage discloses what was examined and is not a completeness claim. The report reads no Teapot record, so its surface is not read and no cell is explored; scourge map shows exploration. reproduction shows, for each finding with linked records, the claim, the slots by name and value digest, the flows by reference and the read-only plans that prepare a new run. summary is one status row per lead and the count of each section. Every kind names the same snapshot for the same stores, registry and audience, withholds lead text, objection actors and reasons, slot values and evidence bytes, and writes <snapshot>.md and .json (review) or <snapshot>.<kind>.md and .json. A report that fails integrity writes nothing and returns a bounded brief: the snapshot, the section counts and the failed findings.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum ReportKind {
@@ -146,8 +146,15 @@ pub(crate) fn execute(
         Err(error) => return read_failure(&context, error),
     };
     drop(evidence);
+    let Ok(coverage) = coverage(workspace, &engagement, declaration, audience, &selection) else {
+        return fail(
+            &context,
+            ErrorCode::SchemaInvalid,
+            "The engagement declaration is invalid.",
+        );
+    };
     // Every kind is a view of the review: same snapshot, same withholding.
-    let review = match report::build(Kind::Review, audience, &selection) {
+    let review = match report::build(Kind::Review, audience, &selection, &coverage) {
         Ok(review) => review,
         Err(_) => {
             return fail(
@@ -227,6 +234,24 @@ pub(crate) fn execute(
         }),
     );
     response
+}
+
+/// The coverage of the selection's own inputs, derived by
+/// [`scourge_core::coverage::derive`] as `scourge coverage` derives it, with
+/// each finding as this report computes it for `audience`, and each run
+/// counted only when its record qualifies for `audience` and re-evaluates
+/// at the snapshot. The report reads no Teapot
+/// record, so no cell is explored: a report is producible without Teapot.
+pub(crate) fn coverage(
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    declaration: &[u8],
+    audience: Audience,
+    selection: &CoherentSelection,
+) -> Result<scourge_core::coverage::Coverage, ()> {
+    let draft = crate::coverage::parse_draft(declaration)?;
+    let declared = crate::coverage::declared(workspace, engagement, &draft, audience);
+    Ok(report::derive_coverage(&declared, selection))
 }
 
 pub(crate) fn read_failure(context: &Context, error: ReadError) -> ResponseV1 {
@@ -404,6 +429,162 @@ pub(crate) fn write_human(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DECLARATION: &[u8] =
+        include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
+
+    /// A selection with no finding read and one lead on orders alice>bob
+    /// whose published, shared-custody `false` the record names.
+    fn selection(engagement: &EngagementId) -> CoherentSelection {
+        use scourge_core::{
+            canonical::Sha256Digest,
+            coverage::{Inputs, LeadInput, Publication, RecordFacts, RunInput, Standing},
+            domain::{LeadOrigin, LeadRevision},
+            ids::{LeadId, RunId, VerificationId},
+            store::entry::RunAttention,
+            verification::coherent_read::{Freshness, SnapshotName},
+            wire::{Checkpoint, Cleanup, Custody, OracleResult, RecordKind, RunState},
+        };
+        let digest = |label: &str| Sha256Digest::of(label.as_bytes());
+        let lead = LeadRevision {
+            lead_id: LeadId::generate(),
+            revision: 1,
+            text: "bob reads alice's order".parse().unwrap(),
+            class: Some("web-authz/private-object-read".parse().unwrap()),
+            property: Some("orders".parse().unwrap()),
+            slots: [
+                ("owner".parse().unwrap(), json!("alice")),
+                ("other".parse().unwrap(), json!("bob")),
+            ]
+            .into(),
+            proposed_policy: None,
+            origin: LeadOrigin::Local,
+            source_ref: None,
+            endpoint: None,
+            flow_ids: Vec::new(),
+            producer_confidence: None,
+        };
+        let run = RunInput {
+            id: RunId::generate(),
+            command: Some("verify".to_owned()),
+            state: RunState::Finalized,
+            oracle_result: Some(OracleResult::False),
+            cleanup: Cleanup::Complete,
+            effects: Effect::None,
+            publication: Publication::Complete,
+            record: Some(VerificationId::generate()),
+            facts: Some(RecordFacts {
+                kind: RecordKind::Verify,
+                custody: Custody::Shared,
+                property: Some("orders".to_owned()),
+                oracle: "web.private-object-read".to_owned(),
+                slots: vec![
+                    ("owner".to_owned(), digest("alice")),
+                    ("other".to_owned(), digest("bob")),
+                ],
+            }),
+            standing: Standing::Agrees,
+        };
+        CoherentSelection {
+            name: SnapshotName {
+                coordination_revision: 0,
+                chain: Checkpoint {
+                    engagement: engagement.clone(),
+                    sequence: 0,
+                    record_digest: None,
+                },
+                evidence: json!(null),
+                registry_version: coherent_read::registry_version(),
+            },
+            freshness: Freshness::Current,
+            engagement_revision: None,
+            leads: Vec::new(),
+            attention: RunAttention::default(),
+            coverage: Inputs {
+                leads: vec![LeadInput {
+                    lead,
+                    events: Vec::new(),
+                    runs: vec![run],
+                }],
+                discovered: Vec::new(),
+            },
+        }
+    }
+
+    /// The report's coverage on a bound workspace: the engagement's declared
+    /// cells, the selection's run on its pair, and the audience the report
+    /// is written for. The run's record is on no selected chain, so it was
+    /// not re-evaluated: it counts internally and the gap is stated.
+    #[test]
+    fn report_coverage_derives_the_declared_cells_for_the_reports_audience() {
+        use scourge_core::coverage::{CellState, Operation, REEVALUATION_UNCHECKED};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let workspace = scourge_core::workspace::init(
+            &root.path().join("workspace"),
+            &state,
+            "demo",
+            DECLARATION,
+            scourge_core::workspace::Authority::default(),
+        )
+        .unwrap();
+        let engagement: EngagementId = "demo".parse().unwrap();
+        let selection = selection(&engagement);
+        let orders = |coverage: &scourge_core::coverage::Coverage| {
+            coverage
+                .cells
+                .iter()
+                .find(|cell| {
+                    cell.resource == "resource.orders"
+                        && cell.operation == Operation::Read
+                        && cell.owner == "alice"
+                        && cell.actor.as_deref() == Some("bob")
+                })
+                .cloned()
+                .unwrap()
+        };
+
+        let internal = coverage(
+            &workspace,
+            &engagement,
+            DECLARATION,
+            Audience::Internal,
+            &selection,
+        )
+        .unwrap();
+        assert!(internal.cells.len() > 1, "the declared cells are listed");
+        assert_eq!(orders(&internal).state, CellState::TestedNoViolation);
+        assert!(internal.not_inventoried.contains(&REEVALUATION_UNCHECKED));
+        let section = report::ReportCoverage::of(&internal);
+        assert_eq!(section.counts[&CellState::TestedNoViolation], 2);
+        assert_eq!(section.cells.len(), internal.cells.len());
+
+        let third = coverage(
+            &workspace,
+            &engagement,
+            DECLARATION,
+            Audience::ThirdParty,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(third.cells.len(), internal.cells.len());
+        let cell = orders(&third);
+        assert_eq!(cell.state, CellState::Untested);
+        assert!(!cell.basis[0].runs[0].counted);
+
+        assert!(
+            coverage(
+                &workspace,
+                &engagement,
+                b"not a declaration",
+                Audience::Internal,
+                &selection
+            )
+            .is_err()
+        );
+    }
 
     fn names(directory: &Path) -> Vec<String> {
         let mut names = fs::read_dir(directory)
