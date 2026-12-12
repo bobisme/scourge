@@ -40,6 +40,7 @@ Commands:
   next        Suggest up to three read-only actions with reasons, in a fixed order
   handoff     Print bounded continuation context for a successor agent
   coverage    List each coverage cell with its state and the leads and runs behind it
+  map         Map the resource classes, the routes Teapot captured and the principals seen, with coverage
   doctor      Read the latest recorded checks for an engagement
   version     Print the Scourge version
   init        Create a workspace bound to an engagement declaration
@@ -332,9 +333,42 @@ Examples:
 
 A cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.
 
-States: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. No cell is explored in this build: exploration lands with the surface map.
+States: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. Coverage reads no exploration, so no cell is explored here; scourge map reads Teapot's records and marks a cell explored when nothing above untested decides it.
 
 Coverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, and a failed read is blocked with finding_read_failed.
+```
+
+### `scourge map`
+
+```text
+Map the resource classes, the routes Teapot captured and the principals seen, with coverage
+
+Usage: scourge map [OPTIONS]
+
+Options:
+  -h, --help
+          Print help
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Examples:
+  scourge map
+  scourge map --engagement demo --format json
+
+Reads the Teapot project the engagement explores in (the bound project under shared custody, the operator-bound exploration project under isolated custody): its site map with the sessions seen on each route, its parameter inventory without sample values, its authorization matrix and every Teapot lead. Lists each resource class the engagement's properties declare, the registry's documented routes for it and whether Teapot's site map or matrix shows each, the captured routes that reach it, the parameter that carries its object identifier, and the declared principals Teapot saw on each route. A route the registry does not document for a declared resource is listed as unmapped with a reason, and so is a session no principal declares, a verifier session, or a session a principal shares with the verifier because it declares no verifier_session.
+
+Then the coverage cells, as scourge coverage derives them, with one more state. A cell owner>actor is explored when Teapot's authorization matrix records a same, different, denied or own-data answer for the actor's session (anon for no login) compared against the owner's reference session, on an item route of the cell's resource and operation whose key position is a Teapot placeholder, and nothing above untested decides the cell. Site-map sessions name no owner and only say who was seen; traffic with no session is not no login. Explored never outranks a blocked lead or any test result, and a visited route never marks a cell tested.
+
+Map sends nothing, crawls nothing and changes nothing; crawling is teapot crawl. Without a readable Teapot project it still answers from Scourge's own records, with a blocker and the surface marked unknown.
 ```
 
 ### `scourge doctor`

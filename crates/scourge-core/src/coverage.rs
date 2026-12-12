@@ -89,9 +89,11 @@ pub struct CellKey {
 #[serde(rename_all = "snake_case")]
 pub enum CellState {
     Untested,
-    /// Reserved. Seen in exploration with no valid test. This build records
-    /// no exploration, so no cell is ever `explored`: Teapot exploration
-    /// lands with the surface map (M3.2b).
+    /// Seen in exploration with no valid test: Teapot's authorization
+    /// matrix records the cell's actor sent the owner's request on an item
+    /// route of its resource and operation. Only `scourge map` reads it
+    /// ([`derive_explored`]); it never outranks any state a lead or run
+    /// decides.
     Explored,
     TestedNoViolation,
     TestedInvalid,
@@ -122,6 +124,20 @@ impl CellState {
             Self::NotApplicable => "not_applicable",
         }
     }
+}
+
+/// Teapot's record of a comparison on an item route of `resource` for
+/// `operation`: `actor` (`None`: no login) was sent the request the
+/// `owner`'s reference session sent, and an answer was recorded. Only a
+/// matrix cell whose reference is a declared principal names an owner.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Exploration {
+    pub resource: String,
+    pub operation: Operation,
+    pub owner: String,
+    pub actor: Option<String>,
+    /// What Teapot recorded, for the cell's `explored` list.
+    pub evidence: String,
 }
 
 /// A cell discovery added, as the store records it.
@@ -295,6 +311,11 @@ pub struct Cell {
     pub caveats: Vec<String>,
     /// Every lead mapped to this cell, with what it contributes.
     pub basis: Vec<Basis>,
+    /// The authorization-matrix comparisons of the actor against the owner
+    /// on an item route of its resource and operation. Listed whatever the
+    /// state; it decides the state only as `explored`, when nothing else does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub explored: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -377,17 +398,43 @@ const NOT_INVENTORIED: [NotInventoried; 5] = [
     },
     NotInventoried {
         kind: "routes_and_parameters",
-        detail: "Routes, alternate read routes and object-identifier parameters are not inventoried. The surface map reads them from Teapot (M3.2b).",
+        detail: "Routes, alternate read routes and object-identifier parameters are not inventoried here. scourge map reads them from Teapot.",
     },
     NotInventoried {
         kind: "exploration",
-        detail: "No cell is explored: this build records no exploration. Teapot exploration lands with the surface map (M3.2b).",
+        detail: "No cell is explored here: coverage reads no exploration. scourge map reads Teapot's records and marks a cell explored.",
+    },
+];
+
+/// What a surface map that read Teapot says in place of the last two
+/// entries of [`NOT_INVENTORIED`].
+pub const SURFACE_READ: [NotInventoried; 2] = [
+    NotInventoried {
+        kind: "routes_and_parameters",
+        detail: "Routes and parameters are what Teapot captured. Routes no traffic reached, and parameters the registry does not name, are unknown.",
+    },
+    NotInventoried {
+        kind: "exploration",
+        detail: "Exploration is what Teapot's authorization matrix records, where a cell's reference names the owner. Site-map traffic names no owner and explores nothing; traffic in sessions no principal declares, or that the verifier shares, is unknown.",
+    },
+];
+
+/// What a surface map says when Teapot was not read.
+pub const SURFACE_UNKNOWN: [NotInventoried; 2] = [
+    NotInventoried {
+        kind: "routes_and_parameters",
+        detail: "The surface is unknown: Teapot was not read, so only the registry's documented routes are listed.",
+    },
+    NotInventoried {
+        kind: "exploration",
+        detail: "The surface is unknown: Teapot was not read, so no cell is explored.",
     },
 ];
 
 /// One lead's contribution to one cell. A higher rank decides the state:
 /// violated 7, blocked finding 6, not_applicable 5, tested_no_violation 4,
-/// tested_invalid 3, blocked lead 2, untested 0.
+/// tested_invalid 3, blocked lead 2, explored 1, untested 0. No lead
+/// contributes `explored`: only Teapot's records do, after every lead.
 #[derive(Clone, Debug)]
 struct Contribution {
     state: CellState,
@@ -398,7 +445,8 @@ struct Contribution {
 impl Contribution {
     fn new(state: CellState, reason: impl Into<String>) -> Self {
         let rank = match state {
-            CellState::Untested | CellState::Explored => 0,
+            CellState::Untested => 0,
+            CellState::Explored => 1,
             CellState::TestedInvalid => 3,
             CellState::TestedNoViolation => 4,
             CellState::NotApplicable => 5,
@@ -504,12 +552,27 @@ fn note(run: &RunInput, pair_known: bool) -> Option<&'static str> {
 
 /// Derive every cell's state from the declared cells, the discovered cells,
 /// the leads and their runs, and the finding read of each lead with a
-/// published `true` result.
+/// published `true` result. No cell is `explored`: see [`derive_explored`].
 pub fn derive(
     declared: &Declared<'_>,
     leads: &[LeadInput],
     discovered: &[DiscoveredCell],
     findings: &BTreeMap<LeadId, FindingRead>,
+) -> Coverage {
+    derive_explored(declared, leads, discovered, findings, &[])
+}
+
+/// [`derive`], then Teapot's exploration: a cell whose state nothing above
+/// `untested` decides, and for whose owner and actor Teapot's matrix
+/// recorded a comparison on an item route of its resource and operation, is
+/// `explored`. It never replaces
+/// a state a lead or run decides, a blocked lead's included.
+pub fn derive_explored(
+    declared: &Declared<'_>,
+    leads: &[LeadInput],
+    discovered: &[DiscoveredCell],
+    findings: &BTreeMap<LeadId, FindingRead>,
+    explored: &[Exploration],
 ) -> Coverage {
     let mut cells: BTreeMap<CellKey, Cell> = BTreeMap::new();
     let mut excluded = Vec::new();
@@ -798,6 +861,32 @@ pub fn derive(
             cell.caveats = found.into_iter().collect();
         }
     }
+    for cell in cells.values_mut() {
+        let evidence: BTreeSet<&str> = explored
+            .iter()
+            .filter(|seen| {
+                seen.resource == cell.resource
+                    && seen.operation == cell.operation
+                    && seen.owner == cell.owner
+                    && seen.actor == cell.actor
+            })
+            .map(|seen| seen.evidence.as_str())
+            .collect();
+        if evidence.is_empty() {
+            continue;
+        }
+        cell.explored = evidence.into_iter().map(str::to_owned).collect();
+        // Rank 1: only a cell no lead or run decides takes it.
+        if cell.state == CellState::Untested {
+            cell.state = CellState::Explored;
+            cell.reasons = vec![format!(
+                "Teapot's authorization matrix recorded {} sending {}'s {} request on this resource, with no valid test",
+                cell.actor.as_deref().unwrap_or("no login"),
+                cell.owner,
+                cell.operation.as_str()
+            )];
+        }
+    }
     let cells: Vec<Cell> = cells.into_values().collect();
     let mut counts: BTreeMap<&'static str, usize> = CellState::ALL
         .iter()
@@ -830,6 +919,7 @@ fn empty_cell(key: &CellKey) -> Cell {
         reasons: Vec::new(),
         caveats: Vec::new(),
         basis: Vec::new(),
+        explored: Vec::new(),
     }
 }
 

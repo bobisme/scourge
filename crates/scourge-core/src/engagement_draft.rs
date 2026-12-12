@@ -114,7 +114,7 @@ impl Inventory {
 /// text, a whole placeholder (`{id}`) or literal text around one placeholder
 /// (`{id}.json`, `v{n}`). `None` for a path that is not rooted, has an empty
 /// segment, a malformed placeholder or two placeholders in one segment.
-fn normalize(path: &str) -> Option<String> {
+pub(crate) fn normalize(path: &str) -> Option<String> {
     let path = path.split(['?', '#']).next()?;
     let rest = path.strip_prefix('/')?;
     if rest.is_empty() {
@@ -586,7 +586,7 @@ fn referable(name: &str, fields: &[String]) -> bool {
 /// same text around a captured placeholder (`{}.json`), or captured literal
 /// text with the same text around a non-empty value (`hello-1.json`). With
 /// `slashes`, a whole-segment placeholder may stand for several segments.
-fn route_matches(template: &str, captured: &str, slashes: bool) -> bool {
+pub(crate) fn route_matches(template: &str, captured: &str, slashes: bool) -> bool {
     let Some(route) = template
         .split('?')
         .next()

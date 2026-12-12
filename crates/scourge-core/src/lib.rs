@@ -26,6 +26,7 @@ pub mod request;
 pub mod response;
 pub mod rounds;
 pub mod store;
+pub mod surface;
 pub mod teapot;
 pub mod template;
 mod toml_input;
@@ -34,7 +35,10 @@ pub mod wire;
 pub mod workspace;
 
 pub use declaration::{DeclarationError, DeclarationIssue, is_schema_stanza};
-pub use operations::{documented_reads, read_route_path};
+pub use operations::{
+    RegistryRoute, RouteRole, documented_reads, read_route_path, registered_resources,
+    resource_routes,
+};
 
 #[cfg(test)]
 mod fault_injection_tests {

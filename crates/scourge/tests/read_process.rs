@@ -1317,6 +1317,12 @@ fn no_native_reads(fixture: &Fixture) {
             "/coverage/disclosure",
             "Coverage discloses what was examined. It is not a completeness claim.",
         ),
+        // `map` with no bound Teapot project starts no process: it answers
+        // from the declaration, the registry and coordination metadata,
+        // with the surface unknown and a blocker.
+        (&["map"][..], "/map/surface", "unknown"),
+        (&["map"][..], "/blockers/0", "AUTHORITY_REQUIRED"),
+        (&["map"][..], "/coverage/schema", "scourge.coverage.v1"),
         // `handoff` is built from the same read: it names the unknown effects.
         (&["handoff"][..], "/handoff/caveat/code", "unknown_effects"),
         (

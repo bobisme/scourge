@@ -4,7 +4,7 @@
 //! body, finding detail, reproduction note, remediation, or producer verdict.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     process::{Command, Stdio},
 };
 #[cfg(target_os = "linux")]
@@ -76,6 +76,12 @@ const MAX_SITE_MAP_ROWS: usize = 10_000;
 /// Teapot's `params list` allows at most this many rows in one reply.
 const MAX_PARAMETER_ROWS: usize = 500;
 const MAX_PARAMETER_PAGES: usize = 20;
+/// Teapot's `authz matrix` allows at most this many rows in one reply.
+const MAX_MATRIX_ROWS: usize = 1000;
+const MAX_MATRIX_PAGES: usize = 64;
+/// Teapot's `leads list` allows at most this many rows in one reply.
+const MAX_LEAD_ROWS: usize = 1000;
+const MAX_LEAD_PAGES: usize = 64;
 
 /// One endpoint shape of Teapot's site map. Host and path are target text.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,6 +89,70 @@ pub struct SiteMapNode {
     pub host: String,
     pub method: String,
     pub path: String,
+}
+
+/// One site-map node and the session names Teapot saw on it (its own
+/// traffic). An empty list: seen with no session only. `None`: the reply
+/// did not say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedNode {
+    pub node: SiteMapNode,
+    pub sessions: Option<Vec<String>>,
+}
+
+/// One row of Teapot's parameter inventory, without its sample values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedParameter {
+    pub location: String,
+    /// The name as the inventory groups it (`$.order_id`, `{id}@3`).
+    pub name: String,
+    /// Endpoints that carry it.
+    pub nodes: u64,
+    /// The endpoint where it is seen most: `METHOD scheme://host/template`.
+    pub example: Option<String>,
+}
+
+/// One cell of Teapot's authorization matrix: a session and the state of
+/// its latest stored comparison (`same`, `denied`, `untested`, ...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedMatrixCell {
+    pub session: String,
+    pub state: String,
+    /// The reference session this cell's own result was compared against;
+    /// `None` when Teapot no longer knows it, or for `reference`/`untested`.
+    pub reference: Option<String>,
+}
+
+/// One endpoint shape of the matrix. Method, host and path are null when
+/// the site map has no node for the shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedMatrixRow {
+    pub method: Option<String>,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    /// The reference session of the shape's newest result, when known.
+    pub reference: Option<String>,
+    pub cells: Vec<ObservedMatrixCell>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedMatrix {
+    pub rows: Vec<ObservedMatrixRow>,
+    /// Sessions with results that are not columns (Teapot shows at most 8).
+    pub sessions_not_shown: u64,
+}
+
+/// One Teapot lead without its title or follow-up command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedTeapotLead {
+    pub id: u64,
+    pub rule: String,
+    pub state: String,
+    pub tested: bool,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub point: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -352,6 +422,22 @@ impl PassiveTeapot {
     /// the local project store; Teapot answers it without an engine. Counts,
     /// statuses, sessions and every other per-node observation are dropped.
     pub fn site_map(&self, body_field: Option<&str>) -> Result<Vec<SiteMapNode>, PassiveError> {
+        let nodes: BTreeSet<SiteMapNode> = self
+            .site_map_rows(body_field)?
+            .into_iter()
+            .map(|node| node.node)
+            .collect();
+        Ok(nodes.into_iter().collect())
+    }
+
+    /// The same read of the whole site map, keeping the session names Teapot
+    /// saw on each node (`scourge map`). Every other per-node observation is
+    /// dropped. An empty list is a node seen with no session only.
+    pub fn site_map_sessions(&self) -> Result<Vec<ObservedNode>, PassiveError> {
+        self.site_map_rows(None)
+    }
+
+    fn site_map_rows(&self, body_field: Option<&str>) -> Result<Vec<ObservedNode>, PassiveError> {
         let limit = MAX_SITE_MAP_ROWS.to_string();
         let mut words = vec!["sitemap", "show", "--all", "--limit", limit.as_str()];
         let filter;
@@ -379,7 +465,7 @@ impl PassiveTeapot {
             .get("rows")
             .and_then(Value::as_array)
             .ok_or(PassiveError::InvalidOutput)?;
-        let mut nodes = BTreeSet::new();
+        let mut nodes = Vec::new();
         for row in rows {
             let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
             if string(row, "kind")? != "node" {
@@ -397,13 +483,34 @@ impl PassiveTeapot {
             {
                 return Err(PassiveError::InvalidOutput);
             }
-            nodes.insert(SiteMapNode {
-                host: host.to_owned(),
-                method: method.to_owned(),
-                path: path.to_owned(),
+            // Absent: the reply does not say which sessions were seen.
+            let sessions = match row.get("sessions") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_array()
+                        .ok_or(PassiveError::InvalidOutput)?
+                        .iter()
+                        .map(|session| {
+                            session
+                                .as_str()
+                                .filter(|name| !name.is_empty() && name.len() <= 256)
+                                .map(str::to_owned)
+                                .ok_or(PassiveError::InvalidOutput)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+            };
+            nodes.push(ObservedNode {
+                node: SiteMapNode {
+                    host: host.to_owned(),
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                },
+                sessions,
             });
         }
-        Ok(nodes.into_iter().collect())
+        Ok(merge_nodes(nodes))
     }
 
     /// Names of the top-level JSON request-body fields in Teapot's parameter
@@ -411,10 +518,32 @@ impl PassiveTeapot {
     /// passed) and never returned; a name outside the draftable spelling is
     /// counted, not kept.
     pub fn json_body_fields(&self) -> Result<JsonBodyFields, PassiveError> {
-        let limit = MAX_PARAMETER_ROWS.to_string();
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
         let mut skipped = 0_u64;
+        for row in self.parameters("json")? {
+            match row.name.strip_prefix("$.") {
+                Some(name) if draft_field_name(name) => {
+                    if seen.insert(name.to_owned()) {
+                        names.push(name.to_owned());
+                    }
+                }
+                _ => skipped += 1,
+            }
+        }
+        Ok(JsonBodyFields { names, skipped })
+    }
+
+    /// Every row of Teapot's parameter inventory at one location, most
+    /// carried first: its name, how many endpoints carry it, and its example
+    /// endpoint. Sample values are never requested (`--values` is not
+    /// passed) and never returned.
+    pub fn parameters(&self, location: &str) -> Result<Vec<ObservedParameter>, PassiveError> {
+        if !matches!(location, "json" | "query" | "path" | "form") {
+            return Err(PassiveError::InvalidArgument);
+        }
+        let limit = MAX_PARAMETER_ROWS.to_string();
+        let mut found = Vec::new();
         let mut offset = 0_usize;
         for _ in 0..MAX_PARAMETER_PAGES {
             let start = offset.to_string();
@@ -422,7 +551,7 @@ impl PassiveTeapot {
                 "params",
                 "list",
                 "--location",
-                "json",
+                location,
                 "--limit",
                 limit.as_str(),
                 "--offset",
@@ -434,25 +563,160 @@ impl PassiveTeapot {
                 .ok_or(PassiveError::InvalidOutput)?;
             for row in rows {
                 let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
-                if string(row, "location")? != "json" {
+                if string(row, "location")? != location {
                     return Err(PassiveError::InvalidOutput);
                 }
-                match string(row, "name")?.strip_prefix("$.") {
-                    Some(name) if draft_field_name(name) => {
-                        if seen.insert(name.to_owned()) {
-                            names.push(name.to_owned());
-                        }
-                    }
-                    _ => skipped += 1,
+                let name = string(row, "name")?;
+                if name.is_empty() || name.len() > 512 {
+                    return Err(PassiveError::InvalidOutput);
                 }
+                found.push(ObservedParameter {
+                    location: location.to_owned(),
+                    name: name.to_owned(),
+                    nodes: row.get("nodes").and_then(Value::as_u64).unwrap_or(0),
+                    example: row
+                        .get("example")
+                        .and_then(Value::as_str)
+                        .filter(|example| example.len() <= 4096)
+                        .map(str::to_owned),
+                });
             }
             if !has_advice(&envelope, "more")? {
-                return Ok(JsonBodyFields { names, skipped });
+                return Ok(found);
             }
             if rows.is_empty() {
                 return Err(PassiveError::InvalidOutput);
             }
             offset += rows.len();
+        }
+        Err(PassiveError::PaginationLimit)
+    }
+
+    /// Teapot's authorization matrix: for every endpoint shape, each default
+    /// session column's latest stored `authz compare` state. Read-only;
+    /// Teapot answers it from its project store with or without an engine.
+    /// Statuses, lengths, similarities, flows and diffs are dropped.
+    pub fn authz_matrix(&self) -> Result<ObservedMatrix, PassiveError> {
+        let limit = MAX_MATRIX_ROWS.to_string();
+        let mut matrix = ObservedMatrix::default();
+        let mut after: Option<String> = None;
+        let mut seen_cursors = BTreeSet::new();
+        for _ in 0..MAX_MATRIX_PAGES {
+            let mut words = vec!["authz", "matrix", "--limit", limit.as_str()];
+            if let Some(cursor) = &after {
+                words.extend(["--after", cursor.as_str()]);
+            }
+            let envelope = self.read(&words)?;
+            let page = object_at(&envelope, "matrix")?;
+            matrix.sessions_not_shown = matrix
+                .sessions_not_shown
+                .max(integer(page, "sessions_not_shown")?);
+            let rows = page
+                .get("rows")
+                .and_then(Value::as_array)
+                .ok_or(PassiveError::InvalidOutput)?;
+            for row in rows {
+                let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
+                let cells = row
+                    .get("cells")
+                    .and_then(Value::as_array)
+                    .ok_or(PassiveError::InvalidOutput)?
+                    .iter()
+                    .map(|cell| {
+                        let cell = cell.as_object().ok_or(PassiveError::InvalidOutput)?;
+                        Ok(ObservedMatrixCell {
+                            session: bounded(string(cell, "session")?, 256)?,
+                            state: bounded(string(cell, "state")?, 32)?,
+                            reference: match cell.get("reference") {
+                                None | Some(Value::Null) => None,
+                                Some(value) => Some(bounded(
+                                    value.as_str().ok_or(PassiveError::InvalidOutput)?,
+                                    256,
+                                )?),
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>, PassiveError>>()?;
+                let text = |key: &str, max: usize| -> Result<Option<String>, PassiveError> {
+                    optional_string(row, key)?
+                        .map(|value| bounded(value, max))
+                        .transpose()
+                };
+                matrix.rows.push(ObservedMatrixRow {
+                    method: text("method", 16)?,
+                    host: text("host", 512)?,
+                    path: text("path", 2048)?,
+                    reference: match row.get("reference") {
+                        None => None,
+                        Some(_) => text("reference", 256)?,
+                    },
+                    cells,
+                });
+            }
+            if page.get("more").and_then(Value::as_bool) != Some(true) {
+                return Ok(matrix);
+            }
+            let cursor = page
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty() && cursor.len() <= 256)
+                .ok_or(PassiveError::InvalidOutput)?
+                .to_owned();
+            if !seen_cursors.insert(cursor.clone()) {
+                return Err(PassiveError::InvalidOutput);
+            }
+            after = Some(cursor);
+        }
+        Err(PassiveError::PaginationLimit)
+    }
+
+    /// Every Teapot lead of the project in every state: its id, rule, state,
+    /// whether its endpoint was tested, the endpoint and the point's name.
+    /// Titles and follow-up commands are dropped.
+    pub fn teapot_leads(&self) -> Result<Vec<ObservedTeapotLead>, PassiveError> {
+        let limit = MAX_LEAD_ROWS.to_string();
+        let mut leads = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_LEAD_PAGES {
+            let mut words = vec!["leads", "list", "--state", "all", "--limit", limit.as_str()];
+            if let Some(cursor) = &after {
+                words.extend(["--after", cursor.as_str()]);
+            }
+            let envelope = self.read(&words)?;
+            let page = object_at(&envelope, "leads")?;
+            let rows = page
+                .get("rows")
+                .and_then(Value::as_array)
+                .ok_or(PassiveError::InvalidOutput)?;
+            let mut last = None;
+            for row in rows {
+                let row = row.as_object().ok_or(PassiveError::InvalidOutput)?;
+                let id = integer(row, "id")?;
+                last = Some(id);
+                leads.push(ObservedTeapotLead {
+                    id,
+                    rule: bounded(string(row, "rule")?, 256)?,
+                    state: bounded(string(row, "state")?, 32)?,
+                    tested: row
+                        .get("tested")
+                        .and_then(Value::as_bool)
+                        .ok_or(PassiveError::InvalidOutput)?,
+                    method: bounded(string(row, "method")?, 16)?,
+                    host: bounded(string(row, "host")?, 512)?,
+                    path: bounded(string(row, "path")?, 2048)?,
+                    point: optional_string(row, "point")?
+                        .map(|point| bounded(point, 256))
+                        .transpose()?,
+                });
+            }
+            if page.get("more").and_then(Value::as_bool) != Some(true) {
+                return Ok(leads);
+            }
+            let next = last.ok_or(PassiveError::InvalidOutput)?.to_string();
+            if after.as_deref() == Some(next.as_str()) {
+                return Err(PassiveError::InvalidOutput);
+            }
+            after = Some(next);
         }
         Err(PassiveError::PaginationLimit)
     }
@@ -557,6 +821,35 @@ fn next_flow_cursor(value: &Value) -> Result<Option<WireText>, PassiveError> {
     Ok(next)
 }
 
+/// One entry per method, host and path. A GraphQL endpoint has one node per
+/// operation: its sessions are the union, unless one row does not say which
+/// sessions it saw, which makes the whole shape unknown.
+fn merge_nodes(rows: Vec<ObservedNode>) -> Vec<ObservedNode> {
+    let mut merged: BTreeMap<SiteMapNode, Option<BTreeSet<String>>> = BTreeMap::new();
+    for row in rows {
+        let entry = merged
+            .entry(row.node)
+            .or_insert_with(|| Some(BTreeSet::new()));
+        match (entry.as_mut(), row.sessions) {
+            (Some(known), Some(more)) => known.extend(more),
+            _ => *entry = None,
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(node, sessions)| ObservedNode {
+            node,
+            sessions: sessions.map(|set| set.into_iter().collect()),
+        })
+        .collect()
+}
+
+fn bounded(value: &str, max: usize) -> Result<String, PassiveError> {
+    (value.len() <= max)
+        .then(|| value.to_owned())
+        .ok_or(PassiveError::InvalidOutput)
+}
+
 fn object_at<'a>(
     value: &'a Value,
     key: &str,
@@ -638,4 +931,44 @@ fn check_mapping(check: &str) -> Option<String> {
             .then(|| row.get("class").and_then(Value::as_str).map(str::to_owned))
             .flatten()
     })
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    fn row(path: &str, sessions: Option<&[&str]>) -> ObservedNode {
+        ObservedNode {
+            node: SiteMapNode {
+                host: "http://h".to_owned(),
+                method: "POST".to_owned(),
+                path: path.to_owned(),
+            },
+            sessions: sessions.map(|list| list.iter().map(|s| (*s).to_owned()).collect()),
+        }
+    }
+
+    /// Rows of one shape merge: sessions are the sorted union, and one row
+    /// that does not say makes the shape unknown, in either order.
+    #[test]
+    fn node_rows_of_one_shape_merge_their_sessions() {
+        let merged = merge_nodes(vec![
+            row("/graphql", Some(&["bob", "alice"])),
+            row("/b", Some(&[])),
+            row("/graphql", Some(&["carol", "alice"])),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].node.path, "/b");
+        assert_eq!(merged[0].sessions, Some(Vec::new()));
+        assert_eq!(
+            merged[1].sessions.as_deref(),
+            Some(&["alice".to_owned(), "bob".to_owned(), "carol".to_owned()][..])
+        );
+        for rows in [
+            vec![row("/g", Some(&["a"])), row("/g", None)],
+            vec![row("/g", None), row("/g", Some(&["a"]))],
+        ] {
+            assert_eq!(merge_nodes(rows)[0].sessions, None);
+        }
+    }
 }

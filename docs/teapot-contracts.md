@@ -262,3 +262,44 @@ and shape keys are dropped. The draft never invokes `findings`, `leads`,
 test checks against the pinned binary that the pass counter and newest
 flow are unchanged by a draft, and that the draft is byte-identical after an
 `authz compare` and an `authz.idor` scan that records a finding.
+
+## Surface map reads
+
+`scourge map` uses the same passive adapter on the Teapot project the
+engagement explores in: the bound project under shared custody, the
+operator-bound exploration project under isolated custody (as `lead add`
+hints; the verifier's project is never read in its place). Like the draft
+reads, these are local project-store reads that Teapot documents as
+read-only and answers without an engine:
+
+- `--project P --json sitemap show --all --limit 10000`, the draft's read,
+  keeping each node's `sessions` as well. The same refusal of a lagging,
+  cut or folded view applies.
+- `--project P --json params list --location L --limit 500 --offset N` for
+  `L` in `path`, `query` and `json`: each row's location, name, endpoint
+  count and example endpoint. `--values` is never passed; samples are
+  discarded.
+- `--project P --json authz matrix --limit 1000 [--after CURSOR]`: each
+  row's method, host, path and reference, and each default column's
+  session, state and reference. A repeated cursor is refused.
+  Statuses, lengths, similarities, flows, reasons and diff commands are
+  dropped. Teapot shows at most 8 columns; the map states how many
+  sessions with results were not read.
+- `--project P --json leads list --state all --limit 1000 [--after ID]`:
+  each Teapot lead's id, rule, state, `tested`, endpoint and point name.
+  Titles and follow-up commands are dropped. A page that ends on the id it
+  was read after is refused. Pages are in rank order, so a rank that moves
+  between pages can skip or repeat a Teapot lead; the map says so.
+
+The map is all or nothing: if any read fails, the surface is unknown and
+the map answers from the declaration, the registry and the coordination
+store with a blocker. It never invokes `findings`, `flows`, `crawl`,
+`scan` or any traffic-capable command. The `map_process` tests check the
+exact argv against a stand-in, that no value, title or follow-up reaches
+the output, that the coordination store is byte-identical, and that a
+listener the capture names as the target sees no connection. They also run
+a bound `map` under the seccomp read guard with socket, connect and send
+forbidden in the CLI and the stand-in it starts, and page both the matrix
+and the Teapot lead list across two pages and refuse a repeated cursor.
+Teapot's site map keeps at most 16 session names per node and cuts names
+at 128 bytes; the map states both limits.

@@ -36,6 +36,7 @@ mod finding;
 mod handoff;
 mod lead;
 mod managed_guide;
+mod map;
 mod next;
 mod operator;
 pub mod qualification;
@@ -96,6 +97,9 @@ pub enum Command {
     /// List each coverage cell with its state and the leads and runs behind it.
     #[command(after_help = coverage::AFTER_HELP)]
     Coverage,
+    /// Map the resource classes, the routes Teapot captured and the principals seen, with coverage.
+    #[command(after_help = map::AFTER_HELP)]
+    Map,
     /// Read the latest recorded checks for an engagement.
     #[command(
         after_help = "Examples:\n  scourge doctor\n  scourge doctor --engagement demo --format json\n\nAgent workflow: inspect the age, missing checks and recorded failures. Doctor runs no checks."
@@ -243,6 +247,7 @@ impl Command {
             Self::Next => "next",
             Self::Handoff(_) => "handoff",
             Self::Coverage => "coverage",
+            Self::Map => "map",
             Self::Version => "version",
             Self::Init { .. } => "init",
             Self::Demo(_) => "demo",
@@ -1176,6 +1181,19 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         };
         return coverage::dispatch(context, &selected, engagement, declaration);
     }
+    if let Command::Map = &invocation.command {
+        let (name, declaration) = match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok(selected) => selected,
+            Err(error) => return workspace_failure(&context, error),
+        };
+        let engagement = match name.parse() {
+            Ok(value) => value,
+            Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
+        };
+        return map::dispatch(context, &selected, engagement, declaration);
+    }
     if let Command::Handoff(args) = &invocation.command {
         let (name, declaration) = match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
@@ -1437,6 +1455,7 @@ fn write_human(
             && !next::write_human(response, format, stdout)?
             && !handoff::write_human(response, format, stdout)?
             && !coverage::write_human(response, format, stdout)?
+            && !map::write_human(response, format, stdout)?
         {
             if format == Format::Pretty {
                 writeln!(stdout, "{}: {}", command.as_str(), result.as_str())?;

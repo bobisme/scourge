@@ -752,6 +752,112 @@ pub fn read_route_path(
         .map(str::to_owned)
 }
 
+/// The role of one documented route of a resource in the surface map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRole {
+    Read,
+    AltRead,
+    Write,
+    AltWrite,
+    Create,
+    Delete,
+}
+
+impl RouteRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::AltRead => "alt_read",
+            Self::Write => "write",
+            Self::AltWrite => "alt_write",
+            Self::Create => "create",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// One route the registry documents for a resource: its role, method and
+/// path template as the registry writes it (`{id}` where the key goes).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RegistryRoute {
+    pub role: RouteRole,
+    pub method: &'static str,
+    pub path: String,
+    /// Whether the key may span several `/`-separated segments.
+    pub slashes: bool,
+}
+
+/// Every route the registry of a workspace (compiled entries plus the
+/// operator entries bound to the engagement) documents for `resource`: the
+/// item read and its alternates, the writes, the create and the delete.
+/// `None` for a resource the registry does not register.
+pub fn resource_routes(
+    operator: Option<&OperatorRegistry>,
+    resource: &str,
+) -> Option<Vec<RegistryRoute>> {
+    let registry = Registry::extended(operator);
+    let spec = registry.spec(resource)?;
+    let shape = &spec.shape;
+    let slashes = shape.key_slashes;
+    let delete_slashes = shape
+        .delete_key
+        .as_ref()
+        .map_or(slashes, |delete| delete.key_slashes);
+    let route = |role, method: Method, path: &str, slashes| RegistryRoute {
+        role,
+        method: method.as_str(),
+        path: path.to_owned(),
+        slashes,
+    };
+    let mut routes = vec![route(RouteRole::Read, Method::Get, &shape.item, slashes)];
+    for (_, path) in &spec.alt_reads {
+        routes.push(route(RouteRole::AltRead, Method::Get, path, slashes));
+    }
+    for path in &spec.alternates {
+        routes.push(route(RouteRole::AltRead, Method::Get, path, slashes));
+    }
+    let writes = shape
+        .write
+        .iter()
+        .map(|write| (RouteRole::Write, write))
+        .chain(
+            spec.alt_writes
+                .iter()
+                .map(|(_, write)| (RouteRole::AltWrite, write)),
+        );
+    for (role, write) in writes {
+        routes.push(route(role, write.method, &write.path, slashes));
+        if let Some(owner) = &write.owner_path {
+            routes.push(route(role, write.method, owner, slashes));
+        }
+    }
+    routes.push(route(
+        RouteRole::Create,
+        shape.create_method,
+        &shape.collection,
+        false,
+    ));
+    routes.push(route(
+        RouteRole::Delete,
+        Method::Delete,
+        &shape.delete,
+        delete_slashes,
+    ));
+    routes.sort();
+    routes.dedup();
+    Some(routes)
+}
+
+/// The resources the registry of a workspace registers, as references.
+pub fn registered_resources(operator: Option<&OperatorRegistry>) -> Vec<String> {
+    Registry::extended(operator)
+        .specs
+        .iter()
+        .map(|spec| spec.resource.clone())
+        .collect()
+}
+
 pub(crate) use crate::operator_registry::operator_macro;
 
 impl RegisteredOperations {

@@ -84,11 +84,35 @@ record names: a visited URL, a sent request, an unpublished or partly
 published run, a retest or an invalid result never marks a cell tested.
 Closing a lead tests nothing; its published runs still count. A run that read
 through an alternate route, or one that names the actor, adds a caveat that
-its `false` covers that route only. No cell is `explored` in this build. Coverage discloses
-what was examined and is not a completeness claim: every answer names what
-was never inventoried, such as resource classes no property declares. It
-sends nothing and changes nothing. See the
-[coverage ADR](docs/adr/coverage-cells.md).
+its `false` covers that route only. Coverage reads no Teapot, so no cell is
+`explored` there. Coverage discloses what was examined and is not a
+completeness claim: every answer names what was never inventoried, such as
+resource classes no property declares. It sends nothing and changes nothing.
+See the [coverage ADR](docs/adr/coverage-cells.md).
+
+`scourge map` is the surface map. It reads the Teapot project the engagement
+explores in through the passive adapter: the site map with the sessions seen
+on each route, the parameter inventory without sample values, the
+authorization matrix and every Teapot lead. For each resource class the
+properties declare, it lists the registry's documented routes and whether
+Teapot captured each, the captured routes that reach the class, the path
+path placeholder or query key that carries the object identifier, and the
+declared principals seen on each route. Routes and sessions that do not map
+are listed with a reason (`no_registry_route`, `resource_not_declared`,
+`verifier_session`, `shared_with_verifier`, `undeclared`), and query or JSON
+parameters whose names read as identifiers are listed as such. The map then
+gives the coverage cells, with `explored` for a cell `owner>actor` that
+nothing above `untested` decides and where Teapot's authorization matrix
+recorded the actor's session (or `anon`) compared against the owner's
+reference session on an item read or write route of its resource. Site-map
+sessions name no owner, so they explore nothing.
+`explored` never replaces a blocked lead or a test result, and a visited
+route never marks a cell tested. Map sends nothing, crawls nothing (that is
+`teapot crawl`) and changes nothing. Without a readable Teapot project it
+still answers from Scourge's own records, with a blocker and the surface
+marked `unknown`. A published API schema is not imported by `map` yet; see
+[Teapot contracts](docs/teapot-contracts.md#surface-map-reads) for the exact
+reads.
 
 A run whose reconciliation ends with its effects still unknown keeps its
 conflict keys, so every later `verify` or `retest` of the same pass, session
@@ -944,7 +968,7 @@ has. The plan names these, and this build does not have them:
 | `scourge schema`, `scourge guide TOPIC` and the `plumbing` commands (plan §8.3) | Not scheduled to a work package yet |
 | Tier 1 model-trial evaluation and its report | M2.10 (not run) |
 | Latency and WAL measurements | M2.9 |
-| Surface map (and the `explored` coverage state it feeds), out-of-band canaries, browser adapter, parallel workers | M3 |
+| API schema and scanner imports into the surface map, out-of-band canaries, browser adapter, parallel workers | M3 |
 | SIP and media verification through Sippycup | M4 |
 | Tier 2 evaluation, support matrix, backup and restore, packaging, release documentation | M5 |
 | Leads imported from Ward | Not on the v1 release path ([`plan.later.md`](notes/plan.later.md) §3) |

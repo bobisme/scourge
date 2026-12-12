@@ -408,6 +408,9 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // Coverage reads coordination metadata and derives every
                 // cell; it sends nothing and changes nothing.
                 "coverage" | "coverage --engagement demo --format json" => "covered",
+                // Map binds no Teapot project here, so it starts no process:
+                // it answers from Scourge's records with the surface unknown.
+                "map" | "map --engagement demo --format json" => "mapped",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -439,7 +442,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 22);
+    assert_eq!(seen.len(), 24);
     assert_eq!(demo_examples.len(), 2);
     assert_eq!(report_examples.len(), 5);
 }

@@ -1462,3 +1462,147 @@ fn a_finding_whose_record_names_no_counted_run_is_not_placed() {
     assert_eq!(first_pair.state, CellState::Untested);
     assert!(first_pair.basis[0].runs[0].note.is_none());
 }
+
+fn seen(resource: &str, operation: Operation, owner: &str, actor: Option<&str>) -> Exploration {
+    Exploration {
+        resource: resource.to_owned(),
+        operation,
+        owner: owner.to_owned(),
+        actor: actor.map(str::to_owned),
+        evidence: format!(
+            "Teapot authorization matrix: GET /{resource} as {} against reference {owner} (denied)",
+            actor.unwrap_or("anon")
+        ),
+    }
+}
+
+impl Fixture {
+    fn explored(&self, explored: &[Exploration]) -> Coverage {
+        let reader = ReadStore::open(&self.dir.path().join("state.sqlite3")).unwrap();
+        let (leads, discovered) = reader
+            .snapshot(|snapshot| snapshot.scope(self.engagement.clone())?.coverage_inputs())
+            .unwrap();
+        derive_explored(
+            &self.declared(),
+            &leads,
+            &discovered,
+            &BTreeMap::new(),
+            explored,
+        )
+    }
+}
+
+/// A matrix comparison of bob against alice's reference on an orders read
+/// explores exactly alice>bob's read cell: not carol>bob, not bob's own
+/// cells, not the no-login cell, not the write cell.
+#[test]
+fn explored_comes_only_from_a_comparison_for_the_cells_owner_and_actor() {
+    let fixture = Fixture::new();
+    // `derive` reads no exploration at all.
+    assert_eq!(fixture.coverage(&BTreeMap::new()).counts["explored"], 0);
+    let coverage = fixture.explored(&[seen(
+        "resource.orders",
+        Operation::Read,
+        "alice",
+        Some("bob"),
+    )]);
+    for cell in &coverage.cells {
+        let expected = cell.resource == "resource.orders"
+            && cell.operation == Operation::Read
+            && cell.owner == "alice"
+            && cell.actor.as_deref() == Some("bob");
+        assert_eq!(
+            cell.state == CellState::Explored,
+            expected,
+            "{:?} {:?} {}>{:?}",
+            cell.resource,
+            cell.operation,
+            cell.owner,
+            cell.actor
+        );
+        assert_eq!(!cell.explored.is_empty(), expected);
+    }
+    let cell = pair(&coverage, "resource.orders", "alice", Some("bob"));
+    assert_eq!(
+        cell.reasons,
+        [
+            "Teapot's authorization matrix recorded bob sending alice's read request on this resource, with no valid test"
+        ]
+    );
+    assert_eq!(
+        cell.explored,
+        [
+            "Teapot authorization matrix: GET /resource.orders as bob against reference alice (denied)"
+        ]
+    );
+    assert_eq!(coverage.counts["explored"], 1);
+    // No login is its own actor.
+    let coverage = fixture.explored(&[seen("resource.orders", Operation::Read, "alice", None)]);
+    assert_eq!(
+        pair(&coverage, "resource.orders", "alice", None).state,
+        CellState::Explored
+    );
+    assert_eq!(
+        pair(&coverage, "resource.orders", "alice", Some("bob")).state,
+        CellState::Untested
+    );
+    assert_eq!(
+        pair(&coverage, "resource.orders", "carol", None).state,
+        CellState::Untested
+    );
+}
+
+/// Explored sits just above untested: every state a lead or run decides,
+/// a blocked lead and an invalid test included, keeps its place, and the
+/// exploration is still listed on the cell.
+#[test]
+fn explored_never_outranks_a_state_a_lead_or_run_decides() {
+    let mut fixture = Fixture::new();
+    let explored = [
+        seen("resource.orders", Operation::Read, "alice", Some("bob")),
+        seen("resource.invoices", Operation::Read, "alice", Some("bob")),
+        seen("resource.bulletins", Operation::Read, "alice", None),
+        seen(
+            "resource.tenant-notes",
+            Operation::Read,
+            "alice",
+            Some("bob"),
+        ),
+    ];
+    // An open lead with no run decides nothing: explored takes the cell.
+    fixture.read_lead("L-open", "tenant_notes");
+    let negative = fixture.read_lead("L-false", "orders");
+    fixture.run(&negative, OracleResult::False, Cleanup::Complete, true);
+    let invalid = fixture.read_lead("L-invalid", "invoices");
+    fixture.run(&invalid, OracleResult::Invalid, Cleanup::Complete, true);
+    let blocked = fixture.lead("L-blocked", READ_CLASS, "bulletins", "alice", "bob");
+    fixture.event(
+        &blocked,
+        LeadEventKind::Blocked {
+            code: text("model_refused"),
+        },
+    );
+    let coverage = fixture.explored(&explored);
+    let orders = pair(&coverage, "resource.orders", "alice", Some("bob"));
+    assert_eq!(orders.state, CellState::TestedNoViolation);
+    assert!(!orders.explored.is_empty());
+    let invoices = pair(&coverage, "resource.invoices", "alice", Some("bob"));
+    assert_eq!(invoices.state, CellState::TestedInvalid);
+    assert!(!invoices.explored.is_empty());
+    let bulletins = pair(&coverage, "resource.bulletins", "alice", None);
+    assert_eq!(bulletins.state, CellState::Blocked);
+    assert_eq!(bulletins.reasons, ["model_refused"]);
+    assert!(!bulletins.explored.is_empty());
+    let notes = pair(&coverage, "resource.tenant-notes", "alice", Some("bob"));
+    assert_eq!(notes.state, CellState::Explored);
+    assert_eq!(notes.basis.len(), 1, "the open lead stays in the basis");
+    // An unpublished run is a visited URL: it never marks a cell tested,
+    // and exploration does not change that.
+    let unpublished = fixture.read_lead("L-unpublished", "tenant_notes");
+    fixture.run(&unpublished, OracleResult::False, Cleanup::Complete, false);
+    let coverage = fixture.explored(&explored);
+    assert_eq!(
+        pair(&coverage, "resource.tenant-notes", "alice", Some("bob")).state,
+        CellState::Explored
+    );
+}

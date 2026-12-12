@@ -15,7 +15,7 @@ use std::{
 };
 
 use scourge_core::{
-    coverage::{self, Declared, FindingRead},
+    coverage::{self, Coverage, Declared, Exploration, FindingRead},
     engagement::EngagementDraft,
     evidence::EvidenceError,
     ids::{EngagementId, LeadId, VerificationId, WireText},
@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use crate::{Format, entry};
 
-pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge coverage\n  scourge coverage --engagement demo --format json\n\nA cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.\n\nStates: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. No cell is explored in this build: exploration lands with the surface map.\n\nCoverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, and a failed read is blocked with finding_read_failed.";
+pub(crate) const AFTER_HELP: &str = "Examples:\n  scourge coverage\n  scourge coverage --engagement demo --format json\n\nA cell is a resource class, an operation and a principal pair: each declared property's read, and its write when it declares one, for every pair (owner, then another principal or no login) its declared readers or writers forbid. A pair the audience allows is listed as excluded, not as a cell. Discovery may add a cell only with a recorded reason.\n\nStates: untested, explored, tested_no_violation, tested_invalid, violated, blocked, not_applicable. Each is derived on every read from leads and runs, never stored. Only a published verify run's result counts: a valid false is tested_no_violation, an invalid or error result is tested_invalid, a verified finding is violated on the pair its exposure names, a refuted lead or finding is not_applicable, and a blocked lead (for example model_refused) is blocked. A run counts on the pair its published record names, whatever the lead says later. A visited URL, a sent request, an unpublished or partly published run, a retest or an invalid result never marks a cell tested. Closing a lead tests nothing; its published runs still count. A run that read through an alternate route, or one that names the actor, adds a caveat: its false covers that route only. Cleanup is recorded beside a run and never changes its result. Coverage reads no exploration, so no cell is explored here; scourge map reads Teapot's records and marks a cell explored when nothing above untested decides it.\n\nCoverage discloses what was examined. It is not a completeness claim: the answer names what was never inventoried. Coverage sends nothing and changes nothing. A lead with a published true result needs the verifier evidence for its finding status; without it the cell is blocked with finding_status_unavailable, and a failed read is blocked with finding_read_failed.";
 
 pub(crate) fn dispatch(
     mut context: Context,
@@ -43,18 +43,40 @@ pub(crate) fn dispatch(
     declaration: &[u8],
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
-    let store = match workspace.open_coordination() {
+    // The store opens before the declaration parses, so a workspace with no
+    // store answers as it always has.
+    let store = match open_store(&context, workspace) {
         Ok(store) => store,
-        Err(WorkspaceError::CoordinationUnavailable) => {
-            let mut response = context.blocked(vec![ErrorCode::CapabilityUnavailable]);
-            response.advice.push(advice(
-                "coordination-unavailable",
-                "The bound workspace has no initialized coordination store.",
-            ));
-            return response;
-        }
-        Err(error) => return crate::workspace_failure(&context, error),
+        Err(refused) => return *refused,
     };
+    let draft = match parse_draft(declaration) {
+        Ok(draft) => draft,
+        Err(()) => return crate::workspace_failure(&context, WorkspaceError::InvalidEngagement),
+    };
+    let declared = declared(workspace, &engagement, &draft);
+    let mut response = context.success("covered");
+    match derive(
+        &context,
+        workspace,
+        &store,
+        &engagement,
+        &declared,
+        &[],
+        &mut response,
+    ) {
+        Ok(derived) => {
+            response.extensions.insert(
+                "coverage".into(),
+                serde_json::to_value(&derived).expect("coverage serializes"),
+            );
+            response
+        }
+        Err(refused) => *refused,
+    }
+}
+
+/// The selected engagement's declaration as a draft: JSON or TOML.
+pub(crate) fn parse_draft(declaration: &[u8]) -> Result<EngagementDraft, ()> {
     let draft = if declaration
         .iter()
         .copied()
@@ -65,25 +87,16 @@ pub(crate) fn dispatch(
     } else {
         EngagementDraft::parse_toml(declaration)
     };
-    let Ok(draft) = draft else {
-        return crate::workspace_failure(&context, WorkspaceError::InvalidEngagement);
-    };
-    let inputs = store.snapshot(|snapshot| snapshot.scope(engagement.clone())?.coverage_inputs());
-    let (leads, discovered) = match inputs {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            let code = error.error_code();
-            return crate::name_store_file(
-                context.failure(
-                    code,
-                    "Could not read local coordination metadata.",
-                    CommitStatus::NotCommitted,
-                    Effect::None,
-                ),
-                Some(&error),
-            );
-        }
-    };
+    draft.map_err(|_| ())
+}
+
+/// The declared inputs of coverage: properties, principals, the operator's
+/// bound slots and the bound operator registry.
+pub(crate) fn declared<'a>(
+    workspace: &'a BoundWorkspace,
+    engagement: &EngagementId,
+    draft: &'a EngagementDraft,
+) -> Declared<'a> {
     let operator_slots = entry::operator_slots(Some(workspace), engagement.as_str())
         .into_iter()
         .map(|(slot, bound)| {
@@ -94,25 +107,71 @@ pub(crate) fn dispatch(
         })
         .collect();
     let binding = workspace.resolve_verifier_runtime(engagement.as_str()).ok();
-    let declared = Declared {
+    Declared {
         properties: draft.properties(),
         principals: draft.principals(),
         operator_slots,
-        registry: binding
-            .as_ref()
-            .and_then(|binding| binding.registry.as_ref()),
+        registry: binding.and_then(|binding| binding.registry.as_ref()),
+    }
+}
+
+/// The coordination store, or the refusal coverage has always given.
+pub(crate) fn open_store(
+    context: &Context,
+    workspace: &BoundWorkspace,
+) -> Result<ReadStore, Box<ResponseV1>> {
+    match workspace.open_coordination() {
+        Ok(store) => Ok(store),
+        Err(WorkspaceError::CoordinationUnavailable) => {
+            let mut response = context.blocked(vec![ErrorCode::CapabilityUnavailable]);
+            response.advice.push(advice(
+                "coordination-unavailable",
+                "The bound workspace has no initialized coordination store.",
+            ));
+            Err(Box::new(response))
+        }
+        Err(error) => Err(Box::new(crate::workspace_failure(context, error))),
+    }
+}
+
+/// Derive every cell at one coordination snapshot, with the finding read
+/// of each lead that needs one and Teapot's `explored` evidence, if any.
+/// Blockers and advice go on `response`; a refusal is returned whole.
+pub(crate) fn derive(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    store: &ReadStore,
+    engagement: &EngagementId,
+    declared: &Declared<'_>,
+    explored: &[Exploration],
+    response: &mut ResponseV1,
+) -> Result<Coverage, Box<ResponseV1>> {
+    let inputs = store.snapshot(|snapshot| snapshot.scope(engagement.clone())?.coverage_inputs());
+    let (leads, discovered) = match inputs {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            let code = error.error_code();
+            return Err(Box::new(crate::name_store_file(
+                context.failure(
+                    code,
+                    "Could not read local coordination metadata.",
+                    CommitStatus::NotCommitted,
+                    Effect::None,
+                ),
+                Some(&error),
+            )));
+        }
     };
     let mut findings = BTreeMap::new();
     for input in leads
         .iter()
-        .filter(|input| coverage::needs_finding(&declared, input))
+        .filter(|input| coverage::needs_finding(declared, input))
     {
         let lead = &input.lead.lead_id;
-        let outcome = finding_outcome(workspace, &store, &engagement, lead);
+        let outcome = finding_outcome(workspace, store, engagement, lead);
         findings.insert(lead.clone(), map_finding(outcome));
     }
-    let derived = coverage::derive(&declared, &leads, &discovered, &findings);
-    let mut response = context.success("covered");
+    let derived = coverage::derive_explored(declared, &leads, &discovered, &findings, explored);
     if findings
         .values()
         .any(|finding| *finding == FindingRead::Unavailable)
@@ -141,11 +200,7 @@ pub(crate) fn dispatch(
             "A finding read failed an integrity check or was not current. Its cells are blocked with integrity_failure; show finding:LEAD --depth full names the cause.",
         ));
     }
-    response.extensions.insert(
-        "coverage".into(),
-        serde_json::to_value(&derived).expect("coverage serializes"),
-    );
-    response
+    Ok(derived)
 }
 
 /// One qualified finding read, reduced to what coverage maps.
@@ -226,7 +281,7 @@ pub(crate) fn map_finding(outcome: FindingOutcome) -> FindingRead {
     }
 }
 
-fn advice(kind: &str, message: &str) -> Advice {
+pub(crate) fn advice(kind: &str, message: &str) -> Advice {
     Advice {
         level: AdviceLevel::Warn,
         r#type: kind.parse().expect("valid advice type"),
@@ -255,11 +310,24 @@ pub(crate) fn write_human(
     let Some(coverage) = response.extensions.get("coverage") else {
         return Ok(false);
     };
-    let separator = if format == Format::Pretty {
+    write_cells(coverage, separator(format), stdout)?;
+    Ok(true)
+}
+
+pub(crate) fn separator(format: Format) -> &'static str {
+    if format == Format::Pretty {
         "  │  "
     } else {
         "  "
-    };
+    }
+}
+
+/// The text lines of one `coverage` extension.
+pub(crate) fn write_cells(
+    coverage: &Value,
+    separator: &str,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
     let empty = Vec::new();
     let list = |value: &Value| value.as_array().unwrap_or(&empty).clone();
     for cell in list(&coverage["cells"]) {
@@ -322,6 +390,10 @@ pub(crate) fn write_human(
         if !basis.is_empty() {
             fields.push(format!("basis={basis}"));
         }
+        let explored = list(&cell["explored"]).len();
+        if explored > 0 {
+            fields.push(format!("explored_by={explored}"));
+        }
         writeln!(stdout, "{}", fields.join(separator))?;
     }
     for excluded in list(&coverage["excluded_pairs"]) {
@@ -373,7 +445,7 @@ pub(crate) fn write_human(
             .as_str()
             .unwrap_or(coverage::DISCLOSURE)
     )?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -58,8 +58,8 @@ carries a caveat: a `false` covers that route only.
 | `tested_no_violation` | A valid `false` run. The reason names the run and record. |
 | `tested_invalid` | Only `invalid` or `error` runs. |
 | `blocked` (lead) | The lead's latest disposition is `blocked`, with its code (for example `model_refused`). |
+| `explored` | Nothing above, and Teapot's authorization matrix records a `same`, `different`, `denied` or `own-data` answer for the actor's session (or `anon`) compared against the owner's, on an item read route (for a read cell) or write route (for a write cell) of its resource. Only `scourge map` reads it (M3.2b); see Exploration below. |
 | `untested` | Nothing above. |
-| `explored` | Reserved. Not produced until Teapot exploration lands (M3.2b). |
 
 When several leads reach one cell, the highest row in this table decides.
 A run's cleanup, including `unknown`, never changes its result
@@ -81,5 +81,47 @@ operations, routes and parameters, and exploration.
   read's own snapshot of both stores. A finding can therefore be newer than
   the coordination snapshot, never older: a read that is not current maps to
   `integrity_failure`.
-- M3.2b (surface map) adds discovered cells through
-  `Store::add_coverage_cell` and produces `explored`.
+- M3.2b (surface map) produces `explored`; it adds no cells, because `map`
+  has no effects. Discovery still adds a cell only through
+  `Store::add_coverage_cell`.
+
+## Exploration (M3.2b)
+
+`scourge map` reads Teapot's site map (the sessions seen on each node),
+parameter inventory and authorization matrix (each column's latest
+comparison) through the passive adapter, and maps each captured route to
+the declared resources through the registry's documented routes (compiled
+entries plus the bound operator registry).
+
+Only the authorization matrix names whose object a request reached. A
+matrix cell explores the coverage cell `owner=O, actor=X` when all of these
+hold:
+
+- its state is `same`, `different`, `denied` or `own-data`;
+- its comparison reference (the cell's `reference`, else the row's) is the
+  `session` of a declared principal `O`;
+- its column is the `session` of a declared principal `X` with `X != O`,
+  or the `anon` column, which explores `owner=O` with no login;
+- the route is a read route (for a read cell) or a write route (for a write
+  cell) of the resource, and the captured segment at the registry's key
+  position is a Teapot placeholder such as `{uuid}`. A literal there
+  (`/orders/new`) is no item request. A route keyed by a query parameter
+  explores only when Teapot's parameter inventory shows that parameter on
+  the route; otherwise the map adds a limit.
+
+The `reference` state explores nothing: it is the owner's own request.
+Site-map sessions name no owner, so they only feed `principals_seen`. No
+login is seen only from the explicit `anon` session or the matrix's `anon`
+column; a node with an empty session list is traffic of unknown
+attribution, and the map lists it as a limit. The verifier's sessions,
+sessions no principal declares, and the session of a principal that
+declares no `verifier_session` (it shares its session with the verifier)
+never count. They are listed in `unmapped_sessions` with the reasons
+`verifier_session`, `undeclared` and `shared_with_verifier`. The verifier's
+traffic counts only through its published runs.
+
+`explored` sits just above `untested`: it never replaces a blocked lead, a
+test result or a finding, and a visited route never makes a cell tested.
+Each cell lists the matrix rows that explored it, with the route, the
+column, the reference and the state, whatever its state. `scourge coverage`
+reads no Teapot and never marks a cell `explored`.
