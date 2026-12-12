@@ -228,3 +228,88 @@ Nothing else in this rule changes: H2 (Amendment 1), the ledger, allocation, est
 margins, gates and the decision for M3 stand as approved.
 
 - [x] Approved by the owner as drafted, 2026-12-07, before any scored Tier 1 trial.
+
+## Amendment 3 (preregistered 2026-12-08): Tier 1 round 2
+
+**Status:** binding; the owner approved its content on 2026-12-08 (bn-36n2): measurement changes
+only, thresholds unchanged. It was approved before the round-2 corpus fingerprint was recorded and
+before any round-2 trial. Under the status note at the top of this rule it is a new preregistration
+with a new date. The round-2 report shows §1, Amendments 1–2 and this amendment side by side.
+
+**Reason.** Round 1 left the benefit unestablished, and its diagnosis
+([`docs/adr/tier1-diagnosis.md`](../docs/adr/tier1-diagnosis.md)) attributes most failures to the
+measurement and the interface, not to the model:
+- a verified Scourge lead could not be carried into a replayable report;
+- the referee mishandled cited keys and routes;
+- the agent accounts files mislabelled credentials;
+- H1's endpoint died for 43 of 72 trials, which were recorded as completed.
+
+Round 2 re-measures after those causes were fixed
+([`docs/adr/m3-recut.md`](../docs/adr/m3-recut.md), M3.0). It answers the same question, under the
+same thresholds.
+
+**Changes to §1 (combinations).**
+- **H2:** as in Amendment 1, Claude Code.
+- **H1:** as in Amendment 2, Qwen4. It runs only if its endpoint answers the runner's preflight at
+  launch; the owner does not bring the endpoint up for the round. The runner probes each combination's
+  endpoint before every trial, without a model call. It records a trial whose endpoint is dead, or
+  whose model produced no output after failed requests, as `error` (`model_endpoint_unavailable`),
+  never as a completed miss. After 3 consecutive endpoint errors it marks the combination's remaining
+  trials `not_reached` (bn-18b4). If H1 is not run, it is reported as not run.
+
+**Change to §3 (spend cap).** None is set. Claude Code runs on the owner's subscription and the H1
+endpoint is billed by the hour, so neither has a per-trial cost to cap. The ledger header records "no
+cap". The round is bounded by the per-trial budget (Amendment 1).
+
+**Corpus.** The same packages as round 1. They were kept from round-1 agents (each trial is a cold
+session), and reusing them keeps round 2 comparable. No package file changed: at round-2 freeze every family
+tree digest equals its round-1 (r7f) digest, so the corpus fingerprint is unchanged. The accounts-file fix
+(bn-s6xw) is in the harness, which now writes each credential the way the target takes it; it is covered by
+the self-test fingerprint, not the corpus fingerprint. The list of cases not verifiable in C is re-declared
+at freeze by re-running the real `scourge verify` screens against the Scourge build being run.
+
+**Task materials.** Version `tier1-materials.v2` (bn-wtr6):
+- the report template states the key form;
+- every cited object must stay in place until the run ends;
+- a claim without the target's real key counts as unsupported;
+- arm C is told to cite a Scourge-held reproduction by its lead and key.
+
+Every run record carries the version.
+
+**Change to §4 (grading).** Grading is by referee replay v2 (bn-1zpr), identical in every arm except
+for the held-object rule below:
+- cited keys are normalised against the registry's key pattern;
+- every documented, key-holding read route is replayed;
+- a supporting read must show a canary of the required form; a canary the request itself carries counts only on a 2xx reply (bn-b13h, bn-25ko);
+- a cited `object_id` that is not a replayable key is graded unsupported and counted as `unreplayable`.
+
+In arm C, a claim may also be supported by the object Scourge held after a verified run (bn-23m6). This
+applies only when every one of these holds:
+- the claim names its own Scourge lead;
+- custody was isolated;
+- the cited key and canaries equal the held object's;
+- a claimed reader fits the exposed reader role;
+- no other claim already used that object.
+
+Estimand 1 is defined and decided as in §4. Alongside it the report gives row **1s**, estimand 1 with
+held support counted as unsupported. Row 1s is reported, not decided on.
+
+**Scourge build.** The round runs the build frozen at round-2 freeze. Its M3.0 changes include:
+- the held reproduction (bn-23m6);
+- lead-named alternate read routes (bn-b9xy);
+- sent-value create keys (bn-di4p);
+- acting-principal read routes (bn-3msb).
+
+The build is recorded in the ledger header.
+
+**Self-test.** The self-test is re-run on the frozen build and the frozen corpus, and must pass, before
+the first scored round-2 trial. Its scripted agent now exercises referee support on the alternate and
+container routes, and its liveness probe binds container routes (bn-3124).
+
+**Pooling.** No round-1 result is pooled with or compared to a round-2 cell.
+
+Nothing else in this rule changes: the ledger, allocation (§3, except the cap), the estimands, the
+interval, the minimum useful effect, the discovery margin, the gates (§5) and the decision for M3 (§6)
+stand as approved.
+
+- [x] Content approved by the owner, 2026-12-08: measurement changes only, thresholds unchanged.

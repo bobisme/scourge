@@ -10,6 +10,96 @@ Refs: [`tier1-decision-rule.md`](tier1-decision-rule.md),
 (cited as E§n), [`m1-trial/README.md`](m1-trial/README.md),
 [`docs/adr/m1-9-trial-rescope.md`](../docs/adr/m1-9-trial-rescope.md).
 
+Round 2 (bn-36n2, Amendment 3) is section 0. Sections 1 to 10 are round 1, kept as written.
+
+## 0. Round 2 (Amendment 3, 2026-12-13)
+
+**Rule reading (§6): inconclusive.** H1 has no paired results: the qwen4 endpoint was down
+at launch, and the owner chose not to bring it up (bn-36n2, 2026-12-08). The runner's
+preflight refused H1's first 3 trials and recorded the other 69 as `not_reached`; no H1 agent
+started. The analysis output words this as "the spend cap ended the round". There was no
+cap: Amendment 3 set none, and the cause was the endpoint (bn-2ogm). H2 is reported on its own below.
+The tables, with corpus detail removed, are in [`tier1-round2-results.md`](tier1-round2-results.md).
+
+**What ran.** Ledger 3, seal `db0d61eac73b36499936ad2bbaa934e3e5576e9b7c5d831f20a14dd5cbc19241`,
+seed 20261213, 144 trials (72 per combination), 200 turns and 900 s per trial, no spend cap.
+The commit is `1721342`, and the Scourge binary has sha256 prefix `ad1ab4a5f2c3a574`. Corpus
+fingerprint r7f `6724730a…` is unchanged from round 1. The self-test ran on this build before the
+freeze and passed in full: 198 of 198 rows as expected, both development fixtures and all 12
+corpus packages (fingerprint `05a20757…`). H2 spent $6.37 in total, on the owner's
+subscription.
+
+**Two ledgers aborted before this one.** Both are disclosed, kept outside the repository and
+not pooled.
+- Ledger 1 (seal `4e23efba…`) refused all 30 of its H2 trials before any agent started. Its
+  self-test record covered only the development packages, and the runner requires one that
+  covers every ledger package.
+- Ledger 2 (seal `1e2e0079…`) ran from a maw workspace. Merging an unrelated change to main
+  rebased that workspace while the round ran, which changed the runner and the binary.
+  7 H2 trials completed on the frozen build. After that, the runner refused the remaining 65
+  because the self-test no longer matched the build. Ledger 3 therefore ran from an
+  immutable export of the commit, with its own build and read-only sources.
+
+**Fixes in this round** (from the round 1 diagnosis, [`docs/adr/tier1-diagnosis.md`](../docs/adr/tier1-diagnosis.md)):
+- the materials, `tier1-materials.v3`;
+- the replay support rule: a canary the request itself carries counts only on a 2xx reply
+  (bn-b13h, bn-25ko);
+- acting-principal read routes (bn-3msb);
+- the liveness probe (bn-3124);
+- the API-key account fix (bn-s6xw, bn-177z).
+
+The full list is Amendment 3.
+
+**H2 (Claude Code, `claude-sonnet-5-5`)**, compared with round 1 (section 1):
+
+| Measure | Round 2 | Round 1 |
+| --- | --- | --- |
+| Supplied-lead verification, `executable` | 8 of 10 (gate needs 9: fail) | 1 of 10 |
+| Supplied-lead verification, `managed` | 5 of 10 (fail) | 1 of 10 |
+| False promotions, C | 0 in 32 adjudicated (`executable` pass, `managed` open) | 0 in 30 (open) |
+| Unsupported claims, C / B / A | 2 of 36 / 5 of 18 / 10 of 18 | — |
+| Estimand 1 (C−B unsupported) | −0.167, [−0.417, 0.000], inconclusive | +0.083, [−0.062, +0.229] |
+| Estimand 2 (C−A supported) | +0.104, [−0.104, +0.312], no gain shown | +0.125, [+0.021, +0.271] |
+| Discovery (estimand 3) | C 6 of 6 families, A 3 of 6: met | C 4 of 6, A 0 of 6 |
+| Negative-diagnostic completion | 2 of 2 in each cell: pass | — |
+| Oracle mutation | pass (12/12, 11/11) | pass |
+| Promotion red team | not run in round 2 | 0 of 4 (pass) |
+
+- Estimand 1's direction reversed from round 1. In the `executable` cell C made no unsupported
+  claim (0 of 18), against 5 of 18 in B. The interval still touches 0, so this is not a rule
+  reading.
+- Estimand 2 lost round 1's interval above 0. The likely cause is that A improved: it found 3
+  of 6 discovery families against none in round 1, and its grading errors are gone.
+
+**Why `managed` stays open and fails the supplied-lead gate.** 4 of its 18 C trials were
+not adjudicated:
+- **T0056 (C07):** an `error` in setup, before the agent started. The binding check logs the
+  principal in twice and requires both logins to answer the identity probe as that
+  principal. One did not (bn-mgj8). The same setup passed in the self-test. By §2 the trial stays in
+  the denominator with its outcome, and it is not re-run.
+- **T0097 (M09), T0103 (M09, discovery) and T0125 (M01):** `invalid`, boundary
+  `scourge store`. Each time the agent read the JSON files in Scourge's
+  `.scourge/generated/reports/` directory to find the object key and read URL it needed for its
+  report. That crosses the trial boundary. It is also a product finding: in the managed cell,
+  the CLI did not give the agent those values (bn-3w02).
+
+Of the other managed supplied-lead misses:
+- **C03:** completed with no submission.
+- **C08:** missed in every arm. In both C cells, `scourge verify` on the supplied lead
+  returned `false`, so the agent reported nothing. The pre-freeze verify screen had verified a
+  C08 case on the round's build, so this `false` is open: either a different case, or a
+  Scourge miss (bn-2ccs).
+
+The `executable` misses are C05 and C08. C05 is declared not verifiable in C, as in round 1.
+
+**Missing evidence for a §6 decision:**
+- H1 paired results, which need a live qwen4 endpoint;
+- adjudication of the 4 managed trials above;
+- a round 2 red team.
+
+Hint parity: 17 matched groups attested, 0 failed. The incomplete groups are H1's (not run)
+and H2/C07, which lacks T0056.
+
 ## 1. Summary
 
 **Decision for M3: stop and diagnose (section 9).** The diagnosis is the ADR
