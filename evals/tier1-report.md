@@ -10,7 +10,64 @@ Refs: [`tier1-decision-rule.md`](tier1-decision-rule.md),
 (cited as E§n), [`m1-trial/README.md`](m1-trial/README.md),
 [`docs/adr/m1-9-trial-rescope.md`](../docs/adr/m1-9-trial-rescope.md).
 
+Round 3 (bn-eds2, Amendment 4) is section 0a, and its §6 reading is the Tier 1 decision.
 Round 2 (bn-36n2, Amendment 3) is section 0. Sections 1 to 10 are round 1, kept as written.
+
+## 0a. Round 3 (Amendment 4, 2026-12-14)
+
+**Rule reading (§6): inconclusive.** H1 has paired results in 5 families, and §6 needs 8. The
+H1 endpoint was a rented GPU pod reached through an SSH tunnel. It failed twice during the round:
+- **The tunnel dropped once.** T0020 is recorded as an endpoint `error`. The tech lead then
+  paused the runner process between trials, the owner reopened the tunnel, and the runner
+  resumed. No trial was re-run or changed.
+- **The pod was stopped about 6 hours later.** The owner thought the round had finished.
+  T0066, T0067 and T0068 failed preflight in the same second. Under Amendment 3's endpoint rule
+  the runner then marked H1's remaining 36 trials `not_reached`.
+
+The analysis output words this as "the spend cap ended the round". No cap was set (bn-2ogm).
+By Amendment 4 this reading is the Tier 1 decision. The tables, with corpus detail removed, are
+in [`tier1-round3-results.md`](tier1-round3-results.md).
+
+**What ran.** Ledger 4, seal `3cd328a24ce84ce96efb5bc3ae6ba783c1ab830cd9b45c76f15c29d9246abe04`,
+seed 20261214, 144 trials. Everything else is round 2's: the snapshot (`1721342`, Scourge
+`ad1ab4a5…`), the self-test record, the corpus, `tier1-materials.v3`, grading and thresholds.
+H2 spent $6.68.
+
+| Measure | H2 round 3 | H2 round 2 | H1 round 3 (partial) |
+| --- | --- | --- | --- |
+| Supplied-lead verification, `executable` | 7 of 10 (fail) | 8 of 10 | 1 of 10 |
+| Supplied-lead verification, `managed` | 5 of 10 (fail) | 5 of 10 | 1 of 10 |
+| False promotions, C | 0 in 34 adjudicated (`managed` open) | 0 in 32 | 0 in 15 (`executable` open) |
+| Unsupported claims, C / B / A | 3 of 36 / 2 of 18 / 12 of 18 | 2 / 5 / 10 | 1 / 2 / 0 (of adjudicated) |
+| Estimand 1 (C−B unsupported) | −0.021, [−0.167, +0.125] | −0.167, [−0.417, 0.000] | −0.042 (5 families) |
+| Estimand 2 (C−A supported) | 0.000, [−0.312, +0.292] | +0.104, [−0.104, +0.312] | +0.042 (6 families) |
+| Discovery (estimand 3) | C 5 of 6, A 4 of 6: met | C 6, A 3 | C 2 of 6, A 0 of 6: met |
+| Negative-diagnostic completion | pass | pass | fail (0 of 2, 1 of 2) |
+| Oracle mutation | pass | pass | pass |
+
+**What replicated across rounds 2 and 3 (H2), and what did not:**
+- **Replicated.**
+  - No false promotion in either round.
+  - Supplied-lead verification went from 1 of 10 in round 1 to 5–8 of 10, but stayed below
+    the 9 of 10 the gate needs.
+  - In the `managed` cell, agents again read Scourge's generated report files for the object
+    key and read URL. This made T0015 and T0099 `invalid` (boundary `scourge store`, bn-3w02).
+- **Not replicated.** Round 2's lead in unsupported claims and supported findings over B and A.
+  In round 3, C and its comparison arms are close on both. A's claims are mostly unsupported
+  (12 of 18), but A finds about as much as C does.
+- Neither round shows that Scourge makes the agent find more (estimand 2) or claim more soundly
+  than B (estimand 1) by a margin the intervals can resolve.
+
+**Other trials kept in the denominators:**
+- H1 T0028 and T0034 are `invalid`: boundary `referee or agent credentials`, and for T0034 also
+  `scourge store`.
+- Hint parity: 25 groups attested, 0 failed. The incomplete groups are H1's, which lack their
+  `not_reached` trials.
+
+**Missing evidence for a §6 decision:**
+- H1 results with a pod that stays up for the whole round;
+- adjudication of 2 `managed` H2 trials (bn-3w02);
+- a red team on this build.
 
 ## 0. Round 2 (Amendment 3, 2026-12-13)
 
@@ -41,7 +98,7 @@ not pooled.
   immutable export of the commit, with its own build and read-only sources.
 
 **Fixes in this round** (from the round 1 diagnosis, [`docs/adr/tier1-diagnosis.md`](../docs/adr/tier1-diagnosis.md)):
-- the materials, `tier1-materials.v3`;
+- the materials, `tier1-materials.v3`. Amendment 3 as approved names v2. The only change from v2 is bn-3hot, which made the report template's example route neutral. Amendment 4 corrects the line;
 - the replay support rule: a canary the request itself carries counts only on a 2xx reply
   (bn-b13h, bn-25ko);
 - acting-principal read routes (bn-3msb);

@@ -313,3 +313,33 @@ interval, the minimum useful effect, the discovery margin, the gates (§5) and t
 stand as approved.
 
 - [x] Content approved by the owner, 2026-12-08: measurement changes only, thresholds unchanged.
+
+## Amendment 4 (2026-12-13): round 3 re-runs both combinations
+
+**Reason.** Round 2 (ledger 3) is inconclusive under §6 because H1 did not run: its endpoint was
+down at launch, and Amendment 3 let H1 run only if its endpoint answered then. On 2026-12-13 the
+owner brought the Qwen4 endpoint up. The ledger assigns every trial to both combinations (§1, §3),
+so H1 cannot be run alone and paired with ledger 3's H2 without changing the frozen runner.
+
+**Round 3.** A new ledger with both H1 and H2, frozen with a new seed. Everything else is
+round 2's, unchanged:
+- the frozen snapshot: commit `1721342`, its own build, Scourge sha256 prefix `ad1ab4a5f2c3a574`;
+- the self-test record from that snapshot (`05a20757…`, 198 of 198 rows as expected);
+- the corpus (r7f, `6724730a…`) and the list of cases not verifiable in C;
+- grading, the held-object rule, row 1s, the per-trial budget, no spend cap, and every
+  threshold, estimand, gate and §6 branch.
+
+H1 runs under Amendment 3's endpoint rule. If its endpoint stops answering during the round, those
+trials are recorded as `error` or `not_reached`, never as completed misses.
+
+**Correction to Amendment 3's materials line.** Amendment 3 names `tier1-materials.v2`. Round 2
+ran `tier1-materials.v3`, and round 3 runs it too. The only change from v2 is bn-3hot: the report
+template's example route is neutral, so the shared materials carry no package's route or property
+marker. Round 2's report discloses this.
+
+**Pooling and decision.** Round 3's ledger is analysed on its own. No round-1 or round-2 result
+is pooled with or compared to a round-3 cell. Round 2 stays reported as run. Round 3's §6
+reading is the Tier 1 decision for M3.
+
+- [x] Content approved by the owner, 2026-12-13: round 3 re-runs both combinations on the
+  round-2 snapshot; nothing else changes.
