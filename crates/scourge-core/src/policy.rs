@@ -7,7 +7,8 @@ use crate::{
     canonical::Sha256Digest,
     declaration::{self, issue, optional, optional_object, string_enum},
     engagement::{
-        AccessAudience, FetchAudience, Label, ManifestRevision, Prose, ResourceRef, VersionRef,
+        AccessAudience, FetchAudience, Label, ManifestRevision, Prose, ResourceRef, ScriptAudience,
+        VersionRef,
     },
     template::{ClaimClass, OracleScope, Templates},
     wire::{Custody, Exposure, Timestamp, deserialize_object},
@@ -402,6 +403,36 @@ impl Policy {
             FetchAudience::None => false,
             FetchAudience::Authenticated => authenticated,
             FetchAudience::Public => true,
+        };
+        if allowed {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied
+        }
+    }
+
+    /// Whether the engagement allows the actor to make script run in another
+    /// principal's browser session through the stored-script surface
+    /// `script`: the policy reading of a `true` `web.stored-script.v1` result
+    /// (docs/adr/browser-observer.md). `authenticated` is false for a run with
+    /// no login. An unset `scripters`, or a surface the engagement does not
+    /// declare, is no rule.
+    pub fn allows_script(
+        manifest: &ManifestRevision,
+        script: &Label,
+        authenticated: bool,
+    ) -> PolicyDecision {
+        let Some(scripters) = manifest
+            .scripts()
+            .get(script)
+            .and_then(|script| script.scripters)
+        else {
+            return PolicyDecision::NoRule;
+        };
+        let allowed = match scripters {
+            ScriptAudience::None => false,
+            ScriptAudience::Authenticated => authenticated,
+            ScriptAudience::Public => true,
         };
         if allowed {
             PolicyDecision::Allowed

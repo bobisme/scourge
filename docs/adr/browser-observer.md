@@ -98,7 +98,14 @@ page = "operation.board.page"
 remove = "operation.posts.delete"
 payload = "img-onerror"              # script-tag | img-onerror | svg-onload
 scripters = "none"                   # none | authenticated | public
+policy = "No user's post may run script in another user's session."
 ```
+
+As built (bn-ntr3), the table also takes a `policy`, as a property and a fetch
+do. The store, field and removal must name one resource, or the declaration
+is malformed. A page has at most eight actions and at most one `{id}`. The
+draft writes no `[script]` table, because only the operator knows which field
+a page renders.
 
 `scripters` is the audience that may make script run in another principal's
 session. `none` admits nobody. If it is unset, no policy rule applies and a

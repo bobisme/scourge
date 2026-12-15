@@ -76,7 +76,7 @@ struct RawExploration {
 #[serde(deny_unknown_fields)]
 struct RawRegistry {
     /// An absolute path, outside the inspected tree, of a file holding the
-    /// `identity`, `resources` and `fetches` tables instead of this table
+    /// `identity`, `resources`, `fetches` and `pages` tables instead of this table
     /// holding them.
     #[serde(default)]
     file: Option<PathBuf>,
@@ -86,6 +86,8 @@ struct RawRegistry {
     resources: BTreeMap<String, registry::ResourceDecl>,
     #[serde(default)]
     fetches: BTreeMap<String, registry::FetchDecl>,
+    #[serde(default)]
+    pages: BTreeMap<String, registry::PageDecl>,
 }
 
 #[derive(Deserialize)]
@@ -306,6 +308,10 @@ const FIELDS: &[&str] = &[
     "fetches",
     "url_field",
     "benign",
+    "pages",
+    "actions",
+    "click",
+    "wait_ms",
     "setup",
     "bind",
     "subject",
@@ -337,6 +343,7 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
                             | "alt_reads"
                             | "extra"
                             | "fetches"
+                            | "pages"
                             | "bind"
                     );
                     parts.push(key.clone());
@@ -973,12 +980,18 @@ fn check_exploration(
 /// The operator's registry entries, inline or from the file the table names
 /// (outside the inspected tree), validated and pinned with their digest.
 fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry, RuntimeRefusal> {
-    let (identity, resources, fetches) = match declared.file {
-        None => (declared.identity, declared.resources, declared.fetches),
+    let (identity, resources, fetches, pages) = match declared.file {
+        None => (
+            declared.identity,
+            declared.resources,
+            declared.fetches,
+            declared.pages,
+        ),
         Some(path) => {
             if declared.identity.is_some()
                 || !declared.resources.is_empty()
                 || !declared.fetches.is_empty()
+                || !declared.pages.is_empty()
             {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
@@ -1016,11 +1029,12 @@ fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry,
                         "invalid, missing or unknown field",
                     )
                 })?;
-            (body.identity, body.resources, body.fetches)
+            (body.identity, body.resources, body.fetches, body.pages)
         }
     };
     OperatorRegistry::from_decls(identity, resources)
         .and_then(|registry| registry.with_fetches(fetches))
+        .and_then(|registry| registry.with_pages(pages))
         .map_err(|entry| {
             refuse(
                 entry.code,
@@ -1039,6 +1053,8 @@ struct RawRegistryFile {
     resources: BTreeMap<String, registry::ResourceDecl>,
     #[serde(default)]
     fetches: BTreeMap<String, registry::FetchDecl>,
+    #[serde(default)]
+    pages: BTreeMap<String, registry::PageDecl>,
 }
 
 /// Every operation, resource and selector reference the engagement names must
@@ -1101,6 +1117,14 @@ fn check_declared_operations(
             return Err(unregistered(
                 format!("engagement.fetch.{}.operation", label.as_str()),
                 "names a fetch route the registry does not register",
+            ));
+        }
+    }
+    for (label, script) in draft.scripts() {
+        if let Some((key, problem)) = registry.script_gap(script, operator) {
+            return Err(unregistered(
+                format!("engagement.script.{}.{key}", label.as_str()),
+                problem,
             ));
         }
     }

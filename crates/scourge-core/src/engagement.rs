@@ -39,6 +39,27 @@ string_enum! {
     }
 }
 
+// Who may make script run in another principal's browser session through a
+// stored field (docs/adr/browser-observer.md). As for a fetch, owner and group
+// mean nothing here, so this is not an `AccessAudience`.
+string_enum! {
+    pub enum ScriptAudience {
+        None => "none",
+        Authenticated => "authenticated",
+        Public => "public",
+    }
+}
+
+// The fixed payload shapes the verifier builds from a round's token. The
+// agent never writes a payload.
+string_enum! {
+    pub enum ScriptPayload {
+        ScriptTag => "script-tag",
+        ImgOnerror => "img-onerror",
+        SvgOnload => "svg-onload",
+    }
+}
+
 string_enum! {
     pub enum ReportAudience {
         Internal => "internal",
@@ -211,6 +232,31 @@ pub struct FetchProperty {
     pub policy: Prose,
 }
 
+/// A stored field another principal's browser renders on a registered page:
+/// the claim surface of `web.stored-script.v1`. The stimulus is a create of
+/// a registry resource with a payload in one field, so the pairing of store,
+/// field, page and removal is the engagement's, not the registry's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptProperty {
+    /// `operation.NAME.create`, for the registry resource `NAME`.
+    pub store: OperationRef,
+    /// `selector.NAME.FIELD`: a registered field of the same resource.
+    pub field: SelectorRef,
+    /// `operation.PAGE.page`, for the registry's `pages.PAGE`.
+    pub page: OperationRef,
+    /// `operation.NAME.delete`: the same resource's removal.
+    pub remove: OperationRef,
+    pub payload: ScriptPayload,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scripters: Option<ScriptAudience>,
+    pub policy: Prose,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
@@ -229,6 +275,14 @@ struct Declaration {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     fetch: BTreeMap<Label, FetchProperty>,
+    /// Absent from an engagement with no stored-script surface, so its digest
+    /// is the one it always had.
+    #[serde(
+        default,
+        deserialize_with = "objects",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    script: BTreeMap<Label, ScriptProperty>,
 }
 
 string_enum! {
@@ -294,7 +348,7 @@ impl Declaration {
             }
         }
 
-        if self.property.is_empty() && self.fetch.is_empty() {
+        if self.property.is_empty() && self.fetch.is_empty() && self.script.is_empty() {
             return Err(issue("property", Issue::InvalidEntries));
         }
         for (label, fetch) in &self.fetch {
@@ -303,6 +357,23 @@ impl Declaration {
             }
             if fetch_name(&fetch.operation).is_none() {
                 return Err(issue("fetch.*.operation", Issue::InvalidShape));
+            }
+        }
+        for (label, script) in &self.script {
+            if self.property.contains_key(label) || self.fetch.contains_key(label) {
+                return Err(issue("script", Issue::InvalidEntries));
+            }
+            let Some(resource) = operation_name(&script.store, "create") else {
+                return Err(issue("script.*.store", Issue::InvalidShape));
+            };
+            if script_field(&script.field, resource).is_none() {
+                return Err(issue("script.*.field", Issue::InvalidShape));
+            }
+            if page_name(&script.page).is_none() {
+                return Err(issue("script.*.page", Issue::InvalidShape));
+            }
+            if operation_name(&script.remove, "delete") != Some(resource) {
+                return Err(issue("script.*.remove", Issue::InvalidShape));
             }
         }
         for property in self.property.values() {
@@ -375,6 +446,10 @@ impl EngagementDraft {
 
     pub fn fetches(&self) -> &BTreeMap<Label, FetchProperty> {
         &self.declaration.fetch
+    }
+
+    pub fn scripts(&self) -> &BTreeMap<Label, ScriptProperty> {
+        &self.declaration.script
     }
 
     pub fn accept(self, pass: PassPin<'_>) -> Result<ManifestRevision, DeclarationError> {
@@ -594,6 +669,10 @@ impl ManifestRevision {
         &self.content.declaration.fetch
     }
 
+    pub fn scripts(&self) -> &BTreeMap<Label, ScriptProperty> {
+        &self.content.declaration.script
+    }
+
     /// Compare an adapter verdict before dispatching any new run.
     pub fn check_new_run(
         &self,
@@ -620,4 +699,29 @@ pub fn fetch_name(operation: &OperationRef) -> Option<&str> {
         .strip_prefix("operation.")?
         .strip_suffix(".fetch")?;
     (!name.is_empty() && !name.contains('.')).then_some(name)
+}
+
+/// The registry page an `operation.NAME.page` reference names: `NAME`.
+pub fn page_name(operation: &OperationRef) -> Option<&str> {
+    operation_name(operation, "page")
+}
+
+/// `NAME` of `operation.NAME.<verb>`, when `NAME` is one segment.
+fn operation_name<'a>(operation: &'a OperationRef, verb: &str) -> Option<&'a str> {
+    let name = operation
+        .as_str()
+        .strip_prefix("operation.")?
+        .strip_suffix(verb)?
+        .strip_suffix('.')?;
+    (!name.is_empty() && !name.contains('.')).then_some(name)
+}
+
+/// `FIELD` of `selector.RESOURCE.FIELD`, when `FIELD` is one segment.
+fn script_field<'a>(selector: &'a SelectorRef, resource: &str) -> Option<&'a str> {
+    let field = selector
+        .as_str()
+        .strip_prefix("selector.")?
+        .strip_prefix(resource)?
+        .strip_prefix('.')?;
+    (!field.is_empty() && !field.contains('.')).then_some(field)
 }

@@ -600,6 +600,84 @@ fn a_fetch_route_binds_from_the_registry_and_an_engagement_fetch_must_name_one()
     );
 }
 
+const GADGET_PAGE: &str = r##"
+[registry.pages.gadget-view]
+path = "/edge/gadgets/{id}/view"
+actions = [{ click = "#show" }, { wait_ms = 250 }]
+"##;
+
+/// The gadgets engagement with a stored-script surface
+/// (docs/adr/browser-observer.md), with the named keys replaced.
+fn script_declaration(replaced: &[(&str, &str)]) -> String {
+    let mut script = [
+        ("store", "operation.gadgets.create"),
+        ("field", "selector.gadgets.note"),
+        ("page", "operation.gadget-view.page"),
+        ("remove", "operation.gadgets.delete"),
+    ]
+    .map(|(name, reference)| {
+        let reference = replaced
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map_or(reference, |(_, value)| value);
+        format!("{name} = \"{reference}\"\n")
+    })
+    .concat();
+    script.push_str("payload = \"svg-onload\"\nscripters = \"none\"\npolicy = \"No gadget note may run script for another user.\"\n");
+    format!("{}\n[script.gadget_note]\n{script}", gadgets_declaration())
+}
+
+#[test]
+fn a_page_binds_from_the_registry_and_an_engagement_script_must_name_registered_keys() {
+    // Accepted: the run stops at the first step that would run anything.
+    let op = Operator::new();
+    fs::write(&op.declaration, script_declaration(&[])).unwrap();
+    op.write_runtime(&format!("{}{GADGETS}{GADGET_PAGE}", op.runtime_text()));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+
+    // A malformed page is refused by field, before any traffic.
+    let op = Operator::new();
+    fs::write(&op.declaration, script_declaration(&[])).unwrap();
+    op.write_runtime(&format!(
+        "{}{GADGETS}{}",
+        op.runtime_text(),
+        GADGET_PAGE.replace("wait_ms = 250", "wait_ms = 9000")
+    ));
+    op.refused(
+        &op.runtime,
+        2,
+        "SCHEMA_INVALID",
+        "registry.pages.gadget-view.actions.[1]",
+    );
+
+    // Each key the registry does not register, named by the key.
+    let widgets = [
+        ("store", "operation.widgets.create"),
+        ("field", "selector.widgets.note"),
+        ("remove", "operation.widgets.delete"),
+    ];
+    for (key, replaced) in [
+        ("store", &widgets[..]),
+        ("field", &[("field", "selector.gadgets.title")][..]),
+        ("page", &[("page", "operation.other-view.page")][..]),
+    ] {
+        let op = Operator::new();
+        fs::write(&op.declaration, script_declaration(replaced)).unwrap();
+        op.write_runtime(&format!("{}{GADGETS}{GADGET_PAGE}", op.runtime_text()));
+        op.refused_at(
+            "engagement",
+            5,
+            "CAPABILITY_UNAVAILABLE",
+            &format!("engagement.script.gadget_note.{key}"),
+        );
+    }
+}
+
 #[test]
 fn registry_entries_inside_the_inspected_tree_are_refused() {
     let op = Operator::new();

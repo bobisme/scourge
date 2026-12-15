@@ -252,9 +252,10 @@ pub struct Draft {
     /// Whether the properties come from the operator registry bound to the
     /// engagement rather than from the route-shape heuristic.
     pub from_registry: bool,
-    /// Registry resources with no captured route, as `resource.<name>`, and
-    /// registry fetch routes with none, as `operation.<name>.fetch`: no
-    /// traffic, no stanza. Empty without a registry.
+    /// Registry resources with no captured route, as `resource.<name>`,
+    /// registry fetch routes with none, as `operation.<name>.fetch`, and
+    /// registry pages with none, as `operation.<name>.page`: no traffic, no
+    /// stanza. Empty without a registry.
     pub unused_resources: Vec<String>,
     /// Stanzas of a drafted registry property whose route the capture never
     /// saw, such as `property.notes.remove`. The registry still supplies
@@ -587,6 +588,21 @@ fn registry_stanzas(registry: &OperatorRegistry, inventory: &Inventory) -> Draft
             unused_resources.push(format!("operation.{name}.fetch"));
         }
     }
+    // A page is drafted into no stanza: which stored field it renders is the
+    // operator's pairing, written by hand as `[script.<label>]`. A captured
+    // page is still accounted for, and one never captured is listed.
+    for (name, page) in &registry.pages {
+        let mut seen = false;
+        for key in inventory.endpoints.keys().filter(|(path, captured)| {
+            captured.eq_ignore_ascii_case("GET") && route_matches(&page.path, path, false)
+        }) {
+            seen = true;
+            matched.insert(key);
+        }
+        if !seen {
+            unused_resources.push(format!("operation.{name}.page"));
+        }
+    }
     Drafted {
         stanzas,
         fetches,
@@ -804,7 +820,7 @@ fn render(base: &EngagementDraft, drafted: Drafted, from_registry: bool) -> Draf
     }
     if !drafted.unused_resources.is_empty() {
         toml.push_str(
-            "#\n# Registry resources and fetch routes with no captured route (nothing drafted):\n",
+            "#\n# Registry resources, fetch routes and pages with no captured route (nothing drafted):\n",
         );
         for resource in &drafted.unused_resources {
             writeln!(toml, "#   {resource}").unwrap();
@@ -1438,6 +1454,46 @@ mod tests {
         let fetch = &parsed.fetches()[&"webhook_test".parse().unwrap()];
         assert_eq!(fetch.operation.as_str(), "operation.webhook-test.fetch");
         assert!(fetch.fetchers.is_none());
+    }
+
+    // docs/adr/browser-observer.md: a registry page drafts no stanza. A
+    // captured page counts as a matched endpoint; one never captured is
+    // listed as unused.
+    #[test]
+    fn registry_draft_accounts_for_pages_without_drafting_a_script() {
+        let registry = operator(
+            r#"
+            [notes]
+            fields = { title = "title" }
+            read = { method = "GET", path = "/v1/notes/{id}" }
+            create = { method = "POST", path = "/v1/notes", body = "json" }
+            delete = { method = "DELETE", path = "/v1/notes/{id}" }
+            "#,
+        );
+        let page = |path: &str| crate::operator_registry::PageDecl {
+            path: path.into(),
+            ..Default::default()
+        };
+        let registry = registry
+            .with_pages(
+                [
+                    ("board".to_owned(), page("/v1/board/{id}")),
+                    ("home".to_owned(), page("/v1/home")),
+                ]
+                .into(),
+            )
+            .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.add("POST", "/v1/notes", ["title"]);
+        inventory.add("GET", "/v1/notes/{id}", []);
+        inventory.add("GET", "/v1/board/{id}", []);
+        let base = EngagementDraft::parse_toml(BASE).unwrap();
+        let drafted = draft_with(&base, &inventory, Some(&registry));
+        assert_eq!(drafted.properties, ["notes"]);
+        assert_eq!(drafted.unused_resources, ["operation.home.page"]);
+        assert_eq!(drafted.unused_endpoints, 0);
+        assert!(!drafted.toml.contains("[script."), "{}", drafted.toml);
+        assert!(drafted.well_formed, "{}", drafted.toml);
     }
 
     // bn-2pvh: a delete key is part of the registry's delete route, not the

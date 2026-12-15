@@ -44,6 +44,10 @@ const MAX_ALT_READS: usize = 4;
 const MAX_ALT_WRITES: usize = 4;
 const MAX_FETCHES: usize = 8;
 const MAX_BENIGN: usize = 256;
+const MAX_PAGES: usize = 8;
+const MAX_PAGE_ACTIONS: usize = 8;
+const MAX_SELECTOR: usize = 256;
+const MAX_WAIT_MS: u64 = 5000;
 const MAX_KEY: usize = 256;
 const MAX_POINTER_SEGMENTS: usize = 8;
 /// The compiled key and subject location: a top-level `id` member.
@@ -126,6 +130,11 @@ pub struct OperatorRegistry {
     /// so its digest is the one it always had.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetches: BTreeMap<String, Fetch>,
+    /// Pages a victim's browser visits, by name
+    /// (docs/adr/browser-observer.md). Absent from a registry with none, so
+    /// its digest is the one it always had.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<String, Page>,
     pub digest: Sha256Digest,
 }
 
@@ -168,6 +177,46 @@ pub struct FetchDecl {
     pub benign: String,
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+}
+
+/// One step of the fixed victim vocabulary after the page's navigation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PageAction {
+    /// Click the first element a CSS selector matches.
+    Click(String),
+    /// Wait this many milliseconds.
+    WaitMs(u64),
+}
+
+/// A validated page: a `GET` of an HTML document at a path with at most one
+/// `{id}`, the key of the object the stimulus stored, and the actions the
+/// victim's browser performs there after it navigates, in order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PageAction>,
+}
+
+/// One page as the operator wrote it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageDecl {
+    pub path: String,
+    #[serde(default)]
+    pub actions: Vec<PageActionDecl>,
+}
+
+/// One victim action as the operator wrote it: exactly one of its members.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageActionDecl {
+    #[serde(default)]
+    pub click: Option<String>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 /// How a request body is encoded.
@@ -425,6 +474,7 @@ impl OperatorRegistry {
             identity_fields,
             extended,
             fetches: BTreeMap::new(),
+            pages: BTreeMap::new(),
             digest: Sha256Digest::of(b""),
         };
         registry.check()?;
@@ -489,6 +539,39 @@ impl OperatorRegistry {
             );
         }
         self.fetches = fetches;
+        self.check()?;
+        self.digest = self.compute_digest();
+        Ok(self)
+    }
+
+    /// Add the pages as the operator wrote them, validate them and pin the
+    /// registry again.
+    pub fn with_pages(mut self, decls: BTreeMap<String, PageDecl>) -> Result<Self, EntryRefusal> {
+        let mut pages = BTreeMap::new();
+        for (name, decl) in decls {
+            let mut actions = Vec::with_capacity(decl.actions.len());
+            for (index, action) in decl.actions.into_iter().enumerate() {
+                actions.push(match (action.click, action.wait_ms) {
+                    (Some(selector), None) => PageAction::Click(selector),
+                    (None, Some(wait)) => PageAction::WaitMs(wait),
+                    _ => {
+                        return Err(refuse(
+                            ErrorCode::SchemaInvalid,
+                            format!("pages.{}.actions.[{index}]", shown(&name)),
+                            "must be exactly one of click or wait_ms",
+                        ));
+                    }
+                });
+            }
+            pages.insert(
+                name,
+                Page {
+                    path: decl.path,
+                    actions,
+                },
+            );
+        }
+        self.pages = pages;
         self.check()?;
         self.digest = self.compute_digest();
         Ok(self)
@@ -600,6 +683,10 @@ impl OperatorRegistry {
         for (name, fetch) in &self.fetches {
             let json = serde_json::to_string(fetch).unwrap_or_default();
             text.push_str(&format!("\nfetch|{name}|{json}"));
+        }
+        for (name, page) in &self.pages {
+            let json = serde_json::to_string(page).unwrap_or_default();
+            text.push_str(&format!("\npage|{name}|{json}"));
         }
         Sha256Digest::of(text.as_bytes())
     }
@@ -716,7 +803,56 @@ impl OperatorRegistry {
             }
             sharing.push((name, signature));
         }
-        self.check_fetches()
+        self.check_fetches()?;
+        self.check_pages()
+    }
+
+    fn check_pages(&self) -> Result<(), EntryRefusal> {
+        if self.pages.len() > MAX_PAGES {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                "pages",
+                "declares too many pages",
+            ));
+        }
+        for (name, page) in &self.pages {
+            let at = |tail: &str| format!("pages.{}.{tail}", shown(name));
+            if !valid_name(name) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "pages.*",
+                    "is not a page name of lowercase letters, digits and '-'",
+                ));
+            }
+            if !valid_template(&page.path, 0, 1) || page.path.contains(ACTOR_PREFIX) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("path"),
+                    "must be an absolute path of letters, digits and '_.~:-' segments with at most one {id} and no {actor.NAME}",
+                ));
+            }
+            if page.actions.len() > MAX_PAGE_ACTIONS {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("actions"),
+                    "declares more than eight actions",
+                ));
+            }
+            for (index, action) in page.actions.iter().enumerate() {
+                let valid = match action {
+                    PageAction::Click(selector) => valid_selector(selector),
+                    PageAction::WaitMs(wait) => (1..=MAX_WAIT_MS).contains(wait),
+                };
+                if !valid {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        at(&format!("actions.[{index}]")),
+                        "must click a selector of 1 to 256 printable characters, or wait 1 to 5000 ms",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_fetches(&self) -> Result<(), EntryRefusal> {
@@ -2606,6 +2742,14 @@ fn shown(name: &str) -> &str {
     if valid_name(name) { name } else { "*" }
 }
 
+/// A CSS selector the registry declares: printable ASCII, spaces allowed,
+/// at most 256 bytes, not blank.
+fn valid_selector(selector: &str) -> bool {
+    selector.len() <= MAX_SELECTOR
+        && !selector.trim().is_empty()
+        && selector.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
 fn valid_benign(url: &str) -> bool {
     url.len() <= MAX_BENIGN
         && (url.starts_with("http://") || url.starts_with("https://"))
@@ -4245,5 +4389,125 @@ extra = { kind = "ping" }
             .with_fetches([("Bad".to_owned(), fetch_decl(WEBHOOK))].into())
             .unwrap_err();
         assert_eq!(refusal.field, "fetches.*");
+    }
+
+    // -- Pages (docs/adr/browser-observer.md) -------------------------------
+
+    #[derive(Deserialize)]
+    struct Pages {
+        pages: BTreeMap<String, PageDecl>,
+    }
+
+    const BOARD: &str = r##"
+[pages.board]
+path = "/app/board/{id}"
+actions = [{ click = "#show-post" }, { wait_ms = 500 }]
+"##;
+
+    fn with_pages(text: &str) -> Result<OperatorRegistry, EntryRefusal> {
+        let base = OperatorRegistry::build(None, [("gadgets".to_owned(), gadgets())].into())
+            .expect("base registry");
+        let decls: Pages = toml::from_str(text).expect("a page declaration");
+        base.with_pages(decls.pages)
+    }
+
+    #[test]
+    fn a_page_is_pinned_and_absent_from_the_digest_of_a_registry_without_one() {
+        let base = OperatorRegistry::build(None, [("gadgets".to_owned(), gadgets())].into())
+            .expect("base registry");
+        let unchanged = base.clone().with_pages(BTreeMap::new()).expect("no pages");
+        assert_eq!(unchanged.digest, base.digest);
+        assert!(!serde_json::to_string(&unchanged).unwrap().contains("pages"));
+
+        let registry = with_pages(BOARD).expect("page");
+        assert_ne!(registry.digest, base.digest);
+        assert!(registry.intact());
+        let page = &registry.pages["board"];
+        assert_eq!(page.path, "/app/board/{id}");
+        assert_eq!(
+            page.actions,
+            [
+                PageAction::Click("#show-post".into()),
+                PageAction::WaitMs(500)
+            ]
+        );
+        let stored: OperatorRegistry =
+            serde_json::from_str(&serde_json::to_string(&registry).unwrap()).unwrap();
+        assert!(stored.intact());
+        assert_eq!(stored.pages, registry.pages);
+        let mut tampered = stored.clone();
+        tampered.pages.get_mut("board").unwrap().actions.pop();
+        assert!(!tampered.intact());
+
+        let fixed = with_pages("[pages.home]\npath = \"/app/home\"\n").expect("fixed page");
+        assert!(fixed.pages["home"].actions.is_empty());
+    }
+
+    #[test]
+    fn a_page_is_refused_naming_the_field_that_is_wrong() {
+        let long = format!("{{ click = \"#{}\" }}", "a".repeat(256));
+        let nine = ["{ wait_ms = 1 }"; 9].join(", ");
+        let cases = [
+            (
+                "/app/board/{id}",
+                "/app/board/{id}/{id}",
+                "pages.board.path",
+            ),
+            ("/app/board/{id}", "app/board", "pages.board.path"),
+            ("/app/board/{id}", "/u/{actor.login}", "pages.board.path"),
+            (
+                "{ wait_ms = 500 }",
+                "{ wait_ms = 5001 }",
+                "pages.board.actions.[1]",
+            ),
+            (
+                "{ wait_ms = 500 }",
+                "{ wait_ms = 0 }",
+                "pages.board.actions.[1]",
+            ),
+            (
+                "{ click = \"#show-post\" }",
+                "{ click = \" \" }",
+                "pages.board.actions.[0]",
+            ),
+            (
+                "{ click = \"#show-post\" }",
+                "{ click = \"#a\\n\" }",
+                "pages.board.actions.[0]",
+            ),
+            (
+                "{ click = \"#show-post\" }",
+                long.as_str(),
+                "pages.board.actions.[0]",
+            ),
+            (
+                "{ click = \"#show-post\" }",
+                "{ click = \"#a\", wait_ms = 1 }",
+                "pages.board.actions.[0]",
+            ),
+            (
+                "{ click = \"#show-post\" }",
+                "{}",
+                "pages.board.actions.[0]",
+            ),
+            (
+                "[{ click = \"#show-post\" }, { wait_ms = 500 }]",
+                &format!("[{nine}]"),
+                "pages.board.actions",
+            ),
+        ];
+        for (from, to, field) in cases {
+            let text = BOARD.replace(from, to);
+            assert_ne!(text, BOARD, "{to}");
+            let refusal = with_pages(&text).unwrap_err();
+            assert_eq!(refusal.field, field, "{to}");
+            assert_eq!(refusal.code, ErrorCode::SchemaInvalid, "{to}");
+        }
+        let refusal = with_pages(&BOARD.replace("pages.board", "pages.Board")).unwrap_err();
+        assert_eq!(refusal.field, "pages.*");
+        let many: String = (0..9)
+            .map(|index| format!("[pages.p{index}]\npath = \"/p\"\n"))
+            .collect();
+        assert_eq!(with_pages(&many).unwrap_err().field, "pages");
     }
 }

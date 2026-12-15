@@ -991,6 +991,51 @@ malformed route by field (`registry.fetches.webhook-test.benign`). The
 registry digest covers each fetch route. The oracle is not built yet, so no
 lead can name a fetch route.
 
+##### Pages and stored-script surfaces
+
+A page is a `GET` of an HTML document where a victim's browser looks. It is
+part of the claim surface of the planned browser oracle
+`web.stored-script.v1`
+([`docs/adr/browser-observer.md`](docs/adr/browser-observer.md)). The registry
+declares it under `pages`, with the victim's actions after the navigation from
+a fixed vocabulary. No other action exists, and no agent-written or
+operator-written script runs in the page:
+
+```toml
+[registry.pages.board]               # operation.board.page
+path = "/app/board/{id}"             # at most one {id}: the key of the stored object; no {actor.NAME}
+actions = [
+  { click = "#show-post" },          # a CSS selector, 1 to 256 printable characters
+  { wait_ms = 500 },                 # 1 to 5000
+]                                    # at most eight actions
+```
+
+The engagement pairs a registry resource's create, one of its registered
+fields, a page and the same resource's delete in its own `[script.LABEL]`
+table:
+
+```toml
+[script.board_post]                  # in the engagement
+store = "operation.posts.create"
+field = "selector.posts.body"        # a registered field of the store's resource
+page = "operation.board.page"
+remove = "operation.posts.delete"    # the store's resource's delete
+payload = "img-onerror"              # script-tag | img-onerror | svg-onload
+scripters = "none"                   # none | authenticated | public; unset admits no rule
+policy = "No user's post may run script in another user's session."
+```
+
+The verifier builds the payload from `payload` and the round's token. The
+agent never writes it. A field or removal of another resource than the store's
+is refused as malformed (`script.*.field`). Binding refuses a key that names
+nothing registered (`CAPABILITY_UNAVAILABLE` at
+`engagement.script.board_post.page`) and a malformed page by field
+(`registry.pages.board.actions.[1]`). The registry digest covers each page.
+The draft writes no `[script]` table, because only the operator knows which
+field a page renders. It counts a captured page as accounted for and lists a
+page it never saw as `operation.NAME.page`. The oracle is not built yet, so no
+lead can name a script surface.
+
 #### Draft the properties
 
 An engagement names what it tests in one `[property.LABEL]` table per record

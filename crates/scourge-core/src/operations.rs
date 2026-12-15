@@ -702,6 +702,52 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// The first key of a stored-script stanza that names nothing this
+    /// registry registers, with the reason, or `None` when every key resolves
+    /// (docs/adr/browser-observer.md). The store is a resource's create, the
+    /// field one of that resource's registered fields, the removal the same
+    /// resource's delete, and the page one of the operator registry's pages.
+    pub fn script_gap(
+        &self,
+        script: &crate::engagement::ScriptProperty,
+        operator: Option<&crate::operator_registry::OperatorRegistry>,
+    ) -> Option<(&'static str, &'static str)> {
+        let Some(spec) = self
+            .specs
+            .iter()
+            .find(|spec| spec.plant == script.store.as_str())
+        else {
+            return Some((
+                "store",
+                "names a create operation the registry does not register",
+            ));
+        };
+        if !expected_fields(spec)
+            .iter()
+            .any(|field| field == script.field.as_str())
+        {
+            return Some((
+                "field",
+                "names a field the store's resource does not register",
+            ));
+        }
+        let page = crate::engagement::page_name(&script.page);
+        if !page
+            .is_some_and(|page| operator.is_some_and(|registry| registry.pages.contains_key(page)))
+        {
+            return Some(("page", "names a page the registry does not register"));
+        }
+        if spec.remove != script.remove.as_str() {
+            return Some((
+                "remove",
+                "is not the registered removal operation of the store's resource",
+            ));
+        }
+        None
+    }
+}
+
 impl crate::template::OperationMethods for Registry {
     fn method(&self, operation: &crate::engagement::OperationRef) -> Option<Method> {
         self.method_of(operation.as_str())

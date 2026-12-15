@@ -207,6 +207,14 @@ def engagement_links(document):
     for name, property_record in document.get("property", {}).items():
         if "writers" in property_record and "write" not in property_record:
             raise Invalid(f"property.{name}.writers: a write rule requires a write operation")
+    for name, script in document.get("script", {}).items():
+        if name in document.get("property", {}) or name in document.get("fetch", {}):
+            raise Invalid(f"script.{name}: label already used by a property or fetch")
+        resource = script["store"].split(".")[1]
+        if script["field"].split(".")[1] != resource:
+            raise Invalid(f"script.{name}.field: names a field of another resource than the store")
+        if script["remove"].split(".")[1] != resource:
+            raise Invalid(f"script.{name}.remove: removes another resource than the store")
 
 
 def policy_links(document, engagement):
@@ -444,6 +452,39 @@ class Contracts(unittest.TestCase):
         for path, value, expected in cases:
             with self.subTest(path=path, value=value), self.assertRaisesRegex(Invalid, expected):
                 self.check("engagement", mutate(self.engagement, path, value))
+
+    def test_engagement_script_table(self):
+        script = {
+            "store": "operation.posts.create",
+            "field": "selector.posts.body",
+            "page": "operation.board.page",
+            "remove": "operation.posts.delete",
+            "payload": "img-onerror",
+            "scripters": "none",
+            "policy": "No user's post may run script in another user's session.",
+        }
+        document = {**deepcopy(self.engagement), "script": {"board_post": script}}
+        self.check("engagement", document)
+        only = deepcopy(document)
+        del only["property"]
+        self.check("engagement", only)
+        cases = (
+            (("script", "board_post", "store"), "operation.posts.read", "invalid spelling"),
+            (("script", "board_post", "page"), "operation.board.read", "invalid spelling"),
+            (("script", "board_post", "field"), "selector.notes.body", "another resource"),
+            (("script", "board_post", "remove"), "operation.notes.delete", "another resource"),
+            (("script", "board_post", "payload"), "javascript-url", "unknown value"),
+            (("script", "board_post", "scripters"), "owner", "unknown value"),
+            (("script", "board_post", "policy"), MISSING, "missing required field"),
+            (("script", "board_post", "agent_payload"), "<b>", "unknown field"),
+        )
+        for path, value, expected in cases:
+            with self.subTest(path=path, value=value), self.assertRaisesRegex(Invalid, expected):
+                self.check("engagement", mutate(document, path, value))
+        label = next(iter(self.engagement["property"]))
+        clash = {**deepcopy(self.engagement), "script": {label: script}}
+        with self.assertRaisesRegex(Invalid, "label already used"):
+            self.check("engagement", clash)
 
     def test_policy_rule_example(self):
         self.check("policy-rule", self.policy)

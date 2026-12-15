@@ -67,6 +67,18 @@ outbound request, so `fetchers` is not one of the four audiences. An unset
 engagement must declare at least one `property` or one `fetch`. An engagement
 with no `fetch` table has the same canonical bytes and digest as before.
 
+A `script` table is optional as well (bn-ntr3, docs/adr/browser-observer.md).
+Each `[script.<label>]` names a stored field that another principal's browser
+renders. It has a `store` of the form `operation.NAME.create`, a `field` of
+the form `selector.NAME.FIELD`, a `page` of the form `operation.PAGE.page` for
+the registry's `pages.PAGE`, a `remove` of the form `operation.NAME.delete`,
+a `payload` (`script-tag`, `img-onerror` or `svg-onload`), a `policy`, and an
+optional `scripters` rule: `none`, `authenticated` or `public`. The store,
+field and removal name one resource. An unset `scripters` admits no rule. A
+script label cannot also be a property or fetch label. An engagement must
+declare at least one `property`, `fetch` or `script`. An engagement with no
+`script` table has the same canonical bytes and digest as before.
+
 `engagement.target_version` is required for every schema-valid engagement.
 Every admitted engagement-source policy rule names a `target_version` that the
 local check must match against this declaration, so an engagement that declared

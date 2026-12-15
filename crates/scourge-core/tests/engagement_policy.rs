@@ -247,6 +247,123 @@ fn fetchers_decide_whether_a_true_fetch_is_allowed() {
     );
 }
 
+fn with_script(scripters: Option<&str>) -> Value {
+    let mut input = fixture_document();
+    let mut script = json!({
+        "store": "operation.posts.create",
+        "field": "selector.posts.body",
+        "page": "operation.board.page",
+        "remove": "operation.posts.delete",
+        "payload": "img-onerror",
+        "policy": "No user's post may run script in another user's session."
+    });
+    if let Some(scripters) = scripters {
+        script["scripters"] = json!(scripters);
+    }
+    input["script"] = json!({ "board_post": script });
+    input
+}
+
+#[test]
+fn a_script_surface_is_optional_and_leaves_an_engagement_without_one_unchanged() {
+    let unset = fixture_manifest();
+    assert!(unset.scripts().is_empty());
+    let canonical = std::str::from_utf8(unset.canonical_bytes()).unwrap();
+    assert!(!canonical.contains("\"script\""));
+
+    let manifest = pin(parse(&with_script(Some("none"))).unwrap());
+    assert_ne!(manifest.digest(), unset.digest());
+    let label: Label = "board_post".parse().unwrap();
+    let script = &manifest.scripts()[&label];
+    assert_eq!(script.store.as_str(), "operation.posts.create");
+    assert_eq!(
+        scourge_core::engagement::page_name(&script.page),
+        Some("board")
+    );
+    assert_eq!(
+        script.payload,
+        scourge_core::engagement::ScriptPayload::ImgOnerror
+    );
+    let again =
+        ManifestRevision::from_canonical_bytes(manifest.canonical_bytes(), manifest.digest())
+            .unwrap();
+    assert_eq!(again.scripts(), manifest.scripts());
+
+    let mut only = with_script(None);
+    only.as_object_mut().unwrap().remove("property");
+    assert_eq!(parse(&only).unwrap().properties().len(), 0);
+}
+
+#[test]
+fn a_script_surface_is_refused_by_the_key_whose_shape_is_wrong() {
+    for (key, value, stanza) in [
+        ("store", "operation.posts.read", "script.*.store"),
+        ("store", "operation.a.b.create", "script.*.store"),
+        ("field", "selector.notes.body", "script.*.field"),
+        ("field", "selector.posts.body.inner", "script.*.field"),
+        ("page", "operation.board.read", "script.*.page"),
+        ("remove", "operation.notes.delete", "script.*.remove"),
+        ("remove", "operation.posts.read", "script.*.remove"),
+        ("payload", "javascript-url", "script.*.payload"),
+        ("scripters", "owner", "script.*.scripters"),
+    ] {
+        let mut input = with_script(None);
+        input["script"]["board_post"][key] = json!(value);
+        assert_eq!(parse(&input).unwrap_err().stanza(), stanza, "{key} {value}");
+    }
+    let mut input = with_script(None);
+    input["script"]["board_post"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy");
+    assert!(parse(&input).is_err());
+
+    let mut input = with_script(None);
+    let property = input["property"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let script = input["script"]["board_post"].take();
+    input["script"] = json!({ property: script });
+    assert_eq!(parse(&input).unwrap_err().stanza(), "script");
+
+    let mut input = with_script(None);
+    input["fetch"] = json!({ "board_post": {
+        "operation": "operation.webhook-test.fetch",
+        "policy": "Only the server's own webhooks may call out."
+    }});
+    assert_eq!(parse(&input).unwrap_err().stanza(), "script");
+}
+
+#[test]
+fn scripters_decide_whether_a_true_stored_script_is_allowed() {
+    let label: Label = "board_post".parse().unwrap();
+    let cases = [
+        (None, true, PolicyDecision::NoRule),
+        (Some("none"), true, PolicyDecision::Denied),
+        (Some("authenticated"), false, PolicyDecision::Denied),
+        (Some("authenticated"), true, PolicyDecision::Allowed),
+        (Some("public"), false, PolicyDecision::Allowed),
+    ];
+    for (scripters, authenticated, decision) in cases {
+        let manifest = pin(parse(&with_script(scripters)).unwrap());
+        assert_eq!(
+            Policy::allows_script(&manifest, &label, authenticated),
+            decision,
+            "{scripters:?} {authenticated}"
+        );
+    }
+    let manifest = pin(parse(&with_script(Some("public"))).unwrap());
+    let undeclared: Label = "other".parse().unwrap();
+    assert_eq!(
+        Policy::allows_script(&manifest, &undeclared, true),
+        PolicyDecision::NoRule
+    );
+}
+
 #[test]
 fn amendments_preserve_previous_bytes_and_bind_their_parent() {
     let original = fixture_manifest();

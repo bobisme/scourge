@@ -41,6 +41,16 @@
         "$ref": "#/$defs/fetch"
       },
       "minProperties": 1
+    },
+    "script": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/label"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/script"
+      },
+      "minProperties": 1
     }
   },
   "required": [
@@ -339,6 +349,59 @@
         "operation",
         "policy"
       ]
+    },
+    "script_audience": {
+      "enum": [
+        "none",
+        "authenticated",
+        "public"
+      ]
+    },
+    "script_payload": {
+      "enum": [
+        "script-tag",
+        "img-onerror",
+        "svg-onload"
+      ]
+    },
+    "script": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "store": {
+          "type": "string",
+          "pattern": "^operation\\.[a-z0-9][a-z0-9-]{0,31}\\.create(?![\\s\\S])"
+        },
+        "field": {
+          "type": "string",
+          "pattern": "^selector\\.[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9-]{0,31}(?![\\s\\S])"
+        },
+        "page": {
+          "type": "string",
+          "pattern": "^operation\\.[a-z0-9][a-z0-9-]{0,31}\\.page(?![\\s\\S])"
+        },
+        "remove": {
+          "type": "string",
+          "pattern": "^operation\\.[a-z0-9][a-z0-9-]{0,31}\\.delete(?![\\s\\S])"
+        },
+        "payload": {
+          "$ref": "#/$defs/script_payload"
+        },
+        "scripters": {
+          "$ref": "#/$defs/script_audience"
+        },
+        "policy": {
+          "$ref": "#/$defs/prose"
+        }
+      },
+      "required": [
+        "store",
+        "field",
+        "page",
+        "remove",
+        "payload",
+        "policy"
+      ]
     }
   },
   "anyOf": [
@@ -350,6 +413,11 @@
     {
       "required": [
         "fetch"
+      ]
+    },
+    {
+      "required": [
+        "script"
       ]
     }
   ]
