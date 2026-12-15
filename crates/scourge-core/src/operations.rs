@@ -738,6 +738,32 @@ pub fn documented_reads(operator: Option<&OperatorRegistry>, resource: &str) -> 
     Registry::extended(operator).documented_reads(resource)
 }
 
+/// bn-2ccs: the read routes the registry documents for the experiment's
+/// resource that its run does not read through, as the operation references
+/// a lead's `read=` slot takes, in registry order. A flaw reachable only on
+/// one of them reads `false` through the route the run did use. Empty for a
+/// state-change experiment, which reads only through the property's own
+/// read, and for an experiment the registry cannot resolve.
+pub fn untested_read_routes(
+    experiment: &FrozenExperiment,
+    manifest: &ManifestRevision,
+) -> Vec<String> {
+    let Ok(operations) = RegisteredOperations::resolve(experiment, manifest) else {
+        return Vec::new();
+    };
+    let (Some(binding), Ok(read)) = (&experiment.property, slot_value(experiment, "read")) else {
+        return Vec::new();
+    };
+    if operations.recipe == Recipe::StateChange {
+        return Vec::new();
+    }
+    Registry::of(manifest)
+        .documented_reads(binding.resource.as_str())
+        .into_iter()
+        .filter(|route| route != read)
+        .collect()
+}
+
 /// The path template of `operation` when the registry documents it as a read
 /// route of `resource`: the item read or one of its alternates. A coverage
 /// read uses it to tell whether a route names `{actor.NAME}`.

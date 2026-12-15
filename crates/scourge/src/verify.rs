@@ -125,6 +125,9 @@ pub fn execute(
             args.rounds,
             &slots,
         );
+        if response.error.is_none() {
+            plan_untested_reads(&mut response, workspace, &args.lead, &slots);
+        }
         if args.profile == ProfileArg::Intermittent {
             if let Some(experiment) = response.extensions.get_mut("experiment") {
                 experiment["profile"] = json!(Profile::RuntimeIntermittentV1);
@@ -155,6 +158,39 @@ pub fn execute(
         args.request_key.as_ref(),
         Live::Verify(args.profile),
     )
+}
+
+/// bn-2ccs: a plan names the documented read routes its experiment does not
+/// read through. It resolves the same claim the plan did and sends nothing.
+fn plan_untested_reads(
+    response: &mut ResponseV1,
+    workspace: &BoundWorkspace,
+    lead_id: &LeadId,
+    slots: &[SlotValue],
+) {
+    let Some(engagement) = response.engagement.clone() else {
+        return;
+    };
+    let Ok(current) = lead::detail(workspace, &engagement, lead_id) else {
+        return;
+    };
+    let Ok((manifest, claim)) = verification_claim(workspace, &engagement, &current.lead, slots)
+    else {
+        return;
+    };
+    let Ok(resolution) = Templates::resolve(&claim, &manifest) else {
+        return;
+    };
+    let Ok(experiment) = resolution.ready() else {
+        return;
+    };
+    let untested = scourge_core::untested_read_routes(&experiment, &manifest);
+    if let Some(advice) = untested_read_advice(&experiment, lead_id, &untested, false) {
+        response.advice.push(advice);
+        if let Some(plan) = response.extensions.get_mut("experiment") {
+            plan["untested_read_routes"] = json!(untested);
+        }
+    }
 }
 
 /// What a live run is: a verification, or a retest of a finding (plan 6.8).
@@ -914,7 +950,62 @@ pub(crate) fn live(
             ),
         },
     );
+    // bn-2ccs: a false verify read through one route. Name the documented
+    // read routes it did not read, and the read-only plan for each.
+    if record.retest.is_none() && record.result == scourge_core::wire::OracleResult::False {
+        let untested = scourge_core::untested_read_routes(execution.experiment(), &manifest);
+        if let Some(advice) = untested_read_advice(execution.experiment(), lead_id, &untested, true)
+        {
+            response.advice.push(advice);
+            for route in &untested {
+                let slot = format!("read={route}");
+                response.next.push(
+                    context.action(
+                        ActionEffect::None,
+                        ["verify", lead_id.as_str(), "--plan", "--slot", &slot]
+                            .map(|value| value.parse().expect("verification plan argv")),
+                    ),
+                );
+            }
+            response
+                .extensions
+                .insert("untested_read_routes".into(), json!(untested));
+        }
+    }
     response
+}
+
+/// bn-2ccs: the advice that names the documented read routes a run, or the
+/// plan for one, does not read through. `None` when there are none.
+fn untested_read_advice(
+    experiment: &scourge_core::template::FrozenExperiment,
+    lead_id: &LeadId,
+    untested: &[String],
+    after_false: bool,
+) -> Option<scourge_core::wire::Advice> {
+    let first = untested.first()?;
+    let read = experiment
+        .slots
+        .iter()
+        .find(|(name, _)| name.as_str() == "read")
+        .map_or("the property's read route", |(_, binding)| {
+            binding.value.as_str()
+        });
+    let lead = if after_false {
+        format!("This run read only through {read}, so false holds for that route alone.")
+    } else {
+        format!("This experiment reads only through {read}.")
+    };
+    let message = format!(
+        "{lead} The registry also documents these read routes of the same objects: {}. A flaw reachable only on one of them is verified through it: scourge verify {id} --plan --slot read={first} previews it and sends nothing, and scourge lead set {id} --slot read={first} moves the lead to it.",
+        untested.join(", "),
+        id = lead_id.as_str(),
+    );
+    Some(scourge_core::wire::Advice {
+        level: scourge_core::wire::AdviceLevel::Info,
+        r#type: "untested-read-routes".parse().expect("valid advice type"),
+        message: message.parse().ok()?,
+    })
 }
 
 /// What a verify needs to expose or release the object its final round held.

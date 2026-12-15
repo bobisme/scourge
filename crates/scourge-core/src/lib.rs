@@ -37,7 +37,7 @@ pub mod workspace;
 pub use declaration::{DeclarationError, DeclarationIssue, is_schema_stanza};
 pub use operations::{
     RegistryRoute, RouteRole, documented_reads, read_route_path, registered_resources,
-    resource_routes,
+    resource_routes, untested_read_routes,
 };
 
 #[cfg(test)]

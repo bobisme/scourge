@@ -456,6 +456,10 @@ fn a_verify_with_more_rounds_than_one_record_can_cite_plans_linked_records() {
 /// read, `operation.ledger.read.lookup`; the engagement names it in place of
 /// the compiled orders entry.
 fn ledger_world() -> World {
+    ledger_world_with(std::str::from_utf8(DECLARATION).unwrap())
+}
+
+fn ledger_world_with(declaration: &str) -> World {
     let decls: std::collections::BTreeMap<String, ResourceDecl> =
         serde_json::from_value(serde_json::json!({
             "ledger": {
@@ -470,8 +474,7 @@ fn ledger_world() -> World {
         }))
         .unwrap();
     let registry = OperatorRegistry::from_decls(None, decls).unwrap();
-    let declaration = std::str::from_utf8(DECLARATION)
-        .unwrap()
+    let declaration = declaration
         .replace("resource.orders", "resource.ledger")
         .replace("operation.orders.", "operation.ledger.")
         .replace("selector.orders.", "selector.ledger.");
@@ -538,6 +541,32 @@ fn a_lead_names_a_documented_alternate_read_and_verify_plans_it() {
     let read = read_slot(&planned);
     assert_eq!(read["value"], PRIMARY, "{planned:#}");
     assert_eq!(read["source"], "engagement", "{planned:#}");
+    // bn-2ccs: the plan names the documented route it does not read, and
+    // how to read through it; the lead that chose the alternate is told the
+    // item read is untested.
+    assert_eq!(
+        planned["experiment"]["untested_read_routes"],
+        serde_json::json!([ALTERNATE]),
+        "{planned:#}"
+    );
+    let advice = planned["advice"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|advice| advice["type"] == "untested-read-routes")
+        .unwrap_or_else(|| panic!("no untested-read-routes advice: {planned:#}"));
+    let message = advice["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("lead set {plain} --slot read={ALTERNATE}")),
+        "{message}"
+    );
+    let (ok, chosen) = world.json(&["--engagement", "demo", "verify", &id, "--plan"]);
+    assert!(ok, "{chosen:#}");
+    assert_eq!(
+        chosen["experiment"]["untested_read_routes"],
+        serde_json::json!([PRIMARY]),
+        "{chosen:#}"
+    );
     for (target, route) in [(&plain, ALTERNATE), (&id, PRIMARY)] {
         let slot = format!("read={route}");
         let (ok, set) = world.json(&[
@@ -578,5 +607,43 @@ fn a_lead_names_a_documented_alternate_read_and_verify_plans_it() {
     assert!(
         handoff.to_string().contains(ALTERNATE),
         "the handoff omits the lead's read route: {handoff:#}"
+    );
+}
+
+/// bn-2ccs: a state-change experiment reads only through the property's own
+/// read, so its plan names no untested read route even where the registry
+/// documents an alternate.
+#[test]
+fn a_state_change_plan_names_no_untested_read_route() {
+    let declaration = edited(
+        "allow_effects = [\"observe\", \"plant\"]",
+        "allow_effects = [\"observe\", \"plant\", \"mutate\"]",
+    );
+    let world = ledger_world_with(std::str::from_utf8(&declaration).unwrap());
+    let (ok, added) = world.json(&[
+        "--engagement",
+        "demo",
+        "lead",
+        "add",
+        "Another account can change my order",
+        "--class",
+        "web-authz/state-change",
+        "--property",
+        "orders",
+        "--slot",
+        "other=bob",
+    ]);
+    assert!(ok, "{added:#}");
+    let id = added["lead"]["id"].as_str().unwrap();
+    let (ok, planned) = world.json(&["--engagement", "demo", "verify", id, "--plan"]);
+    assert!(ok, "{planned:#}");
+    assert_eq!(planned["experiment"]["complete"], true, "{planned:#}");
+    assert!(
+        planned["experiment"].get("untested_read_routes").is_none(),
+        "{planned:#}"
+    );
+    assert!(
+        !planned.to_string().contains("untested-read-routes"),
+        "{planned:#}"
     );
 }

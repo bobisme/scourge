@@ -147,6 +147,14 @@ Of the other managed supplied-lead misses:
   C08 case on the round's build, so this `false` is open: either a different case, or a
   Scourge miss (bn-2ccs).
 
+  *Resolved 2026-12-14 (bn-2ccs): a different case, not an oracle miss.* The screen's
+  engagement bound the property's read to the package's documented alternate read route. The
+  trial engagement binds the item read and documents the alternate only in the operator
+  registry. The agents' leads named no `read=` slot, so `verify` read through the item read,
+  which enforces the policy: `false` is correct for the route read. The product gap was that
+  the agent could not learn of the alternate. `verify --plan` and a `false` result now name
+  the documented read routes the run does not read, with the `--slot read=` command for each.
+
 The `executable` misses are C05 and C08. C05 is declared not verifiable in C, as in round 1.
 
 **Missing evidence for a §6 decision:**
