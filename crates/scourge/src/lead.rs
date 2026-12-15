@@ -636,7 +636,7 @@ pub fn set(
         &event,
     ) {
         Ok(accepted) => mutation_success(&context, "lead-set", accepted.lead_id, accepted.revision),
-        Err(error) => store_failure(&context, error),
+        Err(error) => lead_store_failure(&context, error, &args.id),
     }
 }
 
@@ -676,7 +676,7 @@ pub fn disposition(
     };
     match store.append_lead_event(&event) {
         Ok(_) => mutation_success(&context, result, args.id.clone(), current.lead.revision),
-        Err(error) => store_failure(&context, error),
+        Err(error) => lead_store_failure(&context, error, &args.id),
     }
 }
 
@@ -730,7 +730,7 @@ pub fn duplicate(
             args.id.clone(),
             current.lead.revision,
         ),
-        Err(error) => store_failure(&context, error),
+        Err(error) => lead_store_failure(&context, error, &args.id),
     }
 }
 
@@ -1957,6 +1957,26 @@ pub(crate) fn lead_writer(
         store.guard_recorded_leads();
     }
     Ok(store)
+}
+
+/// A lead mutation that read the lead and then lost a race to another
+/// writer is refused with `REVISION_CONFLICT` (parallel workers, bn-1cei).
+/// Nothing was written. The response says so and names the read that shows
+/// the lead as it now stands, so the caller can decide again.
+fn lead_store_failure(context: &Context, error: StoreError, lead: &LeadId) -> ResponseV1 {
+    if !matches!(error, StoreError::RevisionConflict) {
+        return store_failure(context, error);
+    }
+    let mut response = fail(
+        context,
+        ErrorCode::RevisionConflict,
+        "The lead changed after this command read it, so nothing was written. Show the lead, then retry.",
+    );
+    response.next.push(context.action(
+        ActionEffect::None,
+        [wire("show").unwrap(), wire(lead.as_str()).unwrap()],
+    ));
+    response
 }
 
 pub(crate) fn store_failure(context: &Context, error: StoreError) -> ResponseV1 {

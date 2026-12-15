@@ -295,6 +295,81 @@ fn lead_add_commits_while_another_process_holds_a_snapshot() {
     assert_eq!(after, 2);
 }
 
+/// M3.6b (bn-1cei): workers explore in parallel. Several processes that add
+/// leads, and several that revise one lead, at the same moment, lose and
+/// duplicate nothing, and the lead's revisions stay one linear chain.
+#[test]
+fn parallel_workers_add_and_revise_leads_without_loss_or_a_forked_chain() {
+    const WORKERS: usize = 6;
+    let world = World::local();
+    let start = std::sync::Barrier::new(WORKERS);
+    let added: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let (world, start) = (&world, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let text = format!("slice {worker} observation");
+                    let (output, response, value) = world.json(&["lead", "add", &text]);
+                    assert!(output.status.success() && response.ok, "{value}");
+                    value["lead"]["id"].as_str().unwrap().to_owned()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut unique = added.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), WORKERS, "{added:?}");
+    for (worker, id) in added.iter().enumerate() {
+        let detail = world.detail(&id.parse().unwrap());
+        assert_eq!(detail.lead.revision, 1);
+        assert_eq!(
+            detail.lead.text.as_str(),
+            format!("slice {worker} observation")
+        );
+    }
+
+    let shared = &added[0];
+    let start = std::sync::Barrier::new(WORKERS);
+    let outcomes: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let (world, start) = (&world, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let text = format!("revised by worker {worker}");
+                    let (output, response, value) =
+                        world.json(&["lead", "set", shared, "--text", &text]);
+                    // A writer that loses the race is refused with a typed
+                    // conflict and pointed at the lead as it now stands; it
+                    // never forks the chain.
+                    if !response.ok {
+                        assert_eq!(value["error"]["code"], "REVISION_CONFLICT", "{value}");
+                        assert_eq!(value["error"]["commit_status"], "not_committed");
+                        let next = argv_words(&value);
+                        assert_eq!(next[next.len() - 2..], ["show".to_owned(), shared.clone()]);
+                    }
+                    output.status.success()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let accepted = outcomes.iter().filter(|ok| **ok).count();
+    assert!(accepted >= 1, "{outcomes:?}");
+    let detail = world.detail(&shared.parse().unwrap());
+    assert_eq!(detail.lead.revision, 1 + accepted as u64);
+    let mut revisions: Vec<u64> = detail.events.iter().map(|e| e.lead_revision).collect();
+    revisions.dedup();
+    assert_eq!(
+        revisions,
+        (1..=1 + accepted as u64).collect::<Vec<_>>(),
+        "one event chain, no gap and no repeated revision"
+    );
+}
+
 #[test]
 fn text_only_is_one_call_and_its_complete_scoped_next_argv_executes() {
     let world = World::local();
