@@ -2,6 +2,7 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod collector;
 pub mod coverage;
 mod declaration;
 pub mod domain;

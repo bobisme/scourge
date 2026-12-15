@@ -12,6 +12,10 @@ hostile-input = []
 # build of `just crash-matrix` enables it, in its own target directory; no
 # workspace member or default feature does.
 fault-injection = []
+# The out-of-band fixture collector (`src/collector/fixture.rs`): a loopback
+# HTTP listener for tests. Only dev-dependencies enable it, so no release
+# build contains it and no runtime file can select it.
+fixture-collector = []
 
 [dependencies]
 base64.workspace = true
@@ -41,6 +45,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 axum.workspace = true
+rustix = { workspace = true, features = ["net"] }
 scourge-fixture.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync"] }
 

@@ -25,6 +25,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 rusqlite.workspace = true
+scourge-core = { workspace = true, features = ["fixture-collector"] }
 
 [[test]]
 name = "response_process"
