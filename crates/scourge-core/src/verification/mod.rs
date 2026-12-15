@@ -24,6 +24,7 @@ pub mod refutation;
 pub mod registry;
 pub mod retest;
 pub mod scope;
+pub mod ssrf_callback;
 pub mod state_change;
 pub mod status;
 

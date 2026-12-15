@@ -217,7 +217,10 @@ becomes `frozen`.
 | M3.4a, bn-1q8k (this ADR) | the design, the oracle contract entry as `contract_only`, the Teapot requirements |
 | M3.4b, bn-15gy | the collector interface, the fixture collector, the runtime binding and the reachability check (`CAPABILITY_UNAVAILABLE`) |
 | M3.4c, bn-1qr6 | the registry `fetch` route, the property `fetch` and `fetchers` fields, and policy |
-| M3.4d, bn-3iso | the recipe, the oracle, the record and the fixture target's fetch endpoint (vulnerable and fixed builds, a distinct source address) |
+| M3.4d, bn-3iso | the recipe, the oracle, the record and the fixture target's fetch endpoint (vulnerable and fixed builds, a distinct source address), split into: |
+| M3.4d1, bn-1jdm | the pure evaluator over saved observations (`verification/ssrf_callback`), its registration pinned to the contract file, and SSRF-01..08 as mutation units with a killing fixture each |
+| M3.4d2, bn-2exd | the fixture target's fetch endpoint |
+| M3.4d3, bn-2bzi | the live recipe, the record, the claim class and template, the refusal and the status wiring |
 | M3.4e, bn-kcp6 | the §7 fixtures, the mutation suite, the shared-custody badge caveat and `docs/oracles/web.ssrf-callback.v1.md` |
 | M3.4f, bn-3pt6 | the Teapot `oob serve` binding, when it ships |
 
