@@ -27,6 +27,7 @@ pub mod scope;
 pub mod ssrf_callback;
 pub mod state_change;
 pub mod status;
+pub mod stored_script;
 
 pub use decode::{
     ContentCoding, DecodeError, DecodeLimits, DecodedBody, DecoderName, Decoding, TransferCoding,

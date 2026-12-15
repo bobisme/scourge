@@ -115,7 +115,7 @@
         "PRE_EXISTING_SCRIPT": "a call carrying Tb arrived",
         "SESSION_DRIFT": "W does not name I1's subject, I1 equals I2, or I3 or I4 differs from I1 or I2",
         "CONTEXT_EXCLUDED": "every call carrying Ts comes from the verifier's world, another origin or another frame URL",
-        "EVIDENCE_INCOMPLETE": "a required flow or visit is missing or truncated, a visit's actions are not the registered ones, or a flow or call lacks a retained original"
+        "EVIDENCE_INCOMPLETE": "a required flow or visit is missing or truncated, a visit's actions are not the registered ones, or a flow, visit report or page flow lacks a retained original"
       },
       "refusals": {
         "CAPABILITY_UNAVAILABLE": "no browser-visit command is bound, or the browser is not approved; refused before any traffic and never a negative"
@@ -139,7 +139,7 @@
         },
         {
           "id": "XSS-03",
-          "kind": "freshness",
+          "kind": "correlation",
           "check": "a V2 call carries this round's Ts",
           "killed_by": [
             "replayed token from an earlier run"
@@ -147,7 +147,7 @@
         },
         {
           "id": "XSS-04",
-          "kind": "context",
+          "kind": "scope",
           "check": "the call comes from the page's world, not the verifier's",
           "killed_by": [
             "self-triggered sentinel"
@@ -155,7 +155,7 @@
         },
         {
           "id": "XSS-05",
-          "kind": "context",
+          "kind": "scope",
           "check": "the call's context has the target's origin and a frame at the page's URL",
           "killed_by": [
             "attacker page in a frame"
@@ -163,7 +163,7 @@
         },
         {
           "id": "XSS-06",
-          "kind": "window",
+          "kind": "correlation",
           "check": "the call arrives after S was sent and before V2 ended",
           "killed_by": [
             "call dated before the stimulus"
@@ -179,7 +179,7 @@
         },
         {
           "id": "XSS-08",
-          "kind": "evidence",
+          "kind": "scope",
           "check": "a token shown as text with no call is false, never true",
           "killed_by": [
             "marker reflected with no effect"
@@ -187,7 +187,7 @@
         },
         {
           "id": "XSS-09",
-          "kind": "vocabulary",
+          "kind": "scope",
           "check": "each visit's actions are the page's registered actions",
           "killed_by": [
             "visit with an action outside the vocabulary"
@@ -195,8 +195,8 @@
         },
         {
           "id": "XSS-10",
-          "kind": "evidence",
-          "check": "every flow and call has a retained original",
+          "kind": "completeness",
+          "check": "every flow, visit report and page flow has a retained original",
           "killed_by": [
             "truncated page flow"
           ]

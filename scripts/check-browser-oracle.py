@@ -38,7 +38,7 @@ INVALID = [
     "CONTEXT_EXCLUDED",
     "EVIDENCE_INCOMPLETE",
 ]
-CHECK_KINDS = {"control", "freshness", "context", "window", "identity", "evidence", "vocabulary"}
+CHECK_KINDS = {"identity", "control", "correlation", "completeness", "scope"}
 CHECKS = 10
 # The plan's §7 fixtures this oracle must answer.
 REQUIRED_FIXTURES = ("self-triggered sentinel", "marker reflected with no effect", "replayed token")

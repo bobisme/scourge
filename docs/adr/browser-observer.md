@@ -162,8 +162,9 @@ When more than one invalid reason applies, the first in this order is
 reported: `OBSERVER_INVALID` (a Tk call is missing), `PRE_EXISTING_SCRIPT`,
 `SESSION_DRIFT`, `CONTEXT_EXCLUDED`, `EVIDENCE_INCOMPLETE`.
 `EVIDENCE_INCOMPLETE` means one of these: a required flow or visit is missing
-or truncated; a visit's actions are not the registered ones; or a call or flow
-has no retained original.
+or truncated; a visit's actions are not the registered ones; or a flow, a
+visit's report or a page flow has no retained original. A call is retained in
+its visit's report.
 
 ### 5. Custody and the badge
 
@@ -218,7 +219,7 @@ through the engine socket:
 | XSS-07 | W must name I1's subject, and I1 must differ from I2 | a victim browser that carries the attacker's session (self-script) |
 | XSS-08 | a token shown as text with no call is `false`, never `true` | a marker reflected with no effect |
 | XSS-09 | each visit's actions must be the page's registered actions | a visit with an action outside the vocabulary |
-| XSS-10 | every flow and call has a retained original | a truncated page flow |
+| XSS-10 | every flow, visit report and page flow has a retained original | a truncated page flow |
 
 The machine contract is
 [`docs/contracts/browser-oracle.v1.json`](../contracts/browser-oracle.v1.json).
