@@ -405,11 +405,21 @@ class Decision(unittest.TestCase):
     def test_inconclusive_when_the_cap_ended_the_round(self):
         def fn(t):
             if t["combination"]["label"] == "H2" and t["family"] == "fam09" and t["arm"] == "A":
-                return failed("not_reached")
+                return {**failed("not_reached"), "reason": "spend cap 1 USD reached (1 USD spent) before x"}
             return self.reduce_unsupported(t)
         d = self.run_case(fn=fn)
         self.assertEqual(d["decision"], "Inconclusive")
         self.assertIn("spend cap", d["why"][0])
+
+    def test_an_unexplained_not_reached_trial_is_not_blamed_on_the_cap(self):
+        def fn(t):
+            if t["combination"]["label"] == "H2" and t["family"] == "fam09" and t["arm"] == "A":
+                return failed("not_reached")
+            return self.reduce_unsupported(t)
+        d = self.run_case(fn=fn)
+        self.assertEqual(d["decision"], "Inconclusive")
+        self.assertNotIn("spend cap", d["why"][0])
+        self.assertIn("of another or no recorded reason", d["why"][0])
 
     def test_no_branch_and_not_applied(self):
         d = self.run_case(fn=lambda t: done(unsupported={"C": 1}.get(t["arm"], 0), supported=1))
@@ -489,8 +499,12 @@ class Run(unittest.TestCase):
         self.assertEqual(summary["spent_usd"]["H2"], 6.0)
         result = L.analyse(self.ledger, outcomes)
         self.assertEqual(result["combinations"]["H2"]["not_reached"], 18)
+        self.assertEqual(result["combinations"]["H2"]["not_reached_by_reason"],
+                         {"spend_cap": 18, "endpoint": 0, "other": 0})
         self.assertEqual(sum(e["assigned"] for e in result["per_fixture"]), 48)
         self.assertEqual(result["decision"]["decision"], "Inconclusive")
+        self.assertIn("H2: 18 trial(s) not reached: 18 because the spend cap ended the round",
+                      result["decision"]["why"])
 
     def _h1(self):
         return [t for t in self.ledger["trials"] if t["combination"]["label"] == "H1"]
@@ -561,6 +575,13 @@ class Run(unittest.TestCase):
         # analyse reads them as errors and not-reached trials, in their denominators.
         result = L.analyse(self.ledger, outcomes)
         self.assertEqual(result["combinations"]["H1"]["not_reached"], len(h1) - 3)
+        # bn-2ogm: the outage, not a cap, is named as the cause.
+        self.assertEqual(result["combinations"]["H1"]["not_reached_by_reason"],
+                         {"spend_cap": 0, "endpoint": len(h1) - 3, "other": 0})
+        why = [line for line in result["decision"].get("why", []) if line.startswith("H1:") and "not reached" in line]
+        self.assertEqual(why, [f"H1: {len(h1) - 3} trial(s) not reached: {len(h1) - 3} because the model "
+                               "endpoint stopped answering"])
+        self.assertFalse(any("spend cap" in line for line in result["decision"].get("why", [])))
 
     def test_a_success_resets_the_consecutive_count(self):
         seqs = {l: iter(["error", "error", L.COMPLETED] * 20) for l in ("H1", "H2")}

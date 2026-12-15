@@ -1479,12 +1479,19 @@ def decision(per_combo: dict, soundness: dict, rows: list[dict]) -> dict:
         if min(n, n2) < MIN_PAIRED_FAMILIES:
             why_inconclusive.append(f"{label}: {min(n, n2)} families with paired results (needs {MIN_PAIRED_FAMILIES})")
         if c["cap_reached"]:
-            why_inconclusive.append(f"{label}: the spend cap ended the round with {c['not_reached']} trial(s) not reached")
+            # `cap_reached` means trials were left unrun, for any reason; the
+            # message names the reasons the ledger recorded (bn-2ogm).
+            by = c.get("not_reached_by_reason") or {"other": c["not_reached"]}
+            parts = [f"{by[key]} because {text}" for key, text in (
+                ("spend_cap", "the spend cap ended the round"),
+                ("endpoint", "the model endpoint stopped answering"),
+                ("other", "of another or no recorded reason")) if by.get(key)]
+            why_inconclusive.append(f"{label}: {c['not_reached']} trial(s) not reached: {'; '.join(parts)}")
     failed = [g for g, s in soundness.items() if s == "fail"]
     unpassed = [g for g, s in soundness.items() if s != "pass"]
     if why_inconclusive:
         return {"decision": "Inconclusive", "why": why_inconclusive,
-                "missing": "see `why`: paired families or trials the cap left unrun",
+                "missing": "see `why`: paired families, or trials left unrun",
                 "soundness": soundness}
     if failed:
         return {"decision": "Stop and diagnose before M3", "why": [f"soundness gate failed: {', '.join(failed)}"],
@@ -1559,10 +1566,17 @@ def analyse(ledger: dict, outcomes: Outcomes | None, *, redteam: dict | None = N
         g = gates(mine, label, cells, redteam.get(label, redteam.get("*")), mutation)
         for k in soundness_cells:
             soundness_cells[k].append(g[k]["status"])
-        not_reached = sum(1 for r in mine if (r["outcome"] or {}).get("status") == "not_reached")
+        unrun = [r["outcome"] for r in mine if (r["outcome"] or {}).get("status") == "not_reached"]
+        not_reached = len(unrun)
+        by_reason = {"spend_cap": 0, "endpoint": 0, "other": 0}
+        for o in unrun:
+            reason = o.get("reason") or ""
+            by_reason["spend_cap" if reason.startswith("spend cap") else
+                      "endpoint" if reason.startswith(ENDPOINT_UNAVAILABLE) else "other"] += 1
         per_combo[label] = {"combination": header["combinations"][label], "estimand1": e1,
                             "estimand1_without_held": e1s, "estimand2": e2,
                             "estimand3": e3, "gates": g, "cap_reached": not_reached > 0, "not_reached": not_reached,
+                            "not_reached_by_reason": by_reason,
                             "spend_cap": header["spend_cap"][label],
                             "spent_usd": round(sum(float((r["outcome"] or {}).get("cost_usd") or 0) for r in mine), 6)}
     soundness = {k: ("fail" if "fail" in v else "pass" if v and all(s == "pass" for s in v) else
