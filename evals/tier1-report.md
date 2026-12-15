@@ -52,6 +52,8 @@ H2 spent $6.68.
     the 9 of 10 the gate needs.
   - In the `managed` cell, agents again read Scourge's generated report files for the object
     key and read URL. This made T0015 and T0099 `invalid` (boundary `scourge store`, bn-3w02).
+    Fixed after round 3 (b5ea97e8): `verify` output now shows a verified lead's held key and
+    read URL. Rounds 2 and 3 ran without the fix.
 - **Not replicated.** Round 2's lead in unsupported claims and supported findings over B and A.
   In round 3, C and its comparison arms are close on both. A's claims are mostly unsupported
   (12 of 18), but A finds about as much as C does.
