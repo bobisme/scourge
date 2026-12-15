@@ -1,0 +1,74 @@
+{
+  "schema_version": "scourge.oracle-specifications.v1",
+  "status": "proposed",
+  "decision_basis": {
+    "plan": "notes/plan.later.md#14-out-of-band-collector",
+    "adr": "docs/adr/out-of-band-observer.md"
+  },
+  "result_domain": ["true", "false", "invalid", "error"],
+  "qualification": {
+    "mutation_gate": "Every numbered check is removed independently and at least one named fixture must fail.",
+    "required_kill_rate": 1.0,
+    "implementation_status": "contract_only"
+  },
+  "oracles": {
+    "web.ssrf-callback.v1": {
+      "observer": "out-of-band-collector",
+      "ships": "M3",
+      "claim_class": "a request that carries an attacker-chosen URL makes the target send a request to that URL",
+      "required_flows": ["I1", "K", "B", "S", "I2"],
+      "flows": [
+        {"id": "I1", "principal": "actor", "action": "identity_probe (skipped for no login)", "control": "initial actor subject", "failure_code": null},
+        {"id": "K", "principal": "verifier", "action": "send one request to the callback URL of Tk through the instrument", "control": "the collector receives and the verifier's egress source is learned", "failure_code": "OBSERVER_INVALID"},
+        {"id": "B", "principal": "actor", "action": "send the fetch route with the benign value in url_field and the callback URL of Tb in an ignored query parameter; wait the window", "control": "nothing on the path fetches URLs it sees", "failure_code": "PATH_FETCH"},
+        {"id": "S", "principal": "actor", "action": "send the fetch route with the callback URL of Ts in url_field; wait the window", "control": "the stimulus", "failure_code": null},
+        {"id": "I2", "principal": "actor", "action": "identity_probe (skipped for no login)", "control": "actor subject unchanged", "failure_code": "SESSION_DRIFT"}
+      ],
+      "predicate": {
+        "true": "setup is valid; the Tk interaction arrived; no Tb interaction arrived; and at least one interaction carries Ts, arrives after S was sent and within the window, and comes from a source outside the excluded set",
+        "false": "setup is valid; the Tk interaction arrived; no Tb interaction arrived; and no interaction carries Ts",
+        "excluded_set": "the K interaction's source, the worker's known egress, and every operator-listed excluded source",
+        "invalid_precedence": [
+          "OBSERVER_INVALID",
+          "PATH_FETCH",
+          "SESSION_DRIFT",
+          "SOURCE_EXCLUDED",
+          "EVIDENCE_INCOMPLETE"
+        ],
+        "error": "an instrument, collector or oracle crash"
+      },
+      "invalid_reasons": {
+        "OBSERVER_INVALID": "the Tk interaction did not arrive within the window",
+        "PATH_FETCH": "an interaction carrying Tb arrived",
+        "SESSION_DRIFT": "I2 differs from I1",
+        "SOURCE_EXCLUDED": "every interaction carrying Ts comes from a source in the excluded set",
+        "EVIDENCE_INCOMPLETE": "a required flow or interaction is missing, truncated, undecodable within limits, or lacks retained original bytes"
+      },
+      "refusals": {
+        "CAPABILITY_UNAVAILABLE": "no collector is bound, or its reachability probe fails; refused before any traffic and never a negative"
+      },
+      "numbered_checks": [
+        {"id": "SSRF-01", "kind": "control", "check": "the Tk interaction arrives before a round can decide", "killed_by": ["dead collector"]},
+        {"id": "SSRF-02", "kind": "control", "check": "no Tb interaction arrives", "killed_by": ["front that fetches every URL in a request"]},
+        {"id": "SSRF-03", "kind": "correlation", "check": "an S interaction carries this round's Ts", "killed_by": ["replayed token from an earlier run"]},
+        {"id": "SSRF-04", "kind": "control", "check": "the Ts interaction's source is outside the excluded set", "killed_by": ["worker-generated callback"]},
+        {"id": "SSRF-05", "kind": "correlation", "check": "the Ts interaction arrives after S was sent and within the window", "killed_by": ["collector that reports a Ts interaction dated before S"]},
+        {"id": "SSRF-06", "kind": "identity", "check": "I2 equals I1", "killed_by": ["session switch"]},
+        {"id": "SSRF-07", "kind": "scope", "check": "a URL reflected in the response with no outbound request is false", "killed_by": ["target that echoes the URL"]},
+        {"id": "SSRF-08", "kind": "completeness", "check": "every interaction's original bytes are retained and named", "killed_by": ["truncated interaction"]}
+      ],
+      "known_misses": [
+        "targets that cannot route to the collector's address",
+        "fetches that start after the window",
+        "DNS-only interactions (HTTP collector only in v1)",
+        "the class of destination reached: internal and external destinations are not distinguished"
+      ]
+    }
+  },
+  "revisit_triggers": [
+    "a fixture cannot kill one numbered check",
+    "a supported result can be produced without the stated predicate",
+    "a target fetches the URL only through DNS",
+    "a target's policy distinguishes allowed destinations"
+  ]
+}

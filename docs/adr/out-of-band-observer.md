@@ -1,0 +1,220 @@
+# The out-of-band observer and `web.ssrf-callback.v1`
+
+**Status** · Proposed 2026-12-14 (bn-2g0, M3.4; this part is bn-1q8k). Implements
+[`notes/plan.later.md`](../../notes/plan.later.md) §1.4 and the M3 fixtures of
+§7. The oracle stays `contract_only` until its implementation bones close.
+
+## Context
+
+Every shipped oracle reads one observer: the canary in an object the verifier
+planted and reads back. M3.4 adds the second observer: a per-run token arrives
+at a collector, and only the target could have sent it. Main plan §6.6 says this is
+also the first test of an observer abstraction.
+
+The plan lets Teapot's own out-of-band server (`teapot oob serve`) be the
+collector if it ships and can run outside the worker boundary. On 2026-12-14
+it has not shipped: it is Teapot's M7 (Teapot plan §9.12, crate `teapot-oob`).
+The owner offered to have it prioritized.
+
+Plan §1.4 says to build the listener here if Teapot's server has not shipped.
+This ADR does not do that. A production listener would be the second copy of a
+Teapot surface (main plan §2.1 lists an out-of-band server among the things
+Scourge does not build), and the owner can bring Teapot's forward. Scourge
+builds everything that does not depend on the listener now.
+
+## Decision
+
+### 1. The collector is behind an interface; Teapot's server is the target
+
+Scourge defines a small collector interface and does not build a production
+listener:
+
+- `mint(run, round, purpose) -> Token`: a fresh token and the callback URL that
+  carries it. Tokens are 128-bit random, bound to one run and round, and never
+  reused.
+- `interactions(token, window) -> [Interaction]`: what arrived for the token in
+  the window.
+- `probe() -> Reachability`: the collector answers, and its callback base
+  resolves.
+
+An `Interaction` holds the token, the arrival time, the source address and
+port, the protocol (`http` now, `dns` later), the method and path, the request
+head and a bounded body, and the retained original bytes with their digest.
+
+Two implementations:
+
+- **Teapot `oob serve`** (production). It needs what section 6 lists.
+- **`FixtureCollector`** (tests only). A bounded HTTP/1.1 listener inside the
+  verifier process for the length of one run. It is compiled only into test
+  builds and the fixture target's harness, and no runtime file can select it.
+
+Until Teapot's server ships, a live `verify` of this class is refused with
+`CAPABILITY_UNAVAILABLE` ("no collector is bound"). The oracle, recipe, policy,
+fixtures and mutation suite still ship and run against the fixture collector.
+
+### 2. The first class is server-side request forgery with a callback
+
+Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The
+proposition: a request from the acting principal that carries an
+attacker-chosen URL makes the target send a request to that URL.
+
+Blind injection with a callback waits for a second template on the same
+observer. It needs a payload grammar per sink; this class needs only a URL
+field.
+
+### 3. Engagement and registry vocabulary
+
+A registry resource may declare a fetch route:
+
+```toml
+[resources.webhooks.fetch]
+method = "POST"
+path = "/api/webhooks/test"
+url_field = "url"          # the JSON field or form field that carries the URL
+benign = "https://scourge-baseline.invalid/"   # the baseline value (flow B)
+```
+
+A property names it and says who may make the target fetch a URL of their
+choice:
+
+```toml
+[property.webhooks]
+resource = "resource.webhooks"
+fetch = "operation.webhooks.fetch"
+fetchers = "none"          # none | authenticated | public
+policy = "..."
+```
+
+`fetchers` is a new audience field, apart from `readers` and `writers`,
+because owner and group mean nothing for an outbound request. `none` admits
+nobody. If `fetchers` is unset, no policy rule applies, so a `true` result is
+`conditional`, as for the other classes. A webhook feature that any signed-in
+user may point anywhere declares `authenticated`. A `true` result by such a
+principal is then allowed, and the finding is `refuted`.
+
+This version does not model destination classes (internal against external).
+The record names the class of the collector's address (loopback, private or
+public), so a reviewer sees what was reached. That limit is a known miss.
+
+### 4. Flows and controls
+
+Each round mints two fresh tokens, Tb and Ts, and the probe token Tk:
+
+| Flow | Principal | Action | Alternative ruled out | Invalid result |
+| --- | --- | --- | --- | --- |
+| I1 | actor | identity probe (skipped for no login) | an unusable credential | `SESSION_DRIFT` at I2 |
+| K | verifier | send one request to the callback URL of Tk through the instrument | a dead or misrouted collector | `OBSERVER_INVALID` |
+| B | actor | send the fetch route with the registry's `benign` value in `url_field` and the callback URL of Tb in an ignored query parameter; wait the window | a proxy, scanner or link unfurler on the path that fetches every URL it sees | `PATH_FETCH` |
+| S | actor | send the fetch route with the callback URL of Ts in `url_field`; wait the window | none (the stimulus) | none |
+| I2 | actor | repeat the identity probe | a session switch or expiry | `SESSION_DRIFT` |
+
+K does two things. It proves the observer works, and it gives the source
+address of the verifier's own egress through the instrument. That address,
+the worker's known egress and every operator-listed `excluded_sources` entry
+form the round's excluded set.
+
+The round is `true` only when all of these hold:
+
+- the Tk interaction arrived;
+- no Tb interaction arrived;
+- at least one S interaction carries Ts, arrives after S was sent and within
+  the window, and comes from a source outside the excluded set.
+
+It is `false` only when Tk arrived, no Tb interaction arrived, and no
+interaction carries Ts. An interaction that carries Ts only from excluded
+sources is `SOURCE_EXCLUDED` (invalid). It is the verifier's or the worker's
+own request, not the target's. An interaction that carries a token from
+another run or round never counts, and the record lists it as foreign.
+
+The tokens are fresh, so only a party that saw S can send Ts. The controls
+cover the parties that could see S other than the target: the path (B), the
+verifier and the worker (the excluded set), and an earlier run (the token
+check). A redirect the target follows still carries Ts and counts. The response to
+S is never evidence: a target that echoes the URL without fetching it is
+`false`. The record keeps the original bytes of each interaction.
+
+When more than one invalid reason applies, the first in this order is
+reported: `OBSERVER_INVALID`, `PATH_FETCH`, `SESSION_DRIFT`,
+`SOURCE_EXCLUDED`, `EVIDENCE_INCOMPLETE`. `EVIDENCE_INCOMPLETE` means a
+required flow or interaction is missing, truncated, undecodable within
+limits, or has no retained original bytes.
+
+### 5. Custody and the badge
+
+In isolated custody the worker never sees Ts. Ts exists only in the
+verifier's stimulus, which goes through the verifier's Teapot project, and the
+worker cannot read that project.
+
+In shared custody the worker can read Ts from the instrument's store and call
+the collector itself from an address the excluded set may not hold. A finding
+from a shared-custody record therefore carries the caveat
+`token_readable_by_worker` on its badge. A third-party report does not count
+it (the existing `qualifies` rule in `verification/status.rs`).
+
+An unreachable collector, or an unbound one, is `CAPABILITY_UNAVAILABLE`
+before any traffic. It is never a negative. A `false` result still has a
+known miss: a target that cannot route to the collector's address. The
+record says which address the target was given.
+
+### 6. What Scourge needs from `teapot oob serve`
+
+1. It runs as its own process, outside the worker's network namespace, and
+   binds an address the operator provisions.
+2. HTTP first, DNS later. A token can be carried in the path or in a
+   subdomain.
+3. Scourge mints the token and Teapot accepts any token of the documented
+   shape, or Teapot mints the token and returns the callback URL. Either is
+   fine if it is stated.
+4. Each interaction records the token, the arrival time (UTC, sub-second),
+   the source address and port, the protocol, the request head, a bounded
+   body, and the raw bytes with their SHA-256.
+5. A poll API by token and by time window, through the engine socket.
+6. Isolation by project: the verifier's project reads its own interactions,
+   and the worker's exploration project cannot read them. This keeps
+   isolated custody intact.
+7. The raw bytes can be exported, so Scourge's evidence store retains the
+   originals that the record cites (byte-exact, digest-stable).
+8. A health probe that says whether the listener is bound and on which
+   address.
+
+### 7. Numbered mutation checks
+
+| Check | Check removed by the mutant | Killing fixture |
+| --- | --- | --- |
+| SSRF-01 | the Tk interaction must arrive before a round can decide | a dead collector |
+| SSRF-02 | no Tb interaction may arrive | a front that fetches every URL in a request |
+| SSRF-03 | an S interaction must carry this round's Ts | a replayed token from an earlier run |
+| SSRF-04 | the source must be outside the excluded set | a worker-generated callback |
+| SSRF-05 | the interaction must arrive after S was sent and in the window | a collector that reports a Ts interaction dated before S |
+| SSRF-06 | I2 must match I1 | a session switch |
+| SSRF-07 | a reflected URL with no outbound request is `false`, never `true` | a target that echoes the URL |
+| SSRF-08 | every interaction's original bytes are retained and named | a truncated interaction |
+
+The machine contract is
+[`docs/contracts/out-of-band-oracle.v1.json`](../contracts/out-of-band-oracle.v1.json).
+It is a new file, so the frozen
+[`oracle-specifications.v1.json`](../contracts/oracle-specifications.v1.json)
+does not change. It is `proposed` until M3.4e qualifies it. The status then
+becomes `frozen`.
+
+### 8. Bones
+
+| Bone | Scope |
+| --- | --- |
+| M3.4a, bn-1q8k (this ADR) | the design, the oracle contract entry as `contract_only`, the Teapot requirements |
+| M3.4b, bn-15gy | the collector interface, the fixture collector, the runtime binding and the reachability check (`CAPABILITY_UNAVAILABLE`) |
+| M3.4c, bn-1qr6 | the registry `fetch` route, the property `fetch` and `fetchers` fields, and policy |
+| M3.4d, bn-3iso | the recipe, the oracle, the record and the fixture target's fetch endpoint (vulnerable and fixed builds, a distinct source address) |
+| M3.4e, bn-kcp6 | the §7 fixtures, the mutation suite, the shared-custody badge caveat and `docs/oracles/web.ssrf-callback.v1.md` |
+| M3.4f, bn-3pt6 | the Teapot `oob serve` binding, when it ships |
+
+## Consequences
+
+- No production listener is built in Scourge. Live verification of this class
+  waits on Teapot's server, and says so.
+- The observer abstraction is the collector interface above. The canary
+  observer stays concrete code; it is not refactored behind the interface
+  until a third observer needs it.
+- The fixture target reaches the fixture collector from a different loopback
+  address (127.0.0.2), so the source control is exercised without a
+  container.
