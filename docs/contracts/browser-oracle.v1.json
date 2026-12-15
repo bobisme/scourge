@@ -1,0 +1,219 @@
+{
+  "schema_version": "scourge.oracle-specifications.v1",
+  "status": "proposed",
+  "decision_basis": {
+    "plan": "notes/plan.later.md#15-browser-adapter",
+    "adr": "docs/adr/browser-observer.md"
+  },
+  "result_domain": [
+    "true",
+    "false",
+    "invalid",
+    "error"
+  ],
+  "qualification": {
+    "mutation_gate": "Every numbered check is removed independently and at least one named fixture must fail.",
+    "required_kill_rate": 1.0,
+    "implementation_status": "contract_only"
+  },
+  "oracles": {
+    "web.stored-script.v1": {
+      "observer": "victim-browser",
+      "ships": "M3",
+      "claim_class": "content the attacker principal stores through a registered route makes script run in the owner's browser session when the owner views a registered page",
+      "required_flows": [
+        "I1",
+        "I2",
+        "B",
+        "V1",
+        "S",
+        "V2",
+        "W",
+        "I3",
+        "I4"
+      ],
+      "flows": [
+        {
+          "id": "I1",
+          "principal": "owner",
+          "action": "identity_probe",
+          "control": "initial victim subject",
+          "failure_code": null
+        },
+        {
+          "id": "I2",
+          "principal": "other",
+          "action": "identity_probe",
+          "control": "initial attacker subject, distinct from the victim's",
+          "failure_code": "SESSION_DRIFT"
+        },
+        {
+          "id": "B",
+          "principal": "other",
+          "action": "store the plain text scourge-marker-Tb in the registered field",
+          "control": "inert marker",
+          "failure_code": null
+        },
+        {
+          "id": "V1",
+          "principal": "owner browser",
+          "action": "visit B's page with the registered actions, then call the sentinel with Tk from the verifier's world",
+          "control": "no script already in the page echoes tokens it finds there; the sentinel works",
+          "failure_code": "PRE_EXISTING_SCRIPT"
+        },
+        {
+          "id": "S",
+          "principal": "other",
+          "action": "store the payload built from Ts in the registered field",
+          "control": "stimulus",
+          "failure_code": null
+        },
+        {
+          "id": "V2",
+          "principal": "owner browser",
+          "action": "visit S's page with the registered actions, then call the sentinel with a fresh Tk from the verifier's world",
+          "control": "stimulus observation",
+          "failure_code": null
+        },
+        {
+          "id": "W",
+          "principal": "owner browser",
+          "action": "load the identity probe path in the same browser",
+          "control": "the browser carries the victim's session",
+          "failure_code": "SESSION_DRIFT"
+        },
+        {
+          "id": "I3",
+          "principal": "owner",
+          "action": "identity_probe",
+          "control": "the victim's session did not change",
+          "failure_code": "SESSION_DRIFT"
+        },
+        {
+          "id": "I4",
+          "principal": "other",
+          "action": "identity_probe",
+          "control": "the attacker's session did not change",
+          "failure_code": "SESSION_DRIFT"
+        }
+      ],
+      "predicate": {
+        "true": "setup is valid; each visit's Tk call arrived from the verifier's world; no call carries Tb; W names I1's subject, I1 and I2 differ and I3 and I4 repeat them; every visit's actions are the page's registered actions; and at least one V2 call carries Ts, comes from the page's own world with the target's origin and a frame at the page's URL, and arrives after S was sent and before V2 ended",
+        "false": "setup is valid; each visit's Tk call arrived; no call carries Tb; the identities hold; and no call carries Ts",
+        "context_rule": "a call counts only from the page's own world, from a context with the target's origin, in a frame at the registered page's URL; the browser reports these fields, the caller cannot set them",
+        "invalid_precedence": [
+          "OBSERVER_INVALID",
+          "PRE_EXISTING_SCRIPT",
+          "SESSION_DRIFT",
+          "CONTEXT_EXCLUDED",
+          "EVIDENCE_INCOMPLETE"
+        ],
+        "error": "an instrument, browser or oracle crash"
+      },
+      "invalid_reasons": {
+        "OBSERVER_INVALID": "a visit's Tk call from the verifier's world did not arrive",
+        "PRE_EXISTING_SCRIPT": "a call carrying Tb arrived",
+        "SESSION_DRIFT": "W does not name I1's subject, I1 equals I2, or I3 or I4 differs from I1 or I2",
+        "CONTEXT_EXCLUDED": "every call carrying Ts comes from the verifier's world, another origin or another frame URL",
+        "EVIDENCE_INCOMPLETE": "a required flow or visit is missing or truncated, a visit's actions are not the registered ones, or a flow or call lacks a retained original"
+      },
+      "refusals": {
+        "CAPABILITY_UNAVAILABLE": "no browser-visit command is bound, or the browser is not approved; refused before any traffic and never a negative"
+      },
+      "numbered_checks": [
+        {
+          "id": "XSS-01",
+          "kind": "control",
+          "check": "each visit's Tk call arrives before a round can decide",
+          "killed_by": [
+            "dead sentinel"
+          ]
+        },
+        {
+          "id": "XSS-02",
+          "kind": "control",
+          "check": "no call carries Tb",
+          "killed_by": [
+            "page script that echoes tokens it finds"
+          ]
+        },
+        {
+          "id": "XSS-03",
+          "kind": "freshness",
+          "check": "a V2 call carries this round's Ts",
+          "killed_by": [
+            "replayed token from an earlier run"
+          ]
+        },
+        {
+          "id": "XSS-04",
+          "kind": "context",
+          "check": "the call comes from the page's world, not the verifier's",
+          "killed_by": [
+            "self-triggered sentinel"
+          ]
+        },
+        {
+          "id": "XSS-05",
+          "kind": "context",
+          "check": "the call's context has the target's origin and a frame at the page's URL",
+          "killed_by": [
+            "attacker page in a frame"
+          ]
+        },
+        {
+          "id": "XSS-06",
+          "kind": "window",
+          "check": "the call arrives after S was sent and before V2 ended",
+          "killed_by": [
+            "call dated before the stimulus"
+          ]
+        },
+        {
+          "id": "XSS-07",
+          "kind": "identity",
+          "check": "W names I1's subject, and I1 differs from I2",
+          "killed_by": [
+            "victim browser with the attacker's session"
+          ]
+        },
+        {
+          "id": "XSS-08",
+          "kind": "evidence",
+          "check": "a token shown as text with no call is false, never true",
+          "killed_by": [
+            "marker reflected with no effect"
+          ]
+        },
+        {
+          "id": "XSS-09",
+          "kind": "vocabulary",
+          "check": "each visit's actions are the page's registered actions",
+          "killed_by": [
+            "visit with an action outside the vocabulary"
+          ]
+        },
+        {
+          "id": "XSS-10",
+          "kind": "evidence",
+          "check": "every flow and call has a retained original",
+          "killed_by": [
+            "truncated page flow"
+          ]
+        }
+      ],
+      "known_misses": [
+        "script that runs only after a victim action the vocabulary does not have",
+        "script that runs only in another browser engine",
+        "payload contexts other than HTML element content (attribute values, script strings, URLs) in v1",
+        "script that runs later than the visit's wait"
+      ]
+    }
+  },
+  "revisit_triggers": [
+    "a fixture cannot kill one numbered check",
+    "a supported result can be produced without the stated predicate",
+    "a target runs stored script only after an action outside the vocabulary",
+    "Teapot's browser command cannot report the calling context's world or origin"
+  ]
+}
