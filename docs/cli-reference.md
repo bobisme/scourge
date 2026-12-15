@@ -1462,7 +1462,7 @@ Options:
 Examples:
   scourge verify "$lead_id" --plan
 
-Use a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. retest FINDING --plan plans a fix comparison and retest FINDING runs it.
+Use a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. A verified lead's held reproduction (object key, read URL, reader and canaries, to cite in the report) is shown once, in every output format, as reproduction lines; scourge report --kind reproduction shows it again. retest FINDING --plan plans a fix comparison and retest FINDING runs it.
 ```
 
 ### `scourge retest`

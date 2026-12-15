@@ -1754,3 +1754,172 @@ mod profile_tests {
         }
     }
 }
+
+/// bn-3w02: the held reproduction of a verified lead in text and pretty
+/// output. The agent cites its object key and read URL in the report
+/// (evals/tier1/scourge-reproduction.md), and the exposure is shown once.
+/// Before this only `--format json` showed it, so agents reading the default
+/// text output looked for the values in `.scourge/generated/reports/`. Every
+/// value is escaped: the key and URL carry identifiers the target returned.
+pub(crate) fn write_reproduction(
+    response: &ResponseV1,
+    format: crate::Format,
+    stream: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if response.command.as_ref().map(|command| command.as_str()) != Some("verify") {
+        return Ok(());
+    }
+    let separator = if format == crate::Format::Pretty {
+        "  │  "
+    } else {
+        "  "
+    };
+    let indent = if format == crate::Format::Pretty {
+        "  "
+    } else {
+        ""
+    };
+    for fields in reproduction_rows(response) {
+        let fields: Vec<String> = fields.iter().map(|field| escaped(field)).collect();
+        writeln!(stream, "{indent}{}", fields.join(separator))?;
+    }
+    Ok(())
+}
+
+fn reproduction_rows(response: &ResponseV1) -> Vec<Vec<String>> {
+    use serde_json::Value;
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned()
+    };
+    let row = |fields: &[&str]| fields.iter().map(|&field| field.to_owned()).collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(held) = response.extensions.get("reproduction") {
+        for key in ["object_key", "read_url", "reader"] {
+            rows.push(row(&["reproduction", key, &text(held, key)]));
+        }
+        if let Some(principal) = held
+            .get("read_url_container")
+            .and_then(|container| container.get("principal"))
+            .and_then(Value::as_str)
+        {
+            rows.push(row(&["reproduction", "read_url_container", principal]));
+        }
+        for field in held
+            .get("fields")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            rows.push(row(&[
+                "reproduction",
+                "canary",
+                &text(field, "field"),
+                &text(field, "canary"),
+            ]));
+        }
+        let round = held
+            .get("round")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "-".to_owned(), |round| round.to_string());
+        rows.push(row(&[
+            "reproduction",
+            "held",
+            &text(held, "run_id"),
+            "round",
+            &round,
+        ]));
+        if held.get("release").is_some() {
+            rows.push(row(&["reproduction", "release", &text(held, "release")]));
+        }
+    } else if let Some(held) = response.extensions.get("held_object") {
+        rows.push(row(&[
+            "held_object",
+            &text(held, "name"),
+            "state",
+            &text(held, "state"),
+            "not exposed",
+        ]));
+    }
+    rows
+}
+
+fn escaped(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod reproduction_output {
+    use scourge_core::response::Context;
+    use serde_json::json;
+
+    fn rendered(extension: (&str, serde_json::Value), format: crate::Format) -> String {
+        let mut response = Context::for_command("verify").success("verified");
+        response.extensions.insert(extension.0.into(), extension.1);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        crate::emit_response(response, format, &mut stdout, &mut stderr).unwrap();
+        String::from_utf8(stdout).unwrap()
+    }
+
+    fn block() -> serde_json::Value {
+        json!({
+            "object_key": "obj-17",
+            "read_url": "http://target.test/items/obj-17\u{1b}[2J",
+            "reader": "cross_principal",
+            "read_url_container": {"principal": "cross_principal"},
+            "fields": [{"field": "note", "canary": "scg-c4n4ry"}],
+            "run_id": "run_1",
+            "round": 3,
+            "state": "held",
+            "release": "The object stays in place until the operator runs: scourge run release run_1.",
+        })
+    }
+
+    /// bn-3w02: the default text output, which an agent reads, shows the
+    /// key, read URL, reader and canaries it must cite, escaped.
+    #[test]
+    fn text_output_shows_the_held_reproduction() {
+        let text = rendered(("reproduction", block()), crate::Format::Text);
+        for line in [
+            "verify  verified\n",
+            "reproduction  object_key  obj-17\n",
+            "reproduction  read_url  http://target.test/items/obj-17\\u{1b}[2J\n",
+            "reproduction  reader  cross_principal\n",
+            "reproduction  read_url_container  cross_principal\n",
+            "reproduction  canary  note  scg-c4n4ry\n",
+            "reproduction  held  run_1  round  3\n",
+            "reproduction  release  The object stays in place",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in {text}");
+        }
+        assert!(!text.contains('\u{1b}'));
+        let pretty = rendered(("reproduction", block()), crate::Format::Pretty);
+        assert!(pretty.contains("  reproduction  │  object_key  │  obj-17\n"));
+    }
+
+    #[test]
+    fn an_unexposed_hold_says_so_and_names_no_key() {
+        let text = rendered(
+            (
+                "held_object",
+                json!({"name": "run_1/round.3.primary", "exposed": false, "state": "released"}),
+            ),
+            crate::Format::Text,
+        );
+        assert!(
+            text.contains("held_object  run_1/round.3.primary  state  released  not exposed\n")
+        );
+        assert!(!text.contains("object_key"));
+    }
+}

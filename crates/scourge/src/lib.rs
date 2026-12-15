@@ -157,7 +157,7 @@ pub enum Command {
     },
     /// Plan or execute verification of a lead.
     #[command(
-        after_help = "Examples:\n  scourge verify \"$lead_id\" --plan\n\nUse a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. retest FINDING --plan plans a fix comparison and retest FINDING runs it."
+        after_help = "Examples:\n  scourge verify \"$lead_id\" --plan\n\nUse a lead ID returned by lead add or list. Planning is read-only. Live verification requires complete operator runtime authority and defaults to two rounds. A verified lead's held reproduction (object key, read URL, reader and canaries, to cite in the report) is shown once, in every output format, as reproduction lines; scourge report --kind reproduction shows it again. retest FINDING --plan plans a fix comparison and retest FINDING runs it."
     )]
     Verify(verify::VerifyArgs),
     /// Plan or run a retest of a finding against its status record.
@@ -1463,6 +1463,7 @@ fn write_human(
                 writeln!(stdout, "{}  {}", command.as_str(), result.as_str())?;
             }
         }
+        verify::write_reproduction(response, format, stdout)?;
         for advice in &response.advice {
             if format == Format::Pretty {
                 writeln!(stdout, "  [{:?}] {}", advice.level, advice.message.as_str())?;
