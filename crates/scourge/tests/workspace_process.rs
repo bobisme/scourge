@@ -32,23 +32,41 @@ fn run_with_home(cwd: &Path, state: &Path, args: &[&str], home: &Path) -> Output
             .args(args),
     )
 }
+/// Run the CLI and fail on a hang. The limit catches a CLI that never exits,
+/// not a slow one: under a loaded machine an ordinary call can take several
+/// seconds (bn-2ogh). Output is drained while the child runs, so a long
+/// answer cannot fill a pipe and stall it.
 fn bounded(command: &mut Command) -> Output {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+    let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let until = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
         }
         if Instant::now() >= until {
             child.kill().unwrap();
             let _ = child.wait();
-            panic!("CLI timed out");
+            panic!("CLI did not exit within 60 s");
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
     }
 }
 fn json(out: Output, code: i32) -> ResponseV1 {

@@ -180,7 +180,8 @@ fn launch(cwd: &Path, state: &Path, args: &[&str]) -> Output {
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
-    let timeout = Instant::now() + Duration::from_secs(5);
+    // A hang limit, not a speed limit: a loaded host can take seconds (bn-2ogh).
+    let timeout = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
