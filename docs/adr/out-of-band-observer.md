@@ -49,8 +49,17 @@ Two implementations:
   builds and the fixture target's harness, and no runtime file can select it.
 
 Until Teapot's server ships, a live `verify` of this class is refused with
-`CAPABILITY_UNAVAILABLE` ("no collector is bound"). The oracle, recipe, policy,
+`CAPABILITY_UNAVAILABLE` ("no collector is bound"). The oracle, policy,
 fixtures and mutation suite still ship and run against the fixture collector.
+
+**Amended 2026-12-15 (bn-2bzi).** The live recipe, the record, the claim
+template and the lead wiring wait for Teapot's server, with its binding
+(bn-3pt6). Two reasons. Nothing in them can run before the server ships. And
+the claim-template schema and its resolution assume a declared property: a
+planted object, a read and a cleanup step. A fetch route has none of these, so
+the template shape for this class is designed once, together with the recipe,
+against the interaction and poll API Teapot actually ships. Until then a lead
+of this class is refused as an unregistered class, as it was before M3.4.
 
 ### 2. The first class is server-side request forgery with a callback
 
@@ -220,7 +229,7 @@ becomes `frozen`.
 | M3.4d, bn-3iso | the recipe, the oracle, the record and the fixture target's fetch endpoint (vulnerable and fixed builds, a distinct source address), split into: |
 | M3.4d1, bn-1jdm | the pure evaluator over saved observations (`verification/ssrf_callback`), its registration pinned to the contract file, and SSRF-01..08 as mutation units with a killing fixture each |
 | M3.4d2, bn-2exd | the fixture target's fetch endpoint |
-| M3.4d3, bn-2bzi | the live recipe, the record, the claim class and template, the refusal and the status wiring |
+| M3.4d3, bn-2bzi | the live recipe, the record, the claim class and template, the refusal and the status wiring; blocked by bn-3pt6 (§1, amended) |
 | M3.4e, bn-kcp6 | the §7 fixtures, the mutation suite, the shared-custody badge caveat and `docs/oracles/web.ssrf-callback.v1.md` |
 | M3.4f, bn-3pt6 | the Teapot `oob serve` binding, when it ships |
 
