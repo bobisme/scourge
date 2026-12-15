@@ -306,6 +306,8 @@ const FIELDS: &[&str] = &[
     "fetches",
     "url_field",
     "benign",
+    "setup",
+    "bind",
     "subject",
     "method",
     "body",
@@ -329,7 +331,13 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
                 } else if FIELDS.contains(&key.as_str()) {
                     entry = matches!(
                         key.as_str(),
-                        "credentials" | "resources" | "fields" | "alt_reads" | "extra" | "fetches"
+                        "credentials"
+                            | "resources"
+                            | "fields"
+                            | "alt_reads"
+                            | "extra"
+                            | "fetches"
+                            | "bind"
                     );
                     parts.push(key.clone());
                 } else {

@@ -16,7 +16,7 @@
 //! An entry never overrides a compiled resource, and a read that resolves to a
 //! method other than a safe one is `METHOD_REFUSED` (INV-37).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,17 @@ const MAX_ACTOR_FIELDS: usize = 4;
 const MAX_ACTOR_VALUE: usize = 256;
 /// What an `{actor.NAME}` stands as while a template is checked.
 const ACTOR_STAND_IN: &str = "actor";
+/// How a request names a value an earlier setup step's response bound:
+/// `{setup.NAME}` (M3.7). A resource whose create needs earlier requests (a
+/// cart, then an item, then the checkout that makes the object) declares
+/// them as its `setup` steps; each step may bind values from its response,
+/// and later steps and the create put them in.
+pub const SETUP_PREFIX: &str = "{setup.";
+const MAX_SETUP: usize = 4;
+const MAX_STEP_BINDS: usize = 4;
+const MAX_BINDS: usize = 8;
+/// What a `{setup.NAME}` stands as while a template is checked.
+const SETUP_STAND_IN: &str = "setup";
 
 /// One operator-declared route: the HTTP method and the path template. The
 /// only placeholder is a final `{id}` segment.
@@ -196,6 +207,38 @@ pub struct Write {
     pub fields: BTreeMap<String, String>,
 }
 
+/// One request the owner sends before a resource's create (M3.7): its
+/// method, path and body, and the values its response binds by name for the
+/// later steps and the create.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetupStep {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Body,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+    /// Name to JSON pointer into this step's response (`""` is a bare JSON
+    /// string body).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, String>,
+}
+
+/// One setup step as the operator wrote it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupDecl {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bind: BTreeMap<String, String>,
+}
+
 /// Request-grammar vocabulary beyond the classic route shape.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +276,10 @@ pub struct Extended {
     /// Absent: the delete takes the object key, as every other route does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_key: Option<DeleteKey>,
+    /// Requests the owner sends, in order, before each create (M3.7).
+    /// Absent from an entry with none, so its digest is the one it had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<SetupStep>,
 }
 
 /// The delete key rule of an operator resource: a second selector into the
@@ -296,6 +343,8 @@ pub struct ResourceDecl {
     pub alt_writes: BTreeMap<String, RouteDecl>,
     #[serde(default)]
     pub canary_prefix: Option<String>,
+    #[serde(default)]
+    pub setup: Vec<SetupDecl>,
 }
 
 /// The identity table as the operator wrote it.
@@ -494,6 +543,9 @@ impl OperatorRegistry {
             delete_key: ext.and_then(|ext| ext.delete_key.clone()),
             actor_fields: self.identity_fields.clone(),
             lenient: true,
+            setup: ext
+                .map(|ext| ext.setup.iter().map(SetupShape::of).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -781,9 +833,11 @@ impl OperatorRegistry {
                 "must be DELETE",
             ));
         }
-        check_placeholders(&resource.create.path, &at("create.path"))?;
+        let bound = check_setup(&ext.setup, at)?;
+        let create_path = setup_template(&bound, &resource.create.path, &at("create.path"))?;
+        check_placeholders(&create_path, &at("create.path"))?;
         template(
-            &resource.create.path.replace(NONCE, NONCE_STAND_IN),
+            &create_path.replace(NONCE, NONCE_STAND_IN),
             0,
             0,
             &at("create.path"),
@@ -829,7 +883,8 @@ impl OperatorRegistry {
             &at("create.extra"),
         )?;
         for (name, value) in &ext.extra {
-            check_placeholders(value, &at(&format!("create.extra.{}", shown_field(name))))?;
+            let field = at(&format!("create.extra.{}", shown_field(name)));
+            check_placeholders(&setup_template(&bound, value, &field)?, &field)?;
         }
         if let Some(prefix) = &ext.canary_prefix
             && !valid_prefix(prefix)
@@ -1236,6 +1291,191 @@ fn check_placeholders(text: &str, field: &str) -> Result<(), EntryRefusal> {
         ));
     }
     Ok(())
+}
+
+/// `text` with every `{setup.NAME}` checked against the names `bound` holds
+/// and replaced by a stand-in, for the grammar checks. A name no earlier
+/// setup step binds is refused here, at load, naming the field.
+fn setup_template(
+    bound: &BTreeSet<String>,
+    text: &str,
+    field: &str,
+) -> Result<String, EntryRefusal> {
+    let mut checked = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(SETUP_PREFIX) {
+        checked.push_str(&rest[..start]);
+        let after = &rest[start + SETUP_PREFIX.len()..];
+        let name = after.find('}').map(|end| &after[..end]);
+        let Some(name) = name.filter(|name| valid_bind_name(name)) else {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field,
+                "names a malformed setup value; write {setup.NAME}",
+            ));
+        };
+        if !bound.contains(name) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                field,
+                "names a setup value no earlier setup step binds",
+            ));
+        }
+        checked.push_str(SETUP_STAND_IN);
+        rest = &after[name.len() + 1..];
+    }
+    checked.push_str(rest);
+    Ok(checked)
+}
+
+/// A bound setup value's name: a lowercase letter, then lowercase letters,
+/// digits and `_`, at most 32 bytes.
+fn valid_bind_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
+}
+
+/// The setup steps of one resource, in order: each a GET, POST, PUT or PATCH
+/// of a fixed path that may name `{nonce}` and the values earlier steps
+/// bound, with constant body fields that may name them too, binding values
+/// by JSON pointer into its own response. Returns every bound name, for the
+/// create's own check.
+fn check_setup(
+    steps: &[SetupStep],
+    at: &dyn Fn(&str) -> String,
+) -> Result<BTreeSet<String>, EntryRefusal> {
+    if steps.len() > MAX_SETUP {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            at("setup"),
+            "declares too many setup steps; at most four",
+        ));
+    }
+    let mut bound = BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let role = |tail: &str| at(&format!("setup.[{index}].{tail}"));
+        if !matches!(step.method.as_str(), "GET" | "POST" | "PUT" | "PATCH") {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                role("method"),
+                "must be GET, POST, PUT or PATCH",
+            ));
+        }
+        if step.method == "GET" && !step.extra.is_empty() {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                role("extra"),
+                "is not accepted on a GET setup step, which sends no request body",
+            ));
+        }
+        let path = setup_template(&bound, &step.path, &role("path"))?;
+        check_placeholders(&path, &role("path"))?;
+        if path.contains(ACTOR_PREFIX) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                role("path"),
+                "names an actor value; only a read route (read or alt_reads) may name {actor.NAME}",
+            ));
+        }
+        template(&path.replace(NONCE, NONCE_STAND_IN), 0, 0, &role("path"))?;
+        let constants: Vec<(&str, String)> = step
+            .extra
+            .keys()
+            .map(|name| (name.as_str(), role(&format!("extra.{}", shown_field(name)))))
+            .collect();
+        check_body_fields(step.body, &[], &constants, &step.extra, &role("extra"))?;
+        for (name, value) in &step.extra {
+            let field = role(&format!("extra.{}", shown_field(name)));
+            check_placeholders(&setup_template(&bound, value, &field)?, &field)?;
+        }
+        if step.bind.len() > MAX_STEP_BINDS {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                role("bind"),
+                "binds too many values; at most four a step",
+            ));
+        }
+        for (name, pointer) in &step.bind {
+            if !valid_bind_name(name) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    role("bind.*"),
+                    "is not a setup value name of lowercase letters, digits and '_'",
+                ));
+            }
+            if !valid_pointer(pointer, true) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    role(&format!("bind.{name}")),
+                    "must be a JSON pointer into the step's response such as /id (empty for a bare JSON string)",
+                ));
+            }
+        }
+        for name in step.bind.keys() {
+            if !bound.insert(name.clone()) {
+                return Err(refuse(
+                    ErrorCode::SlotConflict,
+                    role(&format!("bind.{name}")),
+                    "is a setup value an earlier step already binds",
+                ));
+            }
+        }
+        if bound.len() > MAX_BINDS {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                role("bind"),
+                "binds too many setup values; at most eight in all",
+            ));
+        }
+    }
+    Ok(bound)
+}
+
+/// `text` with every `{setup.NAME}` replaced by its bound value, or `None`
+/// when a value it names is not bound.
+pub fn put_setup(text: &str, values: &BTreeMap<String, String>) -> Option<String> {
+    let mut put = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(SETUP_PREFIX) {
+        put.push_str(&rest[..start]);
+        let after = &rest[start + SETUP_PREFIX.len()..];
+        let end = after.find('}')?;
+        put.push_str(values.get(&after[..end])?);
+        rest = &after[end + 1..];
+    }
+    put.push_str(rest);
+    Some(put)
+}
+
+/// `text` with every `{setup.NAME}` replaced by `setup-NAME`: a stand-in for
+/// a request that is never sent, such as the passive dry-run macro.
+pub fn blank_setup(text: &str) -> String {
+    let mut put = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(SETUP_PREFIX) {
+        put.push_str(&rest[..start]);
+        let after = &rest[start + SETUP_PREFIX.len()..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        put.push_str(&format!("setup-{}", &after[..end]));
+        rest = &after[end + 1..];
+    }
+    put.push_str(rest);
+    put
+}
+
+/// The value a setup step's response binds at `pointer`: a string or whole
+/// number, held to the object key's grammar (letters, digits, `-` and `_`),
+/// so a bound value put into a path cannot change its shape.
+pub fn extract_setup_value(pointer: &str, document: &serde_json::Value) -> Option<String> {
+    let value = key_text(document.pointer(pointer)?)?;
+    (value.len() <= MAX_KEY && valid_key(&value, false)).then_some(value)
 }
 
 /// `text` with every `{nonce}` replaced by `nonce`.
@@ -1951,6 +2191,55 @@ pub struct Shape {
     /// Set for an operator entry: the create response may carry members
     /// besides the key. The compiled fixture's response is exactly `{"id"}`.
     pub lenient: bool,
+    /// The owner's requests before each create, in order (M3.7). The create
+    /// path and `extra` may name the values they bind as `{setup.NAME}`.
+    pub setup: Vec<SetupShape>,
+}
+
+/// One setup step of a shape: what the owner sends, and what its response
+/// binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupShape {
+    pub method: Method,
+    pub path: String,
+    pub body: Body,
+    pub extra: Vec<(String, String)>,
+    /// Name to JSON pointer into the step's response.
+    pub bind: Vec<(String, String)>,
+}
+
+impl SetupShape {
+    fn of(step: &SetupStep) -> Self {
+        Self {
+            method: Method::try_from(step.method.clone()).unwrap_or(Method::Post),
+            path: step.path.clone(),
+            body: step.body,
+            extra: step.extra.clone().into_iter().collect(),
+            bind: step.bind.clone().into_iter().collect(),
+        }
+    }
+
+    /// This step's path and body constants with the values earlier steps
+    /// bound put in, or `None` when one it names is not bound.
+    pub fn with_values(&self, values: &BTreeMap<String, String>) -> Option<Self> {
+        let mut step = self.clone();
+        step.path = put_setup(&step.path, values)?;
+        for (_, value) in &mut step.extra {
+            *value = put_setup(value, values)?;
+        }
+        Some(step)
+    }
+
+    /// The values this step's response binds, or `None` when the response
+    /// does not name one of them in the object key's grammar.
+    pub fn bound(&self, document: &serde_json::Value) -> Option<BTreeMap<String, String>> {
+        self.bind
+            .iter()
+            .map(|(name, pointer)| {
+                extract_setup_value(pointer, document).map(|value| (name.clone(), value))
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2020,6 +2309,7 @@ impl Shape {
             delete_key: None,
             actor_fields: BTreeMap::new(),
             lenient: false,
+            setup: Vec::new(),
         }
     }
 
@@ -2033,6 +2323,10 @@ impl Shape {
                 .as_ref()
                 .is_some_and(|delete| delete.key.contains(NONCE))
             || self.extra.iter().any(|(_, value)| value.contains(NONCE))
+            || self.setup.iter().any(|step| {
+                step.path.contains(NONCE)
+                    || step.extra.iter().any(|(_, value)| value.contains(NONCE))
+            })
     }
 
     /// The create of one plant: this shape with `nonce` put in wherever the
@@ -2050,7 +2344,25 @@ impl Shape {
         for (_, value) in &mut shape.extra {
             *value = put_nonce(value, nonce);
         }
+        for step in &mut shape.setup {
+            step.path = put_nonce(&step.path, nonce);
+            for (_, value) in &mut step.extra {
+                *value = put_nonce(value, nonce);
+            }
+        }
         shape
+    }
+
+    /// The create of one plant after its setup: this shape with each
+    /// `{setup.NAME}` in the create path and `extra` replaced by the value
+    /// the plant's setup steps bound, or `None` when one is not bound.
+    pub fn with_setup(&self, values: &BTreeMap<String, String>) -> Option<Self> {
+        let mut shape = self.clone();
+        shape.collection = put_setup(&shape.collection, values)?;
+        for (_, value) in &mut shape.extra {
+            *value = put_setup(value, values)?;
+        }
+        Some(shape)
     }
 
     /// Whether the replay of a retained request needs nothing the compiled
@@ -2062,6 +2374,7 @@ impl Shape {
             && self.prefix.is_empty()
             && self.key == DEFAULT_POINTER
             && self.subject == DEFAULT_POINTER
+            && self.setup.is_empty()
     }
 }
 
@@ -2209,6 +2522,35 @@ fn split_decl(
             )
         })
         .collect();
+    let mut setup = Vec::new();
+    for (index, step) in decl.setup.into_iter().enumerate() {
+        let role = format!("setup.[{index}]");
+        let body = match step.body.as_deref() {
+            None | Some("json") => Body::Json,
+            Some("form") => Body::Form,
+            Some(_) => {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at(&format!("{role}.body")),
+                    "must be json or form",
+                ));
+            }
+        };
+        if step.method == "GET" && (step.body.is_some() || !step.extra.is_empty()) {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                at(&format!("{role}.extra")),
+                "is not accepted on a GET setup step, which sends no request body",
+            ));
+        }
+        setup.push(SetupStep {
+            method: step.method,
+            path: step.path,
+            body,
+            extra: step.extra,
+            bind: step.bind,
+        });
+    }
     // Naming any of body, extra, key, canary_prefix, write or alt_reads (or a
     // JSON pointer for a canary field, or an actor value in the read route)
     // moves the entry to the extended grammar. An entry that names none keeps the classic rules exactly.
@@ -2224,6 +2566,8 @@ fn split_decl(
         || decl.create.path.contains(NONCE)
         || delete_key.is_some()
         || decl.read.path.contains(ACTOR_PREFIX)
+        || decl.create.path.contains(SETUP_PREFIX)
+        || !setup.is_empty()
         || decl.fields.values().any(|field| field.starts_with('/'));
     let ext = Extended {
         body,
@@ -2236,6 +2580,7 @@ fn split_decl(
         key_slashes: decl.create.key_slashes.unwrap_or(false),
         alt_writes,
         delete_key,
+        setup,
     };
     let resource = Resource {
         fields: decl.fields,
@@ -2949,6 +3294,156 @@ delete = { method = "DELETE", path = "/books/v1/{id}" }
     }
 
     // -- Per-plant nonce (bn-ce96) -------------------------------------------
+
+    const CHECKOUT: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/orders/{id}" }
+create = { method = "POST", path = "/app/api/carts/{setup.cart}/checkout" }
+delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+
+[[setup]]
+method = "POST"
+path = "/app/api/carts"
+bind = { cart = "/id" }
+
+[[setup]]
+method = "POST"
+path = "/app/api/carts/{setup.cart}/items"
+extra = { sku = "fixture-sku" }
+"#;
+
+    /// M3.7: setup steps before a create, with a value the first binds and
+    /// the second step and the create put in.
+    #[test]
+    fn setup_steps_bind_values_for_later_steps_and_the_create() {
+        let registry = extended(CHECKOUT).unwrap();
+        assert!(registry.intact());
+        let shape = registry.shape("notes").unwrap();
+        assert!(!shape.is_classic());
+        assert_eq!(shape.setup.len(), 2);
+        assert_eq!(shape.setup[0].method, Method::Post);
+        assert_eq!(shape.setup[0].bind, [("cart".to_owned(), "/id".to_owned())]);
+        let values: BTreeMap<String, String> = [("cart".to_owned(), "c-1".to_owned())].into();
+        let second = shape.setup[1].with_values(&values).unwrap();
+        assert_eq!(second.path, "/app/api/carts/c-1/items");
+        assert_eq!(second.extra, [("sku".to_owned(), "fixture-sku".to_owned())]);
+        let create = shape.with_setup(&values).unwrap();
+        assert_eq!(create.collection, "/app/api/carts/c-1/checkout");
+        assert!(shape.with_setup(&BTreeMap::new()).is_none());
+        assert_eq!(
+            shape.setup[0].bound(&serde_json::json!({"id": "c-1"})),
+            Some(values.clone())
+        );
+        assert_eq!(
+            shape.setup[0].bound(&serde_json::json!({"id": 7})).unwrap()["cart"],
+            "7"
+        );
+        for unusable in [
+            serde_json::json!({}),
+            serde_json::json!({"id": "../x"}),
+            serde_json::json!({"id": "a/b"}),
+            serde_json::json!({"id": true}),
+        ] {
+            assert_eq!(shape.setup[0].bound(&unusable), None, "{unusable}");
+        }
+        assert_eq!(
+            blank_setup("/app/api/carts/{setup.cart}/checkout"),
+            "/app/api/carts/setup-cart/checkout"
+        );
+        // Setup is part of the digest; an entry with none keeps its digest.
+        let other = extended(&CHECKOUT.replace("fixture-sku", "other-sku")).unwrap();
+        assert_ne!(other.digest, registry.digest);
+        let plain = extended(NOTES).unwrap();
+        assert!(
+            !serde_json::to_string(&plain.extended["notes"])
+                .unwrap()
+                .contains("setup")
+        );
+    }
+
+    #[test]
+    fn setup_refusals_name_their_field() {
+        let cases: [(&str, String, ErrorCode, &str); 9] = [
+            (
+                "unbound in the create",
+                CHECKOUT.replace("{setup.cart}/checkout", "{setup.basket}/checkout"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.create.path",
+            ),
+            (
+                "bound only later",
+                CHECKOUT.replace(
+                    "path = \"/app/api/carts\"\nbind = { cart = \"/id\" }",
+                    "path = \"/app/api/carts/{setup.cart}\"\nbind = { cart = \"/id\" }",
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[0].path",
+            ),
+            (
+                "malformed reference",
+                CHECKOUT.replace("{setup.cart}/items", "{setup.Cart}/items"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[1].path",
+            ),
+            (
+                "delete method",
+                CHECKOUT.replacen(
+                    "method = \"POST\"\npath = \"/app/api/carts\"",
+                    "method = \"DELETE\"\npath = \"/app/api/carts\"",
+                    1,
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[0].method",
+            ),
+            (
+                "get with a body",
+                CHECKOUT.replace(
+                    "method = \"POST\"\npath = \"/app/api/carts/{setup.cart}/items\"",
+                    "method = \"GET\"\npath = \"/app/api/carts/{setup.cart}/items\"",
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[1].extra",
+            ),
+            (
+                "bad pointer",
+                CHECKOUT.replace("cart = \"/id\"", "cart = \"id\""),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[0].bind.cart",
+            ),
+            (
+                "bound twice",
+                CHECKOUT.replace(
+                    "extra = { sku = \"fixture-sku\" }",
+                    "extra = { sku = \"fixture-sku\" }\nbind = { cart = \"/id\" }",
+                ),
+                ErrorCode::SlotConflict,
+                "resources.notes.setup.[1].bind.cart",
+            ),
+            (
+                "an id placeholder",
+                CHECKOUT.replace("{setup.cart}/items", "{id}/items"),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup.[1].path",
+            ),
+            (
+                "too many steps",
+                format!(
+                    "{CHECKOUT}{}",
+                    "\n[[setup]]\nmethod = \"GET\"\npath = \"/app/api/me\"\n".repeat(3)
+                ),
+                ErrorCode::SchemaInvalid,
+                "resources.notes.setup",
+            ),
+        ];
+        for (name, text, code, field) in cases {
+            let refusal = extended(&text).expect_err(name);
+            assert_eq!(
+                (refusal.field.as_str(), refusal.code),
+                (field, code),
+                "{name}"
+            );
+        }
+    }
 
     const UPSERT: &str = r#"
 fields = { note = "/memo" }

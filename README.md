@@ -891,6 +891,41 @@ fields = { note = "/text" }
   resource without a `create` is refused as before. The delete key is part
   of the registry route, not the engagement: `engagement draft` writes the
   same `remove = "operation.NAME.delete"`.
+- Setup steps, for a target that makes an object only after earlier
+  requests (a checkout that turns a cart into an order). Each
+  `[[registry.resources.NAME.setup]]` step is a `GET`, `POST`, `PUT` or
+  `PATCH` of a fixed path, sent by the owner before each create, in order.
+  `bind` names values in its response by JSON pointer (`""` for a bare JSON
+  string), and later steps' paths and `extra` values and the create's path
+  and `extra` put them in as `{setup.NAME}`:
+
+  ```toml
+  [registry.resources.checkout-orders]
+  fields = { note = "note", detail = "detail" }
+  read   = { method = "GET", path = "/app/api/orders/{id}" }
+  create = { method = "POST", path = "/app/api/carts/{setup.cart}/checkout" }
+  delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+
+  [[registry.resources.checkout-orders.setup]]
+  method = "POST"
+  path = "/app/api/carts"
+  bind = { cart = "/id" }
+
+  [[registry.resources.checkout-orders.setup]]
+  method = "POST"
+  path = "/app/api/carts/{setup.cart}/items"
+  extra = { sku = "fixture-sku" }
+  ```
+
+  A bound value is a string or whole number in the object key's grammar
+  (letters, digits, `-` and `_`), so it cannot change a path's shape. A step
+  may also name the plant's `{nonce}`. Registry load refuses, naming the
+  step's field (`...setup.[1].path`): a `{setup.NAME}` no earlier step
+  binds, a name bound twice (`SLOT_CONFLICT`), another method, a body on a
+  `GET`, an `{id}` or actor value, and more than four steps, four values a
+  step or eight in all. Setup steps are part of the registry digest only
+  when declared. The verifier does not send them yet (bn-3807): until it
+  does, verify refuses a property on such a resource before any traffic.
 - `write.owner_path` is the route of the owner's control write; `write.path`
   is the route of the treatment writes (the other principal and the anonymous
   one). Both are item templates, so each can name a different container.

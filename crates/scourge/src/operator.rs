@@ -206,7 +206,11 @@ pub(crate) fn init(
             name: scourge_core::operator_registry::operator_macro(name),
             method: resource.create.method.clone(),
             // The dry-run macro is never sent: a `{nonce}` stands as text.
-            collection: scourge_core::operator_registry::put_nonce(&resource.create.path, "nonce"),
+            // A setup value stands as text too (M3.7).
+            collection: scourge_core::operator_registry::put_nonce(
+                &scourge_core::operator_registry::blank_setup(&resource.create.path),
+                "nonce",
+            ),
         })
         .collect();
     let session_values: Vec<String> = runtime

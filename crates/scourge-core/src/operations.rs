@@ -916,6 +916,12 @@ impl RegisteredOperations {
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
         let mut shape = spec.shape.clone();
+        // A resource whose create needs setup steps (M3.7) is not executed
+        // until the verifier sends them inside its plant step (bn-3807):
+        // the create alone would send `{setup.NAME}` as text.
+        if !shape.setup.is_empty() {
+            return Err(RegistryError::Unsupported);
+        }
         let recipe = Recipe::of(experiment)?;
         // The run reads through the route its frozen `read` slot names: the
         // property's own read, or a route the lead chose (bn-b9xy). Either
