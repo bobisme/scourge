@@ -4443,7 +4443,17 @@ fn keyed_cleanup_authority(
     Ok(match cleanup.ownership {
         CleanupOwnership::Pending => true,
         CleanupOwnership::Established => plant.effects == Some(Effect::Observed),
-        CleanupOwnership::NotCreated => plant.effects == Some(Effect::None),
+        // A plant step stopped by a setup step that bound nothing (M3.7)
+        // sent only setup flows: its create was never sent.
+        CleanupOwnership::NotCreated => {
+            plant.effects == Some(Effect::None)
+                || plant.effects.is_some()
+                    && !plant.flows.is_empty()
+                    && plant
+                        .flows
+                        .iter()
+                        .all(|flow| crate::rounds::is_setup_label(flow.step.as_str()))
+        }
         CleanupOwnership::Unknown => plant.effects != Some(Effect::None),
     })
 }

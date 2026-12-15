@@ -798,12 +798,12 @@ where
         // A create that names `{nonce}` is sent, and its key read, with a
         // fresh nonce put in, as a verify's plant is.
         let plant = PlantCreate::of(&property.shape, &property.collection, origin, &mut mint);
-        let action = plant
+        let actions = plant
             .as_ref()
             .map_err(|_| RoundError::Wire)
             .and_then(|plant| {
                 let canaries = plant_canaries(&property.fields, &mut mint)?;
-                plant.action(property.session.clone(), &canaries)
+                plant.actions(property.session.clone(), &canaries)
             })
             .ok();
         let shape = plant.as_ref().map_or(&property.shape, |plant| &plant.shape);
@@ -813,29 +813,47 @@ where
         store
             .record_check_cleanup(&acceptance.run.id, &obligation)
             .map_err(|error| record_failure(error, effects))?;
-        let reply = match &action {
-            Some(action) => io.send(action),
-            None => CheckReply {
-                effect: Effect::None,
-                status: None,
-                body: None,
-            },
+        // A resource's setup steps (M3.7) are sent first, in order, each
+        // with the values earlier steps bound; one that binds nothing stops
+        // the plant before its create, which then created nothing. What the
+        // setup steps made is not removed.
+        let mut reply = CheckReply {
+            effect: Effect::None,
+            status: None,
+            body: None,
         };
-        effects = merge(effects, reply.effect);
+        let mut created = false;
+        let mut bound = std::collections::BTreeMap::new();
+        for planned in actions.iter().flatten() {
+            let Some(action) = planned.sent_with(&bound) else {
+                break;
+            };
+            reply = io.send(&action);
+            effects = merge(effects, reply.effect);
+            match planned.setup_answer(reply.effect, reply.status, reply.body.as_deref()) {
+                Some(Some(values)) => bound.extend(values),
+                Some(None) => break,
+                None => created = true,
+            }
+        }
         // A declared delete key the response does not name leaves creation
         // unestablished: no removal could reach the object (bn-2pvh).
         let delete_key = plant_delete_key(shape, reply.body.as_deref(), io.head());
-        let (ownership, id) = plant_ownership(
-            shape,
-            reply.effect,
-            reply.status,
-            if shape.lenient {
-                plant_key(shape, reply.body.as_deref(), io.head())
-            } else {
-                reply.body.as_deref().and_then(plant_response_id)
-            }
-            .filter(|_| delete_key.is_ok()),
-        );
+        let (ownership, id) = if !created {
+            (CleanupOwnership::NotCreated, None)
+        } else {
+            plant_ownership(
+                shape,
+                reply.effect,
+                reply.status,
+                if shape.lenient {
+                    plant_key(shape, reply.body.as_deref(), io.head())
+                } else {
+                    reply.body.as_deref().and_then(plant_response_id)
+                }
+                .filter(|_| delete_key.is_ok()),
+            )
+        };
         obligation.ownership = ownership;
         obligation.object_id = id.clone();
         // Recorded with the object key, in the same write: the removal below

@@ -269,6 +269,9 @@ pub struct ExecutedRounds {
     accounting: AccountingObservation,
     verification: VerificationMaterial,
     retest: Option<ExecutedRetest>,
+    /// The inputs each round adds to its record: one per send of the run's
+    /// dispatch table, a resource's setup steps included (M3.7).
+    inputs_per_round: u64,
     _trusted_acquisition: TrustedAcquisition,
 }
 
@@ -352,9 +355,38 @@ impl RecordRoundLimit {
         Some(Self::from_counts(inputs_per_round, RECORD_FIXED_INPUTS))
     }
 
+    /// The limit for the run an experiment resolves to against its
+    /// engagement: a resource's setup steps (M3.7) add their sends to each
+    /// round. An experiment the registry does not resolve takes its
+    /// oracle's limit; the run is refused before it sends anything.
+    pub fn for_experiment(
+        experiment: &FrozenExperiment,
+        manifest: &ManifestRevision,
+    ) -> Option<Self> {
+        match RegisteredOperations::resolve(experiment, manifest) {
+            Ok(operations) => Some(Self::for_inputs(operations.inputs_per_round())),
+            Err(_) => Self::for_oracle(&experiment.oracle),
+        }
+    }
+
+    /// The limit for a planned run: one input per send of its dispatch table.
+    pub fn for_plan(plan: &crate::preflight::RegisteredExecutionPlan) -> Self {
+        Self::for_inputs(
+            plan.dispatches
+                .iter()
+                .map(|dispatch| dispatch.actions + dispatch.confirm_reads)
+                .sum(),
+        )
+    }
+
+    pub(crate) fn for_inputs(inputs_per_round: u64) -> Self {
+        Self::from_counts(inputs_per_round, RECORD_FIXED_INPUTS)
+    }
+
     fn from_counts(inputs_per_round: u64, fixed_inputs: u64) -> Self {
         Self {
-            max_rounds: INVESTIGATION_MAX_INPUTS.saturating_sub(fixed_inputs) / inputs_per_round,
+            max_rounds: INVESTIGATION_MAX_INPUTS.saturating_sub(fixed_inputs)
+                / inputs_per_round.max(1),
             inputs_per_round,
             fixed_inputs,
             max_inputs: INVESTIGATION_MAX_INPUTS,
@@ -480,6 +512,8 @@ impl ExecutedRounds {
             verification,
         } = fixture;
         let acquired_run = acceptance.run.clone();
+        let inputs_per_round = Recipe::for_oracle(&experiment.oracle)
+            .map_or(1, crate::operations::Recipe::inputs_per_round);
         Self {
             acceptance,
             accounting: AccountingObservation::verification_fixture(&acquired_run, accounting),
@@ -491,8 +525,14 @@ impl ExecutedRounds {
             capture,
             verification,
             retest: None,
+            inputs_per_round,
             _trusted_acquisition: TrustedAcquisition,
         }
+    }
+
+    /// The inputs each round adds to its record (see [`RecordRoundLimit`]).
+    pub(crate) fn inputs_per_round(&self) -> u64 {
+        self.inputs_per_round
     }
 
     /// The retest this acquisition ran, if it was one.
@@ -847,6 +887,110 @@ pub(crate) struct RequestAction {
     /// This action is a removal's confirming read.
     #[serde(skip)]
     confirming: bool,
+    /// A plant step's setup step or the create that follows them (M3.7):
+    /// planned with `{setup.NAME}` as written, so the step intent names the
+    /// registered templates, and sent with the values earlier steps bound
+    /// put in. Each send is still bound to its own exact request.
+    #[serde(skip)]
+    setup: Option<Box<SetupLink>>,
+}
+
+/// How a planned setup or create action is completed at send time.
+#[derive(Clone, Debug)]
+pub(crate) struct SetupLink {
+    origin: TargetOrigin,
+    kind: SetupKind,
+}
+
+#[derive(Clone, Debug)]
+enum SetupKind {
+    /// Setup step `index` (from 1): its response binds the values later
+    /// steps and the create name.
+    Step {
+        index: usize,
+        step: operator_registry::SetupShape,
+    },
+    /// The create, sent only once every setup step bound its values.
+    Create {
+        shape: Box<operator_registry::Shape>,
+        collection: String,
+        canaries: Vec<PlantedCanary>,
+    },
+}
+
+impl SetupLink {
+    /// The action as sent: the planned one with the bound values put in.
+    /// `None` when a value it names was not bound.
+    fn resolve(
+        &self,
+        planned: &RequestAction,
+        values: &BTreeMap<String, String>,
+    ) -> Option<RequestAction> {
+        let session = planned.session().ok()?;
+        let mut action = match &self.kind {
+            SetupKind::Step { step, .. } => {
+                setup_request(&step.with_values(values)?, &self.origin, session).ok()?
+            }
+            SetupKind::Create {
+                shape,
+                collection,
+                canaries,
+            } => {
+                let url = self
+                    .origin
+                    .join(&operator_registry::put_setup(collection, values)?)
+                    .ok()?;
+                plant_action(&shape.with_setup(values)?, url, session, canaries).ok()?
+            }
+        };
+        action.setup = None;
+        Some(action)
+    }
+
+    fn step(&self) -> Option<(usize, &operator_registry::SetupShape)> {
+        match &self.kind {
+            SetupKind::Step { index, step } => Some((*index, step)),
+            SetupKind::Create { .. } => None,
+        }
+    }
+}
+
+/// The request of one setup step: a `GET` sends no body; any other method
+/// sends its declared body.
+fn setup_request(
+    step: &operator_registry::SetupShape,
+    origin: &TargetOrigin,
+    session: SessionName,
+) -> Result<RequestAction, RoundError> {
+    let url = origin.join(&step.path)?;
+    if step.method == Method::Get {
+        return Ok(RequestAction::send(Method::Get, url, session));
+    }
+    RequestAction::shaped(step.method, url, session, step.body, &step.extra)
+}
+
+/// Whether a flow label is a plant step's setup flow (`P.setup.N.ROLE`):
+/// evidence of the step, never the plant's own observation.
+pub(crate) fn is_setup_label(step: &str) -> bool {
+    step.split('.').nth(1) == Some("setup")
+}
+
+/// The values a setup step's answer binds: an observed `2xx` whose complete
+/// terminal body is strict JSON naming every value. `None` otherwise.
+fn setup_binding(
+    step: &operator_registry::SetupShape,
+    effect: Effect,
+    status: Option<u16>,
+    body: Option<&[u8]>,
+) -> Option<BTreeMap<String, String>> {
+    if effect != Effect::Observed || !status.is_some_and(|status| (200..300).contains(&status)) {
+        return None;
+    }
+    if step.bind.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let document = crate::wire::from_slice::<serde_json::Value>(body?).ok()?;
+    step.bound(&document)
 }
 
 /// Exact effectful action retained inside Investigation for refusal recovery.
@@ -913,6 +1057,7 @@ impl RequestAction {
             cleanup_object: None,
             confirm: None,
             confirming: false,
+            setup: None,
         }
     }
 
@@ -942,6 +1087,7 @@ impl RequestAction {
             cleanup_object: self.cleanup_object,
             confirm: None,
             confirming: true,
+            setup: None,
         })
     }
 
@@ -986,6 +1132,7 @@ impl RequestAction {
             cleanup_object: None,
             confirm: None,
             confirming: false,
+            setup: None,
         })
     }
 
@@ -1009,11 +1156,35 @@ impl RequestAction {
             cleanup_object: None,
             confirm: None,
             confirming: false,
+            setup: None,
         })
     }
 
     pub(crate) fn method(&self) -> Method {
         self.method
+    }
+
+    /// This planned action as it is sent: a setup step or create (M3.7)
+    /// with the values earlier steps bound put in, any other action as is.
+    /// `None` when it names a value that was not bound.
+    pub(crate) fn sent_with(&self, bound: &BTreeMap<String, String>) -> Option<Self> {
+        match &self.setup {
+            Some(link) => link.resolve(self, bound),
+            None => Some(self.clone()),
+        }
+    }
+
+    /// For a setup step, the values its answer binds: `Some(None)` when it
+    /// binds none and the plant step stops there. `None` for any other
+    /// action. `body` is the complete response body, when there is one.
+    pub(crate) fn setup_answer(
+        &self,
+        effect: Effect,
+        status: Option<u16>,
+        body: Option<&[u8]>,
+    ) -> Option<Option<BTreeMap<String, String>>> {
+        let (_, step) = self.setup.as_ref()?.step()?;
+        Some(setup_binding(step, effect, status, body))
     }
 
     pub(crate) fn url(&self) -> Result<WireText, RoundError> {
@@ -2168,6 +2339,7 @@ fn execute_live_inner(
         accounting,
         verification,
         retest: executed_retest,
+        inputs_per_round: operations.inputs_per_round(),
         _trusted_acquisition: trusted_acquisition,
     })
 }
@@ -2747,7 +2919,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     round,
                     RoundFlow::P,
                     CleanupObjectRole::Primary,
-                    plant.action(operations.owner_session.clone(), &primary)?,
+                    plant.actions(operations.owner_session.clone(), &primary)?,
                     io,
                     state,
                 )?;
@@ -2767,7 +2939,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     round,
                     RoundFlow::P2,
                     CleanupObjectRole::Control,
-                    plant.action(operations.owner_session.clone(), &control)?,
+                    plant.actions(operations.owner_session.clone(), &control)?,
                     io,
                     state,
                 )?;
@@ -3048,7 +3220,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                plant.action(operations.owner_session.clone(), &initial)?,
+                plant.actions(operations.owner_session.clone(), &initial)?,
                 io,
                 state,
             )?;
@@ -3212,6 +3384,10 @@ pub(crate) struct PlantCreate {
     pub(crate) shape: operator_registry::Shape,
     pub(crate) url: WireText,
     pub(crate) nonce: Option<String>,
+    /// The create's collection with the nonce put in; a create after setup
+    /// steps still names their `{setup.NAME}` values (M3.7).
+    collection: String,
+    origin: TargetOrigin,
 }
 
 impl PlantCreate {
@@ -3238,13 +3414,18 @@ impl PlantCreate {
                 shape: shape.clone(),
                 url: origin.join(collection)?,
                 nonce: None,
+                collection: collection.to_owned(),
+                origin: origin.clone(),
             });
         }
         let nonce = String::from(mint.mint()?);
+        let collection = operator_registry::put_nonce(collection, &nonce);
         Ok(Self {
             shape: shape.with_nonce(&nonce),
-            url: origin.join(&operator_registry::put_nonce(collection, &nonce))?,
+            url: origin.join(&collection)?,
             nonce: Some(nonce),
+            collection,
+            origin: origin.clone(),
         })
     }
 
@@ -3254,12 +3435,41 @@ impl PlantCreate {
         }
     }
 
-    pub(crate) fn action(
+    /// The plant step's actions: the create alone, or each setup step and
+    /// then the create (M3.7). Setup steps and a create that name a bound
+    /// value are planned with `{setup.NAME}` as written and completed when
+    /// they are sent.
+    pub(crate) fn actions(
         &self,
         session: SessionName,
         canaries: &[PlantedCanary],
-    ) -> Result<RequestAction, RoundError> {
-        plant_action(&self.shape, self.url.clone(), session, canaries)
+    ) -> Result<Vec<RequestAction>, RoundError> {
+        let mut create = plant_action(&self.shape, self.url.clone(), session.clone(), canaries)?;
+        if self.shape.setup.is_empty() {
+            return Ok(vec![create]);
+        }
+        let link = |kind| {
+            Some(Box::new(SetupLink {
+                origin: self.origin.clone(),
+                kind,
+            }))
+        };
+        let mut actions = Vec::with_capacity(self.shape.setup.len() + 1);
+        for (index, step) in self.shape.setup.iter().enumerate() {
+            let mut action = setup_request(step, &self.origin, session.clone())?;
+            action.setup = link(SetupKind::Step {
+                index: index + 1,
+                step: step.clone(),
+            });
+            actions.push(action);
+        }
+        create.setup = link(SetupKind::Create {
+            shape: Box::new(self.shape.clone()),
+            collection: self.collection.clone(),
+            canaries: canaries.to_vec(),
+        });
+        actions.push(create);
+        Ok(actions)
     }
 }
 
@@ -3272,11 +3482,10 @@ fn plant_object<I: RoundIo>(
     round: u64,
     contract: RoundFlow,
     object: CleanupObjectRole,
-    action: RequestAction,
+    actions: Vec<RequestAction>,
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Planted, RoundError> {
-    let actions = vec![action];
     let (plant_step, plant_request_digest) = step_identity(operations, round, contract, &actions)?;
     let mut cleanup = RunCleanup {
         round,
@@ -3311,16 +3520,28 @@ fn plant_object<I: RoundIo>(
             return Err(error);
         }
     };
-    let action = execution.actions.first().ok_or(RoundError::Wire)?;
+    // The create is the step's last action, after any setup steps (M3.7).
+    // A setup step that bound no value stops the step before its create:
+    // the create was never sent, so it created nothing. What setup steps
+    // made is the target's, not a planted object, and is not removed.
+    let setup = shape.setup.len();
+    let Some(action) = execution.actions.get(setup) else {
+        let status = execution.actions.last().ok_or(RoundError::Wire)?.status;
+        cleanup.ownership = CleanupOwnership::NotCreated;
+        cleanup.outcome = CleanupObjectOutcome::NotRequired;
+        store.record_cleanup(run, &cleanup)?;
+        return Ok((None, execution.flows, status));
+    };
+    let created = &action.flows;
     // The plant's own shape: its key pointer may name the plant's nonce. A
     // declared delete key the response does not name leaves creation
     // unestablished: no removal could reach the object (bn-2pvh).
-    let delete_key = delete_key_for(&execution.flows, shape);
+    let delete_key = delete_key_for(created, shape);
     match plant_ownership(
         shape,
         action.effect,
         action.status,
-        object_id_for(&execution.flows, shape)
+        object_id_for(created, shape)
             .ok()
             .filter(|_| delete_key.is_ok()),
     ) {
@@ -3804,8 +4025,24 @@ fn execute_step<I: RoundIo>(
         .into_iter()
         .collect::<std::collections::VecDeque<_>>();
     let mut unconfirmed: Option<ActionExecution> = None;
-    while let Some(action) = queue.pop_front() {
-        let action = &action;
+    // The values a plant step's setup steps bound (M3.7), put into each
+    // later setup step and the create as it is sent.
+    let mut bound = BTreeMap::new();
+    while let Some(planned) = queue.pop_front() {
+        let link = planned.setup.clone();
+        let resolved;
+        let action = match &link {
+            Some(link) => match link.resolve(&planned, &bound) {
+                Some(action) => {
+                    resolved = action;
+                    &resolved
+                }
+                // Every value a step names was bound before it, or the step
+                // stopped there; nothing is sent that names an unbound one.
+                None => fail_step!(RoundError::Wire, None),
+            },
+            None => &planned,
+        };
         let object = action.cleanup_object;
         let read = if action.confirming { "read." } else { "" };
         if let Some(object) = object
@@ -3911,6 +4148,12 @@ fn execute_step<I: RoundIo>(
                     None => fail_step!(RoundError::AdmissionMismatch, object),
                 };
                 format!("C.{object}.{read}{}", flow_role(sent.role))
+            } else if let Some((index, _)) = link.as_ref().and_then(|link| link.step()) {
+                format!(
+                    "{}.setup.{index}.{}",
+                    contract.as_str(),
+                    flow_role(sent.role)
+                )
             } else {
                 format!("{}.{}", contract.as_str(), flow_role(sent.role))
             };
@@ -4066,6 +4309,19 @@ fn execute_step<I: RoundIo>(
                     &flows,
                     outcome,
                 )?;
+            }
+        }
+        // A setup step that binds no value stops the plant step here: its
+        // later steps and its create are not sent (M3.7).
+        if let Some((_, step)) = link.as_ref().and_then(|link| link.step()) {
+            match setup_binding(
+                step,
+                action_execution.effect,
+                action_execution.status,
+                complete_body(&action_execution.flows),
+            ) {
+                Some(values) => bound.extend(values),
+                None => queue.clear(),
             }
         }
         action_executions.push(action_execution);
@@ -5350,10 +5606,43 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
         /// the `book_title` it sent and answers every create with the same
         /// body, naming no key; Teapot retains each request body.
         titles: bool,
+        /// A checkout target (M3.7): `POST /app/api/carts` answers a new
+        /// cart's `{"id"}`, `POST .../items` adds an item, and only `POST
+        /// .../checkout` of a cart with items creates the object. The items
+        /// each cart has.
+        carts: Option<BTreeMap<String, u64>>,
+        /// The status every cart and item request is answered with.
+        setup_status: Option<u16>,
     }
 
     impl FakeIo {
+        /// A checkout target's cart or item request: a setup step.
+        fn setup_request(&self, action: &RequestAction) -> bool {
+            self.carts.is_some()
+                && action.method == Method::Post
+                && !action.url.ends_with("/checkout")
+        }
+
         fn response(&mut self, action: &RequestAction) -> Vec<u8> {
+            if action.method == Method::Post
+                && let Some(carts) = self.carts.as_mut()
+            {
+                let path = action.url.split_once("/app/api/").unwrap().1;
+                assert!(!path.contains('{'), "an unresolved setup value: {path}");
+                if path == "carts" {
+                    let id = format!("cart-{}", carts.len() + 1);
+                    carts.insert(id.clone(), 0);
+                    return serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+                }
+                let rest = path.strip_prefix("carts/").unwrap();
+                if let Some(cart) = rest.strip_suffix("/items") {
+                    let items = carts.get_mut(cart).unwrap();
+                    *items += 1;
+                    return serde_json::to_vec(&serde_json::json!({"items": *items})).unwrap();
+                }
+                let cart = rest.strip_suffix("/checkout").unwrap();
+                assert!(carts[cart] > 0, "a checkout of an empty cart");
+            }
             if action.method == Method::Post
                 && let Some(names) = self.by_name.as_mut()
             {
@@ -5504,6 +5793,8 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
                     .get(self.deletes - 1)
                     .copied()
                     .unwrap_or(204)
+            } else if self.setup_request(action) {
+                self.setup_status.unwrap_or(201)
             } else if action.method == Method::Post {
                 self.plant_statuses
                     .get(self.next_object as usize - 1)
@@ -6866,6 +7157,182 @@ delete = { method = "DELETE", path = "/app/api/books/{id}" }
         let before = mint.seen.len();
         let create = PlantCreate::of(&plain, &plain.collection, &origin, &mut mint).unwrap();
         assert_eq!((create.nonce, mint.seen.len()), (None, before));
+    }
+
+    // -- Setup steps (M3.7, bn-3807) ------------------------------------------
+
+    /// A checkout: the object exists only once a cart with an item is
+    /// checked out.
+    const CHECKOUT: &str = r#"
+fields = { note = "note", detail = "detail" }
+read = { method = "GET", path = "/app/api/orders/{id}" }
+create = { method = "POST", path = "/app/api/carts/{setup.cart}/checkout" }
+delete = { method = "DELETE", path = "/app/api/orders/{id}" }
+
+[[setup]]
+method = "POST"
+path = "/app/api/carts"
+bind = { cart = "/id" }
+
+[[setup]]
+method = "POST"
+path = "/app/api/carts/{setup.cart}/items"
+extra = { sku = "fixture-sku" }
+"#;
+
+    fn checkout_rounds(
+        rounds: u64,
+        setup_status: Option<u16>,
+    ) -> (
+        Result<Vec<AcquiredRound>, RoundError>,
+        FakeIo,
+        Vec<RunCleanup>,
+        RegisteredOperations,
+        RunId,
+    ) {
+        let (manifest, experiment) = fixture();
+        let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        operations.shape = shape_of(CHECKOUT);
+        operations.collection = operations.shape.collection.clone();
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
+        let mut io = FakeIo {
+            carts: Some(BTreeMap::new()),
+            setup_status,
+            ..FakeIo::default()
+        };
+        let mut state = AcquisitionState::default();
+        let result = acquire_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &origin,
+            rounds,
+            &mut mint,
+            &mut io,
+            &mut state,
+        );
+        let cleanup = store.recover_cleanup(&run.id).unwrap();
+        (result, io, cleanup, operations, run.id)
+    }
+
+    #[test]
+    fn setup_steps_are_sent_in_the_plant_step_before_the_create_with_their_bound_values() {
+        let (result, io, _, operations, run) = checkout_rounds(2, None);
+        let (manifest, experiment) = fixture();
+        let classic = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let rounds = result.unwrap();
+        // Admission and the plan count each setup step as an owner send of
+        // the plant step, and each round's record cites its originals.
+        for flow in ["P", "P2"] {
+            assert_eq!(operations.dispatch_spec(flow).unwrap().actions, 3);
+        }
+        assert_eq!(operations.dispatch_spec("F0").unwrap().actions, 1);
+        assert_eq!(
+            operations.request_bound(1).unwrap().0,
+            classic.request_bound(1).unwrap().0 + 2 * 2 * 3
+        );
+        assert_eq!(
+            operations.inputs_per_round(),
+            classic.inputs_per_round() + 4
+        );
+        assert_eq!(RecordRoundLimit::for_inputs(19).max_rounds, 2);
+        // Each plant: a new cart, an item in that cart, then its checkout.
+        let posts: Vec<&str> = io
+            .requests
+            .iter()
+            .filter(|action| action.method == Method::Post)
+            .map(|action| action.url.split_once("/app/api/").unwrap().1)
+            .collect();
+        assert_eq!(posts.len(), 12);
+        for (plant, sent) in posts.chunks(3).enumerate() {
+            let cart = format!("cart-{}", plant + 1);
+            assert_eq!(
+                sent,
+                [
+                    "carts".to_owned(),
+                    format!("carts/{cart}/items"),
+                    format!("carts/{cart}/checkout"),
+                ]
+            );
+        }
+        for action in &io.requests {
+            assert!(!action.url.contains("{setup."), "{}", action.url);
+            assert!(
+                !action.body.as_deref().unwrap_or("").contains("{setup."),
+                "{action:?}"
+            );
+        }
+        let items = io
+            .requests
+            .iter()
+            .find(|action| action.url.ends_with("/items"))
+            .unwrap();
+        assert_eq!(items.body.as_deref(), Some(r#"{"sku":"fixture-sku"}"#));
+        for round in &rounds {
+            // The step's setup flows are named, and come before its create.
+            let labels: Vec<&str> = round
+                .flows
+                .iter()
+                .filter(|flow| matches!(flow.contract, RoundFlow::P | RoundFlow::P2))
+                .map(|flow| flow.reference.step.as_str())
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    "P.setup.1.request",
+                    "P.setup.2.request",
+                    "P.request",
+                    "P2.setup.1.request",
+                    "P2.setup.2.request",
+                    "P2.request",
+                ]
+            );
+            // The plant's observation is its create, never a setup answer.
+            let observations =
+                crate::verification::record::observations_from_acquired(&run, &experiment, round)
+                    .unwrap();
+            for cleanup in &round.cleanup {
+                assert_eq!(cleanup.ownership, CleanupOwnership::Established);
+                assert_eq!(cleanup.outcome, CleanupObjectOutcome::Complete);
+            }
+            let objects: Vec<_> = observations
+                .flows
+                .iter()
+                .filter(|flow| flow.flow.is_plant())
+                .map(|flow| flow.plant.as_ref().unwrap().object.clone().unwrap())
+                .collect();
+            assert_eq!(objects.len(), 2);
+            assert!(
+                objects
+                    .iter()
+                    .all(|object| object.as_str().starts_with("object-"))
+            );
+        }
+        // The planted objects were removed; the carts were not.
+        assert_eq!(io.deletes, 4);
+        assert_eq!(io.carts.as_ref().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_setup_step_the_target_refuses_stops_the_plant_before_its_create() {
+        let (result, io, cleanup, _, _) = checkout_rounds(1, Some(422));
+        let error = result.unwrap_err();
+        assert!(matches!(error, RoundError::PlantRefused(422)), "{error:?}");
+        // Only the first setup step was sent: nothing names a cart it
+        // never bound, and no create was sent.
+        let posts: Vec<&str> = io
+            .requests
+            .iter()
+            .filter(|action| action.method == Method::Post)
+            .map(|action| action.url.as_str())
+            .collect();
+        assert_eq!(posts, ["http://127.0.0.1:3000/app/api/carts"]);
+        // The create created nothing: no cleanup is owed for it.
+        assert_eq!(cleanup.len(), 1);
+        assert_eq!(cleanup[0].ownership, CleanupOwnership::NotCreated);
+        assert_eq!(cleanup[0].outcome, CleanupObjectOutcome::NotRequired);
     }
 
     #[test]
@@ -8963,6 +9430,17 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
         cookies: &BTreeMap<String, String>,
     ) -> crate::verification::oracle::Verdict {
         let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
+        fixture_round_with(origin, manifest, experiment, cookies, &operations).0
+    }
+
+    /// [`fixture_round_result`] with the given operations; also the round.
+    fn fixture_round_with(
+        origin: &TargetOrigin,
+        manifest: &ManifestRevision,
+        experiment: &crate::template::FrozenExperiment,
+        cookies: &BTreeMap<String, String>,
+        operations: &RegisteredOperations,
+    ) -> (crate::verification::oracle::Verdict, AcquiredRound) {
         let (_dir, _path, mut store, run) = open_run(manifest, experiment);
         let mut mint = CanaryMint::new(CounterEntropy { next: 0x4000 });
         let mut io = FixtureIo {
@@ -8977,7 +9455,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
         let mut rounds = acquire_rounds(
             &mut ExecutionStore::fixture(&mut store),
             &run.id,
-            &operations,
+            operations,
             origin,
             1,
             &mut mint,
@@ -8999,7 +9477,89 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             &run.id, experiment, &rounds[0],
         )
         .unwrap();
-        crate::verification::oracle::evaluate(&observations).result
+        let round = rounds.remove(0);
+        (
+            crate::verification::oracle::evaluate(&observations).result,
+            round,
+        )
+    }
+
+    /// M3.7 end to end: the fixture's orders exist only through its checkout
+    /// flow. The verifier makes a cart, adds an item and checks it out as the
+    /// owner inside each plant step, and the oracle decides on the order the
+    /// checkout made: the other principal reads it on the vulnerable build
+    /// and not on the fixed one.
+    #[test]
+    fn a_checkout_plant_through_the_fixture_decides_the_cross_user_read() {
+        use crate::verification::oracle::Verdict;
+        let target = DevelopmentTarget::start();
+        let origin = target.origin.0.as_str().trim_end_matches('/').to_owned();
+        let cookies = [
+            ("alice_verify", "alice-verify", "rounds-alice-password"),
+            ("bob_verify", "bob-verify", "rounds-bob-password"),
+        ]
+        .into_iter()
+        .map(|(session, username, password)| {
+            (
+                session.to_owned(),
+                fixture_login(&origin, username, password),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+        let (manifest, experiment) = fixture();
+        let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        operations.shape = shape_of(CHECKOUT);
+        operations.collection = operations.shape.collection.clone();
+        let (verdict, round) = fixture_round_with(
+            &target.origin,
+            &manifest,
+            &experiment,
+            &cookies,
+            &operations,
+        );
+        assert_eq!(verdict, Verdict::True);
+        let setup: Vec<&str> = round
+            .flows
+            .iter()
+            .map(|flow| flow.reference.step.as_str())
+            .filter(|step| step.contains(".setup."))
+            .collect();
+        assert_eq!(
+            setup,
+            [
+                "P.setup.1.request",
+                "P.setup.2.request",
+                "P2.setup.1.request",
+                "P2.setup.2.request"
+            ]
+        );
+        assert!(
+            round
+                .cleanup
+                .iter()
+                .all(|cleanup| cleanup.outcome == CleanupObjectOutcome::Complete),
+            "{:?}",
+            round.cleanup
+        );
+
+        let (status, _, _) = fixture_http(
+            &format!("{origin}/app/_fix/cross_user_order_read"),
+            "POST",
+            &[
+                "X-Fixture-Admin-Secret: rounds-admin".to_owned(),
+                "Content-Type: application/json".to_owned(),
+            ],
+            Some(r#"{"mode":"real"}"#),
+        );
+        assert_eq!(status, 204);
+        let (verdict, _) = fixture_round_with(
+            &target.origin,
+            &manifest,
+            &experiment,
+            &cookies,
+            &operations,
+        );
+        assert_eq!(verdict, Verdict::False);
     }
 
     /// Run `per_route` retest rounds on every read route of the fixture's

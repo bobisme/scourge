@@ -223,7 +223,10 @@ fn selected_record(flows: &[crate::wire::Flow]) -> BTreeMap<&str, (usize, &crate
             continue;
         }
         let role = flow.step.as_str().rsplit('.').next();
-        if matches!(role, Some("request" | "retry")) {
+        // A setup flow (M3.7) is never the plant's observation.
+        if matches!(role, Some("request" | "retry"))
+            && !crate::rounds::is_setup_label(flow.step.as_str())
+        {
             selected.insert(contract, (position, flow));
         }
     }

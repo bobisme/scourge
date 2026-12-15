@@ -924,8 +924,21 @@ fields = { note = "/text" }
   binds, a name bound twice (`SLOT_CONFLICT`), another method, a body on a
   `GET`, an `{id}` or actor value, and more than four steps, four values a
   step or eight in all. Setup steps are part of the registry digest only
-  when declared. The verifier does not send them yet (bn-3807): until it
-  does, verify refuses a property on such a resource before any traffic.
+  when declared.
+
+  The verifier sends the steps inside each plant step, as owner sends
+  before the create, with each value put in as it is bound. The plan and
+  admission count them, and the record names their flows
+  (`P.setup.1.request`, then `P.request`), so the reproduction lists them.
+  The plant's observation is always its create. A step that is not
+  answered with a `2xx`, or whose answer does not name a value it binds,
+  stops the plant step: the create is not sent, so nothing is planted and
+  no removal is owed. A verify then stops as for a refused create. The
+  objects the steps make (the cart) are not removed. Each step adds a send
+  to every plant, so a resource with setup steps can fit fewer rounds in
+  one record (two steps: two object-read rounds instead of three). The
+  engagement check's plant-and-remove probe sends the steps in the same
+  way.
 - `write.owner_path` is the route of the owner's control write; `write.path`
   is the route of the treatment writes (the other principal and the anonymous
   one). Both are item templates, so each can name a different container.

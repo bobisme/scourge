@@ -54,6 +54,18 @@ max_rounds = (64 − RECORD_FIXED_INPUTS) / inputs_per_round
 `1 + 2 + accounting::MAX_RUN_READINGS`. For both shipped oracles the limit is
 3 rounds. A new oracle or round shape gets its own limit from the same rule.
 
+Amended 2026-12-15 (bn-3807): a registry resource's setup steps (M3.7) are
+sent inside each plant step, before its create, so each adds one send, and
+one input, to every plant. `inputs_per_round` is then the action total of
+the run's own dispatch table (`RegisteredOperations::inputs_per_round`):
+the oracle's, with the setup steps added to P and P2 (object read) or P
+(state change). `verify --plan`, admission, `verify` and the record writer
+all take it from the resolved run (`RecordRoundLimit::for_plan`,
+`for_experiment`, and the executed rounds). A checkout with two setup steps
+gives (64 − 18) / 19 = 2 rounds per record for the object-read oracle and
+(64 − 18) / 15 = 3 for state change. A resource with no setup steps keeps the
+oracle's limit.
+
 bn-4khu refused a run of more rounds than this, in `verify --plan` and at
 admission, as `CAPABILITY_UNAVAILABLE` with a `record_rounds` extension.
 bn-2a1o removed that refusal: the limit is now the size of each part of a

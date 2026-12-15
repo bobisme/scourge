@@ -260,6 +260,10 @@ pub(crate) struct DispatchSpec {
     pub confirm_reads: u64,
 }
 
+/// The plant steps: a resource's setup steps are sent inside each, before
+/// its create (M3.7).
+pub(crate) const PLANT_FLOWS: [&str; 2] = ["P", "P2"];
+
 impl DispatchSpec {
     /// Every send the step may make, its confirming reads included.
     pub(crate) fn sends(&self) -> u64 {
@@ -916,12 +920,6 @@ impl RegisteredOperations {
             .ok_or(RegistryError::Unsupported)?;
         validate_property(property, spec)?;
         let mut shape = spec.shape.clone();
-        // A resource whose create needs setup steps (M3.7) is not executed
-        // until the verifier sends them inside its plant step (bn-3807):
-        // the create alone would send `{setup.NAME}` as text.
-        if !shape.setup.is_empty() {
-            return Err(RegistryError::Unsupported);
-        }
         let recipe = Recipe::of(experiment)?;
         // The run reads through the route its frozen `read` slot names: the
         // property's own read, or a route the lead chose (bn-b9xy). Either
@@ -986,11 +984,32 @@ impl RegisteredOperations {
     }
 
     pub fn dispatch_spec(&self, flow: &str) -> Option<DispatchSpec> {
+        self.dispatches().into_iter().find(|spec| spec.flow == flow)
+    }
+
+    /// This run's per-round dispatch table: the recipe's, with each plant
+    /// step's setup steps (M3.7) counted as owner actions of that step, so
+    /// admission, the plan and execution all count every send.
+    pub(crate) fn dispatches(&self) -> Vec<DispatchSpec> {
+        let setup = self.shape.setup.len() as u64;
         self.recipe
             .dispatches()
             .iter()
-            .copied()
-            .find(|spec| spec.flow == flow)
+            .map(|spec| DispatchSpec {
+                actions: if PLANT_FLOWS.contains(&spec.flow) {
+                    spec.actions + setup
+                } else {
+                    spec.actions
+                },
+                ..*spec
+            })
+            .collect()
+    }
+
+    /// The input artifacts one round adds to its record: one original per
+    /// send of this run's dispatch table, setup steps included.
+    pub(crate) fn inputs_per_round(&self) -> u64 {
+        self.dispatches().iter().map(DispatchSpec::sends).sum()
     }
 
     pub fn session(&self, principal: DispatchPrincipal) -> &SessionName {
@@ -1002,17 +1021,13 @@ impl RegisteredOperations {
     }
 
     pub fn request_bound(&self, round_count: u64) -> Option<(u64, u64)> {
-        let per_round = self
-            .recipe
-            .dispatches()
-            .iter()
-            .try_fold(0_u64, |total, spec| {
-                let per_action = match spec.principal {
-                    DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
-                    DispatchPrincipal::Anonymous => 1_u64,
-                };
-                total.checked_add(spec.sends().checked_mul(per_action)?)
-            })?;
+        let per_round = self.dispatches().iter().try_fold(0_u64, |total, spec| {
+            let per_action = match spec.principal {
+                DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
+                DispatchPrincipal::Anonymous => 1_u64,
+            };
+            total.checked_add(spec.sends().checked_mul(per_action)?)
+        })?;
         per_round
             .checked_mul(round_count)
             .map(|required| (per_round, required))

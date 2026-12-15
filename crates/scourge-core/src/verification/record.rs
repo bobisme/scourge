@@ -402,6 +402,8 @@ struct Acquisition<'a> {
     settlement: Option<&'a ExecutedRounds>,
     /// What a retest planned for these rounds, if this is one.
     retest: Option<&'a ExecutedRetest>,
+    /// The inputs each round adds: one per send, setup steps included.
+    inputs_per_round: u64,
 }
 
 impl<'a> From<&'a ExecutedRounds> for Acquisition<'a> {
@@ -423,6 +425,7 @@ impl<'a> From<&'a ExecutedRounds> for Acquisition<'a> {
             cleanup: execution.cleanup(),
             settlement: Some(execution),
             retest: execution.retest(),
+            inputs_per_round: execution.inputs_per_round(),
         }
     }
 }
@@ -1108,10 +1111,16 @@ fn intermittent_sampling(
     }))
 }
 
-/// The most rounds one record of this oracle cites; a longer run is written
-/// as linked records of at most this many rounds each.
-fn part_rounds(oracle: &crate::wire::VersionedDigest) -> Result<usize, RecordError> {
+/// The most rounds one record of this run cites; a longer run is written as
+/// linked records of at most this many rounds each. A resource's setup steps
+/// add their sends to every round (M3.7), so the run's own per-round inputs
+/// decide it, not the oracle alone.
+fn part_rounds(
+    oracle: &crate::wire::VersionedDigest,
+    inputs_per_round: u64,
+) -> Result<usize, RecordError> {
     crate::rounds::RecordRoundLimit::for_oracle(oracle)
+        .map(|_| crate::rounds::RecordRoundLimit::for_inputs(inputs_per_round))
         .and_then(|limit| usize::try_from(limit.max_rounds).ok())
         .filter(|rounds| *rounds > 0)
         .ok_or(RecordError::OracleUnavailable)
@@ -1218,7 +1227,7 @@ fn evaluate_and_prepare_run_with(
         .collect::<Result<Vec<_>, _>>()?;
     let ranges = crate::verification::linked::part_ranges(
         rounds.len(),
-        part_rounds(&acquisition.experiment.oracle)?,
+        part_rounds(&acquisition.experiment.oracle, acquisition.inputs_per_round)?,
     );
     let of = u64::try_from(ranges.len()).map_err(|_| RecordError::Schema)?;
     let mut sequence = context.sequence;
@@ -1798,7 +1807,10 @@ fn cleanup_detail(round: &AcquiredRound) -> Result<CleanupDetail, RecordError> {
                     .flows
                     .iter()
                     .rev()
-                    .find(|flow| flow.contract == plant)
+                    .find(|flow| {
+                        flow.contract == plant
+                            && !crate::rounds::is_setup_label(flow.reference.step.as_str())
+                    })
                     .and_then(|flow| {
                         object_key(
                             &flow.response_body,
@@ -1825,7 +1837,10 @@ fn selected_acquired(flows: &[AcquiredFlow]) -> BTreeMap<RoundFlow, (usize, &Acq
         // cleanup evidence, never the round's C observation.
         let confirming = flow.contract == RoundFlow::C
             && flow.reference.step.as_str().split('.').nth(2) == Some("read");
-        if matches!(role, Some("request" | "retry")) && !confirming {
+        // A plant step's setup flows (`P.setup.N.ROLE`, M3.7) are evidence of
+        // the step, never the plant's observation: that is its create.
+        let setup = crate::rounds::is_setup_label(flow.reference.step.as_str());
+        if matches!(role, Some("request" | "retry")) && !confirming && !setup {
             selected.insert(flow.contract, (position, flow));
         }
     }
@@ -2442,7 +2457,9 @@ fn selected_record(flows: &[Flow]) -> BTreeMap<&str, (usize, &Flow)> {
         {
             continue;
         }
-        if matches!(role, Some("request" | "retry")) {
+        if matches!(role, Some("request" | "retry"))
+            && !crate::rounds::is_setup_label(flow.step.as_str())
+        {
             selected.insert(contract, (position, flow));
         }
     }

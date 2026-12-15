@@ -1838,3 +1838,125 @@ fn an_actor_route_whose_owner_probe_lacks_the_field_plants_nothing() {
         "nothing planted or removed for the actor route"
     );
 }
+
+// -- Setup steps (M3.7, bn-3807) ---------------------------------------------
+
+/// The orders resource behind a checkout: a purchase exists only once a cart
+/// with an item is checked out.
+fn checkout_entries() -> crate::operator_registry::OperatorRegistry {
+    let text = r#"
+fields = { note = "memo", detail = "remarks" }
+read = { method = "GET", path = "/edge/v2/purchases/{id}" }
+create = { method = "POST", path = "/edge/v2/carts/{setup.cart}/checkout" }
+delete = { method = "DELETE", path = "/edge/v2/purchases/{id}" }
+
+[[setup]]
+method = "POST"
+path = "/edge/v2/carts"
+bind = { cart = "/id" }
+
+[[setup]]
+method = "POST"
+path = "/edge/v2/carts/{setup.cart}/items"
+extra = { sku = "fixture-sku" }
+"#;
+    let decl: crate::operator_registry::ResourceDecl = toml::from_str(text).unwrap();
+    crate::operator_registry::OperatorRegistry::from_decls(
+        Some(crate::operator_registry::IdentityDecl {
+            path: "/edge/v2/whoami".to_owned(),
+            subject: None,
+            fields: std::collections::BTreeMap::new(),
+        }),
+        [("purchases".to_owned(), decl)].into(),
+    )
+    .unwrap()
+}
+
+fn checkout_target(store: PathBuf, cart_status: u16) -> FakeTarget {
+    let mut target = FakeTarget::new(store);
+    target.identity = "/edge/v2/whoami";
+    target.plant = Box::new(move |path| match path {
+        "/edge/v2/carts" => CheckReply {
+            effect: Effect::Observed,
+            status: Some(cart_status),
+            body: Some(br#"{"id":"cart-7"}"#.to_vec()),
+        },
+        "/edge/v2/carts/cart-7/items" => CheckReply {
+            effect: Effect::Observed,
+            status: Some(201),
+            body: Some(br#"{"items":1}"#.to_vec()),
+        },
+        _ => CheckReply {
+            effect: Effect::Observed,
+            status: Some(201),
+            body: None,
+        },
+    });
+    target
+}
+
+fn posts(target: &FakeTarget) -> Vec<&str> {
+    target
+        .sends
+        .iter()
+        .filter(|(method, _, _, _)| *method == Method::Post)
+        .map(|(_, url, _, _)| url.strip_prefix(ORIGIN).unwrap())
+        .filter(|path| path.starts_with("/edge/"))
+        .collect()
+}
+
+#[test]
+fn the_live_check_sends_a_resources_setup_steps_before_its_create() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = checkout_entries();
+    let plan = operator_plan(&manifest, Some(&entries));
+    assert!(plan.unusable.is_empty(), "{:?}", plan.unusable);
+    let mut target = checkout_target(harness.path.clone(), 201);
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    assert!(report.unusable.is_empty(), "{:?}", report.unusable);
+    assert_eq!(
+        posts(&target),
+        [
+            "/edge/v2/carts",
+            "/edge/v2/carts/cart-7/items",
+            "/edge/v2/carts/cart-7/checkout"
+        ]
+    );
+    let outcome = report
+        .properties
+        .iter()
+        .find(|outcome| outcome.stanza == "property.orders")
+        .unwrap();
+    assert_eq!(outcome.ownership, CleanupOwnership::Established);
+    // The object is the checkout's, not the cart the first step made.
+    let id = outcome.object_id.clone().unwrap();
+    assert!(id.starts_with("o-"), "{id}");
+    assert_eq!(target.count(Method::Delete, &format!("/purchases/{id}")), 1);
+    assert_eq!(target.count(Method::Delete, "/carts/cart-7"), 0);
+}
+
+#[test]
+fn a_setup_step_the_target_refuses_leaves_the_checks_create_unsent() {
+    let mut harness = Harness::new();
+    let manifest = manifest(&purchases_declaration());
+    let entries = checkout_entries();
+    let plan = operator_plan(&manifest, Some(&entries));
+    let mut target = checkout_target(harness.path.clone(), 422);
+    let report = harness.run(&manifest, &plan, &mut target).unwrap();
+    assert_eq!(posts(&target), ["/edge/v2/carts"]);
+    let outcome = report
+        .properties
+        .iter()
+        .find(|outcome| outcome.stanza == "property.orders")
+        .unwrap();
+    assert_eq!(outcome.ownership, CleanupOwnership::NotCreated);
+    assert_eq!(outcome.object_id, None);
+    assert_eq!(outcome.plant_status, Some(422));
+    assert!(
+        !target
+            .sends
+            .iter()
+            .any(|(method, url, _, _)| *method == Method::Delete && url.contains("/edge/"))
+    );
+}

@@ -1232,7 +1232,6 @@ pub fn registered_execution_plan(
         operator_registry_digest: operations.operator_registry_digest.clone(),
         round_count,
         dispatches: operations
-            .recipe
             .dispatches()
             .iter()
             .map(|spec| PlannedDispatch {

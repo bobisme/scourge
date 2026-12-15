@@ -356,8 +356,9 @@ pub(crate) fn live(
     // `limit.max_rounds` rounds; a longer run is published as linked records
     // of that size that share its run ID (record-round-limit.md). The run's
     // total is bounded by the pass's request ceiling, which preflight checks
-    // before any send.
-    let Some(limit) = RecordRoundLimit::for_oracle(&experiment.oracle) else {
+    // before any send. A resource's setup steps add their sends to every
+    // round, so they lower the limit (M3.7).
+    let Some(limit) = RecordRoundLimit::for_experiment(&experiment, &manifest) else {
         return fail(
             &context,
             ErrorCode::OracleUnavailable,

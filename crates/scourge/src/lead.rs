@@ -816,6 +816,15 @@ pub fn plan(
         );
         match result {
             Ok(mut plan) => {
+                // A resource's setup steps (M3.7) add their sends to every
+                // round, so the resolved plan, not the oracle alone, says how
+                // many rounds one record cites.
+                if let Some(execution) = &plan.execution {
+                    experiment["record_plan"] = record_plan_json(
+                        round_count,
+                        RecordRoundLimit::for_plan(&execution.registered),
+                    );
+                }
                 // An isolated engagement verifies only for the host's
                 // qualified worker boundary (INV-38): the plan names the
                 // record's status, and an unqualified one blocks.

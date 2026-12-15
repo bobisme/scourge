@@ -598,6 +598,8 @@ impl Fixture {
             cleanup: self.cleanup,
             settlement: None,
             retest: None,
+            inputs_per_round: crate::operations::Recipe::for_oracle(&self.experiment.oracle)
+                .map_or(1, crate::operations::Recipe::inputs_per_round),
         }
     }
 }
