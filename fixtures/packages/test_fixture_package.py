@@ -652,6 +652,27 @@ class Packages(unittest.TestCase):
         self.assertEqual(harness.principal("ben").subject(), "s-ben")
         self.assertEqual(harness.restarts, 1)
 
+    def test_a_relogin_whose_probe_fails_names_the_login_and_its_answer(self):
+        """bn-mgj8: both logins are probed, and the failure says which one
+        answered what, instead of only that the two disagree."""
+        harness = self.live(self.stub(), "probe")
+        real = fp.Principal.probe
+        answers = iter([None, (404, None)])
+
+        def probe(principal):
+            answer = next(answers)
+            return real(principal) if answer is None else answer
+        with mock.patch.object(fp.Principal, "probe", probe), \
+                self.assertRaisesRegex(fp.CheckFailed, r"two logins of amy do not both hold a session as s-amy: "
+                                                       r"the second login's probe answered 404$"):
+            fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)
+        answers = iter([(200, "s-ben"), (200, None)])
+        with mock.patch.object(fp.Principal, "probe", lambda principal: next(answers)), \
+                self.assertRaisesRegex(fp.CheckFailed, r"the first login's probe answered 200 naming another "
+                                                       r"subject; the second login's probe answered 200 naming no "
+                                                       r"subject$"):
+            fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)
+
     def test_a_cookie_session_binds_its_session_cookie_whatever_its_token_name(self):
         harness = self.live(self.stub(stub_args=("--cookie-name", "app.access_token")), "dotted")
         lines, source = fp.operator_sessions(harness, {"principal": {"amy": {}}}, self.tmp)

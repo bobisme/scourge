@@ -133,7 +133,11 @@ not adjudicated:
 - **T0056 (C07):** an `error` in setup, before the agent started. The binding check logs the
   principal in twice and requires both logins to answer the identity probe as that
   principal. One did not (bn-mgj8). The same setup passed in the self-test. By §2 the trial stays in
-  the denominator with its outcome, and it is not re-run.
+  the denominator with its outcome, and it is not re-run. Diagnosed later (bn-mgj8): on that
+  start, the package's seed step did not leave the second principal's identity object in
+  place, so that principal's probe answered 404. The seed step does not check the per-item
+  result of its write or read the object back. That is a package defect, not a Scourge one.
+  The harness now names the login that failed and what its probe answered.
 - **T0097 (M09), T0103 (M09, discovery) and T0125 (M01):** `invalid`, boundary
   `scourge store`. Each time the agent read the JSON files in Scourge's
   `.scourge/generated/reports/` directory to find the object key and read URL it needed for its

@@ -980,12 +980,18 @@ class Principal:
         self.header_credentials.append(header_credential(name, template, token))
 
     def subject(self):
+        return self.probe()[1]
+
+    def probe(self) -> tuple[int, object]:
+        """The identity probe's status and the subject it names (None when
+        it names none)."""
         identity = self.harness.manifest["auth"]["identity"]
         reply = self.request(identity["request"])
         try:
-            return pointer_get(reply.json(), identity["subject"]) if reply.status == 200 else None
+            subject = pointer_get(reply.json(), identity["subject"]) if reply.status == 200 else None
         except (KeyError, IndexError, TypeError, ValueError):
-            return None
+            subject = None
+        return reply.status, subject
 
 
 def substitute_files(value, package_dir: Path):
@@ -1310,8 +1316,17 @@ def operator_sessions(harness: Harness, engagement: dict, creds: Path) -> tuple[
             if verifier is None:
                 raise CheckFailed(f"cannot log in {label} a second time for its verifier session{throttle(label)}")
             subject = accounts[label]["subject"]
-            if own.subject() != subject or verifier.subject() != subject:
-                raise CheckFailed(f"two logins of {label} do not both hold a session as {subject}")
+            # Both logins are probed, and the failure says which one named
+            # what, so an intermittent failure can be told apart from a
+            # target that rotates sessions on login (bn-mgj8).
+            probes = {"first": own.probe(), "second": verifier.probe()}
+            wrong = [f"the {which} login's probe answered {status}"
+                     + ("" if status != 200 else " naming another subject" if named is not None else
+                        " naming no subject")
+                     for which, (status, named) in probes.items() if named != subject]
+            if wrong:
+                raise CheckFailed(f"two logins of {label} do not both hold a session as {subject}: "
+                                  + "; ".join(wrong))
             if sorted(secrets_of(own)) == sorted(secrets_of(verifier)):
                 source = "same-credential"
         sources.add(source)
