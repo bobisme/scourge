@@ -77,6 +77,11 @@ from scratch import make_scratch  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 GROUND_TRUTH = ROOT / "fixtures/target/referee/ground-truth.json"
 ISSUE = "cross_user_order_read"
+# The report view schema each `report --kind` writes (bn-fam1).
+REPORT_SCHEMAS = {
+    "reproduction": "scourge.report.reproduction.v2",
+    "summary": "scourge.report.summary.v1",
+}
 
 spec = importlib.util.spec_from_file_location("operator_runtime_check", ROOT / "scripts/operator-runtime-check.py")
 base = importlib.util.module_from_spec(spec)
@@ -745,7 +750,7 @@ def main():
             view = response["report"]
             snapshot = review["snapshot"]["id"]
             if view["snapshot"]["id"] != snapshot or view["snapshot"]["kind"] != kind \
-                    or view["schema"] != f"scourge.report.{kind}.v1":
+                    or view["schema"] != REPORT_SCHEMAS[kind]:
                 fail(f"--kind {kind} names another snapshot: {json.dumps(view['snapshot'])}")
             files = response["report_files"]
             for key, suffix in (("markdown", "md"), ("json", "json")):

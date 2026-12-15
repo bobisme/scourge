@@ -19,7 +19,7 @@ use std::{
 
 use clap::{Args, ValueEnum};
 use scourge_core::{
-    engagement::{EngagementDraft, ReportAudience},
+    engagement::ReportAudience,
     evidence::EvidenceError,
     ids::EngagementId,
     report::{self, Integrity, Kind, View},
@@ -74,7 +74,8 @@ pub(crate) fn audience(
     match asked {
         Some(ReportAudienceArg::Internal) => Ok(Audience::Internal),
         Some(ReportAudienceArg::ThirdParty) => Ok(Audience::ThirdParty),
-        None => match EngagementDraft::parse_toml(declaration) {
+        // The declaration as the engagement stores it: JSON or TOML (bn-fam1).
+        None => match crate::lead::parse_engagement(declaration) {
             Ok(draft) => Ok(match draft.settings().audience {
                 ReportAudience::Internal => Audience::Internal,
                 ReportAudience::ThirdParty => Audience::ThirdParty,
@@ -429,9 +430,31 @@ pub(crate) fn write_human(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scourge_core::engagement::EngagementDraft;
 
     const DECLARATION: &[u8] =
         include_bytes!("../../../fixtures/target/schema-examples/engagement.toml");
+
+    /// bn-fam1: with no `--audience`, a JSON declaration names the report's
+    /// audience as its TOML form does.
+    #[test]
+    fn a_json_declaration_names_the_audience() {
+        use scourge_core::engagement::PassPin;
+        let manifest = EngagementDraft::parse_toml(DECLARATION)
+            .unwrap()
+            .accept(PassPin {
+                reference: &"pass.development-fixture".parse().unwrap(),
+                digest: &scourge_core::canonical::Sha256Digest::of(b"fixture pass"),
+            })
+            .unwrap();
+        let mut canonical: serde_json::Value =
+            serde_json::from_slice(manifest.canonical_bytes()).unwrap();
+        let json = serde_json::to_vec(&canonical["declaration"].take()).unwrap();
+        assert!(EngagementDraft::parse_json(&json).is_ok());
+        let toml = audience(None, DECLARATION).unwrap();
+        assert_eq!(audience(None, &json).unwrap(), toml);
+        assert!(audience(None, b"{").is_err());
+    }
 
     /// A selection with no finding read and one lead on orders alice>bob
     /// whose published, shared-custody `false` the record names.
