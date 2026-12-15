@@ -1152,13 +1152,16 @@ fn cold_agent_reaches_verify_plan_from_discovery_and_supplied_lead() {
 }
 
 /// The fixed `next` order of plan §8.3.
-const NEXT_ORDER: [&str; 6] = [
+const NEXT_ORDER: [&str; 9] = [
     "unknown_effects",
     "owed_cleanup",
     "integrity_problem",
     "lead_ready",
+    "lead_stalled",
     "lead_missing_slots",
     "finding_awaiting_retest_or_report",
+    "cell_adjacent",
+    "cell_untested",
 ];
 
 fn seed_next_lead(store: &mut Store, engagement: &EngagementId, id: &str, class: Option<&str>) {
@@ -1383,9 +1386,14 @@ fn next_puts_unknown_effects_first_when_it_is_the_highest_present() {
         "R-effects"
     );
     assert!(words(&response.next[0]).ends_with(&["show", "R-effects"]));
-    // Six categories are present; three are suggested and the rest counted.
+    // Six lead and run categories are present; three are suggested and the
+    // rest counted, with the declaration's untested cells after them.
     assert_eq!(response.next.len(), 3);
-    assert_eq!(response.extensions["suggestions_omitted"], 3);
+    assert!(
+        response.extensions["suggestions_omitted"].as_u64().unwrap() > 3,
+        "{:?}",
+        response.extensions
+    );
 }
 
 #[test]
@@ -1434,17 +1442,50 @@ fn next_puts_findings_awaiting_retest_or_report_first_when_it_is_the_highest_pre
         "finding:L-00005"
     );
     assert!(words(&response.next[0]).ends_with(&["show", "finding:L-00005", "--depth", "full"]));
-    assert_eq!(response.next.len(), 1);
+    // The declaration's untested cells follow the finding.
+    let suggestions = response.extensions["suggestions"].as_array().unwrap();
+    assert!(
+        suggestions[1..]
+            .iter()
+            .all(|item| item["category"] == "cell_untested"),
+        "{suggestions:?}"
+    );
+}
+
+/// The schema example with every audience public: no pair is forbidden, so
+/// the engagement declares no coverage cell.
+fn open_declaration() -> Vec<u8> {
+    let text = std::str::from_utf8(DECLARATION).unwrap();
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.starts_with("readers = ") {
+            out.push_str("readers = \"public\"");
+        } else if line.starts_with("writers = ") {
+            out.push_str("writers = \"public\"");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
 }
 
 #[test]
 fn next_with_nothing_to_do_suggests_nothing_and_says_so() {
     let fixture = TestWorkspace::new();
-    let response = machine(fixture.call(&["--json", "next"]));
+    workspace::add_engagement(
+        &fixture.root,
+        None,
+        &fixture.state,
+        "open",
+        &open_declaration(),
+    )
+    .unwrap();
+    let response = machine(fixture.call(&["--json", "--engagement", "open", "next"]));
     assert_eq!(response.result.unwrap().as_str(), "none");
     assert!(response.next.is_empty());
     assert_eq!(response.extensions["suggestions"], serde_json::json!([]));
-    let text = String::from_utf8(fixture.call(&["next"]).stdout).unwrap();
+    let text = String::from_utf8(fixture.call(&["--engagement", "open", "next"]).stdout).unwrap();
     assert!(text.starts_with("next  none  "), "{text}");
 
     let busy = next_fixture("unknown_effects");
@@ -1454,7 +1495,10 @@ fn next_with_nothing_to_do_suggests_nothing_and_says_so() {
         lines[0].starts_with("1  unknown_effects  R-effects  Effects are unknown."),
         "{text}"
     );
-    assert!(lines.contains(&"omitted  3"), "{text}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("omitted  ")),
+        "{text}"
+    );
     assert_eq!(
         lines
             .iter()
@@ -1462,6 +1506,181 @@ fn next_with_nothing_to_do_suggests_nothing_and_says_so() {
             .count(),
         3
     );
+}
+
+/// bn-bko: with no lead or run, `next` suggests the declaration's untested
+/// cells in consequence order (a write before a read, no login before a
+/// principal), each with the read-only map action and the lead that would
+/// test it, which runs as printed.
+#[test]
+fn a_fresh_engagement_suggests_untested_cells_by_consequence() {
+    let fixture = TestWorkspace::new();
+    let response = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    assert_eq!(response.result.unwrap().as_str(), "next");
+    let suggestions = response.extensions["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 3, "{suggestions:?}");
+    for item in suggestions {
+        assert_eq!(item["category"], "cell_untested", "{item}");
+        assert_eq!(item["effects"], "none");
+    }
+    // The only declared write is orders'; its no-login cells come first.
+    let first = &suggestions[0];
+    assert_eq!(first["cell"]["operation"], "write", "{first}");
+    assert!(first["cell"]["actor"].is_null(), "{first}");
+    assert_eq!(first["cell"]["property"], "orders", "{first}");
+    assert_eq!(suggestions[1]["cell"]["operation"], "write");
+    assert!(words(&response.next[0]).ends_with(&["map"]));
+    let record: Vec<String> = first["record"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        record.ends_with(&[
+            "--class".to_owned(),
+            "web-authz/state-change".to_owned(),
+            "--property".to_owned(),
+            "orders".to_owned(),
+            "--slot".to_owned(),
+            "other=bob".to_owned(),
+            "--slot".to_owned(),
+            "owner=alice".to_owned(),
+        ]),
+        "{record:?}"
+    );
+    // The printed record runs: it adds the lead, which next then names.
+    let argv: Vec<&str> = record.iter().skip(1).map(String::as_str).collect();
+    let added = machine(fixture.call(&argv));
+    assert!(added.error.is_none(), "{:?}", added.error);
+    let after = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    let names_lead = after.extensions["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["category"] == "lead_ready" || item["category"] == "lead_missing_slots");
+    assert!(names_lead, "{:?}", after.extensions["suggestions"]);
+    assert_ne!(
+        after.extensions["suggestions"][0]["subject"], first["subject"],
+        "the cell a lead now maps to is not suggested again"
+    );
+    let text = String::from_utf8(fixture.call(&["--engagement", "orders", "next"]).stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("record  scourge ")),
+        "{text}"
+    );
+}
+
+/// Three verify attempts of `lead` at revision 1 with no valid result: two
+/// invalid finalized runs and one whose acquisition failed, admitted in that
+/// order (receipt revisions 1 to 3; the run IDs sort the other way).
+fn seed_attempts(fixture: &TestWorkspace, engagement: &EngagementId, lead: &str) {
+    for (index, run_id) in ["R-c", "R-b", "R-a"].into_iter().enumerate() {
+        let run_id = format!("{run_id}-{}", engagement.as_str());
+        let mut run = Run::declare(engagement.clone(), Sha256Digest::of(run_id.as_bytes()));
+        run.id = run_id.parse().unwrap();
+        if index < 2 {
+            run.state = scourge_core::wire::RunState::Finalized;
+            run.oracle_result = Some(scourge_core::wire::OracleResult::Invalid);
+        } else {
+            run.state = scourge_core::wire::RunState::Running;
+        }
+        historical_run::seed(&fixture.database(), &run);
+        let raw = Connection::open(fixture.database()).unwrap();
+        raw.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            false,
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO request_keys (key, engagement_id, binding, command, input,
+             input_digest, run_id, receipt_revision, lead_id, lead_revision, engagement_revision)
+             VALUES (?1, ?2, 'binding', 'verify', '{}', ?3, ?4, ?5, ?6, 1, 1)",
+            rusqlite::params![
+                run.request_key.as_str(),
+                engagement.as_str(),
+                Sha256Digest::of(b"input").as_str(),
+                run.id.as_str(),
+                i64::try_from(index + 1).unwrap(),
+                lead,
+            ],
+        )
+        .unwrap();
+        if index == 2 {
+            raw.execute(
+                "INSERT INTO run_acquisition_failures (run_id, cause, code, recorded_at, revision)
+                 VALUES (?1, 'Evidence.BackendTimeout', 'EVIDENCE_INCOMPLETE', ?2, 1)",
+                rusqlite::params![run.id.as_str(), OBSERVED],
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// bn-bko: after `stall_after` attempts (3 by default) of one lead revision
+/// with no valid result, `next` names the lead as stalled with its repeated
+/// blocker and the latest run, and stops suggesting it for verify. An
+/// engagement that declares a higher `stall_after` keeps it ready.
+#[test]
+fn a_lead_whose_attempts_change_nothing_is_named_as_stalled() {
+    let fixture = TestWorkspace::new();
+    let text = String::from_utf8(DECLARATION.to_vec()).unwrap();
+    let patient = text.replacen(
+        "audience = \"internal\"",
+        "stall_after = 4\naudience = \"internal\"",
+        1,
+    );
+    workspace::add_engagement(
+        &fixture.root,
+        None,
+        &fixture.state,
+        "patient",
+        patient.as_bytes(),
+    )
+    .unwrap();
+    let patient_id: EngagementId = "patient".parse().unwrap();
+    let mut store = fixture.store();
+    let class = Some("web-authz/private-object-read");
+    seed_next_lead(&mut store, &fixture.id, "L-00002", class);
+    seed_next_lead(&mut store, &patient_id, "L-00012", class);
+    drop(store);
+    seed_attempts(&fixture, &fixture.id, "L-00002");
+    seed_attempts(&fixture, &patient_id, "L-00012");
+
+    let response = machine(fixture.call(&["--json", "--engagement", "orders", "next"]));
+    let suggestions = response.extensions["suggestions"].as_array().unwrap();
+    let stalled = &suggestions[0];
+    assert_eq!(stalled["category"], "lead_stalled", "{suggestions:?}");
+    assert_eq!(stalled["subject"], "L-00002");
+    assert_eq!(stalled["stall_after"], 3);
+    // Two invalid results outnumber the one acquisition failure.
+    assert_eq!(stalled["blocker"], "oracle invalid", "{stalled}");
+    assert_eq!(stalled["repeated"], 2);
+    // Admission order, not run ID order: R-a was admitted last.
+    assert_eq!(
+        stalled["runs"],
+        serde_json::json!(["R-c-orders", "R-b-orders", "R-a-orders"])
+    );
+    assert!(words(&response.next[0]).ends_with(&["show", "R-a-orders"]));
+    assert!(
+        suggestions
+            .iter()
+            .all(|item| item["category"] != "lead_ready"),
+        "a stalled lead is not suggested for verify: {suggestions:?}"
+    );
+    let text = String::from_utf8(fixture.call(&["--engagement", "orders", "next"]).stdout).unwrap();
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|line| line.contains("blocker=oracle invalid  runs=3")),
+        "{text}"
+    );
+
+    let patient = machine(fixture.call(&["--json", "--engagement", "patient", "next"]));
+    let first = &patient.extensions["suggestions"][0];
+    assert_eq!(first["category"], "lead_ready", "{first}");
+    assert_eq!(first["subject"], "L-00012");
 }
 
 /// Plan §7.5 (bn-1duk): a run the operator disposed of keeps its unknown

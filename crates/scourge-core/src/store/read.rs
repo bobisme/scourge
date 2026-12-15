@@ -1865,6 +1865,57 @@ impl Scope<'_> {
         Ok(Some(codes))
     }
 
+    /// The verify runs admitted for `lead`, in admission order (the request
+    /// key's receipt revision), each with what `next` needs to tell progress
+    /// from a stall (bn-bko): the lead revision it ran, its state and oracle
+    /// result, why its acquisition failed, and its record's reason codes.
+    /// Empty before request keys were recorded (migration 3). Reads only
+    /// coordination metadata.
+    pub fn lead_attempts(&self, lead: &LeadId) -> Result<Vec<crate::ranking::Attempt>> {
+        if self.schema_version < REQUEST_KEYS_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .db
+            .prepare(
+                "SELECT q.run_id, q.lead_revision FROM request_keys q
+                 WHERE q.engagement_id=?1 AND q.lead_id=?2 AND q.command='verify'
+                 ORDER BY q.receipt_revision",
+            )?
+            .query_map(params![self.engagement.as_str(), lead.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut attempts = Vec::with_capacity(rows.len());
+        for (run, lead_revision) in rows {
+            let run: RunId = run.parse().map_err(|_| StoreError::Decode)?;
+            let view = self.run(&run)?.view;
+            let failure =
+                if self.schema_version < super::recovery::ACQUISITION_FAILURE_SCHEMA_VERSION {
+                    None
+                } else {
+                    super::recovery::run_acquisition_failure(self.db, &run)?
+                };
+            let reason_codes = match self.run_reason_codes(&run) {
+                Ok(codes) => codes.unwrap_or_default(),
+                // A record that does not read decides nothing here.
+                Err(StoreError::Integrity) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            attempts.push(crate::ranking::Attempt {
+                lead_revision: lead_revision
+                    .map(|revision| u64::try_from(revision).map_err(|_| StoreError::Decode))
+                    .transpose()?,
+                state: view.run.state,
+                oracle_result: view.run.oracle_result,
+                failure: failure.map(|failure| (failure.code.as_str().to_owned(), failure.cause)),
+                reason_codes,
+                run,
+            });
+        }
+        Ok(attempts)
+    }
+
     /// Every lead of the engagement with its events and linked runs, and
     /// every discovery-added coverage cell, for one coverage derivation
     /// ([`crate::coverage::derive`]). Run effects are derived as `run show`

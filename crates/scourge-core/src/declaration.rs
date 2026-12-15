@@ -171,6 +171,7 @@ const STANZA_FIELDS: &[&str] = &[
     "allow_effects",
     "max_verify_runs",
     "retest_miss_threshold",
+    "stall_after",
     "audience",
     "session",
     "verifier_session",

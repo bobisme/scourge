@@ -106,6 +106,33 @@ fn required_accounting_is_optional_and_round_trips() {
     assert_eq!(error.stanza(), "engagement.required_accounting");
 }
 
+/// bn-bko: `stall_after` is optional. Unset, the canonical manifest names
+/// no such field, so existing engagements keep their digests.
+#[test]
+fn stall_after_is_optional_and_round_trips() {
+    let unset = fixture_manifest();
+    assert_eq!(unset.settings().stall_after, None);
+    let canonical = std::str::from_utf8(unset.canonical_bytes()).unwrap();
+    assert!(!canonical.contains("stall_after"));
+    let source = std::str::from_utf8(FIXTURE).unwrap().replace(
+        "required_enforcement = \"none\"",
+        "required_enforcement = \"none\"\nstall_after = 5",
+    );
+    let draft = EngagementDraft::parse_toml(source.as_bytes()).unwrap();
+    assert_eq!(draft.settings().stall_after, Some(5));
+    let manifest = pin(draft);
+    assert_eq!(manifest.settings().stall_after, Some(5));
+    let canonical = std::str::from_utf8(manifest.canonical_bytes()).unwrap();
+    assert!(canonical.contains("\"stall_after\":5"));
+
+    for refused in [json!(0), json!(1.5), json!(-1)] {
+        let mut input = fixture_document();
+        input["engagement"]["stall_after"] = refused;
+        let error = EngagementDraft::parse_json(&serde_json::to_vec(&input).unwrap()).unwrap_err();
+        assert_eq!(error.stanza(), "engagement.stall_after");
+    }
+}
+
 #[test]
 fn amendments_preserve_previous_bytes_and_bind_their_parent() {
     let original = fixture_manifest();

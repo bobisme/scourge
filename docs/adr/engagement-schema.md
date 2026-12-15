@@ -52,7 +52,10 @@ plan §§4.6, 5.1, 7.8 and 6.8. `required_accounting` is optional (`none`, the
 default, or `exact_per_run`): an engagement that demands exact per-run
 accounting is refused with `ACCOUNTING_UNESTABLISHED` until an instrument can
 attribute units to a run (plan §7.4, F-44). Adding it did not change any
-existing field or required list.
+existing field or required list. `stall_after` is optional too (an integer of
+at least 1; 3 when unset): after that many verify attempts of one lead
+revision with no valid result, `next` names the lead as stalled with its
+repeated blocker (plan.later §1.3, bn-bko). It changes no other field.
 
 `engagement.target_version` is required for every schema-valid engagement.
 Every admitted engagement-source policy rule names a `target_version` that the

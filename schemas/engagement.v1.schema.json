@@ -165,6 +165,10 @@
           "exclusiveMinimum": 0,
           "exclusiveMaximum": 1
         },
+        "stall_after": {
+          "type": "integer",
+          "minimum": 1
+        },
         "audience": {
           "enum": [
             "internal",

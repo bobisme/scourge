@@ -20,6 +20,7 @@ pub mod operator_registry;
 pub mod planning;
 pub mod policy;
 pub mod preflight;
+pub mod ranking;
 pub mod release;
 pub mod report;
 pub mod request;

@@ -100,6 +100,15 @@ pub struct EngagementSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub retest_miss_threshold: Option<f64>,
+    /// How many verify attempts of one lead revision with no valid result
+    /// make `next` name the lead as stalled (bn-bko). Unset is
+    /// [`crate::ranking::DEFAULT_STALL_AFTER`].
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stall_after: Option<u64>,
     pub audience: ReportAudience,
 }
 
@@ -205,6 +214,12 @@ impl Declaration {
             check_safe_integer(max, "engagement.max_verify_runs")?;
             if max == 0 {
                 return Err(issue("engagement.max_verify_runs", Issue::InvalidNumber));
+            }
+        }
+        if let Some(after) = settings.stall_after {
+            check_safe_integer(after, "engagement.stall_after")?;
+            if after == 0 {
+                return Err(issue("engagement.stall_after", Issue::InvalidNumber));
             }
         }
         if settings

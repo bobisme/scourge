@@ -829,6 +829,9 @@ fn settings(out: &mut String, base: &EngagementDraft) {
     if let Some(threshold) = settings.retest_miss_threshold {
         writeln!(out, "retest_miss_threshold = {threshold:?}").unwrap();
     }
+    if let Some(after) = settings.stall_after {
+        writeln!(out, "stall_after = {after}").unwrap();
+    }
     writeln!(out, "audience = {}", quote(&wire_name(&settings.audience))).unwrap();
 }
 

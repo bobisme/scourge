@@ -167,11 +167,19 @@ fn gather(
         scourge_core::workspace::TrustedPrincipalSlot,
     >,
     reads: Option<Option<&OperatorRegistry>>,
+    ranked: &next::Ranking<'_>,
 ) -> Result<Gathered, StoreError> {
-    let (snapshot, suggestions) = next::suggestions(context, scope, operator)?;
+    let (snapshot, suggestions) = next::suggestions(context, scope, operator, ranked)?;
+    // Untested cells are exploration, not recorded work a successor
+    // continues: with nothing recorded the handoff still points at lead add.
     let first_action = suggestions
         .into_iter()
-        .next()
+        .find(|s| {
+            !matches!(
+                s.category,
+                next::Category::CellAdjacent | next::Category::CellUntested
+            )
+        })
         .map(|s| (s.subject, s.reason, s.action));
     let mut findings = Vec::new();
     let mut open = Vec::new();
@@ -373,9 +381,10 @@ pub(crate) fn dispatch(
         .resolve_verifier_runtime(engagement.as_str())
         .ok()
         .map(|binding| binding.registry.as_ref());
+    let ranked = next::Ranking::new(workspace, &engagement, &draft);
     let gathered = store.snapshot(|snapshot| {
         let scope = snapshot.scope(engagement.clone())?;
-        gather(&context, &draft, &scope, &operator, reads)
+        gather(&context, &draft, &scope, &operator, reads, &ranked)
     });
     let gathered = match gathered {
         Ok(gathered) => gathered,

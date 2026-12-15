@@ -86,7 +86,7 @@ pub enum Command {
     List(ListArgs),
     /// Suggest up to three read-only actions with reasons, in a fixed order.
     #[command(
-        after_help = "Examples:\n  scourge next\n  scourge next --engagement demo --format json\n\nOrder: runs with unknown effects, runs with owed cleanup, integrity problems, leads ready to verify, leads missing slots, findings awaiting retest or report. Every suggestion is a read that sends nothing. Next reads only local coordination metadata: it opens no instrument, evidence or credential."
+        after_help = "Examples:\n  scourge next\n  scourge next --engagement demo --format json\n\nOrder: runs with unknown effects, runs with owed cleanup, integrity problems, leads ready to verify, stalled leads, leads missing slots, findings awaiting retest or report, untested cells adjacent to a true result, then other untested cells by consequence. A lead is stalled when its latest verify runs at its current revision, since its last true or false result, reach the engagement's stall_after (3 when unset) with none valid: next names the repeated blocker (an acquisition failure's code and cause, or the oracle's reason codes) and the latest run, suggests another channel, a narrower claim with lead set, or a stop, and no longer suggests the lead for verify. A cell is adjacent when a published verify run read true on the same pair for the same resource with the other operation, or on another resource whose item read route has the same shape; next opens no evidence, so this is the run's result, not a verified finding. Other untested cells follow in a fixed consequence order: a write before a read, no login before another principal. A cell a lead already maps to, or that an operator-bound slot rules out, is not suggested. A cell's action is map, and its record field holds the lead add argv that would test it. No suggestion carries a probability. Every suggestion is a read that sends nothing. Next reads only local coordination metadata and the declaration: it opens no instrument, evidence or credential."
     )]
     Next,
     /// Print bounded continuation context for a successor agent.
@@ -1142,17 +1142,17 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         );
     }
     if let Command::Next = &invocation.command {
-        let name = match selected
+        let (name, declaration) = match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
         {
-            Ok((name, _)) => name,
+            Ok(selected) => selected,
             Err(error) => return workspace_failure(&context, error),
         };
         let engagement = match name.parse() {
             Ok(value) => value,
             Err(_) => return workspace_failure(&context, WorkspaceError::InvalidEngagement),
         };
-        return next::dispatch(context, &selected, engagement);
+        return next::dispatch(context, &selected, engagement, declaration);
     }
     if let Command::Engagement {
         action: Some(EngagementCommand::Close(args)),
@@ -1553,7 +1553,20 @@ fn write_recovery(
     Ok(())
 }
 
-fn shell_quote(value: &str) -> String {
+/// Control characters escaped, for a value printed on one text line.
+pub(crate) fn escape_control(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
     if value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"-./_".contains(&byte))
