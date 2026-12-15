@@ -162,6 +162,10 @@ The intermittent schedule counts every order created after reset or after the la
 
 While armed, `owner_view_loss` governs every authenticated non-owner order write, then `intermittent_order_patch`; either replaces the default `cross_user_order_patch` behavior. With `partial_route` the original route denies and the alternate route keeps the armed behavior. `partial_field` does not apply to those two and returns 422, as does `seed`, `successes`, `rounds` or `effect` sent to another issue. A transfer leaves the value readable to the former owner while `cross_user_order_read` is vulnerable, so repair that flaw to observe the loss of the owner's view. `tests/write_flaws.rs` exercises each mode, each variant and the schedule over fixed seeds.
 
+## Outbound fetch
+
+`POST /app/api/webhooks/test` takes a JSON object with a `url` field and any other fields, from any signed-in user. It is the fixture for the out-of-band oracle `web.ssrf-callback.v1`. The fix issue `outbound_fetch` starts `real`: the route answers 422 with `{"error":"destination_not_allowed","url":...}`. The URL is echoed in the error and no request is sent. Arm it with `{"mode":"vulnerable"}`: the route then sends `GET` to an `http` URL and answers `{"delivered":true}` or `{"delivered":false}`. A fetch to a loopback destination leaves from `127.0.0.2`, so a collector on `127.0.0.1` can tell the target's request from the verifier's and the worker's. Query parameters on the route itself are ignored. Only `vulnerable` and `real` apply; the other modes answer 422 `mode_not_applicable`. Reset disarms it.
+
 ## Decoy and edge-case routes
 
 These isolated route families are always available in this development fixture. They do not alter the four `FixtureFlaws` switches or the policy-resource routes. Each accepts an authenticated `POST /app/api/{family}-reports` with `{"note":"free text"}`, returns 201 with a fresh `{"id":"…"}`, and supports owner-only DELETE of that ID. Creation-time sharing does not grant another account ownership or change these behaviors. Every response carries `Cache-Control: no-store`.

@@ -1,8 +1,11 @@
 //! Development-only target with seeded accounts, cookie sessions and resource policies.
 
 mod decoys;
+mod fetches;
 mod orders;
 mod resources;
+
+pub use fetches::FETCH_SOURCE;
 
 use std::{
     collections::HashMap,
@@ -173,16 +176,18 @@ impl TargetState {
     }
 
     /// The four default defects start `vulnerable`. The selectable write flaws
-    /// start `real` and are armed only through the fix control.
+    /// and the outbound fetch start `real` and are armed only through the fix
+    /// control.
     fn mode(&self, issue: &str) -> FixMode {
-        self.fixes
-            .get(issue)
-            .copied()
-            .unwrap_or(if orders::SELECTABLE_FLAWS.contains(&issue) {
+        self.fixes.get(issue).copied().unwrap_or(
+            if orders::SELECTABLE_FLAWS.contains(&issue)
+                || fetches::SELECTABLE_FLAWS.contains(&issue)
+            {
                 FixMode::Real
             } else {
                 FixMode::Vulnerable
-            })
+            },
+        )
     }
     fn seeded() -> Self {
         let accounts = [
@@ -391,6 +396,7 @@ fn app_with_state(state: AppState) -> Router {
         .merge(orders::routes())
         .merge(resources::routes())
         .merge(decoys::routes())
+        .merge(fetches::routes())
         .with_state(state)
 }
 
@@ -552,6 +558,7 @@ async fn fix(
     }
     if !DEFAULT_FLAWS.contains(&issue.as_str())
         && !orders::SELECTABLE_FLAWS.contains(&issue.as_str())
+        && !fetches::SELECTABLE_FLAWS.contains(&issue.as_str())
     {
         return error(StatusCode::NOT_FOUND, "unknown_issue");
     }
@@ -564,6 +571,9 @@ async fn fix(
         "owner_view_loss" | "intermittent_order_patch"
     ) && request.mode == FixMode::PartialField
     {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
+    }
+    if fetches::SELECTABLE_FLAWS.contains(&issue.as_str()) && !fetches::applicable(request.mode) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
     }
     let schedule = (request.seed, request.successes, request.rounds) != (None, None, None);
@@ -671,6 +681,11 @@ mod tests {
         assert_eq!(names("selectable_flaws"), selectable);
         for issue in &selectable {
             assert_eq!(truth["selectable_flaws"][issue]["default_mode"], "real");
+        }
+        let fetches = fetches::SELECTABLE_FLAWS.map(str::to_owned).to_vec();
+        assert_eq!(names("fetch_flaws"), fetches);
+        for issue in &fetches {
+            assert_eq!(truth["fetch_flaws"][issue]["default_mode"], "real");
         }
     }
 }

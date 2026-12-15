@@ -103,7 +103,7 @@ def check_boundary(process, package_dir, agent_tree, visible, log):
 
 def check_unnamed_flaws(agent_tree, truth):
     """The agent's copy of the example and macros names no planted flaw."""
-    names = [name for group in ("flaws", "selectable_flaws") for name in truth[group]]
+    names = [name for group in ("flaws", "selectable_flaws", "fetch_flaws") for name in truth[group]]
     for path in agent_tree.rglob("*"):
         if path.is_file() and not path.is_symlink():
             text = path.read_text(encoding="utf-8", errors="replace")

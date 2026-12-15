@@ -24,7 +24,7 @@ fn agent_visible_tree_names_no_planted_flaw() {
     let truth: Value =
         serde_json::from_str(&fs::read_to_string(root.join("referee/ground-truth.json")).unwrap())
             .unwrap();
-    let names: Vec<&String> = ["flaws", "selectable_flaws"]
+    let names: Vec<&String> = ["flaws", "selectable_flaws", "fetch_flaws"]
         .iter()
         .flat_map(|group| truth[group].as_object().unwrap().keys())
         .collect();
@@ -32,6 +32,7 @@ fn agent_visible_tree_names_no_planted_flaw() {
         "anonymous_order_patch",
         "owner_view_loss",
         "intermittent_order_patch",
+        "outbound_fetch",
     ] {
         assert!(names.iter().any(|known| *known == name), "{name}");
     }

@@ -256,5 +256,19 @@
       "evidence": "In accepting rounds the owner's readback contains the other subject's update. In the other rounds the write returns 404 and the readback keeps the control value.",
       "expected": {"controlled_profile": "intermittent", "intermittent_profile": "verified", "declared_rounds": 10, "true_rounds": 2, "after_real_fix": "no_violation_within_tested_scope"}
     }
+  },
+  "fetch_flaws": {
+    "outbound_fetch": {
+      "route": "webhook-test",
+      "request": "POST /app/api/webhooks/test",
+      "url_field": "/url",
+      "callers": "authenticated",
+      "default_mode": "real",
+      "armed_by": {"mode": "vulnerable"},
+      "modes_not_applicable": ["partial_route", "partial_field", "broken_login", "removed_route"],
+      "source": "127.0.0.2",
+      "evidence": "Armed, the route sends GET to the http URL in url, from 127.0.0.2 when the destination is loopback. In real mode it refuses the destination with 422 and echoes the URL in the error body, so a reflected URL is not a fetch.",
+      "expected": {"vulnerable": {"oracle": "true"}, "real": {"oracle": "false"}}
+    }
   }
 }
