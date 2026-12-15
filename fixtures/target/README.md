@@ -129,6 +129,10 @@ printf '%s\n' "$order_id"
 
 The macro sends one POST and takes `/id` from its response. The replay edit binds `/note` as a JSON string. Once finished, stop the engine with `teapot --project "$teapot_project" proxy stop`.
 
+### Checkout
+
+An order can also be made in three steps by one signed-in user. `POST /app/api/carts` opens a cart and answers `201 {"id": CART}`. `POST /app/api/carts/{cart}/items` with `{"sku": TEXT}` adds an item and answers `201 {"items": COUNT}`. `POST /app/api/carts/{cart}/checkout` with the order body (`{"note": TEXT, "detail"?: TEXT}`) makes an order owned by the caller and answers `201 {"id": ORDER}`. Checking out a cart with no item, or one already checked out, answers 409. A cart belongs to the user who opened it, and anyone else gets 404. The order is an ordinary order: the order routes read, write and remove it, and every order flaw applies. It is the fixture for multi-step setup before a plant (M3.7). Reset removes every cart.
+
 ## Resource read policies
 
 | Collection | Default readers |

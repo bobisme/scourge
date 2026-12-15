@@ -1,5 +1,6 @@
 //! Development-only target with seeded accounts, cookie sessions and resource policies.
 
+mod carts;
 mod decoys;
 mod fetches;
 mod orders;
@@ -158,6 +159,7 @@ struct TargetState {
     accounts: HashMap<String, Account>,
     sessions: HashMap<String, String>,
     orders: HashMap<String, orders::Order>,
+    carts: HashMap<String, carts::Cart>,
     resources: HashMap<(resources::ResourceKind, String), resources::Resource>,
     private_cache: HashMap<String, Note>,
     decoys: decoys::DecoyState,
@@ -223,6 +225,7 @@ impl TargetState {
             accounts,
             sessions: HashMap::new(),
             orders: HashMap::new(),
+            carts: HashMap::new(),
             resources: HashMap::new(),
             private_cache: HashMap::new(),
             decoys: decoys::DecoyState::default(),
@@ -394,6 +397,7 @@ fn app_with_state(state: AppState) -> Router {
         .route("/app/_fix/{issue}", post(fix))
         .route("/app/_oracle-mode", post(oracle_mode))
         .merge(orders::routes())
+        .merge(carts::routes())
         .merge(resources::routes())
         .merge(decoys::routes())
         .merge(fetches::routes())

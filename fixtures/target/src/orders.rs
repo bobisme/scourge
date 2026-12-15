@@ -213,21 +213,7 @@ async fn create(
         .account(&headers)
         .ok_or(OrderError::AuthenticationRequired)?;
     let ownership = Ownership::from_account(account);
-    let sequence = target.order_writes.next_sequence;
-    target.order_writes.next_sequence += 1;
-    let id = loop {
-        let Entry::Vacant(slot) = target.orders.entry(Uuid::new_v4().to_string()) else {
-            continue;
-        };
-        let id = slot.key().clone();
-        slot.insert(Order {
-            ownership,
-            note,
-            sequence,
-            locked: false,
-        });
-        break id;
-    };
+    let id = insert_order(&mut target, ownership, note);
     let armed = drop_after_insert.is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
     drop(target);
 
@@ -240,6 +226,26 @@ async fn create(
         return Ok((StatusCode::CREATED, body).into_response());
     }
     Ok((StatusCode::CREATED, Json(CreatedObject { id })).into_response())
+}
+
+/// Store a new order and return its key. The order create and the cart
+/// checkout both make orders this way, so every order flaw applies to both.
+pub(super) fn insert_order(target: &mut TargetState, ownership: Ownership, note: Note) -> String {
+    let sequence = target.order_writes.next_sequence;
+    target.order_writes.next_sequence += 1;
+    loop {
+        let Entry::Vacant(slot) = target.orders.entry(Uuid::new_v4().to_string()) else {
+            continue;
+        };
+        let id = slot.key().clone();
+        slot.insert(Order {
+            ownership,
+            note,
+            sequence,
+            locked: false,
+        });
+        break id;
+    }
 }
 
 async fn read(
