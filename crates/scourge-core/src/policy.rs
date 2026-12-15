@@ -6,7 +6,9 @@ use crate::{
     DeclarationError, DeclarationIssue as Issue,
     canonical::Sha256Digest,
     declaration::{self, issue, optional, optional_object, string_enum},
-    engagement::{AccessAudience, Label, ManifestRevision, Prose, ResourceRef, VersionRef},
+    engagement::{
+        AccessAudience, FetchAudience, Label, ManifestRevision, Prose, ResourceRef, VersionRef,
+    },
     template::{ClaimClass, OracleScope, Templates},
     wire::{Custody, Exposure, Timestamp, deserialize_object},
 };
@@ -377,6 +379,35 @@ impl Policy {
             return PolicyDecision::NoRule;
         };
         Self::allows_audience(audience, exposure, principals)
+    }
+
+    /// Whether the engagement allows the actor to make the target fetch a URL
+    /// of their choice through the fetch route `fetch`: the policy reading of
+    /// a `true` `web.ssrf-callback.v1` result (docs/adr/out-of-band-observer.md).
+    /// `authenticated` is false for a run with no login. An unset `fetchers`,
+    /// or a fetch route the engagement does not declare, is no rule.
+    pub fn allows_fetch(
+        manifest: &ManifestRevision,
+        fetch: &Label,
+        authenticated: bool,
+    ) -> PolicyDecision {
+        let Some(fetchers) = manifest
+            .fetches()
+            .get(fetch)
+            .and_then(|fetch| fetch.fetchers)
+        else {
+            return PolicyDecision::NoRule;
+        };
+        let allowed = match fetchers {
+            FetchAudience::None => false,
+            FetchAudience::Authenticated => authenticated,
+            FetchAudience::Public => true,
+        };
+        if allowed {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied
+        }
     }
 
     fn allows_audience(

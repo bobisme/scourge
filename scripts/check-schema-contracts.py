@@ -204,14 +204,14 @@ def engagement_links(document):
             if label in sessions:
                 raise Invalid(f"principal.{name}.{field}: session label already used by {sessions[label]}")
             sessions[label] = f"{name}.{field}"
-    for name, property_record in document["property"].items():
+    for name, property_record in document.get("property", {}).items():
         if "writers" in property_record and "write" not in property_record:
             raise Invalid(f"property.{name}.writers: a write rule requires a write operation")
 
 
 def policy_links(document, engagement):
     name = document["property"]
-    if name not in engagement["property"]:
+    if name not in engagement.get("property", {}):
         raise Invalid(f"property: {name} is not declared in the engagement")
     declared = engagement["property"][name]
     for field in ("readers", "writers"):

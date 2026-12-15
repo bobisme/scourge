@@ -64,33 +64,46 @@ field.
 
 ### 3. Engagement and registry vocabulary
 
-A registry resource may declare a fetch route:
+The operator's registry (the runtime file's `[registry]` table, or the file
+that table names) may declare fetch routes:
 
 ```toml
-[resources.webhooks.fetch]
+[registry.fetches.webhook-test]
 method = "POST"
-path = "/api/webhooks/test"
-url_field = "url"          # the JSON field or form field that carries the URL
+path = "/api/webhooks/test"          # a fixed path: no {id}, no {actor.NAME}
+body = "json"                        # json (default), form or query
+url_field = "url"                    # the field, or query parameter, that carries the URL
 benign = "https://scourge-baseline.invalid/"   # the baseline value (flow B)
+extra = { kind = "ping" }            # constant fields the request always sends
 ```
 
-A property names it and says who may make the target fetch a URL of their
-choice:
+A json or form fetch is sent with `POST`, `PUT` or `PATCH`. A query fetch is
+sent with `GET` or `POST`. `benign` is an `http` or `https` URL. A fetch route
+is part of the registry's digest only when it is declared, so a registry with
+none keeps the digest it had.
+
+A fetch route is not a property: it has no object to plant, read or remove.
+The engagement names it in its own table, with who may make the target fetch
+a URL of their choice:
 
 ```toml
-[property.webhooks]
-resource = "resource.webhooks"
-fetch = "operation.webhooks.fetch"
-fetchers = "none"          # none | authenticated | public
+[fetch.webhook_test]
+operation = "operation.webhook-test.fetch"
+fetchers = "none"                    # none | authenticated | public
 policy = "..."
 ```
 
-`fetchers` is a new audience field, apart from `readers` and `writers`,
-because owner and group mean nothing for an outbound request. `none` admits
-nobody. If `fetchers` is unset, no policy rule applies, so a `true` result is
-`conditional`, as for the other classes. A webhook feature that any signed-in
-user may point anywhere declares `authenticated`. A `true` result by such a
-principal is then allowed, and the finding is `refuted`.
+`fetchers` is a new audience, apart from `readers` and `writers`, because
+owner and group mean nothing for an outbound request. `none` admits nobody.
+`authenticated` admits a run as any principal and refuses a run with no
+login. `public` admits every run. If `fetchers` is unset, no policy rule
+applies, so a `true` result is `conditional`, as for the other classes. An
+admitted `true` result is `refuted` and a refused one is `verified`
+(`Policy::allows_fetch`, `PositiveStatus::of`). Binding refuses an engagement
+fetch whose operation names no registry fetch route, with
+`CAPABILITY_UNAVAILABLE` at `engagement.fetch.LABEL.operation`.
+`engagement draft` writes a `[fetch.LABEL]` stanza, with `fetchers` unset,
+for each registry fetch route the capture saw.
 
 This version does not model destination classes (internal against external).
 The record names the class of the collector's address (loopback, private or

@@ -122,6 +122,19 @@ pub enum PositiveStatus {
     Verified,
 }
 
+impl PositiveStatus {
+    /// The status a `true` result takes under a policy decision whose owner
+    /// is not in question: allowed is refuted, no rule is conditional, and
+    /// denied is verified.
+    pub fn of(decision: PolicyDecision) -> Self {
+        match decision {
+            PolicyDecision::Allowed => Self::Refuted,
+            PolicyDecision::NoRule => Self::Conditional,
+            PolicyDecision::Denied => Self::Verified,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PolicyCeiling {
     pub unauthenticated: PositiveStatus,

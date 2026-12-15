@@ -76,13 +76,16 @@ struct RawExploration {
 #[serde(deny_unknown_fields)]
 struct RawRegistry {
     /// An absolute path, outside the inspected tree, of a file holding the
-    /// `identity` and `resources` tables instead of this table holding them.
+    /// `identity`, `resources` and `fetches` tables instead of this table
+    /// holding them.
     #[serde(default)]
     file: Option<PathBuf>,
     #[serde(default)]
     identity: Option<registry::IdentityDecl>,
     #[serde(default)]
     resources: BTreeMap<String, registry::ResourceDecl>,
+    #[serde(default)]
+    fetches: BTreeMap<String, registry::FetchDecl>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +303,9 @@ const FIELDS: &[&str] = &[
     "write",
     "alt_reads",
     "canary_prefix",
+    "fetches",
+    "url_field",
+    "benign",
     "subject",
     "method",
     "body",
@@ -323,7 +329,7 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
                 } else if FIELDS.contains(&key.as_str()) {
                     entry = matches!(
                         key.as_str(),
-                        "credentials" | "resources" | "fields" | "alt_reads" | "extra"
+                        "credentials" | "resources" | "fields" | "alt_reads" | "extra" | "fetches"
                     );
                     parts.push(key.clone());
                 } else {
@@ -959,10 +965,13 @@ fn check_exploration(
 /// The operator's registry entries, inline or from the file the table names
 /// (outside the inspected tree), validated and pinned with their digest.
 fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry, RuntimeRefusal> {
-    let (identity, resources) = match declared.file {
-        None => (declared.identity, declared.resources),
+    let (identity, resources, fetches) = match declared.file {
+        None => (declared.identity, declared.resources, declared.fetches),
         Some(path) => {
-            if declared.identity.is_some() || !declared.resources.is_empty() {
+            if declared.identity.is_some()
+                || !declared.resources.is_empty()
+                || !declared.fetches.is_empty()
+            {
                 return Err(refuse(
                     ErrorCode::SchemaInvalid,
                     "registry.file",
@@ -999,16 +1008,18 @@ fn load_registry(declared: RawRegistry, root: &Path) -> Result<OperatorRegistry,
                         "invalid, missing or unknown field",
                     )
                 })?;
-            (body.identity, body.resources)
+            (body.identity, body.resources, body.fetches)
         }
     };
-    OperatorRegistry::from_decls(identity, resources).map_err(|entry| {
-        refuse(
-            entry.code,
-            format!("registry.{}", entry.field),
-            entry.problem,
-        )
-    })
+    OperatorRegistry::from_decls(identity, resources)
+        .and_then(|registry| registry.with_fetches(fetches))
+        .map_err(|entry| {
+            refuse(
+                entry.code,
+                format!("registry.{}", entry.field),
+                entry.problem,
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -1018,6 +1029,8 @@ struct RawRegistryFile {
     identity: Option<registry::IdentityDecl>,
     #[serde(default)]
     resources: BTreeMap<String, registry::ResourceDecl>,
+    #[serde(default)]
+    fetches: BTreeMap<String, registry::FetchDecl>,
 }
 
 /// Every operation, resource and selector reference the engagement names must
@@ -1071,6 +1084,17 @@ fn check_declared_operations(
             format!("engagement.property.{}.{suffix}", label.as_str()),
             problem,
         ));
+    }
+    for (label, fetch) in draft.fetches() {
+        let registered = crate::engagement::fetch_name(&fetch.operation).is_some_and(|name| {
+            operator.is_some_and(|registry| registry.fetches.contains_key(name))
+        });
+        if !registered {
+            return Err(unregistered(
+                format!("engagement.fetch.{}.operation", label.as_str()),
+                "names a fetch route the registry does not register",
+            ));
+        }
     }
     Ok(())
 }

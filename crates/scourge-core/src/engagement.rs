@@ -28,6 +28,17 @@ string_enum! {
     }
 }
 
+// Who may make the target fetch a URL of their choice through a fetch route
+// (docs/adr/out-of-band-observer.md). Owner and group mean nothing for an
+// outbound request, so this is not an `AccessAudience`.
+string_enum! {
+    pub enum FetchAudience {
+        None => "none",
+        Authenticated => "authenticated",
+        Public => "public",
+    }
+}
+
 string_enum! {
     pub enum ReportAudience {
         Internal => "internal",
@@ -183,6 +194,23 @@ pub struct Property {
     pub policy: Prose,
 }
 
+/// A route that makes the target send a request to a URL the caller names:
+/// the claim surface of `web.ssrf-callback.v1`. It has no object to plant,
+/// read or remove, so it is not a [`Property`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchProperty {
+    /// `operation.NAME.fetch`, for the registry's `fetches.NAME`.
+    pub operation: OperationRef,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetchers: Option<FetchAudience>,
+    pub policy: Prose,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
@@ -191,8 +219,16 @@ struct Declaration {
     engagement: EngagementSettings,
     #[serde(deserialize_with = "objects")]
     principal: BTreeMap<Label, Principal>,
-    #[serde(deserialize_with = "objects")]
+    #[serde(default, deserialize_with = "objects")]
     property: BTreeMap<Label, Property>,
+    /// Absent from an engagement with no fetch route, so its digest is the
+    /// one it always had.
+    #[serde(
+        default,
+        deserialize_with = "objects",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    fetch: BTreeMap<Label, FetchProperty>,
 }
 
 string_enum! {
@@ -258,8 +294,16 @@ impl Declaration {
             }
         }
 
-        if self.property.is_empty() {
+        if self.property.is_empty() && self.fetch.is_empty() {
             return Err(issue("property", Issue::InvalidEntries));
+        }
+        for (label, fetch) in &self.fetch {
+            if self.property.contains_key(label) {
+                return Err(issue("fetch", Issue::InvalidEntries));
+            }
+            if fetch_name(&fetch.operation).is_none() {
+                return Err(issue("fetch.*.operation", Issue::InvalidShape));
+            }
         }
         for property in self.property.values() {
             if property.writers.is_some() && property.write.is_none() {
@@ -327,6 +371,10 @@ impl EngagementDraft {
 
     pub fn properties(&self) -> &BTreeMap<Label, Property> {
         &self.declaration.property
+    }
+
+    pub fn fetches(&self) -> &BTreeMap<Label, FetchProperty> {
+        &self.declaration.fetch
     }
 
     pub fn accept(self, pass: PassPin<'_>) -> Result<ManifestRevision, DeclarationError> {
@@ -542,6 +590,10 @@ impl ManifestRevision {
         &self.content.declaration.property
     }
 
+    pub fn fetches(&self) -> &BTreeMap<Label, FetchProperty> {
+        &self.content.declaration.fetch
+    }
+
     /// Compare an adapter verdict before dispatching any new run.
     pub fn check_new_run(
         &self,
@@ -559,4 +611,13 @@ impl ManifestRevision {
             PassState::NotYetValid => Err(PassRefusal::NotYetValid),
         }
     }
+}
+
+/// The registry fetch an `operation.NAME.fetch` reference names: `NAME`.
+pub fn fetch_name(operation: &OperationRef) -> Option<&str> {
+    let name = operation
+        .as_str()
+        .strip_prefix("operation.")?
+        .strip_suffix(".fetch")?;
+    (!name.is_empty() && !name.contains('.')).then_some(name)
 }

@@ -159,6 +159,8 @@ const STANZA_FIELDS: &[&str] = &[
     "engagement",
     "principal",
     "property",
+    "fetch",
+    "fetchers",
     "objective",
     "pass",
     "instrument",
@@ -290,7 +292,8 @@ fn stanza_name<'a>(path: impl IntoIterator<Item = StanzaPart<'a>>, root: &str) -
                     entry_label = false;
                 } else {
                     result.push_str(key);
-                    entry_label = root != "policy rule" && matches!(key, "principal" | "property");
+                    entry_label =
+                        root != "policy rule" && matches!(key, "principal" | "property" | "fetch");
                 }
             }
             StanzaPart::Index(index) => write!(result, "[{index}]").expect("writing to String"),

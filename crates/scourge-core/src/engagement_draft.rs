@@ -238,6 +238,9 @@ pub struct Draft {
     pub toml: String,
     /// Property labels in the order written.
     pub properties: Vec<String>,
+    /// Fetch route labels in the order written: one `[fetch.<label>]` for each
+    /// registry fetch route the capture saw (docs/adr/out-of-band-observer.md).
+    pub fetches: Vec<String>,
     /// Stanzas the frozen schema requires that the capture could not
     /// supply. Always includes `engagement.target_version`.
     pub missing: Vec<String>,
@@ -249,8 +252,9 @@ pub struct Draft {
     /// Whether the properties come from the operator registry bound to the
     /// engagement rather than from the route-shape heuristic.
     pub from_registry: bool,
-    /// Registry resources with no captured route, as `resource.<name>`:
-    /// no traffic, no property. Empty without a registry.
+    /// Registry resources with no captured route, as `resource.<name>`, and
+    /// registry fetch routes with none, as `operation.<name>.fetch`: no
+    /// traffic, no stanza. Empty without a registry.
     pub unused_resources: Vec<String>,
     /// Stanzas of a drafted registry property whose route the capture never
     /// saw, such as `property.notes.remove`. The registry still supplies
@@ -438,6 +442,8 @@ pub fn draft_with(
 /// The properties drafted and what the capture left unaccounted for.
 struct Drafted {
     stanzas: Vec<Stanza>,
+    /// Registry fetch route names, each drafted as `[fetch.<label>]`.
+    fetches: Vec<String>,
     unused_resources: Vec<String>,
     uncaptured: Vec<String>,
     unused_endpoints: usize,
@@ -469,6 +475,7 @@ fn heuristic_stanzas(inventory: &Inventory) -> Drafted {
     stanzas.sort_by(|a, b| a.name.cmp(&b.name));
     Drafted {
         stanzas,
+        fetches: Vec::new(),
         unused_resources: Vec::new(),
         uncaptured: Vec::new(),
         unused_endpoints,
@@ -557,8 +564,32 @@ fn registry_stanzas(registry: &OperatorRegistry, inventory: &Inventory) -> Draft
             remove: true,
         });
     }
+    let mut fetches = Vec::new();
+    for (name, fetch) in &registry.fetches {
+        let mut seen = false;
+        for key in inventory.endpoints.keys().filter(|(path, captured)| {
+            captured.eq_ignore_ascii_case(&fetch.method) && route_matches(&fetch.path, path, false)
+        }) {
+            seen = true;
+            matched.insert(key);
+        }
+        let label = label(name);
+        let fits = label.parse::<Label>().is_ok()
+            && format!("operation.{name}.fetch")
+                .parse::<crate::engagement::OperationRef>()
+                .is_ok()
+            && !stanzas
+                .iter()
+                .any(|stanza| self::label(&stanza.name) == label);
+        if seen && fits {
+            fetches.push(name.clone());
+        } else {
+            unused_resources.push(format!("operation.{name}.fetch"));
+        }
+    }
     Drafted {
         stanzas,
+        fetches,
         unused_resources,
         uncaptured,
         unused_endpoints: inventory.endpoints.len() - matched.len(),
@@ -670,7 +701,7 @@ fn render(base: &EngagementDraft, drafted: Drafted, from_registry: bool) -> Draf
     let mut properties = Vec::new();
     let mut body = String::new();
 
-    if drafted.stanzas.is_empty() {
+    if drafted.stanzas.is_empty() && drafted.fetches.is_empty() {
         missing.push("property".to_owned());
     }
     for stanza in &drafted.stanzas {
@@ -724,6 +755,21 @@ fn render(base: &EngagementDraft, drafted: Drafted, from_registry: bool) -> Draf
         }
         properties.push(label);
     }
+    let mut fetches = Vec::new();
+    for name in &drafted.fetches {
+        let label = label(name);
+        let table = format!("fetch.{label}");
+        writeln!(body, "\n[{table}]").unwrap();
+        writeln!(
+            body,
+            "operation = {}",
+            quote(&format!("operation.{name}.fetch"))
+        )
+        .unwrap();
+        writeln!(body, "policy = {}", quote(POLICY)).unwrap();
+        unset_rules.push(format!("{table}.fetchers"));
+        fetches.push(label);
+    }
 
     let mut toml = String::new();
     if from_registry {
@@ -757,7 +803,9 @@ fn render(base: &EngagementDraft, drafted: Drafted, from_registry: bool) -> Draf
         }
     }
     if !drafted.unused_resources.is_empty() {
-        toml.push_str("#\n# Registry resources with no captured route (no property drafted):\n");
+        toml.push_str(
+            "#\n# Registry resources and fetch routes with no captured route (nothing drafted):\n",
+        );
         for resource in &drafted.unused_resources {
             writeln!(toml, "#   {resource}").unwrap();
         }
@@ -776,6 +824,7 @@ fn render(base: &EngagementDraft, drafted: Drafted, from_registry: bool) -> Draf
     Draft {
         toml,
         properties,
+        fetches,
         missing,
         unset_rules,
         well_formed,
@@ -1338,6 +1387,57 @@ mod tests {
         assert_eq!(notes.remove.as_str(), "operation.notes.delete");
         assert_eq!(notes.plant.id_from.as_str(), "selector.notes.response.id");
         assert!(notes.write.is_none());
+    }
+
+    // docs/adr/out-of-band-observer.md: a registry fetch route the capture saw
+    // becomes a `[fetch.<label>]` stanza with its fetchers rule unset; one it
+    // never saw is listed as unused.
+    #[test]
+    fn registry_draft_writes_a_captured_fetch_route() {
+        let registry = operator(
+            r#"
+            [notes]
+            fields = { title = "title" }
+            read = { method = "GET", path = "/v1/notes/{id}" }
+            create = { method = "POST", path = "/v1/notes", body = "json" }
+            delete = { method = "DELETE", path = "/v1/notes/{id}" }
+            "#,
+        );
+        let fetch = |path: &str| crate::operator_registry::FetchDecl {
+            method: "POST".into(),
+            path: path.into(),
+            url_field: "url".into(),
+            benign: "https://scourge-baseline.invalid/".into(),
+            ..Default::default()
+        };
+        let registry = registry
+            .with_fetches(
+                [
+                    ("webhook-test".to_owned(), fetch("/v1/webhooks/test")),
+                    ("import".to_owned(), fetch("/v1/import")),
+                ]
+                .into(),
+            )
+            .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.add("POST", "/v1/notes", ["title"]);
+        inventory.add("GET", "/v1/notes/{id}", []);
+        inventory.add("POST", "/v1/webhooks/test", ["url"]);
+        let base = EngagementDraft::parse_toml(BASE).unwrap();
+        let drafted = draft_with(&base, &inventory, Some(&registry));
+        assert_eq!(drafted.properties, ["notes"]);
+        assert_eq!(drafted.fetches, ["webhook_test"]);
+        assert_eq!(
+            drafted.unset_rules,
+            ["property.notes.readers", "fetch.webhook_test.fetchers"]
+        );
+        assert_eq!(drafted.unused_resources, ["operation.import.fetch"]);
+        assert_eq!(drafted.unused_endpoints, 0);
+        assert!(drafted.well_formed, "{}", drafted.toml);
+        let parsed = accepted(&drafted, &registry);
+        let fetch = &parsed.fetches()[&"webhook_test".parse().unwrap()];
+        assert_eq!(fetch.operation.as_str(), "operation.webhook-test.fetch");
+        assert!(fetch.fetchers.is_none());
     }
 
     // bn-2pvh: a delete key is part of the registry's delete route, not the

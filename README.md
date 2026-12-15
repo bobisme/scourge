@@ -913,6 +913,36 @@ method), `...write.fields` (a write with no canary field for a selector),
 fields, eight constants and four alternate reads per resource, templates of at
 most 256 bytes.
 
+##### Fetch routes
+
+A fetch route makes the target send a request to a URL the caller names. It
+is the claim surface of the planned out-of-band oracle `web.ssrf-callback.v1`
+([`docs/adr/out-of-band-observer.md`](docs/adr/out-of-band-observer.md)). The
+registry declares it under `fetches`, and the engagement names it in its own
+`[fetch.LABEL]` table, not as a property:
+
+```toml
+[registry.fetches.webhook-test]      # operation.webhook-test.fetch
+method = "POST"                      # POST, PUT or PATCH; GET or POST for body = "query"
+path = "/api/webhooks/test"          # fixed: no {id}, no {actor.NAME}
+body = "json"                        # json (default), form or query
+url_field = "url"
+benign = "https://scourge-baseline.invalid/"
+```
+
+```toml
+[fetch.webhook_test]                 # in the engagement
+operation = "operation.webhook-test.fetch"
+fetchers = "none"                    # none | authenticated | public; unset admits no rule
+policy = "Only the server's own webhooks may call out."
+```
+
+Binding refuses an engagement fetch that names no registry route
+(`CAPABILITY_UNAVAILABLE` at `engagement.fetch.webhook_test.operation`) and a
+malformed route by field (`registry.fetches.webhook-test.benign`). The
+registry digest covers each fetch route. The oracle is not built yet, so no
+lead can name a fetch route.
+
 #### Draft the properties
 
 An engagement names what it tests in one `[property.LABEL]` table per record

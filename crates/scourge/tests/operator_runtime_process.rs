@@ -532,6 +532,74 @@ fn valid_registry_entries_are_accepted_before_any_executable_is_touched() {
     );
 }
 
+const WEBHOOK_FETCH: &str = r#"
+[registry.fetches.webhook-test]
+method = "POST"
+path = "/edge/webhooks/test"
+url_field = "url"
+benign = "https://scourge-baseline.invalid/"
+"#;
+
+/// The gadgets engagement with a fetch route (docs/adr/out-of-band-observer.md).
+fn fetch_declaration(operation: &str) -> String {
+    format!(
+        "{}\n[fetch.webhook_test]\noperation = \"{operation}\"\nfetchers = \"none\"\npolicy = \"Only the server's own webhooks may call out.\"\n",
+        gadgets_declaration()
+    )
+}
+
+#[test]
+fn a_fetch_route_binds_from_the_registry_and_an_engagement_fetch_must_name_one() {
+    // Accepted: the run stops at the first step that would run anything.
+    let op = Operator::new();
+    fs::write(
+        &op.declaration,
+        fetch_declaration("operation.webhook-test.fetch"),
+    )
+    .unwrap();
+    op.write_runtime(&format!("{}{GADGETS}{WEBHOOK_FETCH}", op.runtime_text()));
+    op.refused(
+        &op.runtime,
+        7,
+        "DEPENDENCY_UNAVAILABLE",
+        "executables.teapot",
+    );
+
+    // A malformed fetch route is refused by field, before any traffic.
+    let op = Operator::new();
+    fs::write(
+        &op.declaration,
+        fetch_declaration("operation.webhook-test.fetch"),
+    )
+    .unwrap();
+    op.write_runtime(&format!(
+        "{}{GADGETS}{}",
+        op.runtime_text(),
+        WEBHOOK_FETCH.replace("https://scourge-baseline.invalid/", "ftp://x")
+    ));
+    op.refused(
+        &op.runtime,
+        2,
+        "SCHEMA_INVALID",
+        "registry.fetches.webhook-test.benign",
+    );
+
+    // An engagement fetch the registry does not register.
+    let op = Operator::new();
+    fs::write(
+        &op.declaration,
+        fetch_declaration("operation.webhook-other.fetch"),
+    )
+    .unwrap();
+    op.write_runtime(&format!("{}{GADGETS}{WEBHOOK_FETCH}", op.runtime_text()));
+    op.refused_at(
+        "engagement",
+        5,
+        "CAPABILITY_UNAVAILABLE",
+        "engagement.fetch.webhook_test.operation",
+    );
+}
+
 #[test]
 fn registry_entries_inside_the_inspected_tree_are_refused() {
     let op = Operator::new();

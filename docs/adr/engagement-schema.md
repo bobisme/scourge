@@ -57,6 +57,16 @@ at least 1; 3 when unset): after that many verify attempts of one lead
 revision with no valid result, `next` names the lead as stalled with its
 repeated blocker (plan.later §1.3, bn-bko). It changes no other field.
 
+A `fetch` table is optional too (bn-1qr6, docs/adr/out-of-band-observer.md).
+Each `[fetch.<label>]` names a route that makes the target fetch a URL the
+caller chooses. It has an `operation` of the form `operation.NAME.fetch` for
+the registry's `fetches.NAME`, a `policy`, and an optional `fetchers` rule:
+`none`, `authenticated` or `public`. Owner and group mean nothing for an
+outbound request, so `fetchers` is not one of the four audiences. An unset
+`fetchers` admits no rule. A fetch label cannot also be a property label. An
+engagement must declare at least one `property` or one `fetch`. An engagement
+with no `fetch` table has the same canonical bytes and digest as before.
+
 `engagement.target_version` is required for every schema-valid engagement.
 Every admitted engagement-source policy rule names a `target_version` that the
 local check must match against this declaration, so an engagement that declared

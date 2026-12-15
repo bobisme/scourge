@@ -42,6 +42,8 @@ const MAX_TEMPLATE: usize = 256;
 const MAX_EXTRA: usize = 8;
 const MAX_ALT_READS: usize = 4;
 const MAX_ALT_WRITES: usize = 4;
+const MAX_FETCHES: usize = 8;
+const MAX_BENIGN: usize = 256;
 const MAX_KEY: usize = 256;
 const MAX_POINTER_SEGMENTS: usize = 8;
 /// The compiled key and subject location: a top-level `id` member.
@@ -108,7 +110,53 @@ pub struct OperatorRegistry {
     /// resource with no entry here has exactly the classic shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extended: BTreeMap<String, Extended>,
+    /// Routes that make the target fetch a URL the caller names, by name
+    /// (docs/adr/out-of-band-observer.md). Absent from a registry with none,
+    /// so its digest is the one it always had.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetches: BTreeMap<String, Fetch>,
     pub digest: Sha256Digest,
+}
+
+/// Where a fetch route carries the URL: a JSON body, a form body, or the
+/// query string of a route that sends no body.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchCarrier {
+    #[default]
+    Json,
+    Form,
+    Query,
+}
+
+/// A validated fetch route: its method and fixed path, where the URL goes,
+/// the harmless URL the baseline flow sends in its place, and constant
+/// fields the request always carries.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fetch {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: FetchCarrier,
+    pub url_field: String,
+    pub benign: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+}
+
+/// One fetch route as the operator wrote it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchDecl {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub url_field: String,
+    pub benign: String,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
 }
 
 /// How a request body is encoded.
@@ -327,6 +375,7 @@ impl OperatorRegistry {
             identity_subject,
             identity_fields,
             extended,
+            fetches: BTreeMap::new(),
             digest: Sha256Digest::of(b""),
         };
         registry.check()?;
@@ -356,6 +405,44 @@ impl OperatorRegistry {
             None => (None, None, BTreeMap::new()),
         };
         Self::build_with_actor(path, subject, fields, resources, extended)
+    }
+
+    /// Add the fetch routes as the operator wrote them, validate them and pin
+    /// the registry again.
+    pub fn with_fetches(
+        mut self,
+        decls: BTreeMap<String, FetchDecl>,
+    ) -> Result<Self, EntryRefusal> {
+        let mut fetches = BTreeMap::new();
+        for (name, decl) in decls {
+            let body = match decl.body.as_deref() {
+                None | Some("json") => FetchCarrier::Json,
+                Some("form") => FetchCarrier::Form,
+                Some("query") => FetchCarrier::Query,
+                Some(_) => {
+                    return Err(refuse(
+                        ErrorCode::SchemaInvalid,
+                        format!("fetches.{}.body", shown(&name)),
+                        "must be json, form or query",
+                    ));
+                }
+            };
+            fetches.insert(
+                name,
+                Fetch {
+                    method: decl.method,
+                    path: decl.path,
+                    body,
+                    url_field: decl.url_field,
+                    benign: decl.benign,
+                    extra: decl.extra,
+                },
+            );
+        }
+        self.fetches = fetches;
+        self.check()?;
+        self.digest = self.compute_digest();
+        Ok(self)
     }
 
     /// The executable request grammar of one operator resource.
@@ -457,6 +544,10 @@ impl OperatorRegistry {
             // sorted, so this text is the same for the same entry.
             let json = serde_json::to_string(ext).unwrap_or_default();
             text.push_str(&format!("\nextended|{name}|{json}"));
+        }
+        for (name, fetch) in &self.fetches {
+            let json = serde_json::to_string(fetch).unwrap_or_default();
+            text.push_str(&format!("\nfetch|{name}|{json}"));
         }
         Sha256Digest::of(text.as_bytes())
     }
@@ -572,6 +663,68 @@ impl OperatorRegistry {
                 ));
             }
             sharing.push((name, signature));
+        }
+        self.check_fetches()
+    }
+
+    fn check_fetches(&self) -> Result<(), EntryRefusal> {
+        if self.fetches.len() > MAX_FETCHES {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                "fetches",
+                "declares too many fetch routes",
+            ));
+        }
+        for (name, fetch) in &self.fetches {
+            let at = |tail: &str| format!("fetches.{}.{tail}", shown(name));
+            if !valid_name(name) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    "fetches.*",
+                    "is not a fetch name of lowercase letters, digits and '-'",
+                ));
+            }
+            let methods: &[&str] = match fetch.body {
+                FetchCarrier::Query => &["GET", "POST"],
+                FetchCarrier::Json | FetchCarrier::Form => &["POST", "PUT", "PATCH"],
+            };
+            if !methods.contains(&fetch.method.as_str()) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("method"),
+                    "must be POST, PUT or PATCH for a json or form body, and GET or POST for a query",
+                ));
+            }
+            if !valid_template(&fetch.path, 0, 0) || fetch.path.contains(ACTOR_PREFIX) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("path"),
+                    "must be an absolute path of letters, digits and '_.~:-' segments (a trailing slash and a fixed query are allowed), with no {id}",
+                ));
+            }
+            if !valid_benign(&fetch.benign) {
+                return Err(refuse(
+                    ErrorCode::SchemaInvalid,
+                    at("benign"),
+                    "must be an http or https URL of at most 256 printable characters with no spaces",
+                ));
+            }
+            let body = match fetch.body {
+                FetchCarrier::Json => Body::Json,
+                FetchCarrier::Form | FetchCarrier::Query => Body::Form,
+            };
+            let constants: Vec<(&str, String)> = fetch
+                .extra
+                .keys()
+                .map(|key| (key.as_str(), at(&format!("extra.{}", shown_field(key)))))
+                .collect();
+            check_body_fields(
+                body,
+                &[(fetch.url_field.as_str(), at("url_field"))],
+                &constants,
+                &fetch.extra,
+                &at("extra"),
+            )?;
         }
         Ok(())
     }
@@ -2108,6 +2261,15 @@ fn shown(name: &str) -> &str {
     if valid_name(name) { name } else { "*" }
 }
 
+fn valid_benign(url: &str) -> bool {
+    url.len() <= MAX_BENIGN
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && url.bytes().all(|b| b.is_ascii_graphic())
+        && url
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
+}
+
 fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -3475,5 +3637,118 @@ write = { method = "PUT", path = "/api/users/{actor.login}/notes/{id}", fields =
             assert_eq!(put_actor("/u/{actor.login}/{id}", &values), None, "{bad:?}");
         }
         assert_eq!(blank_actors("/u/{actor.login}/{id}", "{}"), "/u/{}/{id}");
+    }
+
+    // -- Fetch routes (docs/adr/out-of-band-observer.md) --------------------
+
+    fn fetch_decl(text: &str) -> FetchDecl {
+        toml::from_str(text).expect("a fetch declaration")
+    }
+
+    const WEBHOOK: &str = r#"
+method = "POST"
+path = "/api/webhooks/test"
+url_field = "target"
+benign = "https://scourge-baseline.invalid/"
+extra = { kind = "ping" }
+"#;
+
+    fn with_fetch(text: &str) -> Result<OperatorRegistry, EntryRefusal> {
+        let base = OperatorRegistry::build(None, [("gadgets".to_owned(), gadgets())].into())
+            .expect("base registry");
+        base.with_fetches([("webhook-test".to_owned(), fetch_decl(text))].into())
+    }
+
+    #[test]
+    fn a_fetch_route_is_pinned_and_absent_from_the_digest_of_a_registry_without_one() {
+        let base = OperatorRegistry::build(None, [("gadgets".to_owned(), gadgets())].into())
+            .expect("base registry");
+        let unchanged = base
+            .clone()
+            .with_fetches(BTreeMap::new())
+            .expect("no fetches");
+        assert_eq!(unchanged.digest, base.digest);
+        assert!(
+            !serde_json::to_string(&unchanged)
+                .unwrap()
+                .contains("fetches")
+        );
+
+        let registry = with_fetch(WEBHOOK).expect("fetch");
+        assert_ne!(registry.digest, base.digest);
+        assert!(registry.intact());
+        let fetch = &registry.fetches["webhook-test"];
+        assert_eq!(fetch.body, FetchCarrier::Json);
+        assert_eq!(fetch.url_field, "target");
+        let stored: OperatorRegistry =
+            serde_json::from_str(&serde_json::to_string(&registry).unwrap()).unwrap();
+        assert!(stored.intact());
+        let mut tampered = stored.clone();
+        tampered.fetches.get_mut("webhook-test").unwrap().benign = "https://other.invalid/".into();
+        assert!(!tampered.intact());
+
+        let query = with_fetch(
+            "method = \"GET\"\npath = \"/api/preview\"\nbody = \"query\"\nurl_field = \"url\"\nbenign = \"http://scourge-baseline.invalid/x\"\n",
+        )
+        .expect("query fetch");
+        assert_eq!(query.fetches["webhook-test"].body, FetchCarrier::Query);
+    }
+
+    #[test]
+    fn a_fetch_route_is_refused_naming_the_field_that_is_wrong() {
+        let cases = [
+            (
+                "method = \"POST\"",
+                "method = \"GET\"",
+                "fetches.webhook-test.method",
+            ),
+            (
+                "path = \"/api/webhooks/test\"",
+                "path = \"/api/webhooks/{id}\"",
+                "fetches.webhook-test.path",
+            ),
+            (
+                "path = \"/api/webhooks/test\"",
+                "path = \"/u/{actor.login}\"",
+                "fetches.webhook-test.path",
+            ),
+            (
+                "url_field = \"target\"",
+                "url_field = \"bad field\"",
+                "fetches.webhook-test.url_field",
+            ),
+            (
+                "url_field = \"target\"",
+                "url_field = \"kind\"",
+                "fetches.webhook-test.extra.kind",
+            ),
+            (
+                "benign = \"https://scourge-baseline.invalid/\"",
+                "benign = \"file:///etc/passwd\"",
+                "fetches.webhook-test.benign",
+            ),
+            (
+                "benign = \"https://scourge-baseline.invalid/\"",
+                "benign = \"https://two words.invalid/\"",
+                "fetches.webhook-test.benign",
+            ),
+            (
+                "method = \"POST\"",
+                "method = \"POST\"\nbody = \"xml\"",
+                "fetches.webhook-test.body",
+            ),
+        ];
+        for (from, to, field) in cases {
+            let text = WEBHOOK.replace(from, to);
+            assert_ne!(text, WEBHOOK, "{to}");
+            let refusal = with_fetch(&text).unwrap_err();
+            assert_eq!(refusal.field, field, "{to}");
+            assert_eq!(refusal.code, ErrorCode::SchemaInvalid, "{to}");
+        }
+        let base = OperatorRegistry::build(None, BTreeMap::new()).expect("empty");
+        let refusal = base
+            .with_fetches([("Bad".to_owned(), fetch_decl(WEBHOOK))].into())
+            .unwrap_err();
+        assert_eq!(refusal.field, "fetches.*");
     }
 }

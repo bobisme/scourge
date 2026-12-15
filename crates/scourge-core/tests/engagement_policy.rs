@@ -4,6 +4,7 @@ use scourge_core::{
     engagement::{
         EngagementDraft, Label, ManifestRevision, PassPin, PassRef, PassRefusal, PassState,
     },
+    planning::PositiveStatus,
     policy::{Access, Policy, PolicyContext, PolicyDecision, PolicyRule, RuleSource},
     wire::Exposure,
 };
@@ -131,6 +132,119 @@ fn stall_after_is_optional_and_round_trips() {
         let error = EngagementDraft::parse_json(&serde_json::to_vec(&input).unwrap()).unwrap_err();
         assert_eq!(error.stanza(), "engagement.stall_after");
     }
+}
+
+fn with_fetch(fetchers: Option<&str>) -> Value {
+    let mut input = fixture_document();
+    let mut fetch = json!({
+        "operation": "operation.webhook-test.fetch",
+        "policy": "Only the server's own webhooks may call out."
+    });
+    if let Some(fetchers) = fetchers {
+        fetch["fetchers"] = json!(fetchers);
+    }
+    input["fetch"] = json!({ "webhook_test": fetch });
+    input
+}
+
+fn parse(input: &Value) -> Result<EngagementDraft, scourge_core::DeclarationError> {
+    EngagementDraft::parse_json(&serde_json::to_vec(input).unwrap())
+}
+
+#[test]
+fn a_fetch_route_is_optional_and_leaves_an_engagement_without_one_unchanged() {
+    let unset = fixture_manifest();
+    assert!(unset.fetches().is_empty());
+    let canonical = std::str::from_utf8(unset.canonical_bytes()).unwrap();
+    assert!(!canonical.contains("\"fetch\""));
+
+    let manifest = pin(parse(&with_fetch(Some("authenticated"))).unwrap());
+    let label: Label = "webhook_test".parse().unwrap();
+    let fetch = &manifest.fetches()[&label];
+    assert_eq!(fetch.operation.as_str(), "operation.webhook-test.fetch");
+    assert_eq!(
+        scourge_core::engagement::fetch_name(&fetch.operation),
+        Some("webhook-test")
+    );
+    let again =
+        ManifestRevision::from_canonical_bytes(manifest.canonical_bytes(), manifest.digest())
+            .unwrap();
+    assert_eq!(again.fetches(), manifest.fetches());
+
+    let mut only = with_fetch(None);
+    only.as_object_mut().unwrap().remove("property");
+    assert_eq!(parse(&only).unwrap().properties().len(), 0);
+}
+
+#[test]
+fn a_fetch_route_needs_an_operation_of_the_fetch_shape_and_its_own_label() {
+    for (operation, stanza) in [
+        ("operation.webhook-test.read", "fetch.*.operation"),
+        ("operation.a.b.fetch", "fetch.*.operation"),
+    ] {
+        let mut input = with_fetch(None);
+        input["fetch"]["webhook_test"]["operation"] = json!(operation);
+        assert_eq!(parse(&input).unwrap_err().stanza(), stanza, "{operation}");
+    }
+    let mut input = with_fetch(Some("everyone"));
+    assert_eq!(parse(&input).unwrap_err().stanza(), "fetch.*.fetchers");
+    input = with_fetch(None);
+    let property = input["property"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let fetch = input["fetch"]["webhook_test"].take();
+    input["fetch"] = json!({ property: fetch });
+    assert_eq!(parse(&input).unwrap_err().stanza(), "fetch");
+
+    let mut empty = with_fetch(None);
+    empty.as_object_mut().unwrap().remove("property");
+    empty.as_object_mut().unwrap().remove("fetch");
+    assert_eq!(parse(&empty).unwrap_err().stanza(), "property");
+}
+
+#[test]
+fn fetchers_decide_whether_a_true_fetch_is_allowed() {
+    let label: Label = "webhook_test".parse().unwrap();
+    let cases = [
+        (None, false, PolicyDecision::NoRule),
+        (None, true, PolicyDecision::NoRule),
+        (Some("none"), false, PolicyDecision::Denied),
+        (Some("none"), true, PolicyDecision::Denied),
+        (Some("authenticated"), false, PolicyDecision::Denied),
+        (Some("authenticated"), true, PolicyDecision::Allowed),
+        (Some("public"), false, PolicyDecision::Allowed),
+        (Some("public"), true, PolicyDecision::Allowed),
+    ];
+    for (fetchers, authenticated, decision) in cases {
+        let manifest = pin(parse(&with_fetch(fetchers)).unwrap());
+        assert_eq!(
+            Policy::allows_fetch(&manifest, &label, authenticated),
+            decision,
+            "{fetchers:?} {authenticated}"
+        );
+    }
+    let manifest = pin(parse(&with_fetch(Some("public"))).unwrap());
+    let undeclared: Label = "other".parse().unwrap();
+    assert_eq!(
+        Policy::allows_fetch(&manifest, &undeclared, true),
+        PolicyDecision::NoRule
+    );
+    assert_eq!(
+        PositiveStatus::of(PolicyDecision::Allowed),
+        PositiveStatus::Refuted
+    );
+    assert_eq!(
+        PositiveStatus::of(PolicyDecision::NoRule),
+        PositiveStatus::Conditional
+    );
+    assert_eq!(
+        PositiveStatus::of(PolicyDecision::Denied),
+        PositiveStatus::Verified
+    );
 }
 
 #[test]

@@ -31,13 +31,22 @@
         "$ref": "#/$defs/property"
       },
       "minProperties": 1
+    },
+    "fetch": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/label"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/fetch"
+      },
+      "minProperties": 1
     }
   },
   "required": [
     "schema_version",
     "engagement",
-    "principal",
-    "property"
+    "principal"
   ],
   "$defs": {
     "label": {
@@ -303,6 +312,45 @@
           "write"
         ]
       }
+    },
+    "fetch_audience": {
+      "enum": [
+        "none",
+        "authenticated",
+        "public"
+      ]
+    },
+    "fetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "type": "string",
+          "pattern": "^operation\\.[a-z0-9][a-z0-9-]{0,31}\\.fetch(?![\\s\\S])"
+        },
+        "fetchers": {
+          "$ref": "#/$defs/fetch_audience"
+        },
+        "policy": {
+          "$ref": "#/$defs/prose"
+        }
+      },
+      "required": [
+        "operation",
+        "policy"
+      ]
     }
-  }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "property"
+      ]
+    },
+    {
+      "required": [
+        "fetch"
+      ]
+    }
+  ]
 }
