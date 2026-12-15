@@ -4,6 +4,7 @@ mod carts;
 mod decoys;
 mod fetches;
 mod orders;
+mod posts;
 mod resources;
 
 pub use fetches::FETCH_SOURCE;
@@ -160,6 +161,7 @@ struct TargetState {
     sessions: HashMap<String, String>,
     orders: HashMap<String, orders::Order>,
     carts: HashMap<String, carts::Cart>,
+    posts: HashMap<String, posts::Post>,
     resources: HashMap<(resources::ResourceKind, String), resources::Resource>,
     private_cache: HashMap<String, Note>,
     decoys: decoys::DecoyState,
@@ -177,13 +179,14 @@ impl TargetState {
         token
     }
 
-    /// The four default defects start `vulnerable`. The selectable write flaws
-    /// and the outbound fetch start `real` and are armed only through the fix
-    /// control.
+    /// The four default defects start `vulnerable`. The selectable write flaws,
+    /// the outbound fetch and the board script start `real` and are armed only
+    /// through the fix control.
     fn mode(&self, issue: &str) -> FixMode {
         self.fixes.get(issue).copied().unwrap_or(
             if orders::SELECTABLE_FLAWS.contains(&issue)
                 || fetches::SELECTABLE_FLAWS.contains(&issue)
+                || posts::SELECTABLE_FLAWS.contains(&issue)
             {
                 FixMode::Real
             } else {
@@ -226,6 +229,7 @@ impl TargetState {
             sessions: HashMap::new(),
             orders: HashMap::new(),
             carts: HashMap::new(),
+            posts: HashMap::new(),
             resources: HashMap::new(),
             private_cache: HashMap::new(),
             decoys: decoys::DecoyState::default(),
@@ -401,6 +405,7 @@ fn app_with_state(state: AppState) -> Router {
         .merge(resources::routes())
         .merge(decoys::routes())
         .merge(fetches::routes())
+        .merge(posts::routes())
         .with_state(state)
 }
 
@@ -563,6 +568,7 @@ async fn fix(
     if !DEFAULT_FLAWS.contains(&issue.as_str())
         && !orders::SELECTABLE_FLAWS.contains(&issue.as_str())
         && !fetches::SELECTABLE_FLAWS.contains(&issue.as_str())
+        && !posts::SELECTABLE_FLAWS.contains(&issue.as_str())
     {
         return error(StatusCode::NOT_FOUND, "unknown_issue");
     }
@@ -578,6 +584,9 @@ async fn fix(
         return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
     }
     if fetches::SELECTABLE_FLAWS.contains(&issue.as_str()) && !fetches::applicable(request.mode) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
+    }
+    if posts::SELECTABLE_FLAWS.contains(&issue.as_str()) && !posts::applicable(request.mode) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "mode_not_applicable");
     }
     let schedule = (request.seed, request.successes, request.rounds) != (None, None, None);
@@ -690,6 +699,11 @@ mod tests {
         assert_eq!(names("fetch_flaws"), fetches);
         for issue in &fetches {
             assert_eq!(truth["fetch_flaws"][issue]["default_mode"], "real");
+        }
+        let scripts = posts::SELECTABLE_FLAWS.map(str::to_owned).to_vec();
+        assert_eq!(names("script_flaws"), scripts);
+        for issue in &scripts {
+            assert_eq!(truth["script_flaws"][issue]["default_mode"], "real");
         }
     }
 }

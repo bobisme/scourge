@@ -270,5 +270,21 @@
       "evidence": "Armed, the route sends GET to the http URL in url, from 127.0.0.2 when the destination is loopback. In real mode it refuses the destination with 422 and echoes the URL in the error body, so a reflected URL is not a fetch.",
       "expected": {"vulnerable": {"oracle": "true"}, "real": {"oracle": "false"}}
     }
+  },
+  "script_flaws": {
+    "stored_board_script": {
+      "route": "board-post",
+      "store": "POST /app/api/posts",
+      "field": "/body",
+      "page": "GET /app/board/{id}",
+      "page_actions": [{"click": "#show-post"}],
+      "remove": "DELETE /app/api/posts/{id}",
+      "scripters": "authenticated",
+      "default_mode": "real",
+      "armed_by": {"mode": "vulnerable"},
+      "modes_not_applicable": ["partial_route", "partial_field", "broken_login", "removed_route"],
+      "evidence": "Armed, the board page puts the stored body in its template as stored, so markup any signed-in user stored runs in the viewer's session once the viewer clicks #show-post. In real mode the page escapes the body: a stored payload, and an inert marker, show as text and run nothing.",
+      "expected": {"vulnerable": {"oracle": "true"}, "real": {"oracle": "false"}}
+    }
   }
 }
