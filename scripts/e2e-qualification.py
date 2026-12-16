@@ -380,7 +380,7 @@ def binaries(built: dict, args) -> dict:
     teapot = json.loads(subprocess.run([str(args.teapot), "version", "--json"],
                                        capture_output=True, text=True, check=True).stdout)
     pins = {
-        "teapot": json.loads((ROOT / "fixtures/contracts/manifest.json").read_text())[
+        "teapot": json.loads((ROOT / "fixtures/contracts/teapot-main/manifest.json").read_text())[
             "binary_sha256"],
         "investigation": json.loads(
             (ROOT / "fixtures/contracts/evidence/investigation-conformance.json").read_text())[
@@ -701,6 +701,7 @@ class Tier:
             require(os.path.realpath(bound_project) == os.path.realpath(self.exploration),
                     f"init --runtime did not bind the exploration project: {bound_project!r}")
             self.data["binding"]["exploration_project"] = bound_project
+            self.start_exploration_engine()
             self.start_isolated()
         else:
             _, status = self.scourge("status", "--details", "setup")
@@ -751,7 +752,9 @@ class Tier:
         """The agent's exploration project: another Teapot project with its own
         pass attachment and proxy listener and none of the verifier's
         sessions, bound to the engagement by the runtime's [exploration]
-        table (never the verifier's project). Returns that table."""
+        table (never the verifier's project). Initialises the project; its
+        engine starts after `scourge init` (`start_exploration_engine`).
+        Returns that table."""
         home = self.base / "xh"
         home.mkdir(mode=0o700)
         (home / "run").mkdir(mode=0o700)
@@ -759,19 +762,32 @@ class Tier:
         self.exploration = home / "p"
         self.explore_argv = ["env", f"HOME={home}", f"XDG_RUNTIME_DIR={home / 'run'}",
                              str(self.run.teapot), "--project", str(home / "p")]
-        for words in (("projects", "init"), ("scope", "add", "127.0.0.1"),
-                      ("proxy", "start", "--listen", "127.0.0.1:0", "--detach", "--pass",
-                       str(self.passfile), "--no-enforce")):
+        for words in (("projects", "init"), ("scope", "add", "127.0.0.1")):
             code, answer = self.explore_teapot(*words)
             require(code == 0,
                     f"exploration teapot {' '.join(words[:2])}: {json.dumps(answer)[:400]}")
+        return ["", "[exploration]", f'project = "{home / "p"}"', f'home = "{home}"',
+                f'runtime_dir = "{home / "run"}"']
+
+    def start_exploration_engine(self):
+        """Start the exploration engine on the verifier's pass. Both engines
+        share the pass's Hallpass ledger, whose witness and lock live in the
+        engine's XDG state directory, so this engine uses the verifier's,
+        under the runtime `home`. With its own state directory the second
+        engine to spend refuses the ledger as copied (`spend-failed`). The
+        runtime `home` must be new at `scourge init`, so this runs after it."""
+        state = self.operator / "home" / ".local" / "state"
+        self.explore_argv = [*self.explore_argv[:3], f"XDG_STATE_HOME={state}",
+                             *self.explore_argv[3:]]
+        code, answer = self.explore_teapot("proxy", "start", "--listen", "127.0.0.1:0",
+                                           "--detach", "--pass", str(self.passfile),
+                                           "--no-enforce")
+        require(code == 0, f"exploration teapot proxy start: {json.dumps(answer)[:400]}")
         self.engine_stops.append([*self.explore_argv, "proxy", "stop"])
         _, status = self.explore_teapot("proxy", "status")
         listen = ((status.get("proxy") or {}).get("engine") or {}).get("listener")
         require(listen, f"the exploration proxy names no listener: {json.dumps(status)[:400]}")
         self.data["exploration_proxy"] = listen
-        return ["", "[exploration]", f'project = "{home / "p"}"', f'home = "{home}"',
-                f'runtime_dir = "{home / "run"}"']
 
     def stop(self):
         if self.broker is not None:

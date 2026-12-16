@@ -197,7 +197,7 @@ mod tests {
             ),
             engine_instance: engine.instance,
             project_id: engine.project_id,
-            protocol: 1,
+            protocol: crate::teapot::PROTOCOL_VERSION,
         };
         let run = Run::declare(
             "engagement-dispatch".parse().unwrap(),

@@ -1,0 +1,64 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "pass",
+    "show"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "level": "info",
+        "message": "no pass is attached: nothing is held to approved addresses",
+        "type": "unbound"
+      },
+      {
+        "command": "teapot pass check <url|host:port> --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot pass check <url|host:port> --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "pass": {
+      "ceilings": [],
+      "destinations": [],
+      "digest": null,
+      "enforcement": {
+        "code": "no-pass",
+        "enforceable": true,
+        "last_drop_list": null,
+        "not_enforceable": [],
+        "on": false,
+        "playpen_enforces_names": false,
+        "why": "enforcement needs a pass and none is attached"
+      },
+      "id": null,
+      "lock": {
+        "locked": false,
+        "locked_keys": [],
+        "note": "the lock stops the policy changing through teapot's own commands; it is not containment: a process sharing your shell can edit files, restart the engine or run other tools (use --enforce for containment)",
+        "reasons": [],
+        "refused": []
+      },
+      "name": null,
+      "names": "playpen does not enforce a destination's names: name rules are teapot's alone, enforced or not.",
+      "newer_pass": null,
+      "off_pass": 0,
+      "operator": null,
+      "owner": null,
+      "pass_file": null,
+      "reference": null,
+      "refusals": 0,
+      "relay": "allow",
+      "required": false,
+      "source": null,
+      "state": "unbound",
+      "stop": null,
+      "valid_from": null,
+      "valid_until": null,
+      "window": null
+    }
+  }
+}

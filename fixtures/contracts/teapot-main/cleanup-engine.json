@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "proxy",
+    "stop"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [],
+    "proxy": {
+      "instance": "2579a12e8e0d6b1ec5e6941c2587b6a2",
+      "pid": 3727179,
+      "stopped": true,
+      "was_running": true
+    }
+  }
+}

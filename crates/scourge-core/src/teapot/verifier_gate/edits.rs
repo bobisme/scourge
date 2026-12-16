@@ -530,6 +530,17 @@ fn check_config(
             "intercept.on-timeout" => {
                 on_timeout = Deserialize::deserialize(value).map_err(|_| Unknown)?
             }
+            // Teapot main (bn-32if) writes these bounds of the WebSocket
+            // intercept queue whenever intercept settings change. They hold
+            // or drop only what an intercept rule pauses, and the gate admits
+            // no active intercept, so they cannot change what is sent or kept.
+            "intercept.websocket-connection-retained-bytes"
+            | "intercept.websocket-message-retained-bytes"
+            | "intercept.websocket-queue-capacity"
+            | "intercept.websocket-queue-retained-bytes"
+            | "intercept.websocket-timeout-secs" => {
+                value.as_u64().ok_or(Unknown)?;
+            }
             "intercept.rules" => {
                 let rows = value.as_array().ok_or(Unknown)?;
                 if rows.iter().zip(intercept_rules).any(|(raw, listed)| {

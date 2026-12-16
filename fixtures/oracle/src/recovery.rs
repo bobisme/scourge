@@ -16,7 +16,8 @@ use scourge_core::{
 
 use super::*;
 
-const TEAPOT_PIN: &str = include_str!("../../contracts/request-reference-manifest.json");
+const TEAPOT_PIN: &str =
+    include_str!("../../contracts/teapot-main/request-reference-manifest.json");
 const IDENTITY: &str = "GET /app/api/me";
 const PLANT: &str = "POST /app/api/orders";
 

@@ -31,7 +31,7 @@ Scourge's job is to make that kind of false promotion hard to produce and easy t
 - **Black-box by default.** When source code is available, a separate tool, Ward, does the static analysis. Scourge has no Ward import yet; it is not on the v1 release path ([`plan.later.md`](notes/plan.later.md) §3).
 
 The tutorial needs the exact Teapot and Investigation executables listed in the
-[Teapot qualification manifest](fixtures/contracts/manifest.json) and
+[Teapot qualification manifest](fixtures/contracts/teapot-main/manifest.json) and
 [Investigation conformance record](fixtures/contracts/evidence/investigation-conformance.json).
 Put those executables on the absolute entries of `PATH` or pass their paths
 using `--teapot PATH` and `--investigation PATH`. The shell walkthrough also uses

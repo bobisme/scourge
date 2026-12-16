@@ -19,10 +19,13 @@ its `cancel-window` pause while the script acts on the real instruments.
   Scourge's, spends on the same Hallpass pass. The run finishes. Its record
   keeps the pass-wide counters it saw, attribution `unestablished`, and no
   charge, no observed send count and no job list: the outside spender's
-  units are not charged to the run (F-44). The record's counters are one
-  engine's view: Hallpass's ledger holds the outside units, the record does not. The outside spender then drains the pass until
-  the ledger cannot cover a run while the verifier's own Teapot still reads
-  plenty left; `verify --plan` names BUDGET_REFUSED from the same pass-wide count and
+  units are not charged to the run (F-44). Both engines spend through one
+  Hallpass ledger and witness (the outsider runs with the verifier's XDG
+  state directory), so the record's counters, read when the verifier spends,
+  include the outside units. The outside spender then drains the pass until
+  the ledger cannot cover a run while the verifier's own Teapot, which reads
+  the ledger only when it spends, still reads plenty left; `verify --plan`
+  names BUDGET_REFUSED from the same pass-wide count and
   the next verify is refused BUDGET_REFUSED at admission, before any send.
   Every refused verify leaves a run that reads effects `none` in `run show`,
   `list runs` and `status`, not `unknown` (plan 7.5).
@@ -374,19 +377,22 @@ def outside_spender(lane: Lane) -> str:
     accounting = accounting_of(bound.record(verified))
     unattributed(accounting)
     delta = spent(accounting, "counters_after") - spent(accounting, "counters_before")
-    drawn = sum(entry["n"] for entry in bound.ledger())
-    # Hallpass's ledger holds the outside spender's units; Teapot's counters,
-    # and so the record's, are one engine's view and do not.
-    require(drawn >= delta + 40, f"ledger {drawn} does not hold the outside spend (delta {delta})")
-    require(spent(accounting, "counters_after") < drawn,
-            f"the record's counter {spent(accounting, 'counters_after')} reads as pass-wide ({drawn})")
+    drawn = drawn_units(bound.ledger())
+    # Both engines spend through one Hallpass ledger and witness, so Teapot's
+    # counters, and the record's, read the pass-wide ledger: the delta holds
+    # the outside spender's units too. The record still charges none of them
+    # (attribution unestablished, above).
+    require(drawn >= delta >= 40, f"ledger {drawn} and record delta {delta}: the outside "
+                                  f"spend of 40 is not pass-wide")
 
     # The outside spender goes on until the ledger cannot cover another run.
-    while 140 - sum(entry["n"] for entry in bound.ledger()) >= ONE_ROUND:
+    while 140 - drawn_units(bound.ledger()) >= ONE_ROUND:
         outsider.send(10)
     outsider.close()
-    ledger_left = 140 - sum(entry["n"] for entry in bound.ledger())
+    ledger_left = 140 - drawn_units(bound.ledger())
     engine_spent, engine_left = bound.counters()
+    # The engine reads the shared ledger only when it spends, so its own
+    # counters have not seen the drain since the run.
     require(engine_left >= ONE_ROUND,
             f"the engine's own counters already show the spend: {engine_spent}/{engine_left}")
     # The plan reads the same pass-wide ledger admission does, so it agrees
@@ -405,8 +411,21 @@ def outside_spender(lane: Lane) -> str:
             f"its declared run reading effects none")
 
 
+def drawn_units(entries: list[dict]) -> int:
+    """The request units the ledger's entries drew. An entry names its
+    charges (`charges: [{counter, n}]`), as the Hallpass Teapot main embeds
+    writes them; an older entry has one `n`."""
+    return sum(sum(charge["n"] for charge in entry["charges"] if charge["counter"] == "requests")
+               if "charges" in entry else entry["n"] for entry in entries)
+
+
 class Outsider:
-    """A second Teapot project, not Scourge's, spending on the same Hallpass pass."""
+    """A second Teapot project, not Scourge's, spending on the same Hallpass pass.
+
+    It runs as the same operator, with the verifier's XDG state directory:
+    Hallpass keeps the pass ledger's witness and lock there, and an engine
+    with a state directory of its own refuses a ledger the other has spent
+    on as copied (bn-32if)."""
 
     def __init__(self, lane: Lane, bound: Bound):
         self.lane, self.bound = lane, bound
@@ -415,7 +434,8 @@ class Outsider:
         self.project = self.root / "project"
         self.project.mkdir()
         self.env = {"HOME": str(self.root), "PATH": "/usr/bin:/bin", "NO_COLOR": "1",
-                    "XDG_RUNTIME_DIR": str(self.root / "run")}
+                    "XDG_RUNTIME_DIR": str(self.root / "run"),
+                    "XDG_STATE_HOME": str(bound.operator / "home" / ".local" / "state")}
         (self.root / "run").mkdir(mode=0o700)
         self.started = False
         self.tp("projects", "init")

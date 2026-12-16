@@ -84,6 +84,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("029_check_confirm_status.sql"),
     include_str!("030_held_confirm_url.sql"),
     include_str!("031_coverage_cells.sql"),
+    include_str!("032_teapot_main_pin.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 

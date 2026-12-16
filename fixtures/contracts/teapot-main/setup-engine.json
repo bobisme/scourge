@@ -1,0 +1,43 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "proxy",
+    "start",
+    "--listen",
+    "127.0.0.1:0",
+    "--detach"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot proxy status --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot proxy status --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "proxy": {
+      "engine": {
+        "build": "0.1.0",
+        "control_socket": "/run/user/1000/teapot/fb69421b60516bdc76762a8e691a7937/control.sock",
+        "enforced": false,
+        "instance": "2579a12e8e0d6b1ec5e6941c2587b6a2",
+        "listener": "127.0.0.1:45427",
+        "mode": "regular",
+        "pass": null,
+        "pid": 3727179,
+        "policy_locked": false,
+        "project": "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "project_id": "fb69421b60516bdc76762a8e691a7937",
+        "socks5": "socks5h://127.0.0.1:45427",
+        "started_at": "2026-12-16T06:02:50.488555797Z",
+        "started_by": "cli"
+      },
+      "state": "running",
+      "stopped": null
+    }
+  }
+}

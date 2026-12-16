@@ -5928,7 +5928,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
                 binary_digest: None,
                 engine_instance: "bound-instance".parse().unwrap(),
                 project_id: "bound-project".parse().unwrap(),
-                protocol: 1,
+                protocol: crate::teapot::PROTOCOL_VERSION,
             },
             enforcement: EnforcementStatus::Unenforced,
             policy_locked: true,
@@ -5974,7 +5974,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
                 binary_digest: Some(binary.to_owned().try_into().unwrap()),
                 engine_instance: "engine-fixture".parse().unwrap(),
                 project_id: "project-fixture".parse().unwrap(),
-                protocol: 1,
+                protocol: crate::teapot::PROTOCOL_VERSION,
             },
             enforcement: EnforcementStatus::Unenforced,
             policy_locked: true,
@@ -6044,7 +6044,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
             ),
             engine_instance: engine.instance,
             project_id: engine.project_id,
-            protocol: 1,
+            protocol: crate::teapot::PROTOCOL_VERSION,
         };
         let start = RetainedRefusalInstrument {
             identity: instrument.clone(),
@@ -9043,9 +9043,10 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                     .expect("set SCOURGE_PINNED_TEAPOT to the frozen executable"),
             )
             .unwrap();
-            let contract: serde_json::Value =
-                serde_json::from_slice(include_bytes!("../../../fixtures/contracts/manifest.json"))
-                    .unwrap();
+            let contract: serde_json::Value = serde_json::from_slice(include_bytes!(
+                "../../../fixtures/contracts/teapot-main/manifest.json"
+            ))
+            .unwrap();
             assert_eq!(
                 Sha256Digest::of(&fs::read(&binary).unwrap()).as_str(),
                 contract["binary_sha256"].as_str().unwrap()

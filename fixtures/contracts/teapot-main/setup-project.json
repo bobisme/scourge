@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "projects",
+    "init"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot projects show --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot projects show --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "project": {
+      "created": true,
+      "dry_run": false,
+      "id": "fb69421b60516bdc76762a8e691a7937",
+      "path": "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+      "schema_version": 19,
+      "store": "/tmp/claude-1000/sc/scourge-contract-l1jm18oy/.teapot"
+    }
+  }
+}

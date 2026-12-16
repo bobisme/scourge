@@ -1708,7 +1708,7 @@ mod request_lookup_tests {
     fn request_reference_manifest_pins_code_migration_and_every_schema_byte() {
         let manifest: Value = serde_json::from_slice(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/contracts/request-reference-manifest.json"
+            "/../../fixtures/contracts/teapot-main/request-reference-manifest.json"
         )))
         .unwrap();
         assert_eq!(
@@ -1726,70 +1726,70 @@ mod request_lookup_tests {
                 "schema-request-reference-config-list.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-config-list.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-config-list.json"
                 )),
             ),
             (
                 "schema-request-reference-intercept-rules-list.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-intercept-rules-list.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-intercept-rules-list.json"
                 )),
             ),
             (
                 "schema-request-reference-intercept-status.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-intercept-status.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-intercept-status.json"
                 )),
             ),
             (
                 "schema-request-reference-pass-show.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-pass-show.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-pass-show.json"
                 )),
             ),
             (
                 "schema-request-reference-proxy-status.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-proxy-status.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-proxy-status.json"
                 )),
             ),
             (
                 "schema-request-reference-rules-list.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-rules-list.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-rules-list.json"
                 )),
             ),
             (
                 "schema-request-reference-scripts-list.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-scripts-list.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-scripts-list.json"
                 )),
             ),
             (
                 "schema-request-reference-sessions-show.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-sessions-show.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-sessions-show.json"
                 )),
             ),
             (
                 "schema-request-reference-version.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-request-reference-version.json"
+                    "/../../fixtures/contracts/teapot-main/schema-request-reference-version.json"
                 )),
             ),
             (
                 "schema-requests-lookup.json",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-requests-lookup.json"
+                    "/../../fixtures/contracts/teapot-main/schema-requests-lookup.json"
                 )),
             ),
         ];
@@ -1801,7 +1801,7 @@ mod request_lookup_tests {
             );
         }
 
-        let migration = include_str!("../store/016_pre_dispatch_refusal.sql");
+        let migration = include_str!("../store/032_teapot_main_pin.sql");
         assert!(migration.contains(crate::teapot::REQUEST_REFERENCE_SOURCE));
         assert!(migration.contains(crate::teapot::REQUEST_REFERENCE_BINARY_SHA256));
     }

@@ -943,10 +943,26 @@ requests = 2000
     path.chmod(0o600)
 
 
+def release_held(scourge_bin, workspace):
+    """Release every object a verified lead's final round holds for its
+    reproduction (bn-23m6), so the workspace owes no cleanup. A held object
+    is owed until `run release` removes it."""
+    _, runs = scourge(scourge_bin, "--workspace", workspace, "list", "runs")
+    released = []
+    for run in runs["runs"]:
+        _, shown = scourge(scourge_bin, "--workspace", workspace, "run", "show", run["id"])
+        if any(item.get("held") and item.get("unresolved") for item in shown.get("cleanup", [])):
+            scourge(scourge_bin, "--workspace", workspace, "run", "release", run["id"])
+            released.append(run["id"])
+    print(f"released held reproductions: {released}")
+
+
 def check_owed_cleanup(scourge_bin, workspace, seen, violations):
     """A plant whose returned key the rule cannot use: the object may exist, so
     nothing is removed, and the owed cleanup is visible in `run show` and
-    `status`, never leaked silently."""
+    `status`, never leaked silently. The earlier verified leads' held
+    reproductions are released first, so any owed cleanup is this plant's."""
+    release_held(scourge_bin, workspace)
     _, clean_status = scourge(scourge_bin, "--workspace", workspace, "status")
     _, lead = scourge(scourge_bin, "--workspace", workspace, "lead", "add",
                       "bob reads alice's broken object", "--class",
@@ -1142,31 +1158,50 @@ def teapot_cli(argv, *words, stdin=None):
              f"{result.stdout[-400:]!r} {result.stderr[-400:]!r}")
 
 
-def start_exploration(base, teapot, passfile):
+def prepare_exploration(base, teapot):
     """The agent's exploration project: another Teapot project with its own
     proxy listener and no verifier session, as the operator runs it for the
-    relay. Returns its argv, its runtime-file table and its proxy listener."""
+    relay. Initialises the project; its engine starts after `scourge init`
+    (`start_exploration`). Returns the project argv and its runtime-file
+    table."""
     home = base / "x"
     home.mkdir(mode=0o700)
     (home / "run").mkdir(mode=0o700)
     (home / "p").mkdir(mode=0o700)
     argv = ["env", f"HOME={home}", f"XDG_RUNTIME_DIR={home / 'run'}", str(teapot),
             "--project", str(home / "p")]
-    for words in (("projects", "init"), ("scope", "add", "127.0.0.1"),
-                  ("proxy", "start", "--listen", "127.0.0.1:0", "--detach", "--pass",
-                   str(passfile), "--no-enforce")):
+    for words in (("projects", "init"), ("scope", "add", "127.0.0.1")):
         code, answer = teapot_cli(argv, *words)
         if code != 0:
             fail(f"exploration teapot {' '.join(words[:2])}: {json.dumps(answer)[:400]}")
+    table = ["", "[exploration]", f'project = "{home / "p"}"', f'home = "{home}"',
+             f'runtime_dir = "{home / "run"}"']
+    return argv, table
+
+
+def start_exploration(argv, passfile, verifier_home):
+    """Start the exploration project's engine on the verifier's pass and
+    return the argv that reaches it and its proxy listener.
+
+    Both engines spend on the one pass, so they share its Hallpass ledger.
+    Hallpass keeps the ledger's witness and lock in the engine's XDG state
+    directory, so the exploration engine uses the verifier's, under the
+    runtime `home`. With a state directory of its own, the second engine to
+    spend refuses the ledger as copied (`spend-failed`). The runtime `home`
+    must be new at `scourge init`, so the engine starts only after it."""
+    state = verifier_home / ".local" / "state"
+    argv = [*argv[:3], f"XDG_STATE_HOME={state}", *argv[3:]]
+    code, answer = teapot_cli(argv, "proxy", "start", "--listen", "127.0.0.1:0", "--detach",
+                              "--pass", str(passfile), "--no-enforce")
+    if code != 0:
+        fail(f"exploration teapot proxy start: {json.dumps(answer)[:400]}")
     EXPLORATION_STOPS.append([*argv, "proxy", "stop"])
     _, status = teapot_cli(argv, "proxy", "status")
     listen = ((status.get("proxy") or {}).get("engine") or {}).get("listener")
     if not listen:
         fail(f"the exploration proxy names no listener: {json.dumps(status)[:400]}")
-    table = ["", "[exploration]", f'project = "{home / "p"}"', f'home = "{home}"',
-             f'runtime_dir = "{home / "run"}"']
-    print(f"exploration project: {home / 'p'}, proxy {listen}")
-    return argv, table, listen
+    print(f"exploration project: {argv[-1]}, proxy {listen}")
+    return argv, listen
 
 
 def qualify_host(state):
@@ -1883,9 +1918,8 @@ def main():
 
         explore = None
         if args.isolated:
-            explore_argv, explore_table, explore_proxy = start_exploration(
-                base, args.teapot.resolve(), passfile)
-            explore = {"argv": explore_argv, "proxy": explore_proxy, "secrets": [],
+            explore_argv, explore_table = prepare_exploration(base, args.teapot.resolve())
+            explore = {"argv": explore_argv, "proxy": None, "secrets": [],
                        "project": base / "x" / "p"}
 
         runtime = operator / "runtime.toml"
@@ -1960,6 +1994,8 @@ def main():
                 fail(f"init --runtime did not bind the exploration project: "
                      f"{bound['verifier_runtime']}")
             explore["verifier_argv"] = engine_stop[:-2]
+            explore["argv"], explore["proxy"] = start_exploration(
+                explore["argv"], passfile, operator / "home")
             lead_id, finding, verdict, explored_lead, imported_lead = isolated_flow(
                 scourge_bin, workspace, base,
                 {"lead": leads[0], "proxy": explore["proxy"],

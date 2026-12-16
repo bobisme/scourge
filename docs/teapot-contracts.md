@@ -18,6 +18,34 @@ about the provenance of that historical binary. A build digest is specific to
 its toolchain and source export path. The capture harness refuses a binary
 whose digest or inventory source pin differs from the manifest.
 
+## Current pin: Teapot main, protocol 2
+
+Scourge now pins Teapot main `25b14a21b` (bn-32if), a release build whose
+SHA-256 is `5cc3b20d…`. Teapot main speaks protocol 2 and carries the `teapot
+oob` callback collector that `web.ssrf-callback.v1` needs. Its captures,
+schemas and manifests are in
+[`fixtures/contracts/teapot-main`](../fixtures/contracts/teapot-main/). The
+verifier, the planner, the demo and the request-reference lane read that
+directory. The files directly under `fixtures/contracts` are the historical
+M0 observation. They stay byte-identical because the frozen M0 lock
+(`evals/m0-baseline/materials.lock.json`) pins their digests. A verification
+bundle recorded by the older build still decodes, because flow reads also
+accept the historical read-flow schema.
+
+The new pin brings these changes from Teapot main:
+
+- `config list` can report `intercept.websocket-*` byte, capacity and
+  timeout bounds once intercept settings change. The gate admits them only
+  as integers.
+- A fresh project carries Teapot's bundled scripts.
+- A macro step refuses an untyped text body as a possible literal secret. A
+  JSON body with a `Content-Type` header is accepted.
+- `proxy start --enforce` first asks Playpen `version --format json` for the
+  pass-broker identity (the hallpass commit Teapot is built with and
+  `pass-broker-v1`). Without it Teapot refuses as
+  `playpen-pass-accounting-unsupported`, before the loopback
+  `pass-not-enforceable` check.
+
 Each command below is an argv array after the binary, with `P` the project
 directory and placeholders each representing one argument. JSON is requested
 with `--json`; `advice` accompanies each top-level result. Schemas, rather than
@@ -48,8 +76,9 @@ or atomic edit-surface isolation. See [stack facts](stack-facts.md) for the
 source-level accounting and pipeline qualifications. No evidence here qualifies
 enforcement, pass limits, interrupted sends, concurrency or cancellation.
 
-To reproduce, export the commit recorded in `fixtures/contracts/manifest.json`
-and build Teapot with its lockfile offline. Run `python3 scripts/teapot-contracts.py
+To reproduce, export the commit recorded in
+`fixtures/contracts/teapot-main/manifest.json` and build Teapot with its lockfile
+offline, in release mode, with `TEAPOT_GIT_COMMIT` set to that commit. Run `python3 scripts/teapot-contracts.py
 --binary /absolute/path/to/teapot` for schema equality and focused semantic checks;
 `--capture` replaces the recorded fixtures. A different build digest is refused,
 even if built from the same commit. The check is not a full JSON Schema validator

@@ -21,7 +21,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::process::{self, OwnedChild};
 
-const PIN: &str = include_str!("../../../../fixtures/contracts/manifest.json");
+const PIN: &str = include_str!("../../../../fixtures/contracts/teapot-main/manifest.json");
 const MAX_BINARY: u64 = 384 * 1024 * 1024;
 pub(super) const VERIFIER_SESSIONS: [&str; 5] = [
     "alice",

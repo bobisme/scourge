@@ -1,0 +1,32 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "config",
+    "list"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot config get <key> --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot config get <key> --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "settings": [
+      {
+        "key": "scope",
+        "value": [
+          {
+            "host": "127.0.0.1",
+            "path": "/*",
+            "subdomains": false
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -81,7 +81,7 @@ def preflight(teapot, investigation, recovery, root):
     if recovery is not None and shutil.which("jq", path="/usr/bin:/bin") is None:
         errors.append("missing jq in /usr/bin:/bin for demo-check")
     inputs = {
-        "oracle Teapot": (teapot, "manifest.json", None, "oracle/teapot"),
+        "oracle Teapot": (teapot, "teapot-main/manifest.json", None, "oracle/teapot"),
         "Investigation": (
             investigation, "evidence/investigation-conformance.json", "investigation",
             "evidence/investigation",
@@ -89,7 +89,7 @@ def preflight(teapot, investigation, recovery, root):
     }
     if recovery is not None:
         inputs["request-reference Teapot"] = (
-            recovery, "request-reference-manifest.json", None, "reference/teapot"
+            recovery, "teapot-main/request-reference-manifest.json", None, "reference/teapot"
         )
     admitted = {}
     for role, (path, manifest, key, destination) in inputs.items():
@@ -227,11 +227,13 @@ def qualify(admitted, root):
             ("just", "_evidence-capture-check"),
             env,
             (
+                "bundle_export_reads_by_id_and_records_redaction_lineage",
                 "capture_read_and_retry_are_bound_to_one_immutable_artifact",
                 "checkpoint_tracks_evidence_changes_and_is_stable_without_writes",
                 "derivatives_preserve_ordered_lineage_and_strict_structured_input",
                 "killed_producer_recovers_only_acknowledged_prefix",
                 "refuses_unqualified_executable_before_creating_workspace",
+                "wide_derived_record_describe_read_and_receipt_recovery",
                 "withdrawal_beyond_native_lineage_scan_refuses_every_use",
                 "withdrawal_refuses_direct_and_inherited_evidentiary_use",
             ),

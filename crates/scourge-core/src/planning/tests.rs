@@ -828,7 +828,7 @@ exec /bin/cat "$HOME/$file"
     macro_rules! capture {
         ($name:literal) => {
             serde_json::from_str::<Value>(include_str!(concat!(
-                "../../../../fixtures/contracts/",
+                "../../../../fixtures/contracts/teapot-main/",
                 $name,
                 ".json"
             )))
@@ -840,6 +840,8 @@ exec /bin/cat "$HOME/$file"
     let pass_path = &binding.pass.path;
     let digest = format!("sha256:{}", binding.pass.digest.as_str());
     let mut version = capture!("describe");
+    // A wrapper script, not the pinned build: it reports no commit.
+    version["version"]["commit"] = Value::Null;
     let engine = &mut version["version"]["engine"];
     engine["project"] = json!(binding.teapot.project);
     engine["instance"] = json!(binding.engine.instance);

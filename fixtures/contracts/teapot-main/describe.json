@@ -1,0 +1,51 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "version"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [],
+    "version": {
+      "answered_by": "engine",
+      "arch": "x86_64",
+      "asupersync_version": "0.6.2",
+      "commit": "25b14a21b37f0aca3f0c400fbf2b5b3af6b1bc9d",
+      "engine": {
+        "build": "0.1.0",
+        "control_socket": "/run/user/1000/teapot/fb69421b60516bdc76762a8e691a7937/control.sock",
+        "enforced": false,
+        "instance": "2579a12e8e0d6b1ec5e6941c2587b6a2",
+        "listener": "127.0.0.1:45427",
+        "mode": "regular",
+        "pass": null,
+        "pid": 3727179,
+        "policy_locked": false,
+        "project": "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "project_id": "fb69421b60516bdc76762a8e691a7937",
+        "socks5": "socks5h://127.0.0.1:45427",
+        "started_at": "2026-12-16T06:02:50.488555797Z",
+        "started_by": "cli"
+      },
+      "features": {
+        "impersonate": false
+      },
+      "ftui_version": "0.7.0",
+      "os": "linux",
+      "param_word_list": {
+        "count": 471,
+        "date": "2026-12-14",
+        "license": "MIT OR Apache-2.0",
+        "name": "teapot-param-names",
+        "version": 1
+      },
+      "profile": "release",
+      "protocol": 2,
+      "public_suffix_list_date": "2026-11-23",
+      "target": "x86_64-unknown-linux-gnu",
+      "version": "0.1.0"
+    }
+  }
+}

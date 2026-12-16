@@ -73,7 +73,7 @@ use crate::{
 };
 
 /// Limits of the pinned Teapot control protocol and jobs endpoint.
-pub const PROTOCOL_VERSION: u64 = 1;
+pub const PROTOCOL_VERSION: u64 = 2;
 pub const MAX_CLIENT_FRAME_BYTES: usize = 1 << 20;
 pub const MAX_SERVER_FRAME_BYTES: usize = 16 << 20;
 pub const MAX_JOBS_LIMIT: u16 = 1000;
@@ -92,9 +92,9 @@ pub const SUBPROCESS_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Exact supplemental Teapot source qualified for durable request references.
 /// Historical M0 evidence remains pinned to its original source separately.
-pub(crate) const REQUEST_REFERENCE_SOURCE: &str = "6e66dca22026db00cfadb4e07a6950165b160c14";
+pub(crate) const REQUEST_REFERENCE_SOURCE: &str = "25b14a21b37f0aca3f0c400fbf2b5b3af6b1bc9d";
 pub(crate) const REQUEST_REFERENCE_BINARY_SHA256: &str =
-    "c03bd1dfb40cdcbba7ab97b5f5ab16cb00a8f5ed33c7c59c6ab59a980326abae";
+    "5cc3b20d9ca926486976425efdf479a5f52e6b8bef66d757106e7cd4bf0260de";
 
 /// Teapot's directory settings from the operator. An omitted XDG path uses
 /// Teapot's normal fallback under `home`, never the invoking process's value.
@@ -868,9 +868,10 @@ mod macro_observation_tests {
 
     #[test]
     fn native_units_are_preserved_and_malformed_units_refused() {
-        let capture: Value =
-            serde_json::from_str(include_str!("../../../../fixtures/contracts/dry-run.json"))
-                .unwrap();
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/teapot-main/dry-run.json"
+        ))
+        .unwrap();
         let mut output = capture["output"].clone();
         output["run"]["units_left"] = json!(9876);
         let (dry_run, left) = parse(&output).unwrap();
@@ -992,7 +993,7 @@ macro_rules! spec {
             schema: LazyLock::new(|| {
                 let bytes = include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/contracts/schema-",
+                    "/../../fixtures/contracts/teapot-main/schema-",
                     $fixture,
                     ".json"
                 ));
@@ -1001,6 +1002,26 @@ macro_rules! spec {
         };
     };
 }
+
+/// A result schema of the historical M0 build (6238d5a7), kept so evidence
+/// that build wrote still decodes (bn-32if). The live binding uses the
+/// pinned build's schemas.
+macro_rules! historical_schema {
+    ($name:ident, $fixture:literal) => {
+        static $name: LazyLock<Value> = LazyLock::new(|| {
+            let bytes = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/contracts/schema-",
+                $fixture,
+                ".json"
+            ));
+            let mut value = json_input::parse(bytes, None).expect("valid embedded Teapot schema");
+            value["output"]["schema"]["result"].take()
+        });
+    };
+}
+
+historical_schema!(HISTORICAL_READ_FLOW, "flows-show");
 
 spec!(VERSION, "describe", "version", "version");
 spec!(PROXY_STATUS, "describe", "proxy", "proxy-status");

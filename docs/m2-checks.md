@@ -157,7 +157,7 @@ are in `verification/record/tests/linked_runs.rs` and
 §7.5 table on the development fixture (`scourge demo`) through the public
 CLI. It is a qualification lane, outside `just check`. Before any row it
 admits private copies of the pinned instruments (the oracle Teapot of
-`fixtures/contracts/manifest.json`, the M0.6 Investigation, and the Hallpass
+`fixtures/contracts/teapot-main/manifest.json`, the M0.6 Investigation, and the Hallpass
 pin of the tamper matrix), builds `scourge` with the test-only
 `fault-injection` feature in `target/crash-matrix`, and fails if the release
 binary contains a fault hook. Fault points are in

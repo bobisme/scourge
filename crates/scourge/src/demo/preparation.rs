@@ -28,7 +28,7 @@ use scourge_core::workspace::DemoControl;
 
 const SCHEMA: &str = "scourge.skeleton-preparation.v1";
 const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
-const TEAPOT_SHA256: &str = "6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458";
+const TEAPOT_SHA256: &str = "5cc3b20d9ca926486976425efdf479a5f52e6b8bef66d757106e7cd4bf0260de";
 const INVESTIGATION_SHA256: &str =
     "c368ab4d8e0511524674692b039c4f248cee2b5676d143a23f5ab9025a31d4fc";
 const EVALUATOR_CONTROL_MAGIC: &[u8; 8] = b"SCGPR001";

@@ -951,6 +951,8 @@ fn retained_flow(
     response_body: &[u8],
     completeness: Completeness,
 ) -> Vec<u8> {
+    // The historical M0 build's capture: records built from it show that
+    // evidence from that build still decodes after the re-pin (bn-32if).
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../fixtures/contracts/read-flow.json"
     ))

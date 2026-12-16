@@ -73,7 +73,7 @@ def require(condition: bool, message: str) -> None:
 
 def pin(role: str) -> str:
     if role == "teapot":
-        return json.loads((CONTRACTS / "manifest.json").read_text())["binary_sha256"]
+        return json.loads((CONTRACTS / "teapot-main/manifest.json").read_text())["binary_sha256"]
     if role == "investigation":
         conformance = json.loads((CONTRACTS / "evidence/investigation-conformance.json").read_text())
         return conformance["investigation"]["binary_sha256"]

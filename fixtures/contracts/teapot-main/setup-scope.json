@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "scope",
+    "add",
+    "127.0.0.1"
+  ],
+  "exit_code": 0,
+  "output": {
+    "added": [
+      {
+        "entry": "127.0.0.1",
+        "flows": null,
+        "path": "/*",
+        "status": "added",
+        "subdomains": false
+      }
+    ],
+    "advice": [
+      {
+        "command": "teapot scope list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot scope list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ]
+  }
+}

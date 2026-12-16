@@ -38,7 +38,7 @@ fn install_executable(source: &str, target: &Path) {
 }
 
 fn captured_version() -> String {
-    let capture = include_str!("../../../../fixtures/contracts/describe.json");
+    let capture = include_str!("../../../../fixtures/contracts/teapot-main/describe.json");
     serde_json::from_str::<Value>(capture).unwrap()["output"].to_string()
 }
 

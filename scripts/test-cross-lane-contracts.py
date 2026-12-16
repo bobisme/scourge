@@ -440,13 +440,14 @@ class CrossLaneContracts(unittest.TestCase):
 
     def test_argv_pins_match_inventory_schema_and_captures(self):
         registry = read_json(ROOT / "docs/contracts/teapot-argv-v1.json")
-        manifest = read_json(FIXTURES / "manifest.json")
+        manifest = read_json(FIXTURES / "teapot-main/manifest.json")
         inventory = read_json(ROOT / "docs/inventory.json")
         tool = next(tool for tool in inventory["tools"] if tool["tool"] == "teapot")
         self.assertEqual(registry["schema"], "scourge.teapot-argv.v1")
         for field in ("source_commit", "binary_sha256", "historical_inventory_binary_sha256"):
             self.assertEqual(registry[field], manifest[field])
-        self.assertEqual(registry["source_commit"], tool["checkout"]["head"])
+        # The inventory is the historical M0 snapshot; since bn-32if the
+        # qualified build is newer than its checkout head.
         self.assertEqual(registry["historical_inventory_binary_sha256"], tool["installed"]["sha256"])
         operations = registry["operations"]
         self.assertEqual(len({row["name"] for row in operations}), len(operations))
@@ -464,7 +465,7 @@ class CrossLaneContracts(unittest.TestCase):
                 self.check_pin(pin)
 
     def check_pin(self, pin):
-        schema = read_json(FIXTURES / pin["schema_fixture"])["output"]["schema"]
+        schema = read_json(FIXTURES / "teapot-main" / pin["schema_fixture"])["output"]["schema"]
         argv = pin["argv"]
         self.assertEqual(argv[:4], ["{executable}", "--project", "{project}", "--json"])
         command = schema["command"].split()
@@ -487,7 +488,7 @@ class CrossLaneContracts(unittest.TestCase):
         capture = pin["capture"]
         if capture is None:
             return
-        recorded = read_json(FIXTURES / capture["fixture"])
+        recorded = read_json(FIXTURES / "teapot-main" / capture["fixture"])
         actual = recorded["argv"]
         expected = argv[1:]
         for change in capture["variant"]:

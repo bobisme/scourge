@@ -1,0 +1,31 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "jobs",
+    "stop",
+    "--all"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "level": "info",
+        "message": "no job is running; nothing to stop",
+        "type": "none-running"
+      },
+      {
+        "command": "teapot jobs list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot jobs list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "stopped": {
+      "engine_running": true,
+      "jobs": [],
+      "wait_secs": 10
+    }
+  }
+}

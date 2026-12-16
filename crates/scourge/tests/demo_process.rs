@@ -575,7 +575,13 @@ fn qualified_demo_follows_generated_argv_and_stops_owned_fixture() {
     let verification = fixture.next(&plan);
     assert_eq!(verification["finding"]["status"], "verified");
     assert_eq!(verification["finding_caveats"]["after_owner_read"], false);
-    assert_eq!(verification["run"]["cleanup"], "complete");
+    // The final round's primary object is held for the verified lead's
+    // reproduction until `run release` (bn-23m6), so cleanup is partial.
+    assert_eq!(verification["run"]["cleanup"], "partial");
+    assert_eq!(
+        verification["reproduction"]["run_id"],
+        verification["run"]["id"]
+    );
     let run_id = verification["run"]["id"].as_str().unwrap();
     let request_key = verification["request_key"].as_str().unwrap();
     let record = verification["verification"]["record_id"].as_str().unwrap();
@@ -2066,7 +2072,8 @@ fn added_engagement_shares_the_demo_runtime_and_the_demo_still_stops() {
         verification["finding"]["status"], "verified",
         "{verification:#}"
     );
-    assert_eq!(verification["run"]["cleanup"], "complete");
+    // The held reproduction stays owed until `run release` (bn-23m6).
+    assert_eq!(verification["run"]["cleanup"], "partial");
     println!(
         "copy verify: finding={} run={}",
         verification["finding"]["status"], verification["run"]["state"]

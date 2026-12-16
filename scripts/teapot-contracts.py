@@ -10,7 +10,7 @@ import tempfile
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-OUT = ROOT / 'fixtures/contracts'
+OUT = ROOT / 'fixtures/contracts/teapot-main'
 COMMANDS = ['version', 'proxy status', 'sessions check', 'requests send', 'flows show',
             'macros run', 'flows replay', 'pass show', 'jobs list', 'jobs stop',
             'rules list', 'intercept status', 'intercept rules list', 'scripts list',
@@ -37,10 +37,9 @@ def main():
     parser.add_argument('--binary', type=pathlib.Path, required=True)
     args = parser.parse_args()
     binary = args.binary.resolve()
-    inventory = json.loads((ROOT / 'docs/inventory.json').read_text())
+    # The manifest is the pin. docs/inventory.json is the historical M0
+    # snapshot and no longer names the qualified build (bn-32if).
     manifest = json.loads((OUT / 'manifest.json').read_text())
-    teapot = next(x for x in inventory['tools'] if x['tool'] == 'teapot')
-    assert teapot['checkout']['head'] == manifest['source_commit'], 'source pin differs from inventory'
     assert hashlib.sha256(binary.read_bytes()).hexdigest() == manifest['binary_sha256'], 'Teapot digest differs from contract manifest'
     OUT.mkdir(parents=True, exist_ok=True)
     captures = {}
@@ -69,7 +68,7 @@ def main():
                 run('setup-scope', 'scope', 'add', '127.0.0.1')
                 run('setup-session', 'sessions', 'create', 'alice')
                 macro = project / '.teapot/macros/plant.toml'
-                macro.write_text('format = 1\n\n[[steps]]\nstate_changing = false\n[steps.request]\nmethod = "GET"\nurl = "' + url + '/probe"\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = "POST"\nurl = "' + url + '/plant"\nbody = { text = "plant" }\n')
+                macro.write_text('format = 1\n\n[[steps]]\nstate_changing = false\n[steps.request]\nmethod = "GET"\nurl = "' + url + '/probe"\n\n[[steps]]\nstate_changing = true\n[steps.request]\nmethod = "POST"\nurl = "' + url + '/plant"\nheaders = [["Content-Type", "application/json"]]\nbody = { text = \'{"kind":"plant"}\' }\n')
                 run('describe', 'version')
                 run('describe-status', 'proxy', 'status')
                 check = run('check-session', 'sessions', 'check', 'alice', '--url', url + '/probe')

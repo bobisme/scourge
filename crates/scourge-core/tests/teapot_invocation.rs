@@ -193,8 +193,10 @@ REPLY"#
 }
 
 fn bound_version(root: &Path) -> Value {
-    let captured: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/describe.json")).unwrap();
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/describe.json"
+    ))
+    .unwrap();
     let mut output = captured["output"].clone();
     let engine = &mut output["version"]["engine"];
     engine["instance"] = json!("example-instance");
@@ -219,8 +221,10 @@ esac"#,
         bound_version(root.path()).to_string(),
     )
     .unwrap();
-    let capture: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/list-jobs.json")).unwrap();
+    let capture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/list-jobs.json"
+    ))
+    .unwrap();
     let output = capture["output"].clone();
     let write_jobs = |job_ids: &[u64]| {
         let jobs: Vec<_> = job_ids
@@ -351,9 +355,10 @@ esac"#,
     }
 
     fn pass(&self, ceiling: Option<Value>) -> Value {
-        let capture: Value =
-            serde_json::from_str(include_str!("../../../fixtures/contracts/units-left.json"))
-                .unwrap();
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/teapot-main/units-left.json"
+        ))
+        .unwrap();
         let mut output = capture["output"].clone();
         let pass = &mut output["pass"];
         pass["id"] = json!(self.binding.pass_id);
@@ -372,8 +377,10 @@ esac"#,
     }
 
     fn plan_named(&self, name: &str, request_count: u64, left: Option<u64>) {
-        let capture: Value =
-            serde_json::from_str(include_str!("../../../fixtures/contracts/dry-run.json")).unwrap();
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/teapot-main/dry-run.json"
+        ))
+        .unwrap();
         let mut output = capture["output"].clone();
         output["run"]["name"] = json!(name);
         output["run"]["units"] = json!(request_count);
@@ -382,9 +389,10 @@ esac"#,
     }
 
     fn jobs(&self, ids: &[u64]) {
-        let capture: Value =
-            serde_json::from_str(include_str!("../../../fixtures/contracts/list-jobs.json"))
-                .unwrap();
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/teapot-main/list-jobs.json"
+        ))
+        .unwrap();
         let jobs: Vec<_> = ids
             .iter()
             .map(|&id| {
@@ -983,15 +991,17 @@ esac"#,
     );
     let version = bound_version(root.path());
     write_output(root.path(), "version.json", &version);
-    let captured: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/read-flow.json")).unwrap();
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/read-flow.json"
+    ))
+    .unwrap();
     let output = &captured["output"];
     write_output(root.path(), "flow.json", output);
     let found = wrapper.read_flow(3, None).unwrap();
     assert_eq!(found.value.id, 3);
     assert_eq!(
         found.value.destination.as_deref(),
-        Some("http://127.0.0.1:39381")
+        Some("http://127.0.0.1:40617")
     );
     assert_eq!(found.value.method.as_deref(), Some("GET"));
     assert_eq!(found.value.status, Some(200));
@@ -1164,8 +1174,10 @@ esac"#,
             "stopped_now": true, "ended": false, "sent": 0
         }]
     }});
-    let list: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/list-jobs.json")).unwrap();
+    let list: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/list-jobs.json"
+    ))
+    .unwrap();
     let mut terminal = list["output"]["jobs"][0].clone();
     terminal["id"] = json!(41);
     write_output(root.path(), "stop.json", &stop);
@@ -1283,14 +1295,18 @@ esac"#,
 }
 
 fn captured_send() -> Value {
-    let capture: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/send.json")).unwrap();
+    let capture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/send.json"
+    ))
+    .unwrap();
     capture["output"].clone()
 }
 
 fn captured_macro_send() -> Value {
-    let capture: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/macro-send.json")).unwrap();
+    let capture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/macro-send.json"
+    ))
+    .unwrap();
     capture["output"].clone()
 }
 
@@ -1314,7 +1330,7 @@ fn replay_output(step_one: &Value, step_two: &Value) -> Value {
         "flow": {
             "parent": 0,
             "dry_run": false,
-            "destination": "http://127.0.0.1:39381",
+            "destination": "http://127.0.0.1:40617",
             "notes": [],
             "flows": [],
             "session": {"name": "alice", "source": "flag"},
@@ -1355,7 +1371,7 @@ esac"#,
     );
     write_output(root.path(), "version.json", &bound_version(root.path()));
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
     for (csrf, edited) in [
         (Value::Null, false),
         (
@@ -1401,7 +1417,7 @@ esac"#,
     write_output(root.path(), "send.json", &captured_send());
 
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
     let sent = wrapper
         .send(Method::Get, &url, &session, SendOptions::default())
         .unwrap();
@@ -1412,7 +1428,7 @@ esac"#,
         sent.value.session.name.as_ref().map(|name| name.as_str()),
         Some("alice")
     );
-    assert_eq!(sent.value.destination, "http://127.0.0.1:39381");
+    assert_eq!(sent.value.destination, "http://127.0.0.1:40617");
     assert_eq!(sent.value.status, Some(200));
     assert_eq!(sent.value.hops.len(), 1);
     assert_eq!(sent.value.hops[0].sent_bytes, 72);
@@ -1432,7 +1448,7 @@ esac"#,
             "requests",
             "send",
             "GET",
-            "http://127.0.0.1:39381/probe",
+            "http://127.0.0.1:40617/probe",
             "--session",
             "alice"
         ]
@@ -1896,7 +1912,7 @@ esac"#,
     write_output(root.path(), "version.json", &bound_version(root.path()));
     let name = "plant".parse().unwrap();
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
 
     // Two recorded replies, used instead of typing the shape in:
     // `session-POST` is `run_login` refusing the retry of a state-changing
@@ -2140,7 +2156,7 @@ fn send_options_are_bounded_and_never_become_shell_words() {
     let root = tempfile::tempdir().unwrap();
     let wrapper = bound_wrapper(root.path(), r#"printf seen > "$HOME/received""#);
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
     let headers = vec!["--session".to_owned()];
     assert_eq!(
         wrapper
@@ -2205,7 +2221,7 @@ esac"#,
     assert_ne!(reference, escaped);
 
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
     let argument = |record: &str| -> Vec<String> {
         fs::read_to_string(root.path().join(record))
             .unwrap()
@@ -2403,7 +2419,7 @@ esac"#,
     );
     write_output(root.path(), "version.json", &bound_version(root.path()));
     let session = "alice".parse().unwrap();
-    let url = "http://127.0.0.1:39381/probe".parse().unwrap();
+    let url = "http://127.0.0.1:40617/probe".parse().unwrap();
     assert!(matches!(
         wrapper
             .send(Method::Get, &url, &session, SendOptions::default())
@@ -3182,10 +3198,12 @@ fn pinned_project() -> TestProject {
             .expect("set SCOURGE_PINNED_TEAPOT to the frozen executable"),
     )
     .unwrap();
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../fixtures/contracts/manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/contracts/teapot-main/manifest.json"
+    ))
+    .unwrap();
     let reference_manifest: Value = serde_json::from_str(include_str!(
-        "../../../fixtures/contracts/request-reference-manifest.json"
+        "../../../fixtures/contracts/teapot-main/request-reference-manifest.json"
     ))
     .unwrap();
     let binary_digest = Sha256Digest::of(&fs::read(&binary).unwrap());
@@ -3241,7 +3259,10 @@ fn pinned_teapot_exercises_each_operation() {
     .unwrap();
 
     let description = teapot.describe().unwrap();
-    assert_eq!(description.version.result()["protocol"], 1);
+    assert_eq!(
+        description.version.result()["protocol"],
+        scourge_core::teapot::PROTOCOL_VERSION
+    );
     assert_eq!(description.version.result()["answered_by"], "engine");
     assert_eq!(description.status.result()["running"], true);
     assert_eq!(description.version.result()["engine"]["enforced"], false);
@@ -3920,7 +3941,7 @@ requests = 100
     .unwrap();
 
     let reference_manifest: Value = serde_json::from_str(include_str!(
-        "../../../fixtures/contracts/request-reference-manifest.json"
+        "../../../fixtures/contracts/teapot-main/request-reference-manifest.json"
     ))
     .unwrap();
     let request_reference_binary = Sha256Digest::of(&fs::read(&project.binary).unwrap()).as_str()
@@ -4136,6 +4157,14 @@ requests = 100
     );
     assert_eq!(target.requests(), target_baseline);
     project.run(&["rules", "remove", "1"]);
+    if request_reference_binary {
+        // Clear scope before admission, not during the run: the gate's
+        // bookends compare `config list`, so a mid-run scope change would be
+        // an edit outside the run and the refusal could not be authorized.
+        // Admission reads no scope, so its first and only attempted target
+        // request takes Teapot's durable pre-admission refusal path.
+        project.run(&["scope", "clear", "--yes"]);
+    }
 
     let admitted_run = make_run();
     let prepared = prepare(&mut store, &locks, &services, request(&admitted_run)).unwrap();
@@ -4158,9 +4187,6 @@ requests = 100
 
     if request_reference_binary {
         // The run was admitted against the exact pinned source and executable.
-        // Remove scope only after admission so its first and only attempted
-        // target request takes Teapot's durable pre-admission refusal path.
-        project.run(&["scope", "clear", "--yes"]);
         let failure = execute_live(
             &mut store,
             prepared,
@@ -4426,6 +4452,10 @@ fn pinned_verifier_gate_refuses_before_target_traffic() {
     let pass = pass.to_str().unwrap();
     // Let Teapot reach its own pass check regardless of host sandbox support.
     // This helper answers capability probes and cannot launch an engine.
+    // The pinned Teapot also asks `version --format json` for Playpen's
+    // pass-broker identity: the hallpass commit Teapot is built with (its
+    // `HALLPASS_REVISION`) and `pass-broker-v1`. Without it Teapot refuses
+    // earlier, as `playpen-pass-accounting-unsupported`.
     let root = project.root.as_ref().unwrap().path();
     let playpen_probe = root.join("playpen-probe");
     let unexpected_playpen_run = root.join("unexpected-playpen-run");
@@ -4434,6 +4464,7 @@ fn pinned_verifier_gate_refuses_before_target_traffic() {
         r#"
 case "$*" in
     --version) printf 'playpen 0.1.0\n' ;;
+    "version --format json") printf '%s\n' '{"hallpass_revision":"c49daca22181193d5b0299a6767336c96d3707f8","capabilities":["pass-broker-v1"]}' ;;
     "run --help") printf '%s\n' '--pass --only --host --expose --report --display' ;;
     "doctor --format json") printf '%s\n' '{"ok":true,"checks":[]}' ;;
     *) printf '%s\n' "$*" >> "$HOME/unexpected-playpen-run"; exit 99 ;;

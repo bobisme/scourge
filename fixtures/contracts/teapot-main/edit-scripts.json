@@ -1,0 +1,1107 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "scripts",
+    "list"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [],
+    "scripts": [
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "headers.csp-missing",
+            "kind": "passive",
+            "line": 154,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.csp-weak",
+            "kind": "passive",
+            "line": 170,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.hsts-missing",
+            "kind": "passive",
+            "line": 203,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.hsts-weak",
+            "kind": "passive",
+            "line": 219,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.content-type-options-missing",
+            "kind": "passive",
+            "line": 243,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.content-type-options-invalid",
+            "kind": "passive",
+            "line": 258,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.framing-missing",
+            "kind": "passive",
+            "line": 279,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.referrer-policy-missing",
+            "kind": "passive",
+            "line": 315,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.referrer-policy-weak",
+            "kind": "passive",
+            "line": 339,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.permissions-policy-missing",
+            "kind": "passive",
+            "line": 366,
+            "severity": "info",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-headers",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "cookies.no-secure",
+            "kind": "passive",
+            "line": 231,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.no-httponly",
+            "kind": "passive",
+            "line": 252,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.no-samesite",
+            "kind": "passive",
+            "line": 267,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.host-prefix",
+            "kind": "passive",
+            "line": 283,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.secure-prefix",
+            "kind": "passive",
+            "line": 311,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.session-in-url",
+            "kind": "passive",
+            "line": 341,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-cookies",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "cors.wildcard-credentials",
+            "kind": "passive",
+            "line": 89,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.null-origin",
+            "kind": "passive",
+            "line": 103,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.origin-reflection",
+            "kind": "passive",
+            "line": 140,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.broad-policy",
+            "kind": "passive",
+            "line": 169,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-cors",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "disclosure.server-banner",
+            "kind": "passive",
+            "line": 135,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.x-powered-by",
+            "kind": "passive",
+            "line": 147,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.aspnet-version",
+            "kind": "passive",
+            "line": 159,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.stack-trace",
+            "kind": "passive",
+            "line": 201,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.internal-ip",
+            "kind": "passive",
+            "line": 349,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.source-map",
+            "kind": "passive",
+            "line": 457,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.directory-listing",
+            "kind": "passive",
+            "line": 526,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-disclosure",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "disclosure.secret-aws-access-key",
+            "kind": "passive",
+            "line": 158,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-github-token",
+            "kind": "passive",
+            "line": 158,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-slack-token",
+            "kind": "passive",
+            "line": 158,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-stripe-key",
+            "kind": "passive",
+            "line": 158,
+            "severity": "critical",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-private-key",
+            "kind": "passive",
+            "line": 240,
+            "severity": "critical",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-secrets",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "transport.mixed-content",
+            "kind": "passive",
+            "line": 115,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "transport.form-http",
+            "kind": "passive",
+            "line": 213,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "transport.cacheable-auth",
+            "kind": "passive",
+            "line": 332,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-transport",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "jwt.alg-none",
+            "kind": "passive",
+            "line": 236,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.long-expiry",
+            "kind": "passive",
+            "line": 256,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.no-expiry",
+            "kind": "passive",
+            "line": 280,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.sensitive-claims",
+            "kind": "passive",
+            "line": 325,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-jwt",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "csrf.form-no-token",
+            "kind": "passive",
+            "line": 990,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-csrf",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [
+          {
+            "id": "lead.object-id",
+            "line": 328,
+            "state": "enabled",
+            "weight": 6
+          },
+          {
+            "id": "lead.file-param",
+            "line": 429,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.redirect-param",
+            "line": 486,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.url-param",
+            "line": 516,
+            "state": "enabled",
+            "weight": 6
+          },
+          {
+            "id": "lead.reflection",
+            "line": 559,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.admin-path",
+            "line": 649,
+            "state": "enabled",
+            "weight": 5
+          },
+          {
+            "id": "lead.csrf",
+            "line": 690,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.upload",
+            "line": 738,
+            "state": "enabled",
+            "weight": 5
+          },
+          {
+            "id": "lead.verbose-error",
+            "line": 786,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.graphql-introspection",
+            "line": 818,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.jwt",
+            "line": 943,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.oauth-no-state",
+            "line": 1026,
+            "state": "enabled",
+            "weight": 6
+          }
+        ],
+        "limit_hits": 0,
+        "name": "lead-rules",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "xss.reflected",
+            "kind": "active",
+            "line": 378,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-xss",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "sqli.error",
+            "kind": "active",
+            "line": 161,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.driver-error",
+            "kind": "active",
+            "line": 229,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.boolean",
+            "kind": "active",
+            "line": 285,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.time",
+            "kind": "active",
+            "line": 382,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-sqli",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "cmdi.time",
+            "kind": "active",
+            "line": 29,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-oscmd",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "ssti.arith",
+            "kind": "active",
+            "line": 97,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-ssti",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "traversal.file",
+            "kind": "active",
+            "line": 92,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-path-traversal",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "xxe.inband",
+            "kind": "active",
+            "line": 62,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-xxe",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "redirect.open",
+            "kind": "active",
+            "line": 151,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "crlf.header",
+            "kind": "active",
+            "line": 262,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-redirect-crlf",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "host.header",
+            "kind": "active",
+            "line": 115,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.reflect",
+            "kind": "active",
+            "line": 194,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-host-cors",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "exposed.files",
+            "kind": "active",
+            "line": 594,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-exposed",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "xss.stored",
+            "kind": "active",
+            "line": 126,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "ssti.stored",
+            "kind": "active",
+            "line": 178,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-stored",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "ssrf.oob",
+            "kind": "active",
+            "line": 91,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "xxe.oob",
+            "kind": "active",
+            "line": 124,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "cmdi.oob",
+            "kind": "active",
+            "line": 153,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "ssti.oob",
+            "kind": "active",
+            "line": 178,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 1,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-oob",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      }
+    ]
+  }
+}

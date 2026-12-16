@@ -1,0 +1,32 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "sessions",
+    "create",
+    "alice"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot sessions show alice --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot sessions show alice --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "session": {
+      "cookies": 0,
+      "headers": [],
+      "logged_out": null,
+      "login": null,
+      "name": "alice",
+      "origins": [],
+      "saved": true,
+      "secrets": [],
+      "sends": "cookies-only"
+    }
+  }
+}

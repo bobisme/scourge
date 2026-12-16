@@ -117,7 +117,7 @@ exec /bin/cat "$HOME/$file"
         macro_rules! captured {
             ($file:literal) => {
                 serde_json::from_str::<Value>(include_str!(concat!(
-                    "../../../../../fixtures/contracts/",
+                    "../../../../../fixtures/contracts/teapot-main/",
                     $file,
                     ".json"
                 )))
@@ -126,6 +126,9 @@ exec /bin/cat "$HOME/$file"
             };
         }
         let mut version = captured!("describe");
+        // The fixture is a wrapper script, not the pinned build: it reports
+        // no commit, as an unpinned build does.
+        version["version"]["commit"] = Value::Null;
         let mut proxy = captured!("describe-status");
         let expected = &self.teapot.engine;
         let engine = &mut version["version"]["engine"];
@@ -259,6 +262,10 @@ fn request_reference_version(fixture: &Fixture) -> Value {
 
 #[test]
 fn schema_lane_is_selected_by_exact_executable_bytes_without_fallback() {
+    // Since bn-32if the pinned build is both the qualified binary and the
+    // request-reference instrument, so both lanes check the same schemas.
+    // The lane is still chosen by exact bytes, and each lane admits only its
+    // own build's commit: other bytes cannot claim the pinned build.
     let fixture = Fixture::new(false, false);
     let wrong_digest = fixture.teapot.executable_digest().unwrap();
     let supplemental = request_reference_version(&fixture);
@@ -269,22 +276,23 @@ fn schema_lane_is_selected_by_exact_executable_bytes_without_fallback() {
     assert!(GateSchemaLane::RequestReference.accepts(GateOperation::Version, &supplemental));
     assert!(valid_request_reference_version(&supplemental["version"]));
     assert!(
-        !GateSchemaLane::Historical.accepts(GateOperation::Version, &supplemental),
-        "a non-qualified executable cannot gain the supplemental schema"
+        !GateSchemaLane::Historical.accepts_commit(&supplemental["version"]["commit"]),
+        "a non-qualified executable cannot claim the pinned build's commit"
     );
 
     let exact_digest: Sha256Digest = super::super::REQUEST_REFERENCE_BINARY_SHA256
         .parse()
         .unwrap();
-    let historical = fixture.read("version");
+    let unpinned = fixture.read("version");
     assert_eq!(
         GateSchemaLane::for_digest(&exact_digest),
         GateSchemaLane::RequestReference
     );
-    assert!(GateSchemaLane::Historical.accepts(GateOperation::Version, &historical));
+    assert!(GateSchemaLane::Historical.accepts(GateOperation::Version, &unpinned));
+    assert!(GateSchemaLane::Historical.accepts_commit(&unpinned["version"]["commit"]));
     assert!(
-        !valid_request_reference_version(&historical["version"]),
-        "the supplemental lane cannot accept a historical version reply"
+        !GateSchemaLane::RequestReference.accepts_commit(&unpinned["version"]["commit"]),
+        "the pinned lane cannot accept a reply that names no commit"
     );
 }
 
@@ -598,7 +606,7 @@ fn missing_and_contradictory_enforcement_fields_refuse_before_edits() {
     let fixture = Fixture::new(false, false);
     let mutations = [
         ("version", "/version/answered_by", json!("cli")),
-        ("version", "/version/protocol", json!(2)),
+        ("version", "/version/protocol", json!(1)),
         ("version", "/version/commit", json!("wrong-build")),
         ("version", "/version/engine/instance", json!("stale")),
         ("version", "/version/engine/project_id", json!("wrong")),
@@ -1083,5 +1091,40 @@ fn enforcement_refusals_name_the_missing_enforcement_and_an_unreachable_engine_d
         GateRefusalReason::EditableConfiguration,
     ] {
         assert_eq!(reason.enforcement_message(), None, "{reason:?}");
+    }
+}
+
+#[test]
+fn websocket_intercept_bounds_are_admitted_only_as_integers() {
+    let fixture = Fixture::new(false, false);
+    let keys = [
+        "intercept.websocket-connection-retained-bytes",
+        "intercept.websocket-message-retained-bytes",
+        "intercept.websocket-queue-capacity",
+        "intercept.websocket-queue-retained-bytes",
+        "intercept.websocket-timeout-secs",
+    ];
+    fixture.mutate(CONFIG, |output| {
+        let settings = output["settings"].as_array_mut().unwrap();
+        for key in keys {
+            settings.push(json!({"key": key, "value": 64}));
+        }
+    });
+    fixture.check(RequiredEnforcement::None).unwrap();
+
+    for key in keys {
+        fixture.reset();
+        fixture.mutate(CONFIG, |output| {
+            output["settings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key": key, "value": "unbounded"}));
+        });
+        let refused = fixture.check(RequiredEnforcement::None).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            GateRefusalReason::EditSurfaceUnestablished,
+            "{key}"
+        );
     }
 }

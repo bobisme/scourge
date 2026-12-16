@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "intercept",
+    "status"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot intercept queue list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot intercept queue list --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "intercept": {
+      "active_rules": 0,
+      "change": null,
+      "enabled": true,
+      "on_timeout": "forward",
+      "paused": 0,
+      "rules": 0,
+      "timeout_secs": null
+    }
+  }
+}

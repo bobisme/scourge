@@ -107,7 +107,7 @@ class Admission(unittest.TestCase):
             fake.write_bytes(b"#!/bin/sh\n")
             fake.chmod(0o700)
             rows = matrix.select(["verifier-killed-mid-run"])
-            with self.assertRaisesRegex(ValueError, "expected 6d15d625") as caught:
+            with self.assertRaisesRegex(ValueError, "expected 5cc3b20d") as caught:
                 matrix.preflight(rows, {"teapot": fake, "investigation": None}, root)
             self.assertIn("investigation: missing --investigation", str(caught.exception))
             with mock.patch.object(matrix, "default_hallpass", return_value=None):

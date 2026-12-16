@@ -3040,7 +3040,7 @@ fn refusal_runtime() -> (Teapot, crate::wire::Instrument) {
         ),
         engine_instance: engine.instance,
         project_id: engine.project_id,
-        protocol: 1,
+        protocol: crate::teapot::PROTOCOL_VERSION,
     };
     (teapot, instrument)
 }
@@ -5303,7 +5303,7 @@ fn reconcile_reads_the_capture_inventory_once_for_all_originals() {
 
     // Two identity flows per round, each retained under its own key.
     let read_flow: Value = serde_json::from_str(include_str!(
-        "../../../../fixtures/contracts/read-flow.json"
+        "../../../../fixtures/contracts/teapot-main/read-flow.json"
     ))
     .unwrap();
     let mut items = vec![("edit-surface-start".to_owned(), b"start".to_vec())];

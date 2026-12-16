@@ -1,0 +1,64 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "requests",
+    "send",
+    "GET",
+    "http://127.0.0.1:40617/probe",
+    "--session",
+    "alice"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot flows show 3 --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot flows show 3 --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "sent": {
+      "csrf": null,
+      "destination": "http://127.0.0.1:40617",
+      "dry_run": false,
+      "flow": 3,
+      "flow_ids": [
+        3
+      ],
+      "hops": [
+        {
+          "backend": "native",
+          "destination": "http://127.0.0.1:40617",
+          "elapsed_ms": 0,
+          "flow": 3,
+          "length": 16,
+          "location": null,
+          "outcome": "complete",
+          "sent_bytes": 72,
+          "sent_bytes_known": true,
+          "state": "complete",
+          "status": 200,
+          "tags": [
+            "unbound"
+          ]
+        }
+      ],
+      "relogin": null,
+      "request": "GET /probe HTTP/1.1\r\nHost: 127.0.0.1:40617\r\nUser-Agent: teapot/0.1.0\r\n\r\n",
+      "request_bytes": 72,
+      "request_representation": "command_input",
+      "session": {
+        "name": "alice",
+        "source": "flag"
+      },
+      "session_text": "session  alice (flag)",
+      "status": 200,
+      "version": "HTTP/1.1",
+      "withheld": null,
+      "would_refuse": null
+    }
+  }
+}

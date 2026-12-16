@@ -43,6 +43,10 @@ fn matches_schema(schema: &Value, root: &Value, value: &Value, depth: usize, str
                 }),
             },
             "const" => value == rule,
+            // The pinned build lists closed string sets this way (bn-32if).
+            "enum" => rule
+                .as_array()
+                .is_some_and(|options| options.contains(value)),
             "anyOf" => rule
                 .as_array()
                 .is_some_and(|options| options.iter().any(|option| check(option, value))),
@@ -103,5 +107,27 @@ fn has_type(value: &Value, kind: &str) -> bool {
         "object" => value.is_object(),
         "string" => value.is_string(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{accepts, accepts_strict};
+
+    #[test]
+    fn an_enum_admits_only_its_listed_values() {
+        let schema = json!({"type": "string", "enum": ["HTTP/1.1", "HTTP/2"]});
+        assert!(accepts(&schema, &json!("HTTP/2")));
+        assert!(!accepts(&schema, &json!("HTTP/3")));
+        assert!(!accepts(&schema, &json!(2)));
+        assert!(!accepts(&json!({"enum": "HTTP/2"}), &json!("HTTP/2")));
+    }
+
+    #[test]
+    fn an_unknown_keyword_still_fails_closed() {
+        assert!(!accepts(&json!({"pattern": "^a"}), &json!("a")));
+        assert!(!accepts_strict(&json!({"pattern": "^a"}), &json!("a")));
     }
 }

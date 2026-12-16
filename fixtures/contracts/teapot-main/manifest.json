@@ -1,0 +1,8 @@
+{
+  "source_commit": "25b14a21b37f0aca3f0c400fbf2b5b3af6b1bc9d",
+  "source_export": "git archive of Teapot origin/main at source_commit (bn-32if)",
+  "build": "TEAPOT_GIT_COMMIT=<source_commit> cargo build --offline --locked --release -p teapot --bin teapot",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "binary_sha256": "5cc3b20d9ca926486976425efdf479a5f52e6b8bef66d757106e7cd4bf0260de",
+  "historical_inventory_binary_sha256": "7dfe246ef88375a9129b7ee902a2ad29bfefb21b58d6e54fe6c82860e8c21886"
+}

@@ -1,0 +1,19 @@
+{
+  "binary_sha256": "5cc3b20d9ca926486976425efdf479a5f52e6b8bef66d757106e7cd4bf0260de",
+  "protocol": 2,
+  "purpose": "Request-reference qualification: requests send --ref and passive requests lookup, on the same pinned build as manifest.json since bn-32if (Teapot main, protocol 2).",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "schema_fixtures": {
+    "schema-request-reference-config-list.json": "49ab1497950bf998f2471135735635e7476cb87bc4aa08b7ca3f8494e8d93823",
+    "schema-request-reference-intercept-rules-list.json": "ce72883a36ef7c048b5e6fb9ec1343f72b42827157eae6f2e6c5400c03620506",
+    "schema-request-reference-intercept-status.json": "6515a89a56a71a4158778574d5d82fb60d6ce05f2036a760690306f878e85667",
+    "schema-request-reference-pass-show.json": "dc1300ff5f5d95d08cc973278435c8e722910932422b10d9ea93249307f69e28",
+    "schema-request-reference-proxy-status.json": "7ab527f275722ff403770ab31eb2279297c6d631adff36aa10a2c85bf67cc495",
+    "schema-request-reference-rules-list.json": "d86162af7735452ec166c981609eedbe615d9b17e1cc72aa5313b5a9811e90e9",
+    "schema-request-reference-scripts-list.json": "400bcc46d9f9002d20343eba60d9346901820cfdc565822d6afcafc23b844e8b",
+    "schema-request-reference-sessions-show.json": "046d64d2a328e5c0330330a8cdc4c8c7e390c4727ee04a135bd09102fa698148",
+    "schema-request-reference-version.json": "a1c8c1baaadbbb39723fb2a78e94f973d4fe2d522814c26bb9ec9c535c11cb3c",
+    "schema-requests-lookup.json": "d5aafb745ce04d6737f1aea61dc147426584416d65cf19a470c5e33f8fb5801a"
+  },
+  "source_commit": "25b14a21b37f0aca3f0c400fbf2b5b3af6b1bc9d"
+}

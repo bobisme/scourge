@@ -337,6 +337,16 @@ provisions the verifier's project. The binding records it as the runtime's
 verifier's. A stored binding holds it only with isolated custody and never at
 the verifier's project path. Scourge never starts, stops or sends through it.
 
+When the exploration engine runs on the verifier's pass, the operator starts
+it with `XDG_STATE_HOME` set to the verifier's state directory,
+`HOME/.local/state` under the runtime `home`. The two engines then share
+one Hallpass ledger (bn-32if). Hallpass, as Teapot main embeds it, keeps
+the ledger's witness and lock in the spending engine's XDG state directory.
+An engine with a state directory of its own refuses a ledger that the other
+engine has already spent on, as copied, and Teapot reports `spend-failed`.
+The runtime `home` must be new at `scourge init`, so the operator initialises
+the exploration project before init and starts its engine after init.
+
 `lead add` picks its hint source by the engagement's `required_custody`:
 shared reads the bound project as before, isolated reads only the exploration
 project. An isolated binding with no exploration project refuses `--flow` and

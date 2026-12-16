@@ -1,7 +1,7 @@
 {
   "schema": "scourge.teapot-argv.v1",
-  "source_commit": "6238d5a78a6514466d54ad16dd5737f43c1d4961",
-  "binary_sha256": "6d15d625e10afa768a221f64eb7a2a245a64a7babbe61cf74ce8d4ff33b2f458",
+  "source_commit": "25b14a21b37f0aca3f0c400fbf2b5b3af6b1bc9d",
+  "binary_sha256": "5cc3b20d9ca926486976425efdf479a5f52e6b8bef66d757106e7cd4bf0260de",
   "historical_inventory_binary_sha256": "7dfe246ef88375a9129b7ee902a2ad29bfefb21b58d6e54fe6c82860e8c21886",
   "operations": [
     {

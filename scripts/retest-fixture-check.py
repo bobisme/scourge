@@ -810,7 +810,14 @@ def main():
             print(f"report: {lead_id} verified on {finding_view['status_record']}, "
                   f"fixed_within_tested_scope by {finding_view['deciding_record']}, "
                   f"snapshot {view['snapshot']['id'][:16]}")
-            # bn-2y81: reproduction and summary name the same snapshot.
+            # bn-2y81: reproduction and summary name the same snapshot. The
+            # summary goes first: a reproduction report marks the verified
+            # lead's held object releasable (bn-23m6), which advances the
+            # coordination revision, so a later report names a new snapshot.
+            summary, _ = other_kind("summary", view, "--audience", "internal")
+            rows = [(r["lead_id"], r["section"]) for r in summary["findings"]]
+            if (lead_id, "verified_fixed_within_tested_scope") not in rows:
+                fail(f"summary view: {rows}")
             reproduction, markdown = other_kind("reproduction", view, "--audience", "internal")
             [entry] = [f for f in reproduction["findings"] if f["lead_id"] == lead_id]
             record = entry["reproduced_from"]
@@ -820,10 +827,6 @@ def main():
                     or any(set(slot) != {"name", "source", "digest"} for slot in record["slots"]) \
                     or f"scourge verify {lead_id} --plan" not in markdown:
                 fail(f"reproduction view: {json.dumps(entry)[:800]}")
-            summary, _ = other_kind("summary", view, "--audience", "internal")
-            rows = [(r["lead_id"], r["section"]) for r in summary["findings"]]
-            if (lead_id, "verified_fixed_within_tested_scope") not in rows:
-                fail(f"summary view: {rows}")
             print(f"report --kind reproduction/summary: snapshot {view['snapshot']['id'][:16]}; "
                   f"{len(record['slots'])} slots by digest, {len(flows)} flows by reference; "
                   f"{len(rows)} summary rows")

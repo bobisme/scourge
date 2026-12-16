@@ -3,7 +3,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{DiagnosticCode, InvocationError, Observation, READ_FLOW, Teapot};
+use super::{
+    DiagnosticCode, HISTORICAL_READ_FLOW, InvocationError, Observation, READ_FLOW, Teapot,
+};
 use crate::{json_input, wire::Completeness};
 
 const DEFAULT_BODY_BYTES: u64 = 32 * 1024;
@@ -191,8 +193,12 @@ pub fn decode_retained_flow(
         return Err(RetainedFlowError);
     }
     let envelope = json_input::parse(original, None).map_err(|_| RetainedFlowError)?;
+    // A retained original may come from the pinned build or from the
+    // historical M0 build, whose evidence stays re-checkable (bn-32if).
     let contract = &READ_FLOW.schema["output"]["schema"]["result"];
-    if !super::schema::accepts(contract, &envelope) {
+    if !super::schema::accepts(contract, &envelope)
+        && !super::schema::accepts(&HISTORICAL_READ_FLOW, &envelope)
+    {
         return Err(RetainedFlowError);
     }
     let mut flow = stored_flow(

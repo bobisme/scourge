@@ -120,8 +120,12 @@ def completed_path(ctx) -> str:
     before = read_prior(ctx, prior_id)
     verify = cm.prepare_verify(ctx)
     done = ctx.ok(verify)
-    cm.require(done["run"]["cleanup"] == "complete", f"cleanup {done['run']['cleanup']}")
+    # A verified lead's final round holds its primary object for the
+    # reproduction (bn-23m6), so cleanup is partial until `run release`.
+    cm.require(done["run"]["cleanup"] == "partial", f"cleanup {done['run']['cleanup']}")
     cm.require(read_prior(ctx, prior_id) == before, "cleanup changed the prior object")
+    ctx.ok(ctx.cli("run", "release", done["run"]["id"]))
+    cm.require(read_prior(ctx, prior_id) == before, "the release changed the prior object")
     shown = ctx.ok(ctx.cli("run", "show", done["run"]["id"]))
     removed = [item for item in shown["cleanup"] if item["outcome"] == "complete"]
     cm.require(len(removed) == 4 and all(item["object_id"] != prior_id for item in removed),
@@ -129,7 +133,8 @@ def completed_path(ctx) -> str:
     closed = ctx.ok(ctx.cli("engagement", "close"))
     cm.require(closed["close"]["accepted"] == [], f"accepted {closed['close']['accepted']}")
     cm.require(read_prior(ctx, prior_id) == before, "the prior object changed after the close")
-    return "cleanup complete for the run's 4 objects; prior object identical; close needs no acceptance"
+    return ("cleanup complete for the run's 4 objects, the held one by run release; "
+            "prior object identical; close needs no acceptance")
 
 
 def main(argv: list[str] | None = None) -> int:

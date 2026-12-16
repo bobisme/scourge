@@ -1,0 +1,76 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "flows",
+    "show",
+    "3",
+    "--base64",
+    "--stored"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot flows export 3 --as har --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot flows export 3 --as har --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "flow": {
+      "error": null,
+      "http_version": "HTTP/1.1",
+      "id": 3,
+      "method": "GET",
+      "origin": "replay",
+      "parent": null,
+      "provenance": "originated",
+      "reason": "OK",
+      "refused": null,
+      "request_body_info": {
+        "binary": false,
+        "capture": "none",
+        "captured": 0,
+        "content_type": null,
+        "decoding": "as-stored",
+        "kind": "none",
+        "observed": null,
+        "omitted": "the request has no body",
+        "rest": null,
+        "shown": 0,
+        "whole": false
+      },
+      "request_head": "GET /probe HTTP/1.1\nHost: 127.0.0.1:40617\nUser-Agent: teapot/0.1.0",
+      "request_sent_representation": "physical_upstream",
+      "response_body_base64": "eyJpZCI6ImZpeHR1cmUifQ==",
+      "response_body_info": {
+        "binary": false,
+        "capture": "complete",
+        "captured": 16,
+        "content_type": "application/json",
+        "decoding": "as-stored",
+        "kind": "json",
+        "observed": 16,
+        "omitted": null,
+        "rest": null,
+        "shown": 16,
+        "whole": true
+      },
+      "response_head": "HTTP/1.0 200 OK\nServer: BaseHTTP/0.6 Python/3.14.5\nDate: Wed, 16 Dec 2026 06:02:50 GMT\nContent-Type: application/json",
+      "response_representation": "physical_upstream",
+      "retried_as": null,
+      "sent_again": null,
+      "started_at": "2026-12-16T06:02:50.699348157Z",
+      "state": "complete",
+      "status": 200,
+      "tags": [
+        "unbound"
+      ],
+      "time_ms": 0,
+      "url": "http://127.0.0.1:40617/probe",
+      "websocket_messages": null
+    }
+  }
+}

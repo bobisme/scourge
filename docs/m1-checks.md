@@ -33,10 +33,15 @@ just m1-qualification-check /path/to/oracle-teapot /path/to/request-reference-te
 
 Before starting a lane, the runner copies each opened executable into a
 private temporary directory and verifies the copied bytes against the
-committed SHA-256. Every native command uses the admitted copies. The first
-Teapot uses the M0.1 inventory checkout source and the
-[historical contract manifest](../fixtures/contracts/manifest.json).
-The second uses the [request-reference manifest](../fixtures/contracts/request-reference-manifest.json).
+committed SHA-256. Every native command uses the admitted copies. Since
+bn-32if both Teapot roles name the Teapot main build: the oracle Teapot uses
+the [contract manifest](../fixtures/contracts/teapot-main/manifest.json) and
+the second uses the
+[request-reference manifest](../fixtures/contracts/teapot-main/request-reference-manifest.json).
+The M1 record was made with the
+[historical contract manifest](../fixtures/contracts/manifest.json) (the M0.1
+inventory checkout source) and the historical
+[request-reference manifest](../fixtures/contracts/request-reference-manifest.json).
 Investigation uses the [M0.6 conformance record](../fixtures/contracts/evidence/investigation-conformance.json).
 The [historical inventory](inventory.json) records an installed Teapot digest
 for the original snapshot. The reproducible contract build from its source

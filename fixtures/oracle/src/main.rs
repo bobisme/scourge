@@ -54,7 +54,7 @@ mod recovery;
 const ADMIN_SECRET: &str = "oracle-qualification-admin";
 const ALICE_PASSWORD: &str = "oracle-alice-password";
 const BOB_PASSWORD: &str = "oracle-bob-password";
-const EXPECTED_TEAPOT: &str = include_str!("../../contracts/manifest.json");
+const EXPECTED_TEAPOT: &str = include_str!("../../contracts/teapot-main/manifest.json");
 const ENGAGEMENT: &[u8] = include_bytes!("../../target/schema-examples/engagement.toml");
 const READ_CLASS: &str = "web-authz/private-object-read";
 const CHANGE_CLASS: &str = "web-authz/state-change";
@@ -101,13 +101,16 @@ fn main() {
         &[],
         json!({})
     );
+    // The final verify round holds its primary object for a reproduction
+    // (bn-23m6). `verify` releases it unless the result is true; this harness
+    // drives the rounds directly and releases nothing, so both are partial.
     assert_eq!(
         negative.record.cleanup,
-        scourge_core::wire::Cleanup::Complete
+        scourge_core::wire::Cleanup::Partial
     );
     assert_eq!(
         vulnerable.record.cleanup,
-        scourge_core::wire::Cleanup::Complete
+        scourge_core::wire::Cleanup::Partial
     );
     assert_ne!(negative.artifact.digest, vulnerable.artifact.digest);
 
@@ -352,9 +355,11 @@ fn state_change_cases(harness: &mut Harness) -> u64 {
         &["detail", "note"],
         json!({}),
     );
+    // The final round holds its one object (bn-23m6), and nothing else was
+    // removed, so the summary is unknown; see the read case above.
     assert_eq!(
         vulnerable.record.cleanup,
-        scourge_core::wire::Cleanup::Complete
+        scourge_core::wire::Cleanup::Unknown
     );
     assert_eq!(vulnerable.record.rounds[0].canaries.len(), 8);
 

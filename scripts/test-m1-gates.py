@@ -160,12 +160,13 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             contracts = root / "contracts"
             (contracts / "evidence").mkdir(parents=True)
+            (contracts / "teapot-main").mkdir()
             snapshots = root / "snapshots"
             snapshots.mkdir(mode=0o700)
             expected = (
-                ("oracle Teapot", "manifest.json", None),
+                ("oracle Teapot", "teapot-main/manifest.json", None),
                 ("Investigation", "evidence/investigation-conformance.json", "investigation"),
-                ("request-reference Teapot", "request-reference-manifest.json", None),
+                ("request-reference Teapot", "teapot-main/request-reference-manifest.json", None),
             )
             paths = []
             for index, (role, name, key) in enumerate(expected):

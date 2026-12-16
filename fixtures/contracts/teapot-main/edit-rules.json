@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "--project",
+    "/tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+    "--json",
+    "rules",
+    "list"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "level": "info",
+        "message": "there are no rules; traffic passes as it is",
+        "type": "no-rules"
+      },
+      {
+        "command": "teapot rules add set-header host:app.example.com 'X-Test: 1' --dry-run --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "level": "info",
+        "message": "teapot rules add set-header host:app.example.com 'X-Test: 1' --dry-run --project /tmp/claude-1000/sc/scourge-contract-l1jm18oy",
+        "type": "next"
+      }
+    ],
+    "rules": []
+  }
+}
