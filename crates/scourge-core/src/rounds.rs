@@ -13819,8 +13819,28 @@ extra = { kind = "ping" }
         );
         // Three authenticated reservations each for I1, B, S and I2, one for K.
         assert_eq!(operations.request_bound(2), Some((13, 26)));
-        // No live plan: admission dry-runs a plant macro this recipe lacks.
-        assert!(crate::preflight::registered_execution_plan(&experiment, &manifest, 1).is_err());
+        // Admission dry-runs the fetch route's own macro as the actor, since
+        // nothing is planted (bn-ueo7).
+        let plan = crate::preflight::registered_execution_plan(&experiment, &manifest, 2).unwrap();
+        assert_eq!(plan.macro_name.as_str(), "fetch-webhook-test");
+        assert_eq!(plan.macro_session, outbound.actor_session);
+        assert_eq!(plan.expected_macro_requests, 1);
+        assert_eq!(plan.delete_key, None);
+        assert_eq!((plan.requests_per_round, plan.required_requests), (13, 26));
+        assert_eq!(
+            plan.dispatches
+                .iter()
+                .map(|dispatch| (dispatch.flow, dispatch.principal))
+                .collect::<Vec<_>>(),
+            [
+                ("I1", crate::preflight::PlannedPrincipal::Actor),
+                ("K", crate::preflight::PlannedPrincipal::Anonymous),
+                ("B", crate::preflight::PlannedPrincipal::Actor),
+                ("S", crate::preflight::PlannedPrincipal::Actor),
+                ("I2", crate::preflight::PlannedPrincipal::Actor),
+                ("C", crate::preflight::PlannedPrincipal::Actor),
+            ]
+        );
         // A fetch binding the engagement no longer declares is refused.
         let mut changed = experiment.clone();
         changed.fetch.as_mut().unwrap().digest = Sha256Digest::of(b"another declaration");

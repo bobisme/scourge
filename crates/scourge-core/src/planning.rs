@@ -92,7 +92,14 @@ pub struct ExecutionPreview {
     pub target_isolation: Option<TargetIsolation>,
     pub native_pass: Option<PreviewPass>,
     pub declared_readers: Option<AccessAudience>,
-    pub policy_ceiling: PolicyCeiling,
+    /// The two exposures' statuses for a property claim; `None` for an
+    /// outbound-fetch claim, which has no exposure.
+    pub policy_ceiling: Option<PolicyCeiling>,
+    /// An outbound-fetch claim's declared `fetchers`.
+    pub declared_fetchers: Option<crate::engagement::FetchAudience>,
+    /// The status a `true` outbound-fetch result takes under the fetch rule
+    /// (`Policy::allows_fetch` through `PositiveStatus::of`).
+    pub fetch_status: Option<PositiveStatus>,
     pub native_budget: Option<NativeBudget>,
 }
 
@@ -147,6 +154,15 @@ impl PolicyCeiling {
     }
 }
 
+impl ExecutionPreview {
+    /// The highest status a `true` result of this plan can take.
+    pub fn highest_status(&self) -> Option<PositiveStatus> {
+        self.policy_ceiling
+            .map(PolicyCeiling::highest)
+            .or(self.fetch_status)
+    }
+}
+
 /// Resolve one plan against a selected engagement, then sample the bound
 /// instrument using only local metadata and a macro dry run. No runs or request
 /// keys are declared, no session is checked, and no evidence is published.
@@ -198,16 +214,43 @@ pub fn bound_verification_plan(
             plan.missing = form.missing;
             plan.blockers.push(ErrorCode::SlotsIncomplete);
         }
-        // The outbound-fetch recipe is not live yet (bn-3qqc): the plan
-        // shows the bound slots and names no execution.
-        Resolution::Ready(experiment) if outbound => {
-            plan.slots = describe_slots(experiment.slots, preview_slots, binding);
-            plan.blockers.push(ErrorCode::OracleUnavailable);
-        }
         Resolution::Ready(experiment) => {
-            let registered = registered_execution_plan(&experiment, &manifest, round_count)
-                .map_err(|error| error.code())?;
-            let (declared_readers, policy_ceiling) = policy_ceiling(&manifest, &experiment)?;
+            let registered = match registered_execution_plan(&experiment, &manifest, round_count) {
+                Ok(registered) => registered,
+                // An engagement fetch route the bound registry does not
+                // declare is the binding's `CAPABILITY_UNAVAILABLE`
+                // (bn-24uj): the plan shows the slots and names no execution.
+                Err(_) if outbound => {
+                    plan.slots = describe_slots(experiment.slots, preview_slots, binding);
+                    plan.blockers.push(ErrorCode::CapabilityUnavailable);
+                    return Ok(plan);
+                }
+                Err(error) => return Err(error.code()),
+            };
+            // A property claim's ceiling reads its two exposures; an
+            // outbound-fetch claim's reads the fetch rule (bn-ueo7).
+            let (declared_readers, policy_ceiling, declared_fetchers, fetch_status) = if outbound {
+                let fetch = experiment
+                    .fetch
+                    .as_ref()
+                    .ok_or(ErrorCode::IntegrityFailure)?;
+                (
+                    None,
+                    None,
+                    manifest
+                        .fetches()
+                        .get(&fetch.label)
+                        .and_then(|declared| declared.fetchers),
+                    Some(PositiveStatus::of(Policy::allows_fetch(
+                        &manifest,
+                        &fetch.label,
+                        true,
+                    ))),
+                )
+            } else {
+                let (readers, ceiling) = policy_ceiling(&manifest, &experiment)?;
+                (readers, Some(ceiling), None, None)
+            };
             // Runtime custody and target isolation are operator authority;
             // neither is inferred from executable identity or slot labels.
             let custody = binding.custody;
@@ -235,6 +278,8 @@ pub fn bound_verification_plan(
                 native_pass: None,
                 declared_readers,
                 policy_ceiling,
+                declared_fetchers,
+                fetch_status,
                 native_budget: None,
             };
             if settings.required_custody != custody {

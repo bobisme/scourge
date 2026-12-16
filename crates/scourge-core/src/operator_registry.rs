@@ -414,6 +414,13 @@ pub fn operator_macro(name: &str) -> String {
     format!("create-{name}")
 }
 
+/// The Teapot macro `init` installs for the registry fetch route `name`:
+/// one send of the route, dry-run only, which sizes an outbound-fetch run
+/// against the pass (bn-ueo7). It is never sent.
+pub fn fetch_macro(name: &str) -> String {
+    format!("fetch-{name}")
+}
+
 /// A refused entry: the error code and the field that caused it, relative to
 /// the `[registry]` table.
 #[derive(Clone, Debug, PartialEq, Eq)]

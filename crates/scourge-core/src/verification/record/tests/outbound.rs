@@ -22,17 +22,26 @@ const VERIFIER_EGRESS: &str = "198.51.100.10:40000";
 const TARGET_SOURCE: &str = "203.0.113.20:41000";
 const WORKER_EGRESS: &str = "192.0.2.30";
 
-/// The schema example with `mutate` and a `[fetch.webhook_test]` route, and
-/// the lead's experiment with bob as the actor.
-fn outbound_experiment() -> FrozenExperiment {
+/// The schema example with `mutate` and a `[fetch.webhook_test]` route whose
+/// `fetchers` line is `fetchers` (none when empty).
+fn outbound_engagement(fetchers: &str) -> String {
     let example = include_str!("../../../../../../fixtures/target/schema-examples/engagement.toml");
     let text = example.replace(
         "allow_effects = [\"observe\", \"plant\"]",
         "allow_effects = [\"observe\", \"plant\", \"mutate\"]",
     );
-    let text = format!(
-        "{text}\n[fetch.webhook_test]\noperation = \"operation.webhook-test.fetch\"\nfetchers = \"none\"\npolicy = \"Nobody may make the target fetch a URL of their choice.\"\n"
-    );
+    format!(
+        "{text}\n[fetch.webhook_test]\noperation = \"operation.webhook-test.fetch\"\n{fetchers}policy = \"Nobody may make the target fetch a URL of their choice.\"\n"
+    )
+}
+
+/// The lead's experiment with bob as the actor, nobody allowed to fetch.
+fn outbound_experiment() -> FrozenExperiment {
+    outbound_resolved(&outbound_engagement("fetchers = \"none\"\n")).1
+}
+
+/// The accepted engagement `text` and the lead's experiment against it.
+fn outbound_resolved(text: &str) -> (ManifestRevision, FrozenExperiment) {
     let pass_ref = "pass.development-fixture".parse().unwrap();
     let pass_digest = Sha256Digest::of(b"fixture pass");
     let manifest = crate::engagement::EngagementDraft::parse_toml(text.as_bytes())
@@ -50,6 +59,7 @@ fn outbound_experiment() -> FrozenExperiment {
         .unwrap()
         .with_fetches([("webhook-test".to_owned(), decl)].into())
         .unwrap();
+    let accepted = manifest.clone();
     let manifest = manifest.with_operator_registry(Some(&operator));
     let claim = Claim {
         fetch: Some("webhook_test".parse().unwrap()),
@@ -66,10 +76,11 @@ fn outbound_experiment() -> FrozenExperiment {
         }],
         overrides: Vec::new(),
     };
-    Templates::resolve(&claim, &manifest)
+    let experiment = Templates::resolve(&claim, &manifest)
         .unwrap()
         .ready()
-        .unwrap()
+        .unwrap();
+    (accepted, experiment)
 }
 
 fn callback(token: &str, purpose: Purpose) -> Callback {
@@ -104,10 +115,13 @@ fn percent(text: &str) -> String {
 /// One outbound-fetch round. The target fetches Ts when `fetches`; the
 /// verifier's own request to Tk always arrives.
 fn outbound_fixture(fetches: bool) -> Fixture {
+    outbound_fixture_of(fetches, outbound_experiment())
+}
+
+fn outbound_fixture_of(fetches: bool, experiment: FrozenExperiment) -> Fixture {
     let evidence = FakeEvidence::default();
     let run: RunId = "R-record-test".parse().unwrap();
     let engagement: EngagementId = "record-test".parse().unwrap();
-    let experiment = outbound_experiment();
     let (experiment_bytes, experiment_digest) = experiment.freeze().unwrap();
     let experiment_artifact = evidence.insert("art_experiment", experiment_bytes);
     let probe = callback(TK, Purpose::Probe);
@@ -487,4 +501,53 @@ fn publication_matches_an_outbound_fetch_run_six_steps_a_round() {
         step
     }));
     assert!(!crate::store::publication_flows_match(&run, &stored.record));
+}
+
+/// bn-ueo7: a `true` outbound-fetch record's status reads its fetch route's
+/// `fetchers` (`Policy::allows_fetch`), never an exposure.
+#[test]
+fn an_outbound_fetch_finding_takes_its_status_from_the_fetch_rule() {
+    use crate::verification::status::{
+        Applicability, Audience, RegistrySnapshot, Status, StatusComputer, StatusSnapshot,
+    };
+    for (fetchers, expected) in [
+        ("fetchers = \"none\"\n", Status::Verified),
+        ("fetchers = \"authenticated\"\n", Status::Refuted),
+        ("fetchers = \"public\"\n", Status::Refuted),
+        ("", Status::Conditional),
+    ] {
+        let (manifest, experiment) = outbound_resolved(&outbound_engagement(fetchers));
+        let fixture = outbound_fixture_of(true, experiment);
+        let mut publication = publication_store_for(&fixture, OracleResult::True, &manifest);
+        let published = evaluate_and_publish_with(
+            &fixture.evidence,
+            &mut publication.store,
+            fixture.acquisition(),
+            context(),
+        )
+        .unwrap();
+        assert_eq!(published.stored.record.exposure, None);
+        let lead = &published.stored.record.lead_id;
+        let read = crate::store::read::ReadStore::open(&publication.path).unwrap();
+        let chain = read
+            .snapshot(|snapshot| {
+                snapshot
+                    .scope(fixture.engagement.clone())?
+                    .linked_chain(lead)
+            })
+            .unwrap();
+        let snapshot = capture_linked_with(&fixture.evidence, &chain, lead).unwrap();
+        let computed = StatusComputer::compute(
+            lead,
+            &StatusSnapshot::from_capture(Ok(snapshot)).unwrap(),
+            Audience::Internal,
+            &RegistrySnapshot::compiled(),
+        );
+        assert_eq!(computed.status, expected, "{fetchers:?}");
+        assert_eq!(computed.applicability, Applicability::AsObserved);
+        assert_eq!(
+            computed.status_record,
+            Some(published.stored.record.record_id.clone())
+        );
+    }
 }

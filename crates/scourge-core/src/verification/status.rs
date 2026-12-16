@@ -516,15 +516,15 @@ impl StatusComputer {
         if !s_stands || !bindings_stand {
             return finish(Status::NeedsReview, Applicability::Unestablished, None);
         }
-        let policy = applicable_policy(
-            snapshot.manifests(),
-            run_manifest,
-            &s_experiment,
-            s_record.exposure,
-        );
-        let Some(exposure) = s_record.exposure else {
-            return finish(Status::IntegrityFailure, Applicability::Unestablished, None);
+        // A property record's policy reads its exposure; an outbound-fetch
+        // record has none, and its fetch route's `fetchers` decides
+        // (docs/adr/out-of-band-observer.md, the 2026-12-16 plan).
+        let reading = match (s_experiment.fetch.as_ref(), s_record.exposure) {
+            (Some(fetch), None) => PolicyReading::Fetch(&fetch.label),
+            (None, Some(exposure)) => PolicyReading::Exposure(exposure),
+            _ => return finish(Status::IntegrityFailure, Applicability::Unestablished, None),
         };
+        let policy = applicable_policy(snapshot.manifests(), run_manifest, &s_experiment, reading);
         let mut applicability = if !d_stands || !qualifies(d.1.custody) {
             Applicability::Unestablished
         } else {
@@ -548,7 +548,7 @@ impl StatusComputer {
             applicability = Applicability::Unestablished;
         }
         if policy == Some(false)
-            && later_allowing(snapshot.manifests(), run_manifest, &s_experiment, exposure)
+            && later_allowing(snapshot.manifests(), run_manifest, &s_experiment, reading)
         {
             applicability = Applicability::Unestablished;
         }
@@ -704,10 +704,12 @@ fn same_lead_bindings(snapshot: &LinkedEvidenceSnapshot, a: u64, b: u64) -> bool
         .is_some_and(|(x, y)| x.class == y.class && x.property == y.property && x.slots == y.slots)
 }
 fn same_bindings(a: &FrozenExperiment, b: &FrozenExperiment) -> bool {
-    a.property
-        .as_ref()
-        .zip(b.property.as_ref())
-        .is_some_and(|(x, y)| x.label == y.label && x.resource == y.resource)
+    let same_target = match (&a.property, &b.property, &a.fetch, &b.fetch) {
+        (Some(x), Some(y), None, None) => x.label == y.label && x.resource == y.resource,
+        (None, None, Some(x), Some(y)) => x.label == y.label && x.operation == y.operation,
+        _ => false,
+    };
+    same_target
         && a.slots.len() == b.slots.len()
         && a.slots.iter().all(|(name, slot)| {
             b.slots
@@ -722,50 +724,71 @@ fn experiment_matches_manifest(experiment: &FrozenExperiment, manifest: &Manifes
     {
         return false;
     }
-    let Some(property) = &experiment.property else {
-        return false;
+    let declared = match (&experiment.property, &experiment.fetch) {
+        (Some(property), None) => {
+            let Some(declared) = manifest.properties().get(&property.label) else {
+                return false;
+            };
+            declared.resource == property.resource
+                && crate::canonical::to_vec(declared)
+                    .ok()
+                    .is_some_and(|bytes| {
+                        crate::canonical::Sha256Digest::of(&bytes) == property.digest
+                    })
+        }
+        // An outbound-fetch experiment binds the engagement's fetch route,
+        // byte for byte.
+        (None, Some(fetch)) => manifest
+            .fetches()
+            .get(&fetch.label)
+            .is_some_and(|declared| {
+                declared.operation == fetch.operation
+                    && crate::canonical::to_vec(declared)
+                        .ok()
+                        .is_some_and(|bytes| {
+                            crate::canonical::Sha256Digest::of(&bytes) == fetch.digest
+                        })
+            }),
+        _ => false,
     };
-    let Some(declared) = manifest.properties().get(&property.label) else {
-        return false;
-    };
-    if declared.resource != property.resource
-        || crate::canonical::to_vec(declared)
-            .ok()
-            .is_none_or(|bytes| crate::canonical::Sha256Digest::of(&bytes) != property.digest)
-    {
-        return false;
-    }
-    experiment.principals.values().all(|bound| {
-        manifest
-            .principals()
-            .get(&bound.principal)
-            .is_some_and(|principal| {
-                principal.session == bound.session
-                    && principal.verifier_session == bound.verifier_session
-                    && principal.groups == bound.groups
-                    && principal.identity_probe == bound.identity_probe
-            })
-    })
+    declared
+        && experiment.principals.values().all(|bound| {
+            manifest
+                .principals()
+                .get(&bound.principal)
+                .is_some_and(|principal| {
+                    principal.session == bound.session
+                        && principal.verifier_session == bound.verifier_session
+                        && principal.groups == bound.groups
+                        && principal.identity_probe == bound.identity_probe
+                })
+        })
 }
 fn manifest_bindings_same(
     a: &ManifestRevision,
     b: &ManifestRevision,
     experiment: &FrozenExperiment,
 ) -> bool {
-    let Some(property) = &experiment.property else {
-        return false;
+    let same_property = match (&experiment.property, &experiment.fetch) {
+        (Some(property), None) => a
+            .properties()
+            .get(&property.label)
+            .zip(b.properties().get(&property.label))
+            .is_some_and(|(x, y)| {
+                x.resource == y.resource
+                    && x.read == y.read
+                    && x.write == y.write
+                    && x.plant == y.plant
+                    && x.remove == y.remove
+            }),
+        // The same fetch route; who may use it is policy, compared apart.
+        (None, Some(fetch)) => a
+            .fetches()
+            .get(&fetch.label)
+            .zip(b.fetches().get(&fetch.label))
+            .is_some_and(|(x, y)| x.operation == y.operation),
+        _ => false,
     };
-    let same_property = a
-        .properties()
-        .get(&property.label)
-        .zip(b.properties().get(&property.label))
-        .is_some_and(|(x, y)| {
-            x.resource == y.resource
-                && x.read == y.read
-                && x.write == y.write
-                && x.plant == y.plant
-                && x.remove == y.remove
-        });
     same_property
         && experiment.principals.values().all(|bound| {
             a.principals().get(&bound.principal) == b.principals().get(&bound.principal)
@@ -813,32 +836,62 @@ pub fn policy_allows(
         PolicyDecision::NoRule => None,
     }
 }
+/// What a `true` record's policy reads: a property record's exposure, or an
+/// outbound-fetch record's fetch route.
+#[derive(Clone, Copy)]
+enum PolicyReading<'a> {
+    Exposure(Exposure),
+    Fetch(&'a crate::engagement::Label),
+}
+
+/// Whether the manifest's fetch rule admits the actor making the target fetch
+/// a URL of their choice through `fetch` (`Policy::allows_fetch`). Every live
+/// run of this class has a login: a run without one waits for a later bone.
+pub fn fetch_policy_allows(
+    manifest: &ManifestRevision,
+    fetch: &crate::engagement::Label,
+) -> Option<bool> {
+    match Policy::allows_fetch(manifest, fetch, true) {
+        PolicyDecision::Allowed => Some(true),
+        PolicyDecision::Denied => Some(false),
+        PolicyDecision::NoRule => None,
+    }
+}
+fn policy_reading(
+    manifest: &ManifestRevision,
+    experiment: &FrozenExperiment,
+    reading: PolicyReading<'_>,
+) -> Option<bool> {
+    match reading {
+        PolicyReading::Exposure(exposure) => policy_allows(manifest, experiment, exposure),
+        PolicyReading::Fetch(fetch) => fetch_policy_allows(manifest, fetch),
+    }
+}
 fn applicable_policy(
     manifests: &[ManifestRevision],
     at_run: &ManifestRevision,
     experiment: &FrozenExperiment,
-    exposure: Option<Exposure>,
+    reading: PolicyReading<'_>,
 ) -> Option<bool> {
-    let exposure = exposure?;
-    policy_allows(at_run, experiment, exposure).or_else(|| {
+    policy_reading(at_run, experiment, reading).or_else(|| {
         manifests
             .iter()
             .filter(|m| {
                 m.revision() > at_run.revision() && m.target_version() == at_run.target_version()
             })
-            .find_map(|m| policy_allows(m, experiment, exposure))
+            .find_map(|m| policy_reading(m, experiment, reading))
     })
 }
 fn later_allowing(
     manifests: &[ManifestRevision],
     at_run: &ManifestRevision,
     experiment: &FrozenExperiment,
-    exposure: Exposure,
+    reading: PolicyReading<'_>,
 ) -> bool {
     manifests
         .iter()
         .filter(|m| m.revision() > at_run.revision())
-        .any(|m| policy_allows(m, experiment, exposure) == Some(true))
+        .any(|m| policy_reading(m, experiment, reading) == Some(true))
 }
 fn applicability(record: &crate::wire::VerificationV1, s_sequence: u64) -> Applicability {
     if record.sequence == s_sequence {

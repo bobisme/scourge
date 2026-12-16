@@ -1208,6 +1208,9 @@ fn lock_inputs(
     if let Some(property) = &experiment.property {
         keys.insert(format!("resource:{}", property.resource.as_str()));
     }
+    if let Some(fetch) = &experiment.fetch {
+        keys.insert(format!("fetch:{}", fetch.label.as_str()));
+    }
     Ok((sessions.into_iter().collect(), keys))
 }
 
@@ -1220,10 +1223,29 @@ pub fn registered_execution_plan(
 ) -> Result<RegisteredExecutionPlan, PreflightError> {
     let operations =
         RegisteredOperations::resolve(experiment, engagement).map_err(registry_preflight_error)?;
-    // Live admission dry-runs the plant's macro. The outbound-fetch recipe
-    // plants nothing and has no macro, so it has no live plan yet: that
-    // comes with bn-ueo7.
-    let property = operations.property().map_err(registry_preflight_error)?;
+    // Live admission dry-runs one macro to size the run against the pass. A
+    // property recipe's is its plant; the outbound-fetch recipe plants
+    // nothing, so `init` installs a dry-run macro of the fetch route
+    // (`fetch-NAME`, never sent) and the actor's session dry-runs it.
+    let (macro_name, macro_session, delete_key) = match &operations.part {
+        crate::operations::OperationsPart::Property(property) => (
+            property.macro_name.clone(),
+            property.owner_session.clone(),
+            property
+                .shape
+                .delete_key
+                .as_ref()
+                .map(|delete| delete.key.clone()),
+        ),
+        crate::operations::OperationsPart::Outbound(outbound) => (
+            crate::engagement::fetch_name(&outbound.fetch_operation)
+                .map(crate::operator_registry::fetch_macro)
+                .and_then(|name| name.parse().ok())
+                .ok_or(PreflightError::ExperimentMismatch)?,
+            outbound.actor_session.clone(),
+            None,
+        ),
+    };
     if round_count == 0 || round_count > MAX_SAFE_INTEGER {
         return Err(PreflightError::RoundCount);
     }
@@ -1258,13 +1280,9 @@ pub fn registered_execution_plan(
             .ok_or(PreflightError::ExperimentMismatch)?,
         requests_per_round,
         required_requests,
-        delete_key: property
-            .shape
-            .delete_key
-            .as_ref()
-            .map(|delete| delete.key.clone()),
-        macro_name: property.macro_name.clone(),
-        macro_session: property.owner_session.clone(),
+        delete_key,
+        macro_name,
+        macro_session,
         expected_macro_requests: 1,
     })
 }

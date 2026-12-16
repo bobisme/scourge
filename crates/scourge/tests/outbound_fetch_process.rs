@@ -47,6 +47,11 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_registry(false)
+    }
+
+    /// `registry`: the runtime's registry declares the fetch route.
+    fn with_registry(registry: bool) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
         let workspace = root.join("workspace");
@@ -83,7 +88,14 @@ impl World {
         let text = engagement();
         let authority = Authority {
             teapot_projects: [("project.teapot.development".to_owned(), teapot.clone())].into(),
-            verifier_runtime: [("demo".to_owned(), runtime(root, &text, teapot))].into(),
+            verifier_runtime: [("demo".to_owned(), {
+                let mut runtime = runtime(root, &text, teapot);
+                if registry {
+                    runtime.registry = Some(fetch_registry());
+                }
+                runtime
+            })]
+            .into(),
             ..Authority::default()
         };
         workspace::init(&workspace, &state, "demo", text.as_bytes(), authority).unwrap();
@@ -118,6 +130,22 @@ impl World {
     fn teapot_calls(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
+}
+
+/// An operator registry that declares `fetches.webhook-test`.
+fn fetch_registry() -> scourge_core::operator_registry::OperatorRegistry {
+    let decl: scourge_core::operator_registry::FetchDecl =
+        serde_json::from_value(serde_json::json!({
+            "method": "POST",
+            "path": "/api/webhooks/test",
+            "url_field": "url",
+            "benign": "https://scourge-baseline.invalid/",
+        }))
+        .unwrap();
+    scourge_core::operator_registry::OperatorRegistry::from_decls(None, Default::default())
+        .unwrap()
+        .with_fetches([("webhook-test".to_owned(), decl)].into())
+        .unwrap()
 }
 
 /// A verifier runtime for `text` with no `[oob]` collector. Nothing it names
@@ -270,4 +298,40 @@ fn verify_with_no_bound_collector_is_capability_unavailable_before_any_run() {
     let blockers = plan.to_string();
     assert!(blockers.contains("CAPABILITY_UNAVAILABLE"), "{plan:#}");
     assert_eq!(world.teapot_calls(), "");
+}
+
+/// bn-ueo7: with the route registered, the plan names the round and the
+/// status a `true`
+/// result takes under `fetchers`. No exposure ceiling applies.
+#[test]
+fn the_plan_of_a_registered_fetch_route_names_its_round_and_fetch_status() {
+    let world = World::with_registry(true);
+    let (output, added) = world.json(&[
+        "lead",
+        "add",
+        "the webhook test fetches any URL",
+        "--class",
+        "web-authz/outbound-fetch",
+        "--fetch",
+        "webhook_test",
+        "--slot",
+        "actor=bob",
+    ]);
+    assert!(output.status.success(), "{added:#}");
+    let lead = added["lead"]["id"].as_str().unwrap().to_owned();
+    let (_, plan) = world.json(&["verify", &lead, "--plan"]);
+    let experiment = &plan["experiment"];
+    assert_eq!(experiment["complete"], true, "{plan:#}");
+    assert_eq!(experiment["fetch_status"], "verified", "{plan:#}");
+    assert_eq!(experiment["highest_status"], "verified", "{plan:#}");
+    assert_eq!(experiment["declared_fetchers"], "none", "{plan:#}");
+    assert!(experiment["policy_ceiling"].is_null(), "{plan:#}");
+    // I1, K, B, S, I2 send once each; C sends nothing.
+    assert_eq!(experiment["actions_per_round"], 5, "{plan:#}");
+    assert_eq!(experiment["compiled_requests_per_round"], 13, "{plan:#}");
+    let text = plan.to_string();
+    // The collector is unbound: live verify would be refused.
+    assert!(text.contains("CAPABILITY_UNAVAILABLE"), "{plan:#}");
+    let (_, runs) = world.json(&["list", "runs"]);
+    assert_eq!(runs["runs"].as_array().map(Vec::len), Some(0), "{runs:#}");
 }

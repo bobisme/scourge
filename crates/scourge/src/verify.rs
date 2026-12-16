@@ -363,17 +363,15 @@ pub(crate) fn live(
     if let Some(response) = collector_unavailable(&context, workspace, &engagement, &claim) {
         return response;
     }
-    // The outbound-fetch rounds are acquired (bn-3qqc) and their record is
-    // written (bn-3cnc), but the record's status and the live plan come with
-    // bn-ueo7. Until then a live run of this class is refused before any run
-    // is declared, as before.
-    if outbound_oracle(&experiment) {
+    // The outbound-fetch recipe has no retest yet: refused before any run is
+    // declared, as acquisition would refuse it before any send.
+    if outbound_oracle(&experiment) && matches!(kind, Live::Retest(_)) {
         return fail(
             &context,
             ErrorCode::OracleUnavailable,
             CommitStatus::NotCommitted,
             Effect::None,
-            "The out-of-band class has no live plan or status yet; no run was declared and nothing was sent.",
+            "The out-of-band class has no retest yet; no run was declared and nothing was sent.",
         );
     }
     let Some(limit) = RecordRoundLimit::for_experiment(&experiment, &manifest) else {

@@ -3742,26 +3742,47 @@ fn check_verification_material(
         return Err(StoreError::RevisionConflict);
     }
 
-    let stored: Option<(Option<String>, Option<String>, String, i64)> = db
+    // The lead revision's class, property, slots, whether it is current, and
+    // fetch route.
+    type LeadRow = (Option<String>, Option<String>, String, i64, Option<String>);
+    // A store older than migration 033 has no fetch column (bn-24uj).
+    let fetch_column = if schema_version(db)? >= LEAD_FETCH_SCHEMA_VERSION {
+        "r.fetch"
+    } else {
+        "NULL"
+    };
+    let stored: Option<LeadRow> = db
         .query_row(
-            "SELECT r.class, r.property, r.slots,
-                    r.revision=(SELECT MAX(revision) FROM lead_revisions WHERE lead_id=r.lead_id)
+            &format!(
+                "SELECT r.class, r.property, r.slots,
+                    r.revision=(SELECT MAX(revision) FROM lead_revisions WHERE lead_id=r.lead_id),
+                    {fetch_column}
              FROM lead_revisions r JOIN leads l ON l.id=r.lead_id
-             WHERE l.engagement_id=?1 AND l.id=?2 AND r.revision=?3",
+             WHERE l.engagement_id=?1 AND l.id=?2 AND r.revision=?3"
+            ),
             params![
                 engagement.as_str(),
                 pins.lead.as_str(),
                 integer(pins.lead_revision)?,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((class, property, slots, is_current)) = stored else {
+    let Some((class, property, slots, is_current, fetch)) = stored else {
         return Err(StoreError::RevisionConflict);
     };
     if is_current != 1
         || class.as_deref() != Some(pins.claim.class.as_str())
         || property.as_deref() != pins.claim.property.as_ref().map(|value| value.as_str())
+        || fetch.as_deref() != pins.claim.fetch.as_ref().map(|value| value.as_str())
     {
         return Err(StoreError::RevisionConflict);
     }
@@ -3822,6 +3843,23 @@ fn check_verification_material(
             let digest =
                 Sha256Digest::of(&canonical::to_vec(declared).map_err(|_| StoreError::Integrity)?);
             if binding.resource != declared.resource || binding.digest != digest {
+                return Err(StoreError::RevisionConflict);
+            }
+        }
+        _ => return Err(StoreError::RevisionConflict),
+    }
+    // An outbound-fetch claim's route, as its experiment froze it (bn-ueo7).
+    match (&pins.claim.fetch, &pins.experiment.fetch) {
+        (None, None) => {}
+        (Some(label), Some(binding)) if label == &binding.label => {
+            let declared = pins
+                .manifest
+                .fetches()
+                .get(label)
+                .ok_or(StoreError::RevisionConflict)?;
+            let digest =
+                Sha256Digest::of(&canonical::to_vec(declared).map_err(|_| StoreError::Integrity)?);
+            if binding.operation != declared.operation || binding.digest != digest {
                 return Err(StoreError::RevisionConflict);
             }
         }

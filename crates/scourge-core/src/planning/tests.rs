@@ -203,7 +203,7 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
     );
     let execution = projected.execution.unwrap();
     assert_eq!(
-        execution.policy_ceiling.highest(),
+        execution.policy_ceiling.unwrap().highest(),
         PositiveStatus::Conditional
     );
     assert_eq!(execution.native_pass, None);
@@ -237,10 +237,10 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
         let plan = project(&workspace, &input, &[]).unwrap();
         assert_eq!(
             plan.execution.unwrap().policy_ceiling,
-            PolicyCeiling {
+            Some(PolicyCeiling {
                 unauthenticated,
                 cross_principal
-            }
+            })
         );
     }
 
@@ -256,7 +256,7 @@ fn only_pinned_policy_and_owner_provenance_can_raise_the_ceiling() {
         PlannedSlotSource::Preview
     );
     assert_eq!(
-        plan.execution.unwrap().policy_ceiling.highest(),
+        plan.execution.unwrap().policy_ceiling.unwrap().highest(),
         PositiveStatus::Conditional
     );
 }
@@ -293,7 +293,10 @@ fn a_state_change_plan_takes_its_ceiling_from_writers_not_readers() {
         operator_owner(&mut binding);
         let workspace = workspace_for(binding, declaration.as_bytes());
         let execution = project(&workspace, &input, &[]).unwrap().execution.unwrap();
-        assert_eq!(execution.policy_ceiling.cross_principal, cross_principal);
+        assert_eq!(
+            execution.policy_ceiling.unwrap().cross_principal,
+            cross_principal
+        );
         // The declared audience shown is the one that governs the claim.
         assert_eq!(
             execution.declared_readers,
@@ -497,7 +500,10 @@ fn bound_plan_reports_native_and_compiled_budgets_from_passive_argv() {
     assert_eq!(native_pass.id.as_str(), "scourge-development-fixture");
     assert_eq!(native_pass.requests_spent, Some(1));
     assert_eq!(native_pass.requests_left, Some(7));
-    assert_eq!(execution.policy_ceiling.highest(), PositiveStatus::Verified);
+    assert_eq!(
+        execution.policy_ceiling.unwrap().highest(),
+        PositiveStatus::Verified
+    );
     assert_eq!(execution.registered.round_count, 2);
     assert_eq!(
         execution.registered.required_requests,

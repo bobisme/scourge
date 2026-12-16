@@ -212,6 +212,19 @@ pub(crate) fn init(
                 "nonce",
             ),
         })
+        // Each fetch route's dry-run macro sizes an outbound-fetch run
+        // against the pass (bn-ueo7). It is never sent.
+        .chain(
+            runtime
+                .registry
+                .iter()
+                .flat_map(|registry| &registry.fetches)
+                .map(|(name, fetch)| OperatorMacro {
+                    name: scourge_core::operator_registry::fetch_macro(name),
+                    method: fetch.method.clone(),
+                    collection: fetch.path.clone(),
+                }),
+        )
         .collect();
     let session_values: Vec<String> = runtime
         .credentials

@@ -149,6 +149,18 @@ lane). The decisions they share:
   the retained request or interaction original that carried it and checks
   its digest.
 
+  As built (bn-ueo7): status reads a `true` record of this class through
+  `Policy::allows_fetch` (always as an authenticated actor; a run with no
+  login waits for a later bone), never an exposure; a record of this class
+  that names an exposure is an integrity failure. `verify --plan` shows
+  `declared_fetchers` and `fetch_status` in place of the exposure
+  `policy_ceiling`. Live admission sizes the run as for a property, by a
+  Teapot dry run of one macro: `init` installs `fetch-NAME` for each registry
+  fetch route (never sent), and the actor's session dry-runs it. A route the
+  bound registry does not declare blocks the plan with
+  `CAPABILITY_UNAVAILABLE`. Retest stays refused (`ORACLE_UNAVAILABLE`)
+  before any run is declared.
+
 ### 2. The first class is server-side request forgery with a callback
 
 Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The

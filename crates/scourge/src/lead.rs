@@ -1240,10 +1240,15 @@ fn project_bound_plan(
                 .as_ref()
                 .map(|pass| pass.enforcement.as_str())
         );
-        experiment["native_pass_id"] = json!(execution.native_pass.map(|pass| pass.id));
+        experiment["native_pass_id"] = json!(execution.native_pass.as_ref().map(|pass| &pass.id));
         experiment["declared_readers"] = json!(execution.declared_readers);
         experiment["policy_ceiling"] = json!(execution.policy_ceiling);
-        experiment["highest_status"] = json!(execution.policy_ceiling.highest());
+        experiment["highest_status"] = json!(execution.highest_status());
+        // An outbound-fetch claim's status reads its fetch rule (bn-ueo7).
+        if execution.fetch_status.is_some() {
+            experiment["declared_fetchers"] = json!(execution.declared_fetchers);
+            experiment["fetch_status"] = json!(execution.fetch_status);
+        }
     }
     response
 }
