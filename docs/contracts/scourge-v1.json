@@ -61,7 +61,9 @@
     "publication_state": ["pending", "complete", "superseded"],
     "attribution": ["exclusive", "shared", "unestablished"],
     "granularity": ["run", "job", "engine", "pass", "block"],
-    "unit": ["requests", "request_units"]
+    "unit": ["requests", "request_units"],
+    "address_class": ["loopback", "private", "public", "hostname"],
+    "oob_protocol": ["http"]
   },
   "shapes": {
     "scourge.response.v1": {
@@ -174,12 +176,25 @@
       "retest": "retest?",
       "operator_registry_digest": "sha256?",
       "part": "record_part?",
+      "out_of_band": "out_of_band?",
       "limitations": "string[]",
       "started_at": "timestamp",
       "finished_at": "timestamp"
     },
     "artifact": {"artifact_id": "string", "digest": "sha256"},
     "record_part": {"index": "uint", "of": "uint", "first_round": "uint", "last_round": "uint"},
+    "out_of_band": {
+      "server": "string", "callback_address": "address_class", "window_ms": "uint", "rounds": "oob_round[]"
+    },
+    "oob_round": {
+      "number": "uint", "poll": "window", "excluded": "string[]", "flows": "oob_flow[]",
+      "interactions": "oob_interaction[]"
+    },
+    "oob_flow": {"step": "string", "sent_at": "timestamp", "callback_url": "string?"},
+    "oob_interaction": {
+      "token_digest": "sha256?", "received_at": "timestamp", "source": "string", "protocol": "oob_protocol",
+      "method": "string", "path": "string", "truncated": "boolean", "raw_sha256": "sha256", "original": "artifact?"
+    },
     "property": {"id": "string?", "digest": "sha256"},
     "policy_rule": {"id": "string", "revision": "uint", "digest": "sha256"},
     "slot": {"name": "string", "source": "slot_source", "supplied_by": "string", "digest": "sha256"},
@@ -256,7 +271,7 @@
   "extensible_shapes": ["scourge.response.v1"],
   "optional_fields": {
     "scourge.response.v1": ["finding_caveats"],
-    "scourge.verification.v1": ["operator_registry_digest", "part"],
+    "scourge.verification.v1": ["operator_registry_digest", "part", "out_of_band"],
     "verify_arguments": ["profile"],
     "finding": ["true_rounds", "declared_rounds"]
   }

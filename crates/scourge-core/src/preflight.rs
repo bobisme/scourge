@@ -1221,8 +1221,8 @@ pub fn registered_execution_plan(
     let operations =
         RegisteredOperations::resolve(experiment, engagement).map_err(registry_preflight_error)?;
     // Live admission dry-runs the plant's macro. The outbound-fetch recipe
-    // plants nothing and has no macro, so it has no live plan yet: its
-    // record lands with bn-3cnc.
+    // plants nothing and has no macro, so it has no live plan yet: that
+    // comes with bn-ueo7.
     let property = operations.property().map_err(registry_preflight_error)?;
     if round_count == 0 || round_count > MAX_SAFE_INTEGER {
         return Err(PreflightError::RoundCount);

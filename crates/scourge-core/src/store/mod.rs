@@ -3310,10 +3310,16 @@ fn declared_rounds_match(declared: Option<u64>, record: &VerificationV1) -> bool
 /// Whether a record's flows are exactly the acquired run's, round for round.
 /// A part matches the steps of the rounds it names; a run of one record, or
 /// the run's view over all its parts, matches every step.
-fn publication_flows_match(acquired: &Run, record: &VerificationV1) -> bool {
-    let (step_rounds, remainder) = acquired
-        .steps
-        .as_chunks::<{ FROZEN_STEPS_PER_ROUND as usize }>();
+pub(crate) fn publication_flows_match(acquired: &Run, record: &VerificationV1) -> bool {
+    // Each recipe's round has its own step count: twelve for the property
+    // rounds, six for the outbound-fetch round (bn-3qqc).
+    let Ok(recipe) = crate::operations::Recipe::for_oracle(&record.oracle) else {
+        return false;
+    };
+    let stride = crate::rounds::RoundFlow::order(recipe).len();
+    let step_rounds = acquired.steps.chunks_exact(stride);
+    let remainder = step_rounds.remainder();
+    let step_rounds = step_rounds.collect::<Vec<_>>();
     let offset = record
         .part
         .as_ref()

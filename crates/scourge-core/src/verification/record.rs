@@ -47,6 +47,7 @@ use crate::verification::{
     supervise,
 };
 
+mod outbound;
 mod state_change;
 
 const PRIMARY_OBJECT: &str = "primary";
@@ -1161,6 +1162,7 @@ fn evaluate_and_prepare_run_with(
                     )?,
                 ))
             }
+            CompiledOracle::SsrfCallback => outbound::evaluate_acquired(acquisition.run, round)?,
         };
         evaluated.push((round, evaluation));
     }
@@ -1175,11 +1177,7 @@ fn evaluate_and_prepare_run_with(
     let candidate_only = |index: usize| {
         retest_run.is_none_or(|retest| retest.phases[index] == RoundPhase::RetestCandidate)
     };
-    let property = acquisition
-        .experiment
-        .property
-        .as_ref()
-        .ok_or(RecordError::PropertyUnavailable)?;
+    let property = record_property(acquisition.experiment)?;
     let owner_failed = evaluated
         .iter()
         .map(|(_, evaluation)| retest::owner_path_failed(evaluation))
@@ -1227,7 +1225,16 @@ fn evaluate_and_prepare_run_with(
         .collect::<Result<Vec<_>, _>>()?;
     let ranges = crate::verification::linked::part_ranges(
         rounds.len(),
-        part_rounds(&acquisition.experiment.oracle, acquisition.inputs_per_round)?,
+        part_rounds(
+            &acquisition.experiment.oracle,
+            acquisition.inputs_per_round
+                + acquisition
+                    .rounds
+                    .iter()
+                    .map(outbound::interaction_inputs)
+                    .max()
+                    .unwrap_or(0),
+        )?,
     );
     let of = u64::try_from(ranges.len()).map_err(|_| RecordError::Schema)?;
     let mut sequence = context.sequence;
@@ -1235,11 +1242,18 @@ fn evaluate_and_prepare_run_with(
     let mut prepared = Vec::with_capacity(ranges.len());
     for (index, range) in ranges.into_iter().enumerate() {
         let summary = summarize(
+            oracle,
             range
                 .clone()
                 .filter(|index| candidate_only(*index))
                 .map(|index| &evaluations[index]),
         );
+        let out_of_band = match oracle {
+            CompiledOracle::SsrfCallback => {
+                Some(outbound::out_of_band(&acquisition.rounds[range.clone()])?)
+            }
+            CompiledOracle::ObjectRead | CompiledOracle::StateChange => None,
+        };
         let part_rounds = rounds[range.clone()].to_vec();
         let part = (of > 1).then(|| crate::wire::RecordPart {
             index: index as u64 + 1,
@@ -1268,10 +1282,7 @@ fn evaluate_and_prepare_run_with(
             lead_id: context.lead_id.clone(),
             lead_revision: context.lead_revision,
             engagement_revision: acquisition.experiment.engagement.revision,
-            property: Property {
-                id: Some(wire_text(property.label.as_str())?),
-                digest: property.digest.clone(),
-            },
+            property: property.clone(),
             policy_rule: context.policy_rule.clone(),
             slots: slots.clone(),
             // A retest is published under the profile of its baseline.
@@ -1303,6 +1314,7 @@ fn evaluate_and_prepare_run_with(
             retest: retest.clone(),
             operator_registry_digest: context.operator_registry_digest.clone(),
             part,
+            out_of_band,
             limitations: limitations.clone(),
             started_at: context.started_at.clone(),
             finished_at: context.finished_at.clone(),
@@ -1638,6 +1650,23 @@ fn validate_acquisition(acquisition: &Acquisition<'_>) -> Result<CompiledOracle,
             return Err(RecordError::ForeignRunEvidence);
         }
     }
+    // Only an outbound-fetch round carries the collector's data.
+    if acquisition
+        .rounds
+        .iter()
+        .any(|round| round.callback.is_some() != (oracle == CompiledOracle::SsrfCallback))
+    {
+        return Err(RecordError::InvalidRecord);
+    }
+    for original in acquisition
+        .rounds
+        .iter()
+        .flat_map(outbound::interaction_originals)
+    {
+        if !acquisition.retained.contains(original) {
+            return Err(RecordError::ForeignRunEvidence);
+        }
+    }
     for round in acquisition.rounds {
         validate_round_cleanup(round, oracle)?;
     }
@@ -1651,11 +1680,19 @@ fn compiled_oracle(oracle: &crate::wire::VersionedDigest) -> Result<CompiledOrac
 
 /// Each round owes one cleanup per object it planted: the primary and the
 /// control object in a read round, the one planted object in a state-change
-/// round.
+/// round. An outbound-fetch round plants nothing, so it owes none and its
+/// cleanup step sent nothing.
 pub(crate) fn validate_round_cleanup(
     round: &AcquiredRound,
     oracle: CompiledOracle,
 ) -> Result<(), RecordError> {
+    if oracle == CompiledOracle::SsrfCallback {
+        if !round.cleanup.is_empty() || round.flows.iter().any(|flow| flow.contract == RoundFlow::C)
+        {
+            return Err(RecordError::InvalidRecord);
+        }
+        return Ok(());
+    }
     let has_control = oracle == CompiledOracle::ObjectRead;
     if round.cleanup.len() != 1 + usize::from(has_control) {
         return Err(RecordError::InvalidRecord);
@@ -1995,6 +2032,9 @@ pub(crate) fn record_round(
     experiment: &FrozenExperiment,
     oracle: CompiledOracle,
 ) -> Result<Round, RecordError> {
+    if oracle == CompiledOracle::SsrfCallback {
+        return outbound::record_round(acquired, evaluation);
+    }
     let mut canaries = Vec::new();
     if oracle == CompiledOracle::StateChange {
         canaries = state_change::record_canaries(acquired)?;
@@ -2080,14 +2120,7 @@ fn validate_record_experiment(
     record: &VerificationV1,
     experiment: &FrozenExperiment,
 ) -> Result<(), RecordError> {
-    let property = experiment
-        .property
-        .as_ref()
-        .ok_or(RecordError::PropertyUnavailable)?;
-    let expected_property = Property {
-        id: Some(wire_text(property.label.as_str())?),
-        digest: property.digest.clone(),
-    };
+    let expected_property = record_property(experiment)?;
     if record.engagement_revision != experiment.engagement.revision
         || record.property != expected_property
         || record.slots != slots(experiment)?
@@ -2108,16 +2141,39 @@ fn slot(name: &str, binding: &crate::template::SlotBinding) -> Result<Slot, Reco
     })
 }
 
+/// What a record names as its property: the experiment's property, or for
+/// an outbound-fetch experiment the engagement fetch route it binds, by label
+/// and declaration digest.
+fn record_property(experiment: &FrozenExperiment) -> Result<Property, RecordError> {
+    match (&experiment.property, &experiment.fetch) {
+        (Some(property), None) => Ok(Property {
+            id: Some(wire_text(property.label.as_str())?),
+            digest: property.digest.clone(),
+        }),
+        (None, Some(fetch)) => Ok(Property {
+            id: Some(wire_text(fetch.label.as_str())?),
+            digest: fetch.digest.clone(),
+        }),
+        _ => Err(RecordError::PropertyUnavailable),
+    }
+}
+
 struct Summary {
     result: OracleResult,
     exposure: Option<Exposure>,
     reproduction: Reproduction,
 }
 
-fn summarize<'a>(evaluations: impl Iterator<Item = &'a Evaluation>) -> Summary {
+/// The record's result over its deciding rounds. An outbound-fetch record
+/// names no exposure: its status comes from the fetch policy.
+fn summarize<'a>(
+    oracle: CompiledOracle,
+    evaluations: impl Iterator<Item = &'a Evaluation>,
+) -> Summary {
     let (result, exposure, reproduction) = crate::verification::linked::summarize(
         evaluations.map(|evaluation| (OracleResult::from(evaluation.result), evaluation.exposure)),
     );
+    let exposure = exposure.filter(|_| oracle != CompiledOracle::SsrfCallback);
     Summary {
         result,
         exposure,
@@ -2219,9 +2275,31 @@ fn reevaluate_record(
                     &state_change::observations_from_record(evidence, record, round, limits)?,
                 ))
             }
+            CompiledOracle::SsrfCallback => {
+                outbound::evaluation(crate::verification::ssrf_callback::evaluate(
+                    &outbound::observations_from_record(evidence, record, round)?,
+                ))
+            }
         });
     }
-    let summary = summarize(retest::deciding_rounds(record).map(|(index, _)| &evaluations[index]));
+    // The collector's block belongs to this oracle's records only, and names
+    // exactly the record's rounds.
+    let block_matches = match (&record.out_of_band, oracle) {
+        (Some(block), CompiledOracle::SsrfCallback) => block
+            .rounds
+            .iter()
+            .map(|round| round.number)
+            .eq(record.rounds.iter().map(|round| round.number)),
+        (None, CompiledOracle::ObjectRead | CompiledOracle::StateChange) => true,
+        _ => false,
+    };
+    if !block_matches {
+        return Err(RecordError::InvalidRecord);
+    }
+    let summary = summarize(
+        oracle,
+        retest::deciding_rounds(record).map(|(index, _)| &evaluations[index]),
+    );
     Ok(Reevaluation {
         summary,
         rounds: evaluations,

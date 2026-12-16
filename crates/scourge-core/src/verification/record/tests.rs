@@ -3680,18 +3680,21 @@ fn mixed_rounds_are_retained_as_intermittent_not_a_false_verdict() {
     let yes = evaluate_fixture(&positive);
     let no = evaluate_fixture(&negative);
     let invalid = evaluate_fixture(&incomplete);
-    let mixed = summarize([&yes, &no].into_iter());
+    let mixed = summarize(CompiledOracle::ObjectRead, [&yes, &no].into_iter());
     assert_eq!(mixed.result, OracleResult::True);
     assert_eq!(mixed.reproduction, Reproduction::Intermittent);
     assert_eq!(
-        summarize([&yes, &yes].into_iter()).reproduction,
+        summarize(CompiledOracle::ObjectRead, [&yes, &yes].into_iter()).reproduction,
         Reproduction::Reproduced
     );
     assert_eq!(
-        summarize([&yes, &invalid].into_iter()).result,
+        summarize(CompiledOracle::ObjectRead, [&yes, &invalid].into_iter()).result,
         OracleResult::Invalid
     );
-    assert_eq!(summarize(std::iter::empty()).result, OracleResult::Invalid);
+    assert_eq!(
+        summarize(CompiledOracle::ObjectRead, std::iter::empty()).result,
+        OracleResult::Invalid
+    );
 }
 
 #[test]
@@ -4390,6 +4393,7 @@ fn two_true_rounds_in_three_qualify_only_for_the_intermittent_profile() {
 }
 
 mod linked_runs;
+mod outbound;
 mod report_views;
 mod status_properties;
 

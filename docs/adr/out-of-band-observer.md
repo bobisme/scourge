@@ -137,6 +137,18 @@ lane). The decisions they share:
   `exposure`: its status comes from `Policy::allows_fetch` through
   `PositiveStatus::of`.
 
+  As built (bn-3cnc): the record's `property` names the engagement fetch
+  route (`id` its label, `digest` its declaration digest). Each round's
+  `canaries` hold the token digests, named by flow (`K`, `B`, `S`) and field
+  `token`. `out_of_band` holds `server`, `callback_address` (`loopback`,
+  `private`, `public`, or `hostname` for a name the verifier did not
+  resolve), `window_ms`, and per round the poll window, the excluded set,
+  each flow's `sent_at`, the callback URL each of K, B and S carried, and
+  every interaction. A callback URL or interaction path writes its token as
+  `{token}` or `{label}`, never in clear. Re-evaluation finds each token in
+  the retained request or interaction original that carried it and checks
+  its digest.
+
 ### 2. The first class is server-side request forgery with a callback
 
 Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The

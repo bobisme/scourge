@@ -57,10 +57,13 @@ pub enum CompiledOracle {
     ObjectRead,
     /// `web.forbidden-state-change.v1`.
     StateChange,
+    /// `web.ssrf-callback.v1`, the out-of-band observer (bn-3cnc). Not in
+    /// [`Self::ALL`] until its guide is published (bn-kcp6).
+    SsrfCallback,
 }
 
 impl CompiledOracle {
-    /// Every oracle this build compiles.
+    /// Every oracle this build compiles and publishes a guide for.
     pub const ALL: [Self; 2] = [Self::ObjectRead, Self::StateChange];
 
     /// The compiled oracle with exactly this identity, version and digest.
@@ -75,6 +78,11 @@ impl CompiledOracle {
             && *digest == state_change::registry::oracle_digest()
         {
             Some(Self::StateChange)
+        } else if id == ssrf_callback::registry::ORACLE_ID
+            && version == ssrf_callback::registry::ORACLE_VERSION
+            && *digest == ssrf_callback::registry::oracle_digest()
+        {
+            Some(Self::SsrfCallback)
         } else {
             None
         }
@@ -85,6 +93,7 @@ impl CompiledOracle {
         match self {
             Self::ObjectRead => &registry::KNOWN_MISSES,
             Self::StateChange => &state_change::registry::KNOWN_MISSES,
+            Self::SsrfCallback => &ssrf_callback::registry::KNOWN_MISSES,
         }
     }
 
@@ -95,6 +104,7 @@ impl CompiledOracle {
         match self {
             Self::ObjectRead => registry::ORACLE_GUIDE_PATH,
             Self::StateChange => state_change::registry::ORACLE_GUIDE_PATH,
+            Self::SsrfCallback => ssrf_callback::registry::ORACLE_GUIDE_PATH,
         }
     }
 
@@ -103,6 +113,7 @@ impl CompiledOracle {
         match self {
             Self::ObjectRead => registry::ORACLE_CONTRACT_KEY,
             Self::StateChange => state_change::registry::ORACLE_CONTRACT_KEY,
+            Self::SsrfCallback => ssrf_callback::registry::ORACLE_CONTRACT_KEY,
         }
     }
 }

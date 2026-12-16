@@ -336,6 +336,8 @@ pub struct AcquiredRound {
 /// original.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcquiredCallback {
+    /// The collector's API, as the operator bound it (`oob.server`).
+    pub server: String,
     /// Tk, the verifier's own request (K).
     pub probe: Callback,
     /// Tb, in the baseline's ignored query parameter (B).
@@ -365,12 +367,16 @@ pub struct AcquiredCallback {
 /// operator's `[oob] excluded_sources` (bn-3qqc).
 pub struct CallbackObserver<'a> {
     pub collector: &'a mut dyn Collector,
+    /// The collector's API, as the operator bound it (`oob.server`): the
+    /// record names it.
+    pub server: String,
     pub excluded_sources: Vec<IpAddr>,
 }
 
 impl std::fmt::Debug for CallbackObserver<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CallbackObserver")
+            .field("server", &self.server)
             .field("excluded_sources", &self.excluded_sources)
             .finish_non_exhaustive()
     }
@@ -3775,6 +3781,7 @@ fn acquire_outbound_fetch_rounds<I: RoundIo>(
             )
             .collect();
         acquired.callback = Some(AcquiredCallback {
+            server: observer.server.clone(),
             probe,
             baseline,
             stimulus,
@@ -13430,6 +13437,7 @@ extra = { kind = "ping" }
         let mut bound = SharedCollector(shared);
         let mut observer = CallbackObserver {
             collector: &mut bound,
+            server: "https://127.0.0.1:9443".to_owned(),
             excluded_sources: vec![WORKER_EGRESS.parse().unwrap()],
         };
         let specs = (1..=rounds)
