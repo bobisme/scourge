@@ -123,6 +123,14 @@ teapot: the broker's handler read both from the exploration project. The
 verifier's project holds none of the worker's exploration, and after verify
 the worker's `lead add --flow` on a flow the verifier run recorded is refused
 (worker-verifier-flow).
+
+The --oob lane binds the classic target with an [oob] table (bn-3pt6): the
+operator runs `teapot oob serve` on loopback and adds the verifier's client
+before it starts; `init --runtime` makes the verifier's project that client
+(the secret in the scourge_oob session, never in an argv or the workspace),
+its readiness gate admits the oob.* config, its `oob status` passes every
+check, a label it mints and a callback to it come back in its poll, and the
+classic verify then runs as before.
 """
 
 import argparse
@@ -188,6 +196,8 @@ OUTPUT = []
 STATE = []
 # Stop commands for the exploration project's engine (--isolated).
 EXPLORATION_STOPS = []
+# The operator's `teapot oob serve` (--oob), stopped at the end.
+OOB_SERVES = []
 
 
 def scourge(binary, *args, expect_ok=True):
@@ -219,6 +229,82 @@ def login(origin, user, password):
         if name.strip() == "scourge_session":
             return rest.split(";", 1)[0]
     fail(f"login for {user} returned no session cookie")
+
+
+def start_oob(teapot, operator):
+    """The operator's `teapot oob serve` on loopback (bn-3pt6), with the
+    verifier's client added before it starts. Returns the [oob] table lines,
+    the client secret and the server's API origin."""
+    home = operator / "oob"
+    home.mkdir(mode=0o700)
+    (home / "r").mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_RUNTIME_DIR": str(home / "r")}
+    data = home / "data"
+    added = subprocess.run([str(teapot), "--json", "oob", "client", "add", "verifier",
+                            "--data", str(data)], env=env, capture_output=True, text=True)
+    if added.returncode != 0:
+        fail(f"teapot oob client add: {added.stderr[:400]}")
+    added = json.loads(added.stdout)
+    secret = added.get("secret") or (added.get("result") or {}).get("secret")
+    if not secret:
+        fail("teapot oob client add printed no secret")
+    source = operator / "creds" / "oob.client"
+    source.write_text(secret + "\n")
+    source.chmod(0o600)
+    out = home / "serve.out"
+    with out.open("w") as handle:
+        serving = subprocess.Popen(
+            [str(teapot), "--json", "oob", "serve", "--data", str(data),
+             "--http", "127.0.0.1:0", "--api", "127.0.0.1:0"],
+            env=env, stdout=handle, stderr=subprocess.DEVNULL, start_new_session=True)
+    OOB_SERVES.append(serving)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            started, _ = json.JSONDecoder().raw_decode(out.read_text().lstrip())
+            break
+        except ValueError:
+            if serving.poll() is not None:
+                fail("teapot oob serve exited during startup")
+            time.sleep(0.05)
+    else:
+        fail("teapot oob serve did not report its listeners")
+    server = f"https://{started['api']['addr']}"
+    print(f"oob serve: pid {serving.pid}, api {server}, http {started['http']['addr']}")
+    table = ["", "[oob]", f'server = "{server}"', f'pin = "{started["pin"]}"',
+             f'client = "{source}"']
+    return table, secret, server
+
+
+def check_oob(verifier_argv, server):
+    """The verifier's project is the bound server's client: `oob status`
+    passes every check, the config names the scourge_oob secret, and a label
+    it mints comes back in its poll after a callback."""
+    def teapot(*words):
+        done = subprocess.run([*verifier_argv, "--json", *words], capture_output=True, text=True,
+                              timeout=60)
+        if done.returncode != 0:
+            fail(f"verifier teapot {' '.join(words[:2])}: {done.stdout[:400]} {done.stderr[:400]}")
+        return json.loads(done.stdout)
+    status = teapot("oob", "status")["status"]
+    if status.get("server") != server or any(
+            check.get("state") not in ("ok", "not-applicable") for check in status["checks"]):
+        fail(f"the verifier's oob status: {json.dumps(status)[:600]}")
+    config = {row["key"]: row["value"] for row in teapot("config", "list")["settings"]}
+    if config.get("oob.client") != "scourge_oob.client" or config.get("oob.server") != server:
+        fail(f"the verifier's oob config: {[k for k in config if k.startswith('oob.')]}")
+    label = teapot("oob", "mint", "--purpose", "operator-runtime-check")["label"]
+    urllib.request.urlopen(label["callback_http"] + "check", timeout=10).read()
+    deadline = time.monotonic() + 10
+    while True:
+        polled = teapot("oob", "poll", "--label", label["label"])["polled"]
+        if polled["interactions"] or time.monotonic() > deadline:
+            break
+        time.sleep(0.2)
+    if [row["label"] for row in polled["interactions"]] != [label["label"]]:
+        fail(f"the verifier's poll: {json.dumps(polled)[:600]}")
+    print(f"verifier project is a client of {server}: status ok, label {label['label']} "
+          f"minted and its callback polled")
 
 
 def start_fixture(binary, operator):
@@ -916,7 +1002,16 @@ def scan_for_secrets(secrets, roots):
           f"and {scanned} stored files")
 
 
-def write_pass(path, port):
+def write_pass(path, port, oob_port=None):
+    # The verifier project's oob client dials the server's API through the
+    # pass like any other destination (bn-3pt6).
+    oob = "" if oob_port is None else f'''
+[[destination]]
+label = "oob-server"
+address = "127.0.0.1"
+protocol = "tcp"
+ports = [{oob_port}]
+'''
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     path.write_text(f'''format = 1
@@ -936,7 +1031,7 @@ label = "development-fixture"
 address = "127.0.0.1"
 protocol = "tcp"
 ports = [{port}]
-
+{oob}
 [ceilings]
 requests = 2000
 ''')
@@ -1684,6 +1779,9 @@ def main():
                         help="a proxy that needs identity templates, slash keys, three credentials "
                              "per session, per-principal write routes and a shared create "
                              "collection (bn-1oe2)")
+    parser.add_argument("--oob", action="store_true",
+                        help="the classic target, bound with an [oob] table naming a loopback "
+                             "`teapot oob serve` (bn-3pt6)")
     parser.add_argument("--isolated", action="store_true",
                         help="an engagement requiring isolated custody, verified by the worker "
                              "through the broker inside the printed, qualified worker boundary "
@@ -1906,8 +2004,13 @@ def main():
                 extra_secrets += [csrf, org, org.split(" ", 1)[1]]
         secrets = [source.read_text().strip() for source in credentials.values()] + extra_secrets
 
+        oob_server = None
+        if args.oob:
+            oob_table, oob_secret, oob_server = start_oob(args.teapot.resolve(), operator)
+            secrets.append(oob_secret)
         passfile = operator / "pass.toml"
-        write_pass(passfile, port)
+        write_pass(passfile, port,
+                   None if oob_server is None else int(oob_server.rsplit(":", 1)[1]))
         checked = json.loads(subprocess.run(
             [str(hallpass), "--format", "json", "check", str(passfile)],
             capture_output=True, text=True, check=True).stdout)
@@ -1959,6 +2062,8 @@ def main():
             lines += ["", "[registry]", f'file = "{registry_file}"']
         if explore is not None:
             lines += explore_table
+        if oob_server is not None:
+            lines += oob_table
         runtime.write_text("\n".join(lines) + "\n")
         runtime.chmod(0o600)
 
@@ -1984,6 +2089,10 @@ def main():
         _, status = scourge(scourge_bin, "--workspace", workspace, "status", "--details", "setup")
         print(f"--- status --details setup: result={status.get('result')} "
               f"blockers={json.dumps(status.get('blockers'))}")
+        if oob_server is not None:
+            if bound["verifier_runtime"].get("oob_server") != oob_server:
+                fail(f"init --runtime did not bind the oob server: {bound['verifier_runtime']}")
+            check_oob(engine_stop[:-2], oob_server)
 
         if args.isolated:
             if bound["verifier_runtime"].get("custody") != "isolated" \
@@ -2193,6 +2302,10 @@ def main():
             subprocess.run(engine_stop, capture_output=True, timeout=60, check=False)
         for stop in EXPLORATION_STOPS:
             subprocess.run(stop, capture_output=True, timeout=60, check=False)
+        for serving in OOB_SERVES:
+            if serving.poll() is None:
+                os.killpg(serving.pid, signal.SIGTERM)
+                serving.wait(timeout=10)
         if proxy is not None:
             proxy.shutdown()
         if fixture is not None and fixture.poll() is None:

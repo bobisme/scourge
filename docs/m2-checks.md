@@ -103,6 +103,18 @@ authority inside the inspected tree, unsafe or missing credential sources,
 field-named declaration refusals) are process tests in
 `crates/scourge/tests/operator_runtime_process.rs`, which `just check` runs.
 
+The recipe's `--oob` run (bn-3pt6) adds an `[oob]` table. Before the bind it
+starts `teapot oob serve` on loopback with the verifier's client added, and
+the pass lists the server's API. It fails unless the binding names the
+server and the verifier's project passes `oob status`. A label that project
+mints must come back in its poll after a callback. The classic verify must
+still reach `verified`, and the client secret must appear in no output or
+stored file. The collector's own pinned test is `SCOURGE_PINNED_TEAPOT=...
+cargo test -p scourge-core --test teapot_oob -- --ignored`. It covers two
+projects on one server, each reading only its own labels, the exact bytes
+and digest of a callback, and the refusal of a project that names another
+pin.
+
 `just operator-registry-check TEAPOT INVESTIGATION HALLPASS` (bn-cdn2) is the
 same run with the fixture behind a loopback reverse proxy that serves other
 route names (`/edge/v2/purchases`, `/edge/v2/whoami`) and other body field

@@ -662,6 +662,7 @@ fn open_harness(
         .expect("read retained fixture manifest metadata")
         .artifact;
     let runtime = VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

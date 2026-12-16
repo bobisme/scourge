@@ -1018,6 +1018,7 @@ pub(crate) fn bound_runtime(
     owner: Option<TrustedPrincipalSlot>,
 ) -> VerifierRuntimeAuthority {
     VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),
@@ -1172,6 +1173,7 @@ mod tests {
             wrapper: false,
         };
         let runtime = VerifierRuntimeAuthority {
+            oob: None,
             manifest: ManifestAuthority {
                 revision: manifest.revision(),
                 digest: manifest.digest().clone(),

@@ -10,6 +10,7 @@ mod cancel;
 mod flow;
 #[cfg(feature = "hostile-input")]
 pub mod hostile;
+pub mod oob;
 pub mod passive;
 pub(crate) mod process;
 mod schema;
@@ -1057,6 +1058,12 @@ spec!(MACRO_RUN, "macro_run", "run", "macros-run");
 spec!(MACRO_REPLAY, "macro_replay", "flow", "flows-replay");
 spec!(READ_FLOW, "read_flow", "flow", "flows-show");
 spec!(JOB_STOP, "cancel", "stopped", "jobs-stop");
+// The out-of-band collector (bn-3pt6), outside the section 7.2 argv
+// registry: `teapot/oob.rs`.
+spec!(OOB_STATUS, "oob_status", "status", "oob-status");
+spec!(OOB_MINT, "oob_mint", "label", "oob-mint");
+spec!(OOB_POLL, "oob_poll", "polled", "oob-poll");
+spec!(OOB_EXPORT, "oob_export", "exported", "oob-export");
 
 spec!(
     REQUEST_REFERENCE_VERSION,

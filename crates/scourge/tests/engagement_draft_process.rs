@@ -310,6 +310,7 @@ fn runtime(
         })
         .unwrap();
     VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

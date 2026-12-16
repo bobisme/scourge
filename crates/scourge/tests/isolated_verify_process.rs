@@ -304,6 +304,7 @@ fn runtime(pass: &Path, scratch: &Path, hallpass: HallpassAuthority) -> Verifier
         })
         .unwrap();
     VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

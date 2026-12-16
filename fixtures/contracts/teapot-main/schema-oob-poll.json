@@ -1,0 +1,721 @@
+{
+  "argv": [
+    "--json",
+    "schema",
+    "oob",
+    "poll"
+  ],
+  "exit_code": 0,
+  "output": {
+    "advice": [
+      {
+        "command": "teapot oob poll --help",
+        "level": "info",
+        "message": "teapot oob poll --help",
+        "type": "next"
+      }
+    ],
+    "schema": {
+      "arguments": {
+        "$defs": {
+          "OobPollArgs": {
+            "description": "Arguments of `teapot oob poll`.",
+            "properties": {
+              "label": {
+                "default": null,
+                "description": "Only this label's interactions (one this project minted).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "since": {
+                "default": null,
+                "description": "Only interactions received at or after this time (RFC 3339).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "until": {
+                "default": null,
+                "description": "Only interactions received before this time (RFC 3339).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/OobPollArgs"
+      },
+      "command": "oob poll",
+      "destructive": 1,
+      "effect": "mutating",
+      "error": {
+        "$defs": {
+          "Advice": {
+            "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+            "properties": {
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CommandLine"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The command that acts on this advice, if any."
+              },
+              "level": {
+                "$ref": "#/$defs/AdviceLevel",
+                "description": "Level."
+              },
+              "message": {
+                "description": "One line for people. For `next`, the command itself.",
+                "type": "string"
+              },
+              "type": {
+                "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "level",
+              "type",
+              "message"
+            ],
+            "type": "object"
+          },
+          "AdviceLevel": {
+            "description": "How much an advice entry matters.",
+            "oneOf": [
+              {
+                "const": "info",
+                "description": "Something to know or do next.",
+                "type": "string"
+              },
+              {
+                "const": "warn",
+                "description": "Something probably wrong or guessed.",
+                "type": "string"
+              },
+              {
+                "const": "error",
+                "description": "Something failed (a gate, a partial batch).",
+                "type": "string"
+              }
+            ]
+          },
+          "CommandLine": {
+            "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+            "type": "string"
+          },
+          "ErrorBody": {
+            "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/Exit",
+                "description": "Exit code, 1 to 4."
+              },
+              "fix": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CommandLine"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The command that fixes it."
+              },
+              "message": {
+                "description": "One line for people.",
+                "type": "string"
+              },
+              "missing": {
+                "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "description": "Stable kebab-case reason.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "reason",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Exit": {
+            "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+            "maximum": 4,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "advice": {
+            "items": {
+              "$ref": "#/$defs/Advice"
+            },
+            "type": "array"
+          },
+          "error": {
+            "$ref": "#/$defs/ErrorBody"
+          }
+        },
+        "required": [
+          "error",
+          "advice"
+        ],
+        "type": "object"
+      },
+      "name": "oob.poll",
+      "result": {
+        "$defs": {
+          "Advice": {
+            "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+            "properties": {
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CommandLine"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The command that acts on this advice, if any."
+              },
+              "level": {
+                "$ref": "#/$defs/AdviceLevel",
+                "description": "Level."
+              },
+              "message": {
+                "description": "One line for people. For `next`, the command itself.",
+                "type": "string"
+              },
+              "type": {
+                "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "level",
+              "type",
+              "message"
+            ],
+            "type": "object"
+          },
+          "AdviceLevel": {
+            "description": "How much an advice entry matters.",
+            "oneOf": [
+              {
+                "const": "info",
+                "description": "Something to know or do next.",
+                "type": "string"
+              },
+              {
+                "const": "warn",
+                "description": "Something probably wrong or guessed.",
+                "type": "string"
+              },
+              {
+                "const": "error",
+                "description": "Something failed (a gate, a partial batch).",
+                "type": "string"
+              }
+            ]
+          },
+          "CommandLine": {
+            "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+            "type": "string"
+          },
+          "OobBlind": {
+            "description": "The verdicts on the interactions of the blind checks' labels.\n\nEach interaction is judged once. Only one that arrived after the first\nsend that carried its label and within the scan's window, from an\naddress other than the one the server saw the mint come from, at a\npoint whose control label nothing called by the time the window closed,\nis a finding. Until the window has closed such an interaction is\npending: counted and listed, never a finding, and judged by a later\ncollection.",
+            "properties": {
+              "after_window": {
+                "description": "Arrived after the scan's window (`--oob-window`) from the\nfirst send.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "before_send": {
+                "description": "Arrived before the first send that carried the label.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "control": {
+                "description": "Interactions of a control label (the URL sent in a\nparameter the target ignores).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "decide_after": {
+                "description": "The latest time (RFC 3339, the engine's clock) after which a\ncollection can decide every `pending` interaction; absent when none\nis pending or no pending point has its times.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "doubted": {
+                "default": 0,
+                "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was recorded. They stay findings and still fail `--fail-on`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "doubted_ids": {
+                "description": "Their ids (the first 50). Absent when none.",
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "excluded_egress": {
+                "default": 0,
+                "description": "Of `source_excluded`, those from teapot's own egress address.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "excluded_listed": {
+                "default": 0,
+                "description": "Of `source_excluded`, those from a network of\n`oob.excluded-sources`. With `excluded_egress` it makes\n`source_excluded`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "finding_ids": {
+                "description": "Their ids (the first 50).",
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "findings": {
+                "description": "Distinct findings recorded (a finding found again is merged, not\ncounted twice), however many are listed.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inconclusive": {
+                "description": "The points that could not be decided (the first 50), once\nper label and verdict.",
+                "items": {
+                  "$ref": "#/$defs/OobInconclusive"
+                },
+                "type": "array"
+              },
+              "inconclusive_omitted": {
+                "description": "Entries past the 50 in `inconclusive`. Absent when none.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "judged": {
+                "description": "Interactions judged.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "late": {
+                "description": "Of the findings, those recorded after their scan ended (`late` in\nthe finding's detail).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "no_control": {
+                "description": "The label has no control that was sent with every send\nof it (a label from an older build): it cannot be decided.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "no_send": {
+                "description": "The label was never sent.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path_fetch": {
+                "description": "The point's control label was called too: something on the\npath fetches every URL it sees, so the point cannot be decided.\nInconclusive, never a finding (`inconclusive`).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pending": {
+                "default": 0,
+                "description": "Interactions that would be findings, left undecided because their\npoint's window has not closed (or this collection was filtered or\ncut): a later collection judges them (`inconclusive`, `pending`).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "same_egress": {
+                "description": "At least one interaction came from teapot's own egress\naddress: the target shares it (the same host or NAT), so the blind\nchecks cannot decide there.",
+                "type": "boolean"
+              },
+              "source_excluded": {
+                "description": "From an excluded source (verified only): the address the server saw\nthe mint come from (teapot's own egress, or a target on the same\nhost or behind the same NAT), or a network of\n`oob.excluded-sources`. Inconclusive, never a finding\n(`inconclusive`).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown_source": {
+                "description": "The source address does not read, so it cannot be told from\nteapot's own.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "judged",
+              "findings",
+              "finding_ids",
+              "late",
+              "source_excluded",
+              "before_send",
+              "after_window",
+              "no_send",
+              "unknown_source",
+              "path_fetch",
+              "control",
+              "no_control"
+            ],
+            "type": "object"
+          },
+          "OobDnsQuestion": {
+            "description": "The question of a DNS interaction.",
+            "properties": {
+              "name": {
+                "description": "The query name in master-file form (`\\DDD` for a byte outside\n`!` to `~`); the exact bytes are in `oob export`.",
+                "type": "string"
+              },
+              "qclass": {
+                "description": "The class, as a number (1 is `IN`).",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "qtype": {
+                "description": "The type, as a number.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "transport": {
+                "description": "`udp` or `tcp`.",
+                "type": "string"
+              },
+              "type_name": {
+                "description": "Its mnemonic (`A`, `AAAA`, `TYPE<n>` for the rest).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "qtype",
+              "type_name",
+              "qclass",
+              "transport"
+            ],
+            "type": "object"
+          },
+          "OobInconclusive": {
+            "description": "A blind check's point that could not be decided.",
+            "properties": {
+              "check": {
+                "description": "The check.",
+                "type": "string"
+              },
+              "decide_after": {
+                "description": "`pending` only: when (RFC 3339, the engine's clock) a collection\ncan decide the point: its window has closed and the server has\nstored every interaction of it. Absent when this collection could\nnot decide whatever the time (filtered or cut).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint": {
+                "description": "The endpoint: method and `scheme://host:port/template`.",
+                "type": "string"
+              },
+              "label": {
+                "description": "The label.",
+                "type": "string"
+              },
+              "point": {
+                "description": "The point's id.",
+                "type": "string"
+              },
+              "verdict": {
+                "description": "`source-excluded`, `path-fetch`, `no-control` or `pending`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "verdict",
+              "check",
+              "endpoint",
+              "point",
+              "label"
+            ],
+            "type": "object"
+          },
+          "OobInteraction": {
+            "description": "One interaction, as the project holds it. `head` and `body` are\nstandard base64; `method`, `target` and `host` are for display, and the\nexact bytes are in `head` and in `oob export`.",
+            "properties": {
+              "body": {
+                "description": "The body, chunk framing removed, base64.",
+                "type": "string"
+              },
+              "body_truncated": {
+                "description": "The body was cut.",
+                "type": "boolean"
+              },
+              "cut": {
+                "description": "The text fields the server cut to fit its bounds: `method`,\n`target`, `host`, `sni` or `note`. Each text field is the bytes the\ntarget sent with every byte outside printable ASCII, and `\\` and\n`\"`, escaped (`\\xff`, `\\r`); the exact bytes are in `head` and in\n`oob export`. Absent when none was cut.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dns": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OobDnsQuestion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "For `dns`, the question; `method`, `target`, `head` and\n`body` are empty."
+              },
+              "head": {
+                "description": "The head as received, base64.",
+                "type": "string"
+              },
+              "head_truncated": {
+                "description": "The head was cut.",
+                "type": "boolean"
+              },
+              "host": {
+                "description": "The `Host` header, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "The server's id (a ULID; ids sort in arrival order).",
+                "type": "string"
+              },
+              "label": {
+                "description": "The label it carried.",
+                "type": "string"
+              },
+              "local": {
+                "description": "The listener's address and port.",
+                "type": "string"
+              },
+              "method": {
+                "description": "The method.",
+                "type": "string"
+              },
+              "new": {
+                "description": "True when this poll copied it; false when the project held it.",
+                "type": "boolean"
+              },
+              "no_request": {
+                "default": false,
+                "description": "For `https`, a TLS handshake whose SNI carried the label,\nand no request followed: the request fields and the raw export are\nempty.",
+                "type": "boolean"
+              },
+              "note": {
+                "default": null,
+                "description": "What the server noticed while matching (the path carried\nanother label than the `Host`; a request after the handshake carried\nno known label).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "protocol": {
+                "description": "`http`, `https` or `dns`.",
+                "type": "string"
+              },
+              "raw_len": {
+                "description": "Bytes in the raw export.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "raw_sha256": {
+                "description": "SHA-256 of the raw export, lowercase hex (checked against the\nserver's when it was copied).",
+                "type": "string"
+              },
+              "received_at": {
+                "description": "When its first byte arrived (RFC 3339, UTC, microseconds); for a\nhandshake row, when the server read the TLS `ClientHello`.",
+                "type": "string"
+              },
+              "request_unmatched": {
+                "default": false,
+                "description": "For `https`, a TLS handshake whose SNI carried the label,\nfollowed by a request whose `Host` carried no label the server\nminted (`host` is that `Host`). The request itself is not this\nproject's: the server counts it as unmatched.",
+                "type": "boolean"
+              },
+              "sni": {
+                "default": null,
+                "description": "For `https`, the TLS server name the client sent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "description": "The sender's address and port.",
+                "type": "string"
+              },
+              "source_verified": {
+                "description": "True when the source came over TCP (HTTP, HTTPS, DNS over\nTCP). False for DNS over UDP: the source address is a claim anyone\ncan forge, not proof of who sent it. Also false for a DNS row copied\nbefore teapot kept the transport. Null (`unknown` in text) when the\nserver did not say: an older server.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "target": {
+                "description": "The request target.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "received_at",
+              "protocol",
+              "source",
+              "local",
+              "method",
+              "target",
+              "head",
+              "head_truncated",
+              "body",
+              "body_truncated",
+              "raw_len",
+              "raw_sha256",
+              "new"
+            ],
+            "type": "object"
+          },
+          "OobPolled": {
+            "description": "What `oob poll` did.",
+            "properties": {
+              "blind": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OobBlind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The verdicts on the blind checks' interactions this poll\njudged (labels of scans that ended); absent when it judged none."
+              },
+              "changed": {
+                "description": "Listed with an id the project holds under another label, digest or\nlength: never copied over the stored row. Any makes the poll fail\nits gate (`oob-interaction-changed`, exit 3).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "changed_ids": {
+                "description": "The first of their ids (at most 32).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "copied": {
+                "description": "Copied now.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "foreign": {
+                "description": "Listed under labels this project did not mint (the client is shared\nwith another project): never copied, never shown.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held": {
+                "description": "Held already: the same id, label, SHA-256 and length as the stored\nrow.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "interactions": {
+                "description": "The first of them, oldest first (at most 1000).",
+                "items": {
+                  "$ref": "#/$defs/OobInteraction"
+                },
+                "type": "array"
+              },
+              "listed": {
+                "description": "Interactions the server listed for this project's labels.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "matched": {
+                "description": "Interactions the project holds that match, in all.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "listed",
+              "copied",
+              "held",
+              "changed",
+              "changed_ids",
+              "foreign",
+              "matched",
+              "interactions"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "advice": {
+            "items": {
+              "$ref": "#/$defs/Advice"
+            },
+            "type": "array"
+          },
+          "polled": {
+            "$ref": "#/$defs/OobPolled"
+          }
+        },
+        "required": [
+          "polled",
+          "advice"
+        ],
+        "type": "object"
+      },
+      "streaming": false,
+      "summary": "Copy this project's out-of-band interactions into the project"
+    }
+  }
+}

@@ -305,7 +305,7 @@ fn try_evaluate(
         let carried = saved
             .callback_url
             .as_ref()
-            .is_some_and(|url| url.as_str().contains(minted.token.as_str()));
+            .is_some_and(|url| minted.token.carried_by(url.as_str()));
         if retain_check!(mutation, RoundToken, !carried) {
             causes.push(CallbackCause::CallbackUrlMismatch { flow });
             continue;

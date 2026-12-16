@@ -552,6 +552,19 @@ fn check_config(
                 }
                 configured_intercepts = rows.len();
             }
+            // The out-of-band client (bn-3pt6) dials its server's pinned API,
+            // under the pass, and sends nothing to the target. The collector
+            // checks the server and pin against the operator's binding.
+            "oob.server"
+                if value
+                    .as_str()
+                    .is_some_and(|server| server.starts_with("https://")) => {}
+            "oob.pin" if value.as_str().is_some_and(|pin| pin.starts_with("sha256:")) => {}
+            "oob.client" if value.as_str().is_some_and(|client| !client.is_empty()) => {}
+            "oob.excluded-sources"
+                if value
+                    .as_array()
+                    .is_some_and(|sources| sources.iter().all(Value::is_string)) => {}
             "sessions.default"
                 if value
                     .as_str()

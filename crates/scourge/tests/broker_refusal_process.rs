@@ -90,6 +90,7 @@ fn runtime(root: &Path, manifest: &ManifestRevision) -> VerifierRuntimeAuthority
         LATER_ARTIFACT
     };
     VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

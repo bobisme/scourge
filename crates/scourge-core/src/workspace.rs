@@ -224,6 +224,22 @@ pub struct VerifierRuntimeAuthority {
     /// INV-49). Shared custody explores in the bound project, so it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploration: Option<TeapotProjectAuthority>,
+    /// The operator's `teapot oob serve`, which the verifier's project is a
+    /// client of: the production collector of web.ssrf-callback.v1
+    /// (bn-3pt6). The client's secret is in Teapot, never here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oob: Option<OobAuthority>,
+}
+
+/// The out-of-band server the verifier's project names in its `[oob]`
+/// config.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OobAuthority {
+    /// The server's API origin, `https://HOST:PORT`.
+    pub server: String,
+    /// The API certificate's pin, `sha256:HEX`.
+    pub pin: String,
 }
 
 /// An operator-admitted Hallpass executable and the digest it must keep.
@@ -2300,6 +2316,7 @@ pub(crate) mod runtime_authority_tests {
             })
             .unwrap();
         VerifierRuntimeAuthority {
+            oob: None,
             manifest: ManifestAuthority {
                 revision: manifest.revision(),
                 digest: manifest.digest().clone(),

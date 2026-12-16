@@ -4051,6 +4051,7 @@ requests = 100
         .unwrap()
         .artifact;
     let runtime = VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

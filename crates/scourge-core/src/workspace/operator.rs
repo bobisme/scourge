@@ -53,6 +53,25 @@ struct RawRuntime {
     registry: Option<RawRegistry>,
     #[serde(default)]
     exploration: Option<RawExploration>,
+    #[serde(default)]
+    oob: Option<RawOob>,
+}
+
+/// The operator's `teapot oob serve` (bn-3pt6): the verifier's project
+/// becomes one of its clients and mints and polls the out-of-band labels
+/// of web.ssrf-callback.v1. The worker's exploration project, if it uses
+/// one, has a client of its own.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOob {
+    /// The server's API, `https://HOST:PORT`, as `oob serve` printed it.
+    server: String,
+    /// The API certificate's pin, `sha256:` and 64 lowercase hex digits.
+    pin: String,
+    /// The file holding the secret `oob client add` printed for the
+    /// verifier's client. Read into memory only; Teapot keeps it as a
+    /// session secret.
+    client: PathBuf,
 }
 
 /// The agent's exploration project for an isolated engagement: a Teapot
@@ -243,6 +262,20 @@ pub struct OperatorRuntime {
     pub registry: Option<OperatorRegistry>,
     /// The exploration project of an isolated engagement, when bound.
     pub exploration: Option<ExplorationProject>,
+    /// The operator's out-of-band server, when bound.
+    pub oob: Option<OobBinding>,
+}
+
+/// A checked `[oob]` table: the server, its pin and the verifier client's
+/// secret.
+#[derive(Debug)]
+pub struct OobBinding {
+    pub server: String,
+    pub pin: String,
+    pub secret: Secret,
+    /// The operator's file the secret was read from, so an export can
+    /// redact it without keeping it.
+    pub source: PathBuf,
 }
 
 /// A checked exploration project: canonical paths outside the inspected tree
@@ -292,6 +325,10 @@ const FIELDS: &[&str] = &[
     "also",
     "registry",
     "exploration",
+    "oob",
+    "server",
+    "pin",
+    "client",
     "project",
     "runtime_dir",
     "file",
@@ -746,6 +783,11 @@ pub fn load_runtime(
         .as_ref()
         .map(|exploration| check_exploration(exploration, root, &home, draft))
         .transpose()?;
+    let oob = raw
+        .oob
+        .as_ref()
+        .map(|oob| check_oob(oob, root))
+        .transpose()?;
 
     let owner = match raw.owner {
         None => None,
@@ -925,6 +967,55 @@ pub fn load_runtime(
         verifier_sessions,
         registry,
         exploration,
+        oob,
+    })
+}
+
+/// `oob.server` is `https://HOST:PORT` with no path or credentials;
+/// `oob.pin` is `sha256:` and 64 lowercase hex digits; the client secret
+/// is printable ASCII with no space.
+fn check_oob(raw: &RawOob, root: &Path) -> Result<OobBinding, RuntimeRefusal> {
+    let authority = raw.server.strip_prefix("https://").unwrap_or_default();
+    let port = authority
+        .rsplit_once(':')
+        .and_then(|(host, port)| (!host.is_empty()).then_some(port))
+        .and_then(|port| port.parse::<u16>().ok());
+    if authority.is_empty()
+        || !matches!(port, Some(1..))
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'@' | b'?' | b'#') || !b.is_ascii_graphic())
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            "oob.server",
+            "must be the server's API origin, https://HOST:PORT",
+        ));
+    }
+    let digits = raw.pin.strip_prefix("sha256:").unwrap_or_default();
+    if digits.len() != 64
+        || !digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(refuse(
+            ErrorCode::SchemaInvalid,
+            "oob.pin",
+            "must be sha256: and 64 lowercase hex digits",
+        ));
+    }
+    let source = existing(&raw.client, root, "oob.client", ErrorCode::InputRequired)?;
+    let secret = read_secret(
+        &source,
+        "oob.client",
+        |b| b.is_ascii_graphic(),
+        "must be the client secret oob client add printed",
+    )?;
+    Ok(OobBinding {
+        server: raw.server.clone(),
+        pin: raw.pin.clone(),
+        secret,
+        source,
     })
 }
 

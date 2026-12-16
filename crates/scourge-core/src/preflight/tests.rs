@@ -240,6 +240,7 @@ impl Fixture {
 
     fn runtime(&self) -> VerifierRuntimeAuthority {
         VerifierRuntimeAuthority {
+            oob: None,
             manifest: ManifestAuthority {
                 revision: self.engagement.revision(),
                 digest: self.engagement.digest().clone(),

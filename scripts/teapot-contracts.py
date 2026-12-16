@@ -14,7 +14,9 @@ OUT = ROOT / 'fixtures/contracts/teapot-main'
 COMMANDS = ['version', 'proxy status', 'sessions check', 'requests send', 'flows show',
             'macros run', 'flows replay', 'pass show', 'jobs list', 'jobs stop',
             'rules list', 'intercept status', 'intercept rules list', 'scripts list',
-            'sessions show', 'config list']
+            'sessions show', 'config list',
+            # The out-of-band collector (bn-3pt6); schemas only, no run capture.
+            'oob status', 'oob mint', 'oob poll', 'oob show', 'oob export']
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):

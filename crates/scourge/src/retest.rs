@@ -708,6 +708,7 @@ exit 99
                 .unwrap();
             let never = |name: &str| base.join("never-opened").join(name);
             let runtime = VerifierRuntimeAuthority {
+                oob: None,
                 manifest: ManifestAuthority {
                     revision: manifest.revision(),
                     digest: manifest.digest().clone(),

@@ -61,6 +61,34 @@ the template shape for this class is designed once, together with the recipe,
 against the interaction and poll API Teapot actually ships. Until then a lead
 of this class is refused as an unregistered class, as it was before M3.4.
 
+**Amended 2026-12-16 (bn-3pt6).** Teapot's server is on Teapot main
+(25b14a21b, protocol 2; not released), and it is the production collector:
+
+- Teapot mints the label (§6.3, the second option). A label is 26 lowercase
+  base32 characters that encode 128 bits. Scourge spells the same 128 bits as
+  its 32-hex `Token`, and a URL check accepts either spelling. So `mint` is
+  `mint(round, purpose) -> Callback`: the minted token and Teapot's callback
+  URL. The label's purpose text names the run, the round and the flow.
+- `interactions` polls with `oob poll --since` and keeps the rows in the
+  window. It refuses a poll that reports changed evidence, and fails closed
+  on an interaction other than plain HTTP. It reads each interaction's
+  original bytes with `oob export` and checks them against the length and
+  SHA-256 the poll listed. `probe` is `oob status`: every check passes, and
+  the HTTP listener is bound.
+- The runtime file's `[oob]` table names the server's API, its pin and the
+  file holding the verifier client's secret. `init --runtime` creates the
+  `scourge_oob` session with the secret on standard input, sets `oob.server`,
+  `oob.pin` and `oob.client`, and probes the collector before it binds.
+- The client dials the API under the engine's pass. The pass must list the
+  API, or Teapot refuses the call (`port-not-listed`).
+- The verifier gate admits the `oob.*` settings by shape only. So the
+  collector checks that the project still names the bound server and pin
+  before it mints or reads. A project repointed at another server is
+  refused.
+- Isolation by project (§6.6) holds: a project's poll lists only the labels
+  it minted, so a second project with a client of its own cannot read the
+  verifier's interactions (the pinned `teapot_oob` test).
+
 ### 2. The first class is server-side request forgery with a callback
 
 Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The
@@ -199,6 +227,11 @@ record says which address the target was given.
 8. A health probe that says whether the listener is bound and on which
    address.
 
+Teapot main 25b14a21b gives all eight (2026-12-16). It answers them with
+`oob serve` (1), HTTP, HTTPS and DNS listeners with the label in the path or
+a subdomain (2), labels Teapot mints (3), `oob poll --label` and `--since`
+(5), clients by project (6), `oob export` (7) and `oob status` (8).
+
 ### 7. Numbered mutation checks
 
 | Check | Check removed by the mutant | Killing fixture |
@@ -231,7 +264,7 @@ becomes `frozen`.
 | M3.4d2, bn-2exd | the fixture target's fetch endpoint |
 | M3.4d3, bn-2bzi | the live recipe, the record, the claim class and template, the refusal and the status wiring; blocked by bn-3pt6 (§1, amended) |
 | M3.4e, bn-kcp6 | the §7 fixtures, the mutation suite, the shared-custody badge caveat and `docs/oracles/web.ssrf-callback.v1.md` |
-| M3.4f, bn-3pt6 | the Teapot `oob serve` binding, when it ships |
+| M3.4f, bn-3pt6 | the Teapot `oob serve` binding (§1, amended 2026-12-16) |
 
 ## Consequences
 

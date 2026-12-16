@@ -1128,3 +1128,43 @@ fn websocket_intercept_bounds_are_admitted_only_as_integers() {
         );
     }
 }
+
+#[test]
+fn oob_client_settings_are_admitted_only_in_their_shapes() {
+    let fixture = Fixture::new(false, false);
+    let admitted = [
+        ("oob.server", json!("https://127.0.0.1:9443")),
+        ("oob.pin", json!(format!("sha256:{}", "ab".repeat(32)))),
+        ("oob.client", json!("scourge_oob.client")),
+        ("oob.excluded-sources", json!(["10.0.0.1"])),
+    ];
+    fixture.mutate(CONFIG, |output| {
+        let settings = output["settings"].as_array_mut().unwrap();
+        for (key, value) in &admitted {
+            settings.push(json!({"key": key, "value": value}));
+        }
+    });
+    fixture.check(RequiredEnforcement::None).unwrap();
+
+    for (key, value) in [
+        ("oob.server", json!("http://127.0.0.1:9443")),
+        ("oob.pin", json!("md5:00")),
+        ("oob.client", json!("")),
+        ("oob.excluded-sources", json!("10.0.0.1")),
+        ("oob.listen", json!("0.0.0.0:80")),
+    ] {
+        fixture.reset();
+        fixture.mutate(CONFIG, |output| {
+            output["settings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key": key, "value": value}));
+        });
+        let refused = fixture.check(RequiredEnforcement::None).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            GateRefusalReason::EditableConfiguration,
+            "{key}"
+        );
+    }
+}

@@ -23,6 +23,10 @@ use super::process::{self, OwnedChild};
 
 const PIN: &str = include_str!("../../../../fixtures/contracts/teapot-main/manifest.json");
 const MAX_BINARY: u64 = 384 * 1024 * 1024;
+/// The verifier project's session that holds its oob client secret, and
+/// the secret's reference as `oob.client` names it.
+const OOB_SESSION: &str = "scourge_oob";
+const OOB_CLIENT: &str = "scourge_oob.client";
 pub(super) const VERIFIER_SESSIONS: [&str; 5] = [
     "alice",
     "bob",
@@ -284,6 +288,33 @@ requests = 2000
             None,
         )?;
         self.install_macros(origin, operator_macros)
+    }
+
+    /// Make the verifier's project a client of the operator's
+    /// `teapot oob serve` (bn-3pt6): the client secret goes into the
+    /// `scourge_oob` session on standard input, never in an argv, and the
+    /// `[oob]` config names the server, its pin and that secret.
+    pub(crate) fn bind_oob(&self, server: &str, pin: &str, secret: &str) -> io::Result<()> {
+        process::native(
+            &mut self.command(&[
+                "sessions",
+                "create",
+                OOB_SESSION,
+                "--origin",
+                server,
+                "--secret",
+                "client=-",
+            ]),
+            Some(secret),
+        )?;
+        for (key, value) in [
+            ("oob.server", server),
+            ("oob.pin", pin),
+            ("oob.client", OOB_CLIENT),
+        ] {
+            process::native(&mut self.command(&["config", "set", key, value]), None)?;
+        }
+        Ok(())
     }
 
     /// One Teapot session with all its credentials. The first value goes to

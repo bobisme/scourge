@@ -568,6 +568,28 @@ with `AUTHORITY_REQUIRED` and the advice type `exploration-unbound`; they
 never read the verifier's project instead. A lead with text, `--class`,
 `--property` and `--slot` still works.
 
+For out-of-band verification (`web.ssrf-callback.v1`, not live yet), the
+operator runs Teapot's `teapot oob serve` outside the worker boundary and
+names it in an `[oob]` table. Add the verifier's client with `teapot oob
+client add` before the server starts, and keep the secret it prints in an
+owner-only file:
+
+```toml
+[oob]
+server = "https://203.0.113.7:9443"   # the API address `oob serve` printed
+pin = "sha256:<64 hex digits>"        # the pin `oob serve` printed
+client = "/home/me/scourge-op/creds/oob.client"   # the client secret, 0600
+```
+
+`init --runtime` makes the verifier's project that client: the secret goes
+to Teapot on standard input, in the `scourge_oob` session, and never into an
+argv or the workspace. The verifier's engine dials the server's API under the
+pass, so the pass must list that address and port as a destination.
+`init --runtime` checks that the project reaches the server with the bound
+pin, and fails with `DEPENDENCY_UNAVAILABLE` if it does not. The worker's
+exploration project, if it uses the server, needs a client of its own: a
+project reads only the labels it minted.
+
 A target that sets cookies on its answers, such as a CSRF cookie
 (`Set-Cookie: _csrf=...`), is fine: Teapot keeps the cookie and tracks the
 token in the verifier session, and verify accepts that as the target's own

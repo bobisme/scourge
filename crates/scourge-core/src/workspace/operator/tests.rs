@@ -181,3 +181,76 @@ fn a_header_credential_carries_its_scheme_and_stays_redacted() {
         "credentials.alice_verify.header"
     );
 }
+
+#[test]
+fn an_oob_table_names_its_fields_and_refuses_unknown_ones() {
+    let table = "\n[oob]\nserver = \"https://127.0.0.1:9443\"\npin = \"sha256:00\"\nclient = \"/srv/op/oob.client\"\n";
+    assert_eq!(path_of(&format!("{BASE}{table}")), "ok");
+    assert_eq!(
+        path_of(&format!("{BASE}{}", table.replace("server", "api"))),
+        "oob.*"
+    );
+    assert_eq!(
+        path_of(&format!(
+            "{BASE}{}",
+            table.replace("pin = \"sha256:00\"\n", "")
+        )),
+        "oob"
+    );
+}
+
+#[test]
+fn an_oob_binding_is_an_https_api_a_sha256_pin_and_an_owner_only_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let root = base.join("tree");
+    fs::create_dir(&root).unwrap();
+    let client = base.join("oob.client");
+    fs::write(&client, "secret-value-0123\n").unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let raw = |server: &str, pin: &str, client: &Path| RawOob {
+        server: server.to_owned(),
+        pin: pin.to_owned(),
+        client: client.to_owned(),
+    };
+
+    let bound = check_oob(&raw("https://127.0.0.1:9443", &pin, &client), &root).unwrap();
+    assert_eq!(bound.server, "https://127.0.0.1:9443");
+    assert_eq!(bound.pin, pin);
+    assert_eq!(bound.secret.expose(), "secret-value-0123");
+    assert_eq!(bound.source, client);
+    assert!(!format!("{bound:?}").contains("secret-value"));
+
+    for server in [
+        "http://127.0.0.1:9443",
+        "https://127.0.0.1",
+        "https://127.0.0.1:0",
+        "https://:9443",
+        "https://127.0.0.1:9443/",
+        "https://user@127.0.0.1:9443",
+        "https://127.0.0.1:9443?x",
+    ] {
+        let refused = check_oob(&raw(server, &pin, &client), &root).unwrap_err();
+        assert_eq!(refused.refusal.field, "oob.server", "{server}");
+    }
+    for pin in [
+        "sha256:00".to_owned(),
+        format!("sha256:{}", "AB".repeat(32)),
+        "ab".repeat(32),
+    ] {
+        let refused = check_oob(&raw("https://127.0.0.1:9443", &pin, &client), &root).unwrap_err();
+        assert_eq!(refused.refusal.field, "oob.pin", "{pin}");
+    }
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o640)).unwrap();
+    let refused = check_oob(&raw("https://127.0.0.1:9443", &pin, &client), &root).unwrap_err();
+    assert_eq!(
+        (refused.code, refused.refusal.field.as_str()),
+        (ErrorCode::AuthorityRequired, "oob.client")
+    );
+    let inside = root.join("oob.client");
+    fs::write(&inside, "x").unwrap();
+    let refused = check_oob(&raw("https://127.0.0.1:9443", &pin, &inside), &root).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::AuthorityRequired);
+}

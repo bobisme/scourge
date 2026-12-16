@@ -642,7 +642,10 @@ def capture_interrupted(ctx: Context) -> str:
             f"steps {step_summary(steps)}")
     require(all(original is None for step in steps for original in step["originals"]),
             "an original was linked before recovery")
-    require(not [item for item in shown["cleanup"] if item["unresolved"]],
+    # The final round's primary is held for the reproduction (bn-23m6), so
+    # it stays owed while the run is open; nothing else is.
+    require(not [item for item in shown["cleanup"]
+                 if item["unresolved"] and not item.get("held")],
             f"cleanup owed {shown['cleanup']}")
     require(lead_status(ctx, lead) == (None, None), "a verdict exists before recovery")
     sent = instruments(ctx)

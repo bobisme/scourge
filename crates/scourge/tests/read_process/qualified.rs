@@ -51,6 +51,7 @@ fn bind(
     pin: ManifestArtifactPin,
 ) -> BoundWorkspace {
     let runtime = VerifierRuntimeAuthority {
+        oob: None,
         manifest: ManifestAuthority {
             revision: manifest.revision(),
             digest: manifest.digest().clone(),

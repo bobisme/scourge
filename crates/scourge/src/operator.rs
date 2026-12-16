@@ -246,6 +246,17 @@ pub(crate) fn init(
             "Could not provision the verifier's Teapot project and sessions.",
         );
     }
+    if let Some(oob) = &runtime.oob
+        && instrument
+            .bind_oob(&oob.server, &oob.pin, oob.secret.expose())
+            .is_err()
+    {
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "Could not make the verifier's Teapot project a client of the oob server.",
+        );
+    }
     let engine = match instrument
         .start_detached()
         .and_then(|pid| instrument.ready(pid))
@@ -314,7 +325,12 @@ pub(crate) fn init(
         .credentials
         .iter()
         .map(|credential| credential.source.clone())
+        .chain(runtime.oob.iter().map(|oob| oob.source.clone()))
         .collect();
+    bound.oob = runtime.oob.as_ref().map(|oob| workspace::OobAuthority {
+        server: oob.server.clone(),
+        pin: oob.pin.clone(),
+    });
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| (error.code(), None))
         .and_then(|adapter| {
@@ -335,6 +351,21 @@ pub(crate) fn init(
                 .unwrap_or(
                     "The verifier's Teapot engine did not pass the verifier readiness checks.",
                 ),
+        );
+    }
+    // The oob client dials its server through the pass: a pass that does
+    // not list the server's API, or a server that answers with another pin,
+    // is found here rather than in a run (bn-3pt6).
+    if runtime.oob.is_some()
+        && scourge_core::collector::bound(&bound, "bind")
+            .and_then(|collector| scourge_core::collector::ready(collector.as_ref()))
+            .is_err()
+    {
+        let _ = instrument.stop();
+        return setup_failure(
+            &context,
+            ErrorCode::DependencyUnavailable,
+            "The verifier's Teapot project could not reach the oob server: the pass must list the server's API, and the server must answer with the bound pin.",
         );
     }
     let authority = Authority {
@@ -405,6 +436,7 @@ fn success(
                 .verifier_runtime
                 .get(name)
                 .map(|bound| bound.target_isolation),
+            "oob_server": runtime.oob.as_ref().map(|oob| oob.server.as_str()),
             "exploration_project": runtime
                 .exploration
                 .as_ref()

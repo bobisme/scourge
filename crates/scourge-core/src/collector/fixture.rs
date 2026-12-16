@@ -19,7 +19,10 @@ use std::{
 
 use time::OffsetDateTime;
 
-use super::{Collector, CollectorError, Interaction, Protocol, Reachability, Token, Window};
+use super::{
+    Callback, Collector, CollectorError, Interaction, OsEntropy, Protocol, Purpose, Reachability,
+    Token, TokenMint, Window,
+};
 use crate::canonical::Sha256Digest;
 
 /// The longest request head kept, in bytes.
@@ -32,6 +35,7 @@ const REPLY: &[u8] = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnectio
 /// A running fixture collector. Dropping it stops the listener.
 pub struct FixtureCollector {
     address: SocketAddr,
+    mint: TokenMint<OsEntropy>,
     log: Arc<Mutex<Vec<Interaction>>>,
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -51,6 +55,7 @@ impl FixtureCollector {
         };
         Ok(Self {
             address,
+            mint: TokenMint::new(OsEntropy),
             log,
             stopped,
             thread: Some(thread),
@@ -60,6 +65,12 @@ impl FixtureCollector {
     /// The listener's address.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The URL that carries `token`, minted here or not: a fixture can place
+    /// a token from an earlier run.
+    pub fn callback_url(&self, token: &Token) -> String {
+        format!("http://{}/t/{token}", self.address)
     }
 
     /// Stop listening. The probe then fails, as for a dead collector.
@@ -94,8 +105,10 @@ impl Drop for FixtureCollector {
 }
 
 impl Collector for FixtureCollector {
-    fn callback_url(&self, token: &Token) -> String {
-        format!("http://{}/t/{token}", self.address)
+    fn mint(&mut self, round: u64, purpose: Purpose) -> Result<Callback, CollectorError> {
+        let minted = self.mint.mint(round, purpose)?;
+        let url = self.callback_url(&minted.token);
+        Ok(Callback { minted, url })
     }
 
     fn interactions(&self, window: Window) -> Result<Vec<Interaction>, CollectorError> {
