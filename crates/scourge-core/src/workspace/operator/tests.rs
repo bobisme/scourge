@@ -200,6 +200,81 @@ fn an_oob_table_names_its_fields_and_refuses_unknown_ones() {
 }
 
 #[test]
+fn oob_excluded_sources_are_ip_addresses() {
+    let table = "\n[oob]\nserver = \"https://127.0.0.1:9443\"\npin = \"sha256:00\"\nclient = \"/srv/op/oob.client\"\n";
+    assert_eq!(
+        path_of(&format!(
+            "{BASE}{table}excluded_sources = [\"203.0.113.7\", \"2001:db8::7\"]\n"
+        )),
+        "ok"
+    );
+    assert_eq!(
+        path_of(&format!(
+            "{BASE}{table}excluded_sources = \"203.0.113.7\"\n"
+        )),
+        "oob.excluded_sources"
+    );
+
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let root = base.join("tree");
+    fs::create_dir(&root).unwrap();
+    let client = base.join("oob.client");
+    fs::write(&client, "secret-value-0123\n").unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
+    let raw = |sources: &[&str]| RawOob {
+        server: "https://127.0.0.1:9443".to_owned(),
+        pin: format!("sha256:{}", "ab".repeat(32)),
+        client: client.clone(),
+        excluded_sources: sources.iter().map(|source| (*source).to_owned()).collect(),
+    };
+    let bound = check_oob(&raw(&["203.0.113.7", "2001:db8::7", "203.0.113.7"]), &root).unwrap();
+    assert_eq!(
+        bound.excluded_sources,
+        vec![
+            "203.0.113.7".parse::<std::net::IpAddr>().unwrap(),
+            "2001:db8::7".parse().unwrap(),
+        ],
+        "each entry is parsed once"
+    );
+    for source in ["203.0.113.7:80", "example.com", "", "10.0.0.0/8"] {
+        let refused = check_oob(&raw(&[source]), &root).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.refusal.field.as_str()),
+            (ErrorCode::SchemaInvalid, "oob.excluded_sources"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn an_oob_authority_without_excluded_sources_keeps_its_stored_bytes() {
+    let authority = crate::workspace::OobAuthority {
+        server: "https://127.0.0.1:9443".to_owned(),
+        pin: format!("sha256:{}", "ab".repeat(32)),
+        excluded_sources: Vec::new(),
+    };
+    let stored = serde_json::to_string(&authority).unwrap();
+    assert!(!stored.contains("excluded_sources"), "{stored}");
+    let earlier: crate::workspace::OobAuthority = serde_json::from_str(&stored).unwrap();
+    assert_eq!(earlier, authority);
+    let listed = crate::workspace::OobAuthority {
+        excluded_sources: vec!["203.0.113.7".parse().unwrap()],
+        ..authority
+    };
+    let stored = serde_json::to_string(&listed).unwrap();
+    assert!(
+        stored.contains("\"excluded_sources\":[\"203.0.113.7\"]"),
+        "{stored}"
+    );
+    assert_eq!(
+        serde_json::from_str::<crate::workspace::OobAuthority>(&stored).unwrap(),
+        listed
+    );
+}
+
+#[test]
 fn an_oob_binding_is_an_https_api_a_sha256_pin_and_an_owner_only_secret() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
@@ -214,6 +289,7 @@ fn an_oob_binding_is_an_https_api_a_sha256_pin_and_an_owner_only_secret() {
         server: server.to_owned(),
         pin: pin.to_owned(),
         client: client.to_owned(),
+        excluded_sources: Vec::new(),
     };
 
     let bound = check_oob(&raw("https://127.0.0.1:9443", &pin, &client), &root).unwrap();
@@ -222,6 +298,7 @@ fn an_oob_binding_is_an_https_api_a_sha256_pin_and_an_owner_only_secret() {
     assert_eq!(bound.secret.expose(), "secret-value-0123");
     assert_eq!(bound.source, client);
     assert!(!format!("{bound:?}").contains("secret-value"));
+    assert!(bound.excluded_sources.is_empty());
 
     for server in [
         "http://127.0.0.1:9443",

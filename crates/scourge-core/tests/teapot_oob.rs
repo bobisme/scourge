@@ -238,6 +238,7 @@ fn the_teapot_collector_reads_only_its_own_projects_labels() {
     let binding = OobAuthority {
         server: format!("https://{}", serve.api),
         pin: serve.pin.clone(),
+        excluded_sources: Vec::new(),
     };
     // A project that names another server or pin than the operator bound
     // is refused before anything is minted or read.

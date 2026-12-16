@@ -204,6 +204,8 @@ pub(crate) enum DispatchPrincipal {
     Owner,
     Other,
     Anonymous,
+    /// The outbound-fetch template's `actor` slot principal.
+    Actor,
 }
 
 /// The compiled round recipe a frozen experiment names through its oracle.
@@ -214,6 +216,9 @@ pub(crate) enum Recipe {
     /// `web.forbidden-state-change.v1`: one plant, three writes, three owner
     /// reads.
     StateChange,
+    /// `web.ssrf-callback.v1`: the actor's fetch route, observed through the
+    /// bound out-of-band collector (docs/adr/out-of-band-observer.md §4).
+    OutboundFetch,
 }
 
 impl Recipe {
@@ -228,6 +233,9 @@ impl Recipe {
         match (oracle.id.as_str(), oracle.version.as_str()) {
             (crate::verification::registry::ORACLE_ID, "1") => Ok(Self::ObjectRead),
             (crate::verification::state_change::registry::ORACLE_ID, "1") => Ok(Self::StateChange),
+            (crate::verification::ssrf_callback::registry::ORACLE_ID, "1") => {
+                Ok(Self::OutboundFetch)
+            }
             _ => Err(RegistryError::Unsupported),
         }
     }
@@ -245,6 +253,7 @@ impl Recipe {
         match self {
             Self::ObjectRead => ROUND_DISPATCHES,
             Self::StateChange => STATE_CHANGE_DISPATCHES,
+            Self::OutboundFetch => OUTBOUND_FETCH_DISPATCHES,
         }
     }
 }
@@ -426,6 +435,53 @@ pub(crate) const STATE_CHANGE_DISPATCHES: &[DispatchSpec] = &[
     },
 ];
 
+/// The outbound-fetch round (docs/adr/out-of-band-observer.md §4): the
+/// actor's identity probes, the verifier's anonymous request to the probe
+/// token's callback URL (K), the baseline and stimulus fetches, and a cleanup
+/// step that sends nothing, since a fetch plants nothing.
+pub(crate) const OUTBOUND_FETCH_DISPATCHES: &[DispatchSpec] = &[
+    DispatchSpec {
+        flow: "I1",
+        principal: DispatchPrincipal::Actor,
+        actions: 1,
+        confirm_reads: 0,
+    },
+    DispatchSpec {
+        flow: "K",
+        principal: DispatchPrincipal::Anonymous,
+        actions: 1,
+        confirm_reads: 0,
+    },
+    DispatchSpec {
+        flow: "B",
+        principal: DispatchPrincipal::Actor,
+        actions: 1,
+        confirm_reads: 0,
+    },
+    DispatchSpec {
+        flow: "S",
+        principal: DispatchPrincipal::Actor,
+        actions: 1,
+        confirm_reads: 0,
+    },
+    DispatchSpec {
+        flow: "I2",
+        principal: DispatchPrincipal::Actor,
+        actions: 1,
+        confirm_reads: 0,
+    },
+    DispatchSpec {
+        flow: "C",
+        principal: DispatchPrincipal::Actor,
+        actions: 0,
+        confirm_reads: 0,
+    },
+];
+
+/// One frozen experiment's executable registration. What every recipe
+/// shares sits here; what only a property recipe or only the outbound-fetch
+/// recipe has sits in [`OperationsPart`], so neither is ever filled with the
+/// other's data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RegisteredOperations {
     pub recipe: Recipe,
@@ -433,9 +489,40 @@ pub(crate) struct RegisteredOperations {
     /// The binding's pinned operator-entries digest, only when operator
     /// entries extend the compiled table. Built-in-only records carry none.
     pub operator_registry_digest: Option<Sha256Digest>,
+    pub anonymous_session: SessionName,
+    /// The identity probe route (`GET`).
+    pub identity_path: String,
+    pub part: OperationsPart,
+}
+
+/// The recipe-specific half of [`RegisteredOperations`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OperationsPart {
+    /// A private-object-read or state-change experiment's property.
+    Property(Box<PropertyOperations>),
+    /// An outbound-fetch experiment's fetch route (bn-3qqc).
+    Outbound(OutboundOperations),
+}
+
+/// What an outbound-fetch round sends: the actor's session, the registry
+/// fetch route the engagement's `[fetch.LABEL]` names, and where the identity
+/// probe names its subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutboundOperations {
+    pub actor_session: SessionName,
+    /// The engagement fetch's operation, `operation.NAME.fetch`.
+    pub fetch_operation: crate::engagement::OperationRef,
+    /// The registry's `fetches.NAME` route.
+    pub fetch: crate::operator_registry::Fetch,
+    /// The identity subject's JSON pointer in the identity response.
+    pub identity_subject: String,
+}
+
+/// What a property recipe plants, reads, writes and removes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PropertyOperations {
     pub owner_session: SessionName,
     pub other_session: SessionName,
-    pub anonymous_session: SessionName,
     pub collection: String,
     /// The request grammar of the property's resource.
     pub shape: Shape,
@@ -449,8 +536,6 @@ pub(crate) struct RegisteredOperations {
     pub confirm_path: String,
     /// Other read routes to the same objects, in registry order.
     pub alternates: Vec<String>,
-    /// The identity probe route (`GET`).
-    pub identity_path: String,
     /// Passive Teapot dry-run probe only. Execution never replays this mutable macro.
     pub macro_name: WireText,
     pub fields: Vec<FieldSpec>,
@@ -947,6 +1032,11 @@ impl RegisteredOperations {
             return Err(RegistryError::EngagementMismatch);
         }
         let registry = Registry::of(manifest);
+        // An outbound-fetch experiment binds a fetch route, never a
+        // property (bn-24uj).
+        if experiment.fetch.is_some() {
+            return Self::resolve_outbound(experiment, manifest, &registry);
+        }
         let binding = experiment
             .property
             .as_ref()
@@ -967,6 +1057,9 @@ impl RegisteredOperations {
         validate_property(property, spec)?;
         let mut shape = spec.shape.clone();
         let recipe = Recipe::of(experiment)?;
+        if recipe == Recipe::OutboundFetch {
+            return Err(RegistryError::Unsupported);
+        }
         // The run reads through the route its frozen `read` slot names: the
         // property's own read, or a route the lead chose (bn-b9xy). Either
         // way it must be one this registry documents for the resource, so
@@ -1010,23 +1103,99 @@ impl RegisteredOperations {
             recipe,
             registry_digest: registry.digest(),
             operator_registry_digest: registry.operator_digest(),
-            owner_session: instrument_session(session(owner))?,
-            other_session: instrument_session(session(other))?,
-            anonymous_session: ANONYMOUS_SESSION
-                .parse()
-                .map_err(|_| RegistryError::Session)?,
-            collection: spec.collection.clone(),
-            shape,
-            read_path,
-            confirm_path: spec.shape.item.clone(),
-            alternates,
+            anonymous_session: anonymous_session()?,
             identity_path: registry.identity_path.clone(),
-            macro_name: spec
-                .macro_name
-                .parse()
-                .map_err(|_| RegistryError::Unsupported)?,
-            fields: spec.fields.clone(),
+            part: OperationsPart::Property(Box::new(PropertyOperations {
+                owner_session: instrument_session(session(owner))?,
+                other_session: instrument_session(session(other))?,
+                collection: spec.collection.clone(),
+                shape,
+                read_path,
+                confirm_path: spec.shape.item.clone(),
+                alternates,
+                macro_name: spec
+                    .macro_name
+                    .parse()
+                    .map_err(|_| RegistryError::Unsupported)?,
+                fields: spec.fields.clone(),
+            })),
         })
+    }
+
+    /// The outbound-fetch branch of [`Self::resolve`]: the experiment's fetch
+    /// binding must be the retained engagement's `[fetch.LABEL]`, byte for
+    /// byte, and its operation must name a fetch route of the bound registry.
+    fn resolve_outbound(
+        experiment: &FrozenExperiment,
+        manifest: &ManifestRevision,
+        registry: &Registry,
+    ) -> Result<Self, RegistryError> {
+        let recipe = Recipe::of(experiment)?;
+        let binding = experiment
+            .fetch
+            .as_ref()
+            .ok_or(RegistryError::Unsupported)?;
+        if recipe != Recipe::OutboundFetch || experiment.property.is_some() {
+            return Err(RegistryError::Unsupported);
+        }
+        let declared = manifest
+            .fetches()
+            .get(&binding.label)
+            .ok_or(RegistryError::EngagementMismatch)?;
+        let declared_bytes = canonical::to_vec(declared).map_err(|_| RegistryError::Unsupported)?;
+        if declared.operation != binding.operation
+            || Sha256Digest::of(&declared_bytes) != binding.digest
+        {
+            return Err(RegistryError::EngagementMismatch);
+        }
+        validate_slot(
+            experiment,
+            crate::template::FETCH_SLOT,
+            declared.operation.as_str(),
+        )?;
+        let fetch = crate::engagement::fetch_name(&declared.operation)
+            .and_then(|name| manifest.operator_registry()?.fetches.get(name))
+            .ok_or(RegistryError::Unsupported)?;
+        let actor = principal(experiment, crate::template::ACTOR_SLOT)?;
+        validate_probe(actor)?;
+        Ok(Self {
+            recipe,
+            registry_digest: registry.digest(),
+            operator_registry_digest: registry.operator_digest(),
+            anonymous_session: anonymous_session()?,
+            identity_path: registry.identity_path.clone(),
+            part: OperationsPart::Outbound(OutboundOperations {
+                actor_session: instrument_session(session(actor))?,
+                fetch_operation: declared.operation.clone(),
+                fetch: fetch.clone(),
+                identity_subject: registry.identity_subject.clone(),
+            }),
+        })
+    }
+
+    /// The property half, for a property recipe.
+    pub(crate) fn property(&self) -> Result<&PropertyOperations, RegistryError> {
+        match &self.part {
+            OperationsPart::Property(property) => Ok(property.as_ref()),
+            OperationsPart::Outbound(_) => Err(RegistryError::Unsupported),
+        }
+    }
+
+    /// The outbound half, for the outbound-fetch recipe.
+    pub(crate) fn outbound(&self) -> Result<&OutboundOperations, RegistryError> {
+        match &self.part {
+            OperationsPart::Outbound(outbound) => Ok(outbound),
+            OperationsPart::Property(_) => Err(RegistryError::Unsupported),
+        }
+    }
+
+    /// The property half, for a test that changes the request grammar.
+    #[cfg(test)]
+    pub(crate) fn property_mut(&mut self) -> &mut PropertyOperations {
+        match &mut self.part {
+            OperationsPart::Property(property) => property.as_mut(),
+            OperationsPart::Outbound(_) => panic!("an outbound-fetch registration has no property"),
+        }
     }
 
     pub fn dispatch_spec(&self, flow: &str) -> Option<DispatchSpec> {
@@ -1037,7 +1206,9 @@ impl RegisteredOperations {
     /// step's setup steps (M3.7) counted as owner actions of that step, so
     /// admission, the plan and execution all count every send.
     pub(crate) fn dispatches(&self) -> Vec<DispatchSpec> {
-        let setup = self.shape.setup.len() as u64;
+        let setup = self
+            .property()
+            .map_or(0, |property| property.shape.setup.len() as u64);
         self.recipe
             .dispatches()
             .iter()
@@ -1058,18 +1229,30 @@ impl RegisteredOperations {
         self.dispatches().iter().map(DispatchSpec::sends).sum()
     }
 
-    pub fn session(&self, principal: DispatchPrincipal) -> &SessionName {
-        match principal {
-            DispatchPrincipal::Owner => &self.owner_session,
-            DispatchPrincipal::Other => &self.other_session,
-            DispatchPrincipal::Anonymous => &self.anonymous_session,
+    /// The session a dispatch principal sends with; `None` for a principal
+    /// this recipe does not have.
+    pub fn session(&self, principal: DispatchPrincipal) -> Option<&SessionName> {
+        match (principal, &self.part) {
+            (DispatchPrincipal::Anonymous, _) => Some(&self.anonymous_session),
+            (DispatchPrincipal::Owner, OperationsPart::Property(property)) => {
+                Some(&property.owner_session)
+            }
+            (DispatchPrincipal::Other, OperationsPart::Property(property)) => {
+                Some(&property.other_session)
+            }
+            (DispatchPrincipal::Actor, OperationsPart::Outbound(outbound)) => {
+                Some(&outbound.actor_session)
+            }
+            _ => None,
         }
     }
 
     pub fn request_bound(&self, round_count: u64) -> Option<(u64, u64)> {
         let per_round = self.dispatches().iter().try_fold(0_u64, |total, spec| {
             let per_action = match spec.principal {
-                DispatchPrincipal::Owner | DispatchPrincipal::Other => 3_u64,
+                DispatchPrincipal::Owner | DispatchPrincipal::Other | DispatchPrincipal::Actor => {
+                    3_u64
+                }
                 DispatchPrincipal::Anonymous => 1_u64,
             };
             total.checked_add(spec.sends().checked_mul(per_action)?)
@@ -1235,6 +1418,12 @@ fn validate_probe(principal: &BoundPrincipal) -> Result<(), RegistryError> {
         return Err(RegistryError::Unsupported);
     }
     Ok(())
+}
+
+fn anonymous_session() -> Result<SessionName, RegistryError> {
+    ANONYMOUS_SESSION
+        .parse()
+        .map_err(|_| RegistryError::Session)
 }
 
 fn session(principal: &BoundPrincipal) -> &str {

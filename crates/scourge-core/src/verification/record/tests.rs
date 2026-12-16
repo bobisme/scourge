@@ -712,6 +712,9 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
             | RoundFlow::R1
             | RoundFlow::W3
             | RoundFlow::R3 => unreachable!("a read round has no state-change flows"),
+            RoundFlow::K | RoundFlow::B | RoundFlow::S => {
+                unreachable!("a read round has no outbound-fetch flows")
+            }
         };
         let artifact = original.then(|| {
             let bytes = if matches!(case, F2Case::MalformedRetained) && contract == RoundFlow::F2 {
@@ -806,6 +809,7 @@ fn fixture_with_experiment(case: F2Case, experiment: FrozenExperiment) -> Fixtur
             completed_cleanup(CleanupObjectRole::Primary, "primary", primary_cleanup_flow),
             completed_cleanup(CleanupObjectRole::Control, "control", control_cleanup_flow),
         ],
+        callback: None,
     };
     Fixture {
         evidence,
@@ -4867,6 +4871,7 @@ fn a_removal_is_named_by_the_key_its_plant_response_gives_so_replay_agrees() {
             key,
             removal_flow.clone(),
         )],
+        callback: None,
     };
     for (body, key) in [
         (

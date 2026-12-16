@@ -396,6 +396,7 @@ fn assert_public_execution_rejection(
         teapot,
         evidence,
         &origin,
+        None,
     );
     let observed_effects = effects.snapshot();
     let store = fixture.store.borrow();

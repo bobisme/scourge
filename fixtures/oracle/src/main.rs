@@ -1412,6 +1412,7 @@ impl Harness {
             &self.teapot,
             &self.evidence,
             &self.runtime.origin,
+            None,
         );
         Ok((acceptance, execution))
     }

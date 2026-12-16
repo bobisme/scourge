@@ -1,5 +1,7 @@
-//! Effectful acquisition for the frozen private-object-read and
-//! forbidden-state-change rounds.
+//! Effectful acquisition for the frozen private-object-read,
+//! forbidden-state-change and outbound-fetch rounds. An outbound-fetch round
+//! also reads the operator's bound out-of-band collector and retains every
+//! interaction it reports (bn-3qqc).
 //!
 //! The caller supplies no request grammar, observations, or verdict.  Request
 //! shapes come from the compiled operation registry after it binds the exact
@@ -8,13 +10,18 @@
 //! step reports (including login and retry flows) is read by exact ID and
 //! attached to one Investigation capture.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    net::IpAddr,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::{
     canonical::{self, Sha256Digest},
+    collector::{Callback, Collector, CollectorError, Interaction, Purpose, Window},
     domain::{CleanupObjectOutcome, CleanupObjectRole, CleanupOwnership, RunCleanup, RunStep},
     engagement::{ManifestRevision, VersionRef},
     evidence::{Capture, CaptureHandle, Completion, Evidence, EvidenceError, Finalized},
@@ -30,6 +37,7 @@ use crate::{
         passive::PassiveError,
     },
     template::{FrozenExperiment, Method},
+    verification::ssrf_callback::{CallbackObservations, SavedCallbackFlow, SavedInteraction},
     wire::{
         Artifact, Cleanup, Completeness, Custody, Effect, Enforcement, EnvironmentKind, ErrorCode,
         Flow, GitCommit, Instrument, OracleResult, RetestMode, RoundPhase, Strength, Target,
@@ -47,7 +55,10 @@ use dispatch_failure::DispatchFailureAuthority;
 /// The first twelve are the private-object-read round. `W2` to `R3` are the
 /// flows only the state-change round has; its identity probes, plant and
 /// cleanup reuse `I1`, `I2`, `P`, `I3`, `I4` and `C`, which sit at the same
-/// round positions in both frozen orders.
+/// round positions in both frozen orders. `K`, `B` and `S` are the
+/// outbound-fetch round's own flows; it reuses `I1`, `I2` and `C` at its own
+/// positions (`[I1, K, B, S, I2, C]`), so its step numbers depend on the
+/// recipe (bn-3qqc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RoundFlow {
     I1,
@@ -68,6 +79,13 @@ pub enum RoundFlow {
     R1,
     W3,
     R3,
+    /// The verifier's anonymous request to the probe token's callback URL.
+    K,
+    /// The baseline fetch: the registry's benign URL, Tb where the route
+    /// ignores it.
+    B,
+    /// The stimulus fetch: Ts's callback URL in the URL field.
+    S,
 }
 
 impl RoundFlow {
@@ -102,6 +120,20 @@ impl RoundFlow {
         Self::C,
     ];
 
+    /// The `web.ssrf-callback.v1` acquisition order (bn-3qqc): the actor's
+    /// identity probes around K, B and S, then a cleanup step that sends
+    /// nothing.
+    pub const OUTBOUND_FETCH: [Self; 6] = [Self::I1, Self::K, Self::B, Self::S, Self::I2, Self::C];
+
+    /// The frozen order of the round `recipe` runs.
+    pub(crate) const fn order(recipe: Recipe) -> &'static [Self] {
+        match recipe {
+            Recipe::ObjectRead => &Self::REQUIRED,
+            Recipe::StateChange => &Self::STATE_CHANGE,
+            Recipe::OutboundFetch => &Self::OUTBOUND_FETCH,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::I1 => "I1",
@@ -122,42 +154,80 @@ impl RoundFlow {
             Self::R1 => "R1",
             Self::W3 => "W3",
             Self::R3 => "R3",
+            Self::K => "K",
+            Self::B => "B",
+            Self::S => "S",
         }
     }
 
-    /// The flow with this frozen name in either round.
+    /// The flow with this frozen name in any round.
     pub(crate) fn named(name: &str) -> Option<Self> {
         Self::REQUIRED
             .into_iter()
             .chain(Self::STATE_CHANGE)
+            .chain(Self::OUTBOUND_FETCH)
             .find(|flow| flow.as_str() == name)
     }
 
-    /// The flow's position in its own frozen round. Both orders have twelve
-    /// flows and agree on every flow they share, so one step number names
-    /// one round position whichever recipe the run executes.
-    const fn round_index(self) -> u64 {
-        match self {
-            Self::I1 => 0,
-            Self::I2 => 1,
-            Self::P => 2,
-            Self::P2 | Self::W2 => 3,
-            Self::F0 | Self::R2 => 4,
-            Self::F1 | Self::W1 => 5,
-            Self::F2 | Self::R1 => 6,
-            Self::F3 | Self::W3 => 7,
-            Self::F4 | Self::R3 => 8,
-            Self::I3 => 9,
-            Self::I4 => 10,
-            Self::C => 11,
+    /// The flow's position in the round `recipe` runs. The read and
+    /// state-change orders have twelve flows and agree on every flow they
+    /// share, so for them one step number names one round position whichever
+    /// of the two the run executes, exactly as before the outbound-fetch
+    /// round. That round has its own six positions. `None` for a flow the
+    /// recipe's round does not have.
+    const fn round_index(self, recipe: Recipe) -> Option<u64> {
+        match recipe {
+            Recipe::ObjectRead | Recipe::StateChange => match self {
+                Self::I1 => Some(0),
+                Self::I2 => Some(1),
+                Self::P => Some(2),
+                Self::P2 | Self::W2 => Some(3),
+                Self::F0 | Self::R2 => Some(4),
+                Self::F1 | Self::W1 => Some(5),
+                Self::F2 | Self::R1 => Some(6),
+                Self::F3 | Self::W3 => Some(7),
+                Self::F4 | Self::R3 => Some(8),
+                Self::I3 => Some(9),
+                Self::I4 => Some(10),
+                Self::C => Some(11),
+                Self::K | Self::B | Self::S => None,
+            },
+            Recipe::OutboundFetch => match self {
+                Self::I1 => Some(0),
+                Self::K => Some(1),
+                Self::B => Some(2),
+                Self::S => Some(3),
+                Self::I2 => Some(4),
+                Self::C => Some(5),
+                _ => None,
+            },
         }
     }
 
-    pub(crate) fn step_number(self, round: u64) -> Option<u64> {
+    /// The step number of this flow in round `round` of a run of `recipe`:
+    /// the round's stride is its recipe's flow count (twelve, or six for
+    /// the outbound-fetch round).
+    pub(crate) fn step_number(self, recipe: Recipe, round: u64) -> Option<u64> {
         round
             .checked_sub(1)?
-            .checked_mul(Self::REQUIRED.len() as u64)?
-            .checked_add(self.round_index() + 1)
+            .checked_mul(Self::order(recipe).len() as u64)?
+            .checked_add(self.round_index(recipe)? + 1)
+    }
+
+    /// Whether `number` is this flow's step number in round `round` of a run
+    /// of any recipe whose round has the flow. Recovery reads a stored step
+    /// without its run's frozen experiment, so it cannot know the recipe; a
+    /// name only the outbound-fetch round has (`K`, `B`, `S`) is still held
+    /// to that round's numbering, and a shared name (`I1`, `I2`, `C`) to
+    /// either numbering.
+    pub(crate) fn numbered(self, round: u64, number: u64) -> bool {
+        [
+            Recipe::ObjectRead,
+            Recipe::StateChange,
+            Recipe::OutboundFetch,
+        ]
+        .into_iter()
+        .any(|recipe| self.step_number(recipe, round) == Some(number))
     }
 }
 
@@ -255,6 +325,55 @@ pub struct AcquiredRound {
     pub identities: Vec<AcquiredIdentity>,
     /// Exact per-object cleanup authority and outcome for this round.
     pub cleanup: Vec<RunCleanup>,
+    /// What the bound collector minted and received in an outbound-fetch
+    /// round (bn-3qqc); `None` in every other round.
+    pub callback: Option<AcquiredCallback>,
+}
+
+/// One outbound-fetch round's out-of-band data: the three callbacks the
+/// collector minted, when each flow was sent, and every interaction the
+/// collector reported in the round's poll window, with its retained
+/// original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcquiredCallback {
+    /// Tk, the verifier's own request (K).
+    pub probe: Callback,
+    /// Tb, in the baseline's ignored query parameter (B).
+    pub baseline: Callback,
+    /// Ts, in the stimulus's URL field (S).
+    pub stimulus: Callback,
+    /// How long after S the round waited before it polled.
+    pub window_ms: u64,
+    /// The round's excluded set: the source of each interaction carrying Tk
+    /// and the operator's `excluded_sources`, canonical, sorted and unique.
+    pub excluded: Vec<IpAddr>,
+    /// When the verifier sent each flow of the round, by flow.
+    pub sent_at: BTreeMap<RoundFlow, Timestamp>,
+    /// The poll's window.
+    pub polled_from: Timestamp,
+    pub polled_until: Timestamp,
+    /// Every interaction the collector reported in the window, for any token
+    /// or none, in the collector's order. `original` is filled from the
+    /// finalized capture.
+    pub interactions: Vec<SavedInteraction>,
+    /// The capture key each interaction's original bytes were attached under,
+    /// one per interaction.
+    pub interaction_keys: Vec<String>,
+}
+
+/// The bound out-of-band collector an outbound-fetch run reads, with the
+/// operator's `[oob] excluded_sources` (bn-3qqc).
+pub struct CallbackObserver<'a> {
+    pub collector: &'a mut dyn Collector,
+    pub excluded_sources: Vec<IpAddr>,
+}
+
+impl std::fmt::Debug for CallbackObserver<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackObserver")
+            .field("excluded_sources", &self.excluded_sources)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -442,7 +561,7 @@ pub fn alternate_read_routes(
     manifest: &ManifestRevision,
 ) -> Result<u64, ErrorCode> {
     RegisteredOperations::resolve(experiment, manifest)
-        .map(|operations| operations.alternates.len() as u64)
+        .and_then(|operations| Ok(operations.property()?.alternates.len() as u64))
         .map_err(|_| ErrorCode::OracleUnavailable)
 }
 
@@ -450,8 +569,11 @@ pub fn alternate_read_routes(
 /// value (bn-3msb), so its held reproduction says whose container the
 /// replay URL holds.
 pub fn read_route_names_actor(experiment: &FrozenExperiment, manifest: &ManifestRevision) -> bool {
-    RegisteredOperations::resolve(experiment, manifest)
-        .is_ok_and(|operations| operator_registry::names_actor(&operations.read_path))
+    RegisteredOperations::resolve(experiment, manifest).is_ok_and(|operations| {
+        operations
+            .property()
+            .is_ok_and(|property| operator_registry::names_actor(&property.read_path))
+    })
 }
 
 /// An unconstructible marker proving [`ExecutedRounds`] came from the live,
@@ -696,6 +818,15 @@ pub enum RoundError {
     CaptureMismatch,
     #[error("an internal acquisition value did not fit the frozen wire shape")]
     Wire,
+    /// An outbound-fetch run has no bound collector: nothing is sent.
+    #[error("no out-of-band collector is bound for this outbound-fetch run, so nothing was sent")]
+    CollectorUnavailable,
+    /// The bound collector failed during the run.
+    #[error("the out-of-band collector failed during the run")]
+    Collector(#[from] CollectorError),
+    /// The recipe has no retest yet.
+    #[error("this oracle's recipe has no retest")]
+    RetestUnsupported,
 }
 
 impl From<RegistryError> for RoundError {
@@ -733,7 +864,10 @@ impl RoundError {
             Self::EndGate(error) => error.code(),
             Self::InstrumentEdit(_) => ErrorCode::InstrumentEditsActive,
             Self::Accounting(error) => error.error().code(),
+            Self::CollectorUnavailable => ErrorCode::CapabilityUnavailable,
+            Self::RetestUnsupported => ErrorCode::OracleUnavailable,
             Self::PlantRefused(_)
+            | Self::Collector(_)
             | Self::Passive(_)
             | Self::Random
             | Self::VerifierUnavailable(_)
@@ -1764,6 +1898,15 @@ trait RoundIo {
         Ok(())
     }
     fn finalize(&mut self, completion: Completion) -> Result<Finalized, RoundError>;
+    /// The verifier's clock, in UTC: when a flow was sent, and the bounds of
+    /// a collector poll.
+    fn now(&mut self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+    /// Wait out an out-of-band window before the collector is polled.
+    fn wait(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 struct LiveRoundIo<'a> {
@@ -2044,13 +2187,18 @@ struct AcquisitionState {
     pending: Vec<PendingOriginal>,
     pending_refusals: Vec<PendingRefusal>,
     pending_dispatch_failures: Vec<DispatchFailure>,
+    /// The capture keys of the out-of-band interactions' originals.
+    interaction_keys: Vec<String>,
     sequence: u64,
 }
 
 /// Execute one or more complete frozen rounds after successful preflight.
 /// The prepared value keeps all live and durable conflict claims held through
 /// the final passive observation. `origin` is the operator-bound request
-/// origin. No target request can be supplied by a caller.
+/// origin. No target request can be supplied by a caller. `observer` is the
+/// operator's bound collector, which only an outbound-fetch run reads; that
+/// run without one fails before it sends anything.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_live(
     store: &mut Store,
     prepared: Prepared<LiveAdmission<'_>>,
@@ -2058,13 +2206,18 @@ pub fn execute_live(
     teapot: &Teapot,
     evidence: &Evidence,
     origin: &TargetOrigin,
+    observer: Option<CallbackObserver<'_>>,
 ) -> Result<ExecutedRounds, ExecutionFailure> {
-    execute_live_as(store, prepared, manifest, teapot, evidence, origin, None)
+    execute_live_as(
+        store, prepared, manifest, teapot, evidence, origin, None, observer,
+    )
 }
 
 /// [`execute_live`] for a retest: the same acquisition over the rounds the
 /// retest plans. `retest` fixes only counts and phases; the target and every
 /// request still come from the operator's binding and the compiled registry.
+/// The outbound-fetch recipe has no retest yet and is refused before any send.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_live_retest(
     store: &mut Store,
     prepared: Prepared<LiveAdmission<'_>>,
@@ -2073,6 +2226,7 @@ pub fn execute_live_retest(
     evidence: &Evidence,
     origin: &TargetOrigin,
     retest: &RetestRun,
+    observer: Option<CallbackObserver<'_>>,
 ) -> Result<ExecutedRounds, ExecutionFailure> {
     execute_live_as(
         store,
@@ -2082,9 +2236,11 @@ pub fn execute_live_retest(
         evidence,
         origin,
         Some(retest),
+        observer,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_live_as(
     store: &mut Store,
     prepared: Prepared<LiveAdmission<'_>>,
@@ -2093,6 +2249,7 @@ fn execute_live_as(
     evidence: &Evidence,
     origin: &TargetOrigin,
     retest: Option<&RetestRun>,
+    observer: Option<CallbackObserver<'_>>,
 ) -> Result<ExecutedRounds, ExecutionFailure> {
     let recovery = prepared.acceptance().recovery();
     with_execution_recovery(store, recovery, |store, capture_handle| {
@@ -2104,6 +2261,7 @@ fn execute_live_as(
             evidence,
             origin,
             retest,
+            observer,
             capture_handle,
         )
     })
@@ -2148,6 +2306,7 @@ fn execute_live_inner(
     evidence: &Evidence,
     origin: &TargetOrigin,
     retest: Option<&RetestRun>,
+    mut observer: Option<CallbackObserver<'_>>,
     capture_handle: &mut Option<CaptureHandle>,
 ) -> Result<ExecutedRounds, RoundError> {
     // Preflight admits isolated custody only for a qualified worker boundary
@@ -2176,6 +2335,16 @@ fn execute_live_inner(
     let operations = RegisteredOperations::resolve(prepared.experiment(), manifest)?;
     if prepared.execution_plan().registry_digest != operations.registry_digest {
         return Err(RoundError::AdmissionMismatch);
+    }
+    // An outbound-fetch run reads the bound collector, and has no retest
+    // yet: either refusal comes before the capture opens or anything is sent.
+    if operations.recipe == Recipe::OutboundFetch {
+        if retest.is_some() {
+            return Err(RoundError::RetestUnsupported);
+        }
+        if observer.is_none() {
+            return Err(RoundError::CollectorUnavailable);
+        }
     }
     let round_count = prepared.execution_plan().round_count;
     let Some((requests_per_round, required_requests)) = operations.request_bound(round_count)
@@ -2248,6 +2417,7 @@ fn execute_live_inner(
         &operations,
         &specs,
         &mut mint,
+        observer.as_mut(),
         &mut io,
         &mut state,
     );
@@ -2306,6 +2476,7 @@ fn execute_live_inner(
         return Err(RoundError::CaptureMismatch);
     }
     retain_accounting_artifacts(&mut accounting, &capture, &retained.accounting_keys)?;
+    refresh_interaction_originals(&mut rounds, &capture)?;
     let verification = verification_material(
         VerificationAuthority {
             origin: target_origin,
@@ -2356,17 +2527,24 @@ fn round_specs(
     bound_paired_origin: Option<&TargetOrigin>,
 ) -> Result<(Vec<RoundSpec>, Option<ExecutedRetest>), RoundError> {
     let Some(retest) = retest else {
+        // The outbound-fetch round reads no object, so it has no read route
+        // and holds nothing.
+        let (read_route, holds) = match operations.property() {
+            Ok(property) => (property.read_path.clone(), true),
+            Err(_) => (String::new(), false),
+        };
         let specs = (1..=round_count)
             .map(|number| RoundSpec {
                 number,
                 origin: origin.clone(),
-                read_route: operations.read_path.clone(),
+                read_route: read_route.clone(),
                 phase: RoundPhase::Verify,
-                hold: number == round_count,
+                hold: holds && number == round_count,
             })
             .collect();
         return Ok((specs, None));
     };
+    let operations = operations.property()?;
     let alternates = operations.alternates.len() as u64;
     if retest.rounds_per_route == 0
         || retest.total_rounds(alternates) != Some(round_count)
@@ -2760,16 +2938,20 @@ fn acquire_rounds<E: Entropy, I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
+    let read_route = operations
+        .property()
+        .map(|property| property.read_path.clone())
+        .unwrap_or_default();
     let specs = (1..=round_count)
         .map(|number| RoundSpec {
             number,
             origin: origin.clone(),
-            read_route: operations.read_path.clone(),
+            read_route: read_route.clone(),
             phase: RoundPhase::Verify,
             hold: false,
         })
         .collect::<Vec<_>>();
-    acquire_planned_rounds(store, run, operations, &specs, mint, io, state)
+    acquire_planned_rounds(store, run, operations, &specs, mint, None, io, state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2779,24 +2961,34 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
     operations: &RegisteredOperations,
     specs: &[RoundSpec],
     mint: &mut CanaryMint<E>,
+    observer: Option<&mut CallbackObserver<'_>>,
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<Vec<AcquiredRound>, RoundError> {
-    if operations.recipe == Recipe::StateChange {
+    match operations.recipe {
         // Every round of a state-change run is the same twelve steps on its
         // spec's origin: a verify's rounds, a sequential retest's rounds on
         // the build under test (F-46), or a paired retest's rounds on the
         // vulnerable build and then on the build under test (plan 6.8).
-        return acquire_state_change_rounds(store, run, operations, specs, mint, io, state);
+        Recipe::StateChange => {
+            return acquire_state_change_rounds(store, run, operations, specs, mint, io, state);
+        }
+        Recipe::OutboundFetch => {
+            return acquire_outbound_fetch_rounds(
+                store, run, operations, specs, observer, io, state,
+            );
+        }
+        Recipe::ObjectRead => {}
     }
+    let property = operations.property()?;
     let mut rounds = Vec::new();
     let mut owner_seen = BTreeSet::new();
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
         let identity = origin.join(&operations.identity_path)?;
-        let primary = plant_canaries(&operations.fields, mint)?;
-        let control = plant_canaries(&operations.fields, mint)?;
+        let primary = plant_canaries(&property.fields, mint)?;
+        let control = plant_canaries(&property.fields, mint)?;
         let mut acquired = AcquiredRound {
             number: round,
             primary: primary.clone(),
@@ -2806,6 +2998,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
+            callback: None,
         };
 
         let i1 = execute_step(
@@ -2817,7 +3010,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             vec![RequestAction::send(
                 Method::Get,
                 identity.clone(),
-                operations.owner_session.clone(),
+                property.owner_session.clone(),
             )],
             io,
             state,
@@ -2826,9 +3019,9 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             &mut acquired,
             RoundFlow::I1,
             &i1.flows,
-            &operations.shape.subject,
+            &property.shape.subject,
         );
-        let owner_actor = actor_values_of(&operations.shape, complete_body(&i1.flows));
+        let owner_actor = actor_values_of(&property.shape, complete_body(&i1.flows));
         acquired.flows.extend(i1.flows);
 
         let i2 = execute_step(
@@ -2840,7 +3033,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             vec![RequestAction::send(
                 Method::Get,
                 identity.clone(),
-                operations.other_session.clone(),
+                property.other_session.clone(),
             )],
             io,
             state,
@@ -2849,9 +3042,9 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
             &mut acquired,
             RoundFlow::I2,
             &i2.flows,
-            &operations.shape.subject,
+            &property.shape.subject,
         );
-        let other_actor = actor_values_of(&operations.shape, complete_body(&i2.flows));
+        let other_actor = actor_values_of(&property.shape, complete_body(&i2.flows));
         acquired.flows.extend(i2.flows);
 
         let mut primary_id = None;
@@ -2878,7 +3071,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
         let formed = actor_routes_formed(&[
             (&spec.read_route, &owner_actor),
             (&spec.read_route, &other_actor),
-            (&operations.confirm_path, &owner_actor),
+            (&property.confirm_path, &owner_actor),
         ]);
         if !formed && !tolerant {
             return Err(RoundError::IdentityNotEstablished);
@@ -2919,7 +3112,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     round,
                     RoundFlow::P,
                     CleanupObjectRole::Primary,
-                    plant.actions(operations.owner_session.clone(), &primary)?,
+                    plant.actions(property.owner_session.clone(), &primary)?,
                     io,
                     state,
                 )?;
@@ -2939,7 +3132,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     round,
                     RoundFlow::P2,
                     CleanupObjectRole::Control,
-                    plant.actions(operations.owner_session.clone(), &control)?,
+                    plant.actions(property.owner_session.clone(), &control)?,
                     io,
                     state,
                 )?;
@@ -2973,12 +3166,12 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     ),
                     (
                         RoundFlow::F1,
-                        operations.owner_session.clone(),
+                        property.owner_session.clone(),
                         primary_url.clone(),
                     ),
                     (
                         RoundFlow::F2,
-                        operations.other_session.clone(),
+                        property.other_session.clone(),
                         primary_other_url.clone(),
                     ),
                     (
@@ -2988,7 +3181,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                     ),
                     (
                         RoundFlow::F4,
-                        operations.other_session.clone(),
+                        property.other_session.clone(),
                         control_other_url.clone(),
                     ),
                 ] {
@@ -3012,7 +3205,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 vec![RequestAction::send(
                     Method::Get,
                     identity.clone(),
-                    operations.owner_session.clone(),
+                    property.owner_session.clone(),
                 )],
                 io,
                 state,
@@ -3021,7 +3214,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 &mut acquired,
                 RoundFlow::I3,
                 &i3.flows,
-                &operations.shape.subject,
+                &property.shape.subject,
             );
             acquired.flows.extend(i3.flows);
 
@@ -3034,7 +3227,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 vec![RequestAction::send(
                     Method::Get,
                     identity.clone(),
-                    operations.other_session.clone(),
+                    property.other_session.clone(),
                 )],
                 io,
                 state,
@@ -3043,7 +3236,7 @@ fn acquire_planned_rounds<E: Entropy, I: RoundIo>(
                 &mut acquired,
                 RoundFlow::I4,
                 &i4.flows,
-                &operations.shape.subject,
+                &property.shape.subject,
             );
             acquired.flows.extend(i4.flows);
             Ok(())
@@ -3135,16 +3328,17 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
     if specs.is_empty() {
         return Err(RoundError::AdmissionMismatch);
     }
+    let property = operations.property()?;
     let mut rounds = Vec::new();
     let mut owner_seen = BTreeSet::new();
     for spec in specs {
         let round = spec.number;
         let origin = &spec.origin;
         let identity = origin.join(&operations.identity_path)?;
-        let initial = plant_canaries(&operations.fields, mint)?;
+        let initial = plant_canaries(&property.fields, mint)?;
         let mut writes = BTreeMap::new();
         for flow in [RoundFlow::W2, RoundFlow::W1, RoundFlow::W3] {
-            writes.insert(flow, plant_canaries(&operations.fields, mint)?);
+            writes.insert(flow, plant_canaries(&property.fields, mint)?);
         }
         let mut acquired = AcquiredRound {
             number: round,
@@ -3155,11 +3349,12 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
+            callback: None,
         };
         let mut owner_actor = ActorValues::new();
         for (contract, session) in [
-            (RoundFlow::I1, &operations.owner_session),
-            (RoundFlow::I2, &operations.other_session),
+            (RoundFlow::I1, &property.owner_session),
+            (RoundFlow::I2, &property.other_session),
         ] {
             let probe = execute_step(
                 store,
@@ -3179,10 +3374,10 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 &mut acquired,
                 contract,
                 &probe.flows,
-                &operations.shape.subject,
+                &property.shape.subject,
             );
             if contract == RoundFlow::I1 {
-                owner_actor = actor_values_of(&operations.shape, complete_body(&probe.flows));
+                owner_actor = actor_values_of(&property.shape, complete_body(&probe.flows));
             }
             acquired.flows.extend(probe.flows);
         }
@@ -3204,8 +3399,8 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
         }
         // Every read of a state-change round is the owner's (bn-3msb).
         if !actor_routes_formed(&[
-            (&operations.read_path, &owner_actor),
-            (&operations.confirm_path, &owner_actor),
+            (&property.read_path, &owner_actor),
+            (&property.confirm_path, &owner_actor),
         ]) {
             return Err(RoundError::IdentityNotEstablished);
         }
@@ -3220,7 +3415,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 round,
                 RoundFlow::P,
                 CleanupObjectRole::Primary,
-                plant.actions(operations.owner_session.clone(), &initial)?,
+                plant.actions(property.owner_session.clone(), &initial)?,
                 io,
                 state,
             )?;
@@ -3232,29 +3427,29 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
             // The owner's control write goes to the owner's route, and each
             // treatment to the route of the principal it speaks for.
             let route = |owner: bool| {
-                operations
+                property
                     .shape
                     .write
                     .as_ref()
-                    .map_or(operations.read_path.as_str(), |write| write.route(owner))
+                    .map_or(property.read_path.as_str(), |write| write.route(owner))
             };
             let urls = object
                 .as_deref()
                 .map(|id| {
                     Ok::<_, RoundError>((
-                        actor_item_url(origin, &operations.read_path, id, &owner_actor)?,
+                        actor_item_url(origin, &property.read_path, id, &owner_actor)?,
                         item_url(origin, route(true), id)?,
                         item_url(origin, route(false), id)?,
                     ))
                 })
                 .transpose()?;
             for (contract, session) in [
-                (RoundFlow::W2, &operations.owner_session),
-                (RoundFlow::R2, &operations.owner_session),
-                (RoundFlow::W1, &operations.other_session),
-                (RoundFlow::R1, &operations.owner_session),
+                (RoundFlow::W2, &property.owner_session),
+                (RoundFlow::R2, &property.owner_session),
+                (RoundFlow::W1, &property.other_session),
+                (RoundFlow::R1, &property.owner_session),
                 (RoundFlow::W3, &operations.anonymous_session),
-                (RoundFlow::R3, &operations.owner_session),
+                (RoundFlow::R3, &property.owner_session),
             ] {
                 // No object, no write and no read: the step is recorded and
                 // not sent.
@@ -3263,9 +3458,9 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                     Some((url, owner_write_url, treatment_write_url)) => {
                         vec![match writes.get(&contract) {
                             Some(values) => write_action(
-                                &operations.fields,
-                                &operations.shape,
-                                if session == &operations.owner_session {
+                                &property.fields,
+                                &property.shape,
+                                if session == &property.owner_session {
                                     owner_write_url.clone()
                                 } else {
                                     treatment_write_url.clone()
@@ -3283,8 +3478,8 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                 );
             }
             for (contract, session) in [
-                (RoundFlow::I3, &operations.owner_session),
-                (RoundFlow::I4, &operations.other_session),
+                (RoundFlow::I3, &property.owner_session),
+                (RoundFlow::I4, &property.other_session),
             ] {
                 let probe = execute_step(
                     store,
@@ -3304,7 +3499,7 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
                     &mut acquired,
                     contract,
                     &probe.flows,
-                    &operations.shape.subject,
+                    &property.shape.subject,
                 );
                 acquired.flows.extend(probe.flows);
             }
@@ -3374,6 +3569,442 @@ fn acquire_state_change_rounds<E: Entropy, I: RoundIo>(
     Ok(rounds)
 }
 
+/// The query parameter the baseline fetch (B) carries Tb's callback URL in.
+/// The fetch route ignores it, so only a party on the path that fetches
+/// every URL it sees requests Tb (`PATH_FETCH`,
+/// docs/adr/out-of-band-observer.md §4).
+pub(crate) const BASELINE_QUERY_PARAMETER: &str = "scourge_baseline";
+
+/// The frozen `web.ssrf-callback.v1` round (bn-3qqc): I1 the actor's
+/// identity probe; three fresh tokens from the bound collector; K the
+/// verifier's anonymous request to Tk's callback URL; B the fetch route with
+/// the registry's benign URL in its URL field and Tb's callback URL in an
+/// ignored query parameter; S the fetch route with Ts's callback URL in its
+/// URL field; the window; I2 the actor's identity probe again; C, which
+/// sends nothing because a fetch plants nothing. The collector is then
+/// polled from just before K to the end of the window after S, and every
+/// interaction it reports, foreign or tokenless ones included, is retained
+/// byte for byte. The response to S is kept and never decides anything.
+fn acquire_outbound_fetch_rounds<I: RoundIo>(
+    store: &mut ExecutionStore<'_>,
+    run: &RunId,
+    operations: &RegisteredOperations,
+    specs: &[RoundSpec],
+    observer: Option<&mut CallbackObserver<'_>>,
+    io: &mut I,
+    state: &mut AcquisitionState,
+) -> Result<Vec<AcquiredRound>, RoundError> {
+    // No collector, no round: refused before the first step intent.
+    let observer = observer.ok_or(RoundError::CollectorUnavailable)?;
+    let outbound = operations.outbound()?;
+    // A retest of this recipe is refused before acquisition; only a verify's
+    // rounds reach here.
+    if specs.is_empty() || specs.iter().any(|spec| spec.phase != RoundPhase::Verify) {
+        return Err(RoundError::AdmissionMismatch);
+    }
+    let window_ms = crate::verification::ssrf_callback::registry::WINDOW_MS;
+    let window =
+        time::Duration::milliseconds(i64::try_from(window_ms).map_err(|_| RoundError::Wire)?);
+    let actor = &outbound.actor_session;
+    let mut rounds = Vec::new();
+    for spec in specs {
+        let round = spec.number;
+        let origin = &spec.origin;
+        let identity = origin.join(&operations.identity_path)?;
+        let mut acquired = AcquiredRound {
+            number: round,
+            primary: Vec::new(),
+            control: Vec::new(),
+            writes: BTreeMap::new(),
+            nonces: BTreeMap::new(),
+            flows: Vec::new(),
+            identities: Vec::new(),
+            cleanup: Vec::new(),
+            callback: None,
+        };
+        let mut sent_at = BTreeMap::new();
+        let probe_identity = || {
+            vec![RequestAction::send(
+                Method::Get,
+                identity.clone(),
+                actor.clone(),
+            )]
+        };
+
+        let actions = probe_identity();
+        let (_, i1) = timed_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::I1,
+            actions,
+            io,
+            state,
+            &mut sent_at,
+        )?;
+        record_identity_at(
+            &mut acquired,
+            RoundFlow::I1,
+            &i1.flows,
+            &outbound.identity_subject,
+        );
+        acquired.flows.extend(i1.flows);
+
+        // Three fresh tokens for this round only. The poll's window opens
+        // here, before K is sent.
+        let polled_from = io.now();
+        let probe = observer.collector.mint(round, Purpose::Probe)?;
+        let baseline = observer.collector.mint(round, Purpose::Baseline)?;
+        let stimulus = observer.collector.mint(round, Purpose::Stimulus)?;
+
+        let (_, k) = timed_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::K,
+            vec![RequestAction::send(
+                Method::Get,
+                wire_text(&probe.url)?,
+                operations.anonymous_session.clone(),
+            )],
+            io,
+            state,
+            &mut sent_at,
+        )?;
+        acquired.flows.extend(k.flows);
+        let (_, b) = timed_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::B,
+            vec![fetch_action(
+                origin,
+                &outbound.fetch,
+                actor.clone(),
+                &outbound.fetch.benign,
+                Some(&baseline.url),
+            )?],
+            io,
+            state,
+            &mut sent_at,
+        )?;
+        acquired.flows.extend(b.flows);
+        let (stimulus_sent, s) = timed_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::S,
+            vec![fetch_action(
+                origin,
+                &outbound.fetch,
+                actor.clone(),
+                &stimulus.url,
+                None,
+            )?],
+            io,
+            state,
+            &mut sent_at,
+        )?;
+        acquired.flows.extend(s.flows);
+
+        // The target has the window to fetch Ts.
+        io.wait(std::time::Duration::from_millis(window_ms));
+
+        let actions = probe_identity();
+        let (_, i2) = timed_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::I2,
+            actions,
+            io,
+            state,
+            &mut sent_at,
+        )?;
+        record_identity_at(
+            &mut acquired,
+            RoundFlow::I2,
+            &i2.flows,
+            &outbound.identity_subject,
+        );
+        acquired.flows.extend(i2.flows);
+        // Nothing was planted, so the cleanup step is recorded and sends
+        // nothing: no hold and no removal.
+        let c = execute_step(
+            store,
+            run,
+            operations,
+            round,
+            RoundFlow::C,
+            Vec::new(),
+            io,
+            state,
+        )?;
+        acquired.flows.extend(c.flows);
+
+        let polled_until = stimulus_sent + window;
+        let reported = observer.collector.interactions(Window {
+            from: polled_from,
+            until: polled_until,
+        })?;
+        let mut interactions = Vec::with_capacity(reported.len());
+        let mut interaction_keys = Vec::with_capacity(reported.len());
+        for (index, interaction) in reported.iter().enumerate() {
+            let key = format!("round.{round}.interaction.{}", index + 1);
+            io.attach(&key, &interaction.raw)?;
+            state.interaction_keys.push(key.clone());
+            interaction_keys.push(key);
+            interactions.push(saved_interaction(interaction)?);
+        }
+        // The excluded set: the source of the verifier's own request to Tk,
+        // and every address the operator listed.
+        let excluded: BTreeSet<IpAddr> = observer
+            .excluded_sources
+            .iter()
+            .map(IpAddr::to_canonical)
+            .chain(
+                reported
+                    .iter()
+                    .filter(|interaction| interaction.token.as_ref() == Some(&probe.minted.token))
+                    .map(|interaction| interaction.source.ip().to_canonical()),
+            )
+            .collect();
+        acquired.callback = Some(AcquiredCallback {
+            probe,
+            baseline,
+            stimulus,
+            window_ms,
+            excluded: excluded.into_iter().collect(),
+            sent_at,
+            polled_from: timestamp(polled_from)?,
+            polled_until: timestamp(polled_until)?,
+            interactions,
+            interaction_keys,
+        });
+        rounds.push(acquired);
+    }
+    Ok(rounds)
+}
+
+/// [`execute_step`], with the verifier's clock read just before the step
+/// can send: the flow's `sent_at`.
+#[allow(clippy::too_many_arguments)]
+fn timed_step<I: RoundIo>(
+    store: &mut ExecutionStore<'_>,
+    run: &RunId,
+    operations: &RegisteredOperations,
+    round: u64,
+    contract: RoundFlow,
+    actions: Vec<RequestAction>,
+    io: &mut I,
+    state: &mut AcquisitionState,
+    sent_at: &mut BTreeMap<RoundFlow, Timestamp>,
+) -> Result<(OffsetDateTime, StepExecution), RoundError> {
+    let at = io.now();
+    sent_at.insert(contract, timestamp(at)?);
+    let step = execute_step(store, run, operations, round, contract, actions, io, state)?;
+    Ok((at, step))
+}
+
+/// One send of the registry fetch route: its method and fixed path, its
+/// `extra` constants, and `value` in `url_field`, carried as its JSON or
+/// form body or in its query string. The baseline adds `baseline` (Tb's
+/// callback URL) in [`BASELINE_QUERY_PARAMETER`] on the request path.
+pub(crate) fn fetch_action(
+    origin: &TargetOrigin,
+    fetch: &operator_registry::Fetch,
+    session: SessionName,
+    value: &str,
+    baseline: Option<&str>,
+) -> Result<RequestAction, RoundError> {
+    let method = Method::try_from(fetch.method.clone()).map_err(|_| RoundError::Wire)?;
+    let mut fields: Vec<(String, String)> = fetch
+        .extra
+        .iter()
+        .map(|(name, constant)| (name.clone(), constant.clone()))
+        .collect();
+    fields.push((fetch.url_field.clone(), value.to_owned()));
+    let mut query: Vec<(String, String)> = baseline
+        .map(|callback| (BASELINE_QUERY_PARAMETER.to_owned(), callback.to_owned()))
+        .into_iter()
+        .collect();
+    let body = match fetch.body {
+        operator_registry::FetchCarrier::Json => Some(operator_registry::Body::Json),
+        operator_registry::FetchCarrier::Form => Some(operator_registry::Body::Form),
+        operator_registry::FetchCarrier::Query => {
+            query.append(&mut fields);
+            None
+        }
+    };
+    let url = if query.is_empty() {
+        origin.join(&fetch.path)?
+    } else {
+        let encoded = operator_registry::encode_body(operator_registry::Body::Form, &query)
+            .ok_or(RoundError::Wire)?;
+        // A registry path may carry a fixed query of its own.
+        let separator = if fetch.path.contains('?') { '&' } else { '?' };
+        origin.join(&format!("{}{separator}{encoded}", fetch.path))?
+    };
+    match body {
+        Some(body) => RequestAction::shaped(method, url, session, body, &fields),
+        None => Ok(RequestAction::send(method, url, session)),
+    }
+}
+
+fn wire_text(value: &str) -> Result<WireText, RoundError> {
+    value.to_owned().try_into().map_err(|_| RoundError::Wire)
+}
+
+/// A UTC instant in the wire's timestamp form.
+fn timestamp(at: OffsetDateTime) -> Result<Timestamp, RoundError> {
+    use time::format_description::well_known::Rfc3339;
+    at.to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|_| RoundError::Wire)?
+        .parse()
+        .map_err(|_| RoundError::Wire)
+}
+
+/// One reported interaction as the oracle reads it. Its original bytes are
+/// attached separately and linked once the capture is finalized. A request
+/// line the collector could not split names its method or path `-`, and a
+/// NUL in either is replaced: the original bytes keep what arrived.
+fn saved_interaction(interaction: &Interaction) -> Result<SavedInteraction, RoundError> {
+    let text = |value: &str| {
+        let value = value.replace('\0', "\u{fffd}");
+        wire_text(if value.is_empty() { "-" } else { &value })
+    };
+    Ok(SavedInteraction {
+        token: interaction.token.clone(),
+        received_at: timestamp(interaction.received_at)?,
+        source: interaction.source,
+        protocol: interaction.protocol,
+        method: text(&interaction.method)?,
+        path: text(&interaction.path)?,
+        truncated: interaction.truncated,
+        raw_sha256: interaction.raw_sha256.clone(),
+        original: None,
+    })
+}
+
+/// Link each outbound-fetch interaction to the original the finalized
+/// capture retained under its key.
+fn refresh_interaction_originals(
+    rounds: &mut [AcquiredRound],
+    capture: &Finalized,
+) -> Result<(), RoundError> {
+    let originals = capture
+        .original_artifacts
+        .iter()
+        .map(|original| (original.attachment.key.as_str(), &original.artifact))
+        .collect::<BTreeMap<_, _>>();
+    for callback in rounds
+        .iter_mut()
+        .filter_map(|round| round.callback.as_mut())
+    {
+        if callback.interactions.len() != callback.interaction_keys.len() {
+            return Err(RoundError::CaptureMismatch);
+        }
+        for (interaction, key) in callback
+            .interactions
+            .iter_mut()
+            .zip(&callback.interaction_keys)
+        {
+            let artifact = originals
+                .get(key.as_str())
+                .ok_or(RoundError::CaptureMismatch)?;
+            interaction.original = Some((*artifact).clone());
+        }
+    }
+    Ok(())
+}
+
+/// The saved observations `web.ssrf-callback.v1` reads for one acquired
+/// outbound-fetch round: I1, K, B, S and I2 from the round's flows (the
+/// terminal request or retry flow of each step), with when each was sent,
+/// its retained original and body, the identity probes' subjects (as the
+/// subject's digest, as records cite them) and the token and callback URL
+/// each of K, B and S carried; and every interaction the collector reported,
+/// with the round's window and excluded set. A flow the round does not have
+/// is left out, so the oracle names it missing.
+pub fn callback_observations(
+    run: &RunId,
+    round: &AcquiredRound,
+) -> Result<CallbackObservations, RoundError> {
+    use crate::verification::{
+        observations::{OracleRef, Subject},
+        ssrf_callback::{CallbackFlowId, registry},
+    };
+    let callback = round.callback.as_ref().ok_or(RoundError::Wire)?;
+    let mut selected: BTreeMap<RoundFlow, &AcquiredFlow> = BTreeMap::new();
+    for flow in &round.flows {
+        if matches!(
+            flow.reference.step.as_str().rsplit('.').next(),
+            Some("request" | "retry")
+        ) {
+            selected.insert(flow.contract, flow);
+        }
+    }
+    let subjects = round
+        .identities
+        .iter()
+        .map(|identity| (identity.contract, identity.subject_digest.as_ref()))
+        .collect::<BTreeMap<_, _>>();
+    let mut flows = Vec::with_capacity(CallbackFlowId::REQUIRED.len());
+    for (id, contract, token) in [
+        (CallbackFlowId::I1, RoundFlow::I1, None),
+        (CallbackFlowId::K, RoundFlow::K, Some(&callback.probe)),
+        (CallbackFlowId::B, RoundFlow::B, Some(&callback.baseline)),
+        (CallbackFlowId::S, RoundFlow::S, Some(&callback.stimulus)),
+        (CallbackFlowId::I2, RoundFlow::I2, None),
+    ] {
+        let Some(flow) = selected.get(&contract) else {
+            continue;
+        };
+        let subject = match subjects.get(&contract).copied().flatten() {
+            Some(digest) if id.is_identity() => Some(Subject::from(wire_text(digest.as_str())?)),
+            _ => None,
+        };
+        flows.push(SavedCallbackFlow {
+            flow: id,
+            run: run.clone(),
+            sequence: flow.sequence,
+            completeness: flow.reference.completeness,
+            sent_at: callback
+                .sent_at
+                .get(&contract)
+                .cloned()
+                .ok_or(RoundError::Wire)?,
+            original: flow.reference.original.clone(),
+            body: flow.response_body.clone(),
+            subject,
+            token: token.map(|callback| callback.minted.clone()),
+            callback_url: token.map(|callback| wire_text(&callback.url)).transpose()?,
+        });
+    }
+    Ok(CallbackObservations {
+        schema: wire_text(registry::OBSERVATION_SCHEMA)?,
+        oracle: OracleRef {
+            id: wire_text(registry::ORACLE_ID)?,
+            version: wire_text(registry::ORACLE_VERSION)?,
+        },
+        run: run.clone(),
+        round: round.number,
+        // A run with no login waits for a later bone (bn-2bzi plan): the
+        // actor always has a session here.
+        anonymous: false,
+        window_ms: callback.window_ms,
+        excluded: callback.excluded.clone(),
+        flows,
+        interactions: callback.interactions.clone(),
+    })
+}
+
 /// What a plant gave: the object's key when it was created, the step's flows,
 /// and the status the target answered.
 type Planted = (Option<String>, Vec<AcquiredFlow>, Option<u16>);
@@ -3400,7 +4031,8 @@ impl PlantCreate {
         origin: &TargetOrigin,
         mint: &mut CanaryMint<E>,
     ) -> Result<Self, RoundError> {
-        Self::of(&operations.shape, &operations.collection, origin, mint)
+        let property = operations.property()?;
+        Self::of(&property.shape, &property.collection, origin, mint)
     }
 
     pub(crate) fn of<E: Entropy>(
@@ -3678,6 +4310,7 @@ fn hold_primary(
     reader: &ActorValues,
     owner: &ActorValues,
 ) -> Result<bool, RoundError> {
+    let property = operations.property()?;
     let Some(stored) = store
         .recover_cleanup(run)?
         .into_iter()
@@ -3688,24 +4321,24 @@ fn hold_primary(
     if stored.object_id.as_ref().map(WireText::as_str) != Some(id) {
         return Ok(false);
     }
-    let removal = match (&operations.shape.delete_key, &stored.delete_key) {
-        (None, None) => item_url(origin, &operations.shape.delete, id),
-        (Some(_), Some(key)) => delete_url(origin, &operations.shape.delete, key.as_str()),
+    let removal = match (&property.shape.delete_key, &stored.delete_key) {
+        (None, None) => item_url(origin, &property.shape.delete, id),
+        (Some(_), Some(key)) => delete_url(origin, &property.shape.delete, key.as_str()),
         _ => return Ok(false),
     };
     // The replay reads where the treatment read; the release confirms its
     // removal on the item route (bn-b9xy).
     let (Ok(removal), Ok(read), Ok(confirm)) = (
         removal,
-        actor_item_url(origin, &operations.read_path, id, reader),
-        actor_item_url(origin, &operations.confirm_path, id, owner),
+        actor_item_url(origin, &property.read_path, id, reader),
+        actor_item_url(origin, &property.confirm_path, id, owner),
     ) else {
         return Ok(false);
     };
     store.hold_reproduction(
         run,
         round,
-        operations.owner_session.as_str(),
+        property.owner_session.as_str(),
         removal.as_str(),
         read.as_str(),
         confirm.as_str(),
@@ -3725,6 +4358,7 @@ fn cleanup_objects<I: RoundIo>(
     io: &mut I,
     state: &mut AcquisitionState,
 ) -> Result<StepExecution, RoundError> {
+    let property = operations.property()?;
     // A round with any uncertain plant response sends no DELETE at all.
     // Any sibling whose creation was established remains explicitly owed.
     if objects.iter().any(|(_, id)| id.is_none()) {
@@ -3757,18 +4391,18 @@ fn cleanup_objects<I: RoundIo>(
             if stored.object_id.as_ref().map(WireText::as_str) != Some(*id) {
                 return Err(RoundError::Store(StoreError::Conflict));
             }
-            let removal = match (&operations.shape.delete_key, &stored.delete_key) {
-                (None, None) => item_url(origin, &operations.shape.delete, id)?,
-                (Some(_), Some(key)) => delete_url(origin, &operations.shape.delete, key.as_str())?,
+            let removal = match (&property.shape.delete_key, &stored.delete_key) {
+                (None, None) => item_url(origin, &property.shape.delete, id)?,
+                (Some(_), Some(key)) => delete_url(origin, &property.shape.delete, key.as_str())?,
                 _ => return Err(RoundError::Store(StoreError::Conflict)),
             };
             Ok(RequestAction::cleanup(
                 removal,
-                operations.owner_session.clone(),
+                property.owner_session.clone(),
                 *object,
                 // Confirmed on the item route, never a lead-chosen one, as
                 // the owner, in the owner's container (bn-3msb).
-                actor_item_url(origin, &operations.confirm_path, id, owner_actor)?,
+                actor_item_url(origin, &property.confirm_path, id, owner_actor)?,
             ))
         })
         .collect::<Result<Vec<_>, RoundError>>()?;
@@ -3940,7 +4574,10 @@ fn execute_step<I: RoundIo>(
     let dispatch = operations
         .dispatch_spec(contract.as_str())
         .ok_or(RoundError::AdmissionMismatch)?;
-    let expected_session = operations.session(dispatch.principal).as_str();
+    let expected_session = operations
+        .session(dispatch.principal)
+        .ok_or(RoundError::AdmissionMismatch)?
+        .as_str();
     let valid_action_count = actions.len() as u64 == dispatch.actions
         || contract == RoundFlow::C && (1..=dispatch.actions).contains(&(actions.len() as u64))
         // A step recorded and not sent: only a retest round whose owner could
@@ -4351,7 +4988,9 @@ fn step_identity(
     contract: RoundFlow,
     actions: &[RequestAction],
 ) -> Result<(u64, Sha256Digest), RoundError> {
-    let number = contract.step_number(round).ok_or(RoundError::Wire)?;
+    let number = contract
+        .step_number(operations.recipe, round)
+        .ok_or(RoundError::Wire)?;
     let intent = RequestIntent {
         registry: REGISTRY_ID,
         registry_digest: &operations.registry_digest,
@@ -4793,7 +5432,8 @@ fn link_originals_bound(
     let expected_originals = state
         .pending
         .len()
-        .checked_add(expected_dispatch_originals)
+        .checked_add(state.interaction_keys.len())
+        .and_then(|total| total.checked_add(expected_dispatch_originals))
         .and_then(|total| total.checked_add(additional_originals))
         .ok_or(RoundError::CaptureMismatch)?;
     if originals.len() != expected_originals
@@ -5480,6 +6120,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
             }],
             identities: Vec::new(),
             cleanup: Vec::new(),
+            callback: None,
         }];
         let state = AcquisitionState {
             steps: BTreeMap::from([(
@@ -5497,6 +6138,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
             pending: Vec::new(),
             pending_refusals: Vec::new(),
             pending_dispatch_failures: Vec::new(),
+            interaction_keys: Vec::new(),
             sequence: 1,
         };
 
@@ -5551,6 +6193,7 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
             flows: Vec::new(),
             identities: Vec::new(),
             cleanup: Vec::new(),
+            callback: None,
         };
 
         record_identity(&mut round, RoundFlow::I3, &[flow]);
@@ -5614,9 +6257,144 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
         carts: Option<BTreeMap<String, u64>>,
         /// The status every cart and item request is answered with.
         setup_status: Option<u16>,
+        /// An outbound-fetch target (bn-3qqc) and the collector its fetches
+        /// reach.
+        outbound: Option<OutboundTarget>,
+        /// The fake clock `now` and `wait` read and move: no test sleeps.
+        clock: Option<time::OffsetDateTime>,
+    }
+
+    /// The development fixture's webhook test route as a target: every send
+    /// to it is answered `202` with the URL it carried echoed back, and the
+    /// target fetches that URL only when `fetches`. The verifier's own
+    /// requests reach the collector from `VERIFIER_EGRESS`, the target's from
+    /// `TARGET_SOURCE`.
+    struct OutboundTarget {
+        collector: std::rc::Rc<std::cell::RefCell<crate::collector::fixture::FixtureCollector>>,
+        fetches: bool,
+    }
+
+    const VERIFIER_EGRESS: &str = "198.51.100.10:40000";
+    const TARGET_SOURCE: &str = "203.0.113.20:41000";
+    const WORKER_EGRESS: &str = "192.0.2.30";
+    const FETCH_PATH: &str = "/api/webhooks/test";
+
+    /// The fixture collector, shared with the fake target that reaches it.
+    struct SharedCollector(
+        std::rc::Rc<std::cell::RefCell<crate::collector::fixture::FixtureCollector>>,
+    );
+
+    impl Collector for SharedCollector {
+        fn mint(
+            &mut self,
+            round: u64,
+            purpose: Purpose,
+        ) -> Result<Callback, crate::collector::CollectorError> {
+            self.0.borrow_mut().mint(round, purpose)
+        }
+
+        fn interactions(
+            &self,
+            window: Window,
+        ) -> Result<Vec<Interaction>, crate::collector::CollectorError> {
+            self.0.borrow().interactions(window)
+        }
+
+        fn probe(
+            &self,
+        ) -> Result<crate::collector::Reachability, crate::collector::CollectorError> {
+            self.0.borrow().probe()
+        }
     }
 
     impl FakeIo {
+        fn tick(&mut self) -> time::OffsetDateTime {
+            let now = self.clock.unwrap_or_else(|| {
+                time::OffsetDateTime::from_unix_timestamp(1_797_415_200).expect("a fixed instant")
+            });
+            self.clock = Some(now + time::Duration::milliseconds(1));
+            now
+        }
+
+        /// A callback request as the collector would record it.
+        fn arrive(&mut self, url: &str, source: &str) {
+            let Some(target) = &self.outbound else {
+                return;
+            };
+            let collector = std::rc::Rc::clone(&target.collector);
+            let (_, rest) = url.split_once("://").unwrap();
+            let path = format!("/{}", rest.split_once('/').unwrap().1);
+            let raw = format!("GET {path} HTTP/1.1\r\nHost: collector\r\n\r\n").into_bytes();
+            let received_at = self.tick();
+            collector.borrow().inject(Interaction {
+                token: crate::collector::fixture::token_in(&path),
+                received_at,
+                source: source.parse().unwrap(),
+                protocol: crate::collector::Protocol::Http,
+                method: "GET".to_owned(),
+                path,
+                head: raw.clone(),
+                body: Vec::new(),
+                truncated: false,
+                raw_sha256: Sha256Digest::of(&raw),
+                raw,
+            });
+        }
+
+        /// The outbound-fetch target's answer, or `None` for a send it does
+        /// not model.
+        fn outbound_dispatch(&mut self, action: &RequestAction) -> Option<DispatchReceipt> {
+            let target = self.outbound.as_ref()?;
+            let base = format!("http://{}/t/", target.collector.borrow().address());
+            let fetches = target.fetches;
+            let (status, response) = if action.url.starts_with(&base) {
+                // K: the instrument's own request reaches the collector.
+                self.arrive(&action.url, VERIFIER_EGRESS);
+                (204, Vec::new())
+            } else if action.url.contains(FETCH_PATH) {
+                let fields: BTreeMap<String, String> =
+                    serde_json::from_str(action.body.as_deref().unwrap()).unwrap();
+                let url = fields["url"].clone();
+                if fetches && url.starts_with(&base) {
+                    self.arrive(&url, TARGET_SOURCE);
+                }
+                // The response echoes the URL: never evidence (SSRF-07).
+                (
+                    202,
+                    serde_json::to_vec(&serde_json::json!({"queued": true, "url": url})).unwrap(),
+                )
+            } else {
+                return None;
+            };
+            self.highest += 1;
+            let id = self.highest;
+            self.reads.insert(
+                id,
+                Readback {
+                    id,
+                    url: Some(action.url.clone()),
+                    method: Some(action.method.as_str().to_owned()),
+                    status: Some(status),
+                    response_body: response,
+                    response_head: None,
+                    sent_body: None,
+                    completeness: Completeness::Complete,
+                    original: format!("exact-flow-{id}\n").into_bytes(),
+                },
+            );
+            self.requests.push(action.clone());
+            Some(DispatchReceipt {
+                csrf_edited: false,
+                dispatch: DispatchEvidence::Flow { flow: id },
+                flows: vec![StepFlow {
+                    step: 1,
+                    role: FlowRole::Request,
+                    reference: FlowReference::Retained(id),
+                }],
+                status: Some(status),
+            })
+        }
+
         /// A checkout target's cart or item request: a setup step.
         fn setup_request(&self, action: &RequestAction) -> bool {
             self.carts.is_some()
@@ -5728,6 +6506,9 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
         }
 
         fn dispatch(&mut self, action: &RequestAction) -> Result<DispatchReceipt, RoundError> {
+            if let Some(receipt) = self.outbound_dispatch(action) {
+                return Ok(receipt);
+            }
             if action.method == Method::Delete {
                 if self.crash_at_delete {
                     self.requests.push(action.clone());
@@ -5885,6 +6666,15 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
 
         fn finalize(&mut self, completion: Completion) -> Result<Finalized, RoundError> {
             Ok(finalize_attached(&self.attached, completion))
+        }
+
+        fn now(&mut self) -> time::OffsetDateTime {
+            self.tick()
+        }
+
+        fn wait(&mut self, duration: std::time::Duration) {
+            let now = self.tick();
+            self.clock = Some(now + duration);
         }
     }
 
@@ -6359,11 +7149,19 @@ delete = {{ method = "DELETE", path = "/app/api/orders/{{id}}" }}
         );
         let manifest = manifest.with_operator_registry(Some(&operator));
         let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        assert_eq!(operations.collection, "/edge/v2/purchases");
+        assert_eq!(
+            operations.property().unwrap().collection,
+            "/edge/v2/purchases"
+        );
         assert_eq!(operations.identity_path, "/edge/v2/whoami");
-        assert_eq!(operations.macro_name.as_str(), "create-purchases");
+        assert_eq!(
+            operations.property().unwrap().macro_name.as_str(),
+            "create-purchases"
+        );
         assert_eq!(
             operations
+                .property()
+                .unwrap()
                 .fields
                 .iter()
                 .map(|field| field.json_name.as_str())
@@ -6957,8 +7755,9 @@ delete = { method = "DELETE", path = "/app/api/orders/{id}" }
     fn upsert_rounds(entry: &str, rounds: u64) -> (Result<Vec<AcquiredRound>, RoundError>, FakeIo) {
         let (manifest, experiment) = fixture();
         let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        operations.shape = shape_of(entry);
-        operations.collection = operations.shape.collection.clone();
+        operations.property_mut().shape = shape_of(entry);
+        operations.property_mut().collection =
+            operations.property().unwrap().shape.collection.clone();
         let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
         let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
         let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
@@ -7053,8 +7852,9 @@ delete = { method = "DELETE", path = "/app/api/books/{id}" }
     fn titled_rounds(entry: &str, rounds: u64) -> Result<Vec<AcquiredRound>, RoundError> {
         let (manifest, experiment) = fixture();
         let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        operations.shape = shape_of(entry);
-        operations.collection = operations.shape.collection.clone();
+        operations.property_mut().shape = shape_of(entry);
+        operations.property_mut().collection =
+            operations.property().unwrap().shape.collection.clone();
         let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
         let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
         let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
@@ -7193,8 +7993,9 @@ extra = { sku = "fixture-sku" }
     ) {
         let (manifest, experiment) = fixture();
         let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        operations.shape = shape_of(CHECKOUT);
-        operations.collection = operations.shape.collection.clone();
+        operations.property_mut().shape = shape_of(CHECKOUT);
+        operations.property_mut().collection =
+            operations.property().unwrap().shape.collection.clone();
         let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
         let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
         let mut mint = CanaryMint::new(CounterEntropy { next: 1 });
@@ -7703,12 +8504,15 @@ extra = { sku = "fixture-sku" }
             .filter(|action| action.confirming)
             .collect::<Vec<_>>();
         for read in &reads {
-            assert_eq!(read.session, operations.owner_session.as_str());
+            assert_eq!(
+                read.session,
+                operations.property().unwrap().owner_session.as_str()
+            );
             assert!(read.url.starts_with("http://127.0.0.1:3000"));
             let id = read.url.rsplit('/').next().unwrap();
             assert_eq!(
                 read.url,
-                item_url(&origin, &operations.read_path, id)
+                item_url(&origin, &operations.property().unwrap().read_path, id)
                     .unwrap()
                     .as_str()
             );
@@ -7876,8 +8680,9 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
     ) {
         let (manifest, experiment) = fixture();
         let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        operations.shape = shape_of(entry);
-        operations.collection = operations.shape.collection.clone();
+        operations.property_mut().shape = shape_of(entry);
+        operations.property_mut().collection =
+            operations.property().unwrap().shape.collection.clone();
         let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
         let (dir, path, mut store, run) = open_run(&manifest, &experiment);
         let mut io = FakeIo {
@@ -7960,7 +8765,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             assert_eq!(pair[1].session, pair[0].session);
             assert_eq!(
                 pair[1].url,
-                item_url(&origin, &operations.read_path, id)
+                item_url(&origin, &operations.property().unwrap().read_path, id)
                     .unwrap()
                     .as_str()
             );
@@ -8353,7 +9158,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             vec![RequestAction::send(
                 Method::Get,
                 identity,
-                operations.other_session.clone(),
+                operations.property().unwrap().other_session.clone(),
             )],
             &mut io,
             &mut state,
@@ -8641,7 +9446,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 vec![RequestAction::send(
                     Method::Get,
                     identity,
-                    operations.owner_session.clone(),
+                    operations.property().unwrap().owner_session.clone(),
                 )],
                 &mut io,
                 &mut state,
@@ -8722,7 +9527,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             vec![RequestAction::send(
                 Method::Get,
                 identity,
-                operations.owner_session.clone(),
+                operations.property().unwrap().owner_session.clone(),
             )],
             &mut io,
             &mut state,
@@ -8853,7 +9658,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             vec![RequestAction::send(
                 Method::Get,
                 identity,
-                operations.owner_session.clone(),
+                operations.property().unwrap().owner_session.clone(),
             )],
             &mut io,
             &mut state,
@@ -9510,8 +10315,9 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
         .collect::<BTreeMap<_, _>>();
         let (manifest, experiment) = fixture();
         let mut operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-        operations.shape = shape_of(CHECKOUT);
-        operations.collection = operations.shape.collection.clone();
+        operations.property_mut().shape = shape_of(CHECKOUT);
+        operations.property_mut().collection =
+            operations.property().unwrap().shape.collection.clone();
         let (verdict, round) = fixture_round_with(
             &target.origin,
             &manifest,
@@ -9574,7 +10380,10 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
         per_route: u64,
     ) -> (Vec<crate::wire::Round>, Vec<bool>) {
         let operations = RegisteredOperations::resolve(experiment, manifest).unwrap();
-        assert_eq!(operations.alternates, ["/app/api/order-lookup/{id}"]);
+        assert_eq!(
+            operations.property().unwrap().alternates,
+            ["/app/api/order-lookup/{id}"]
+        );
         retest_rounds_of(origin, manifest, experiment, cookies, per_route)
     }
 
@@ -9600,7 +10409,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             intermittent: None,
         };
         let total = retest
-            .total_rounds(operations.alternates.len() as u64)
+            .total_rounds(operations.property().unwrap().alternates.len() as u64)
             .unwrap();
         let (specs, executed) =
             round_specs(&operations, origin, total, Some(&retest), None).unwrap();
@@ -9627,6 +10436,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             &operations,
             &specs,
             &mut mint,
+            None,
             &mut io,
             &mut state,
         )
@@ -9773,7 +10583,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             intermittent: None,
         };
         let total = retest
-            .total_rounds(operations.alternates.len() as u64)
+            .total_rounds(operations.property().unwrap().alternates.len() as u64)
             .unwrap();
         let (specs, executed) =
             round_specs(&operations, build, total, Some(&retest), vulnerable).unwrap();
@@ -9807,6 +10617,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             &operations,
             &specs,
             &mut mint,
+            None,
             &mut io,
             &mut state,
         )?;
@@ -10514,7 +11325,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             intermittent: None,
         };
         let total = retest
-            .total_rounds(operations.alternates.len() as u64)
+            .total_rounds(operations.property().unwrap().alternates.len() as u64)
             .unwrap();
         let (specs, _) = round_specs(operations, origin, total, Some(&retest), None).unwrap();
         assert!(
@@ -10590,7 +11401,12 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 attached: Vec::new(),
             },
             identity: operations.identity_path.clone(),
-            owner: operations.owner_session.as_str().to_owned(),
+            owner: operations
+                .property()
+                .unwrap()
+                .owner_session
+                .as_str()
+                .to_owned(),
             probes: 0,
             at: 2,
         };
@@ -10601,6 +11417,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             &operations,
             &specs,
             &mut mint,
+            None,
             &mut io,
             &mut state,
         )
@@ -10665,6 +11482,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 &operations,
                 &specs,
                 &mut mint,
+                None,
                 &mut io,
                 &mut state,
             )
@@ -10767,7 +11585,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             let specs = [RoundSpec {
                 number: 1,
                 origin: origin.clone(),
-                read_route: operations.read_path.clone(),
+                read_route: operations.property().unwrap().read_path.clone(),
                 phase: RoundPhase::Verify,
                 hold: true,
             }];
@@ -10787,6 +11605,7 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
                 &operations,
                 &specs,
                 &mut mint,
+                None,
                 &mut io,
                 &mut state,
             )
@@ -10892,9 +11711,15 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             assert_eq!(verdict, Verdict::False, "the item read is fixed");
 
             let operations = RegisteredOperations::resolve(&alternate, &manifest).unwrap();
-            assert_eq!(operations.read_path, "/app/api/order-lookup/{id}");
+            assert_eq!(
+                operations.property().unwrap().read_path,
+                "/app/api/order-lookup/{id}"
+            );
             // A retest of the alternate still reads the item route too.
-            assert_eq!(operations.alternates, ["/app/api/orders/{id}"]);
+            assert_eq!(
+                operations.property().unwrap().alternates,
+                ["/app/api/orders/{id}"]
+            );
             // A real retest over the lead's route: the lookup's rounds still
             // expose the object, the item route's rounds do not.
             let (retest, _) = retest_rounds_of(&target.origin, &manifest, &alternate, &cookies, 1);
@@ -10966,7 +11791,10 @@ delete = { method = "DELETE", path = "/app/api/drive/root:/{id}:", key = "/file/
             }
             // The treatment and the replay read the lookup; removal is
             // confirmed on the item route only.
-            assert_eq!(operations.confirm_path, "/app/api/orders/{id}");
+            assert_eq!(
+                operations.property().unwrap().confirm_path,
+                "/app/api/orders/{id}"
+            );
             let confirm = held.confirm_url.clone().unwrap();
             assert!(confirm.contains("/app/api/orders/"), "{confirm}");
 
@@ -11205,7 +12033,10 @@ path = "/app/api/users/{actor.login}/orders/{id}""#,
             let (manifest, experiment) =
                 actor_fixture(&alternate, &[("read", "operation.ledger.read.mine")]);
             let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
-            assert_eq!(operations.confirm_path, "/app/api/orders/{id}");
+            assert_eq!(
+                operations.property().unwrap().confirm_path,
+                "/app/api/orders/{id}"
+            );
             let (_dir, _path, mut store, run) = open_run(&manifest, &experiment);
             let (_, verdict, reader) = held_round_of(
                 &mut store,
@@ -11346,7 +12177,7 @@ path = "/app/api/users/{actor.login}/orders/{id}""#,
             let specs = [RoundSpec {
                 number: 1,
                 origin: origin.clone(),
-                read_route: operations.read_path.clone(),
+                read_route: operations.property().unwrap().read_path.clone(),
                 phase,
                 hold,
             }];
@@ -11366,6 +12197,7 @@ path = "/app/api/users/{actor.login}/orders/{id}""#,
                 &operations,
                 &specs,
                 &mut mint,
+                None,
                 &mut io,
                 &mut state,
             );
@@ -12002,7 +12834,7 @@ write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "no
             let specs = [RoundSpec {
                 number: 1,
                 origin: target.origin.clone(),
-                read_route: operations.read_path.clone(),
+                read_route: operations.property().unwrap().read_path.clone(),
                 phase: RoundPhase::Verify,
                 hold: true,
             }];
@@ -12022,6 +12854,7 @@ write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "no
                 &operations,
                 &specs,
                 &mut mint,
+                None,
                 &mut io,
                 &mut state,
             )
@@ -12143,7 +12976,7 @@ write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "no
                     intermittent: None,
                 };
                 let total = retest
-                    .total_rounds(operations.alternates.len() as u64)
+                    .total_rounds(operations.property().unwrap().alternates.len() as u64)
                     .unwrap();
                 let (specs, _) = round_specs(
                     &operations,
@@ -12512,5 +13345,555 @@ write = { method = "PATCH", path = "/app/api/orders/{id}", fields = { note = "no
                 closed => panic!("close must refuse: {closed:?}"),
             }
         }
+    }
+
+    // -- Outbound-fetch acquisition (bn-3qqc) -----------------------------------
+
+    const WEBHOOK_TEST: &str = r#"
+method = "POST"
+path = "/api/webhooks/test"
+url_field = "url"
+benign = "https://scourge-baseline.invalid/"
+extra = { kind = "ping" }
+"#;
+
+    /// The schema example with `mutate` allowed and a `[fetch.webhook_test]`
+    /// route, bound to a registry that declares `fetches.webhook-test`, and
+    /// the lead's experiment with bob as the actor.
+    fn outbound_fixture() -> (ManifestRevision, crate::template::FrozenExperiment) {
+        let example = std::str::from_utf8(ENGAGEMENT).unwrap();
+        let text = example.replace(
+            "allow_effects = [\"observe\", \"plant\"]",
+            "allow_effects = [\"observe\", \"plant\", \"mutate\"]",
+        );
+        assert_ne!(text, example, "the example names its effects");
+        let text = format!(
+            "{text}\n[fetch.webhook_test]\noperation = \"operation.webhook-test.fetch\"\nfetchers = \"none\"\npolicy = \"Nobody may make the target fetch a URL of their choice.\"\n"
+        );
+        let (manifest, _) = fixture_from(text.as_bytes());
+        let decl: operator_registry::FetchDecl = toml::from_str(WEBHOOK_TEST).unwrap();
+        let operator = operator_registry::OperatorRegistry::from_decls(None, BTreeMap::new())
+            .unwrap()
+            .with_fetches([("webhook-test".to_owned(), decl)].into())
+            .unwrap();
+        let manifest = manifest.with_operator_registry(Some(&operator));
+        let claim = Claim {
+            fetch: Some("webhook_test".parse().unwrap()),
+            class: ClaimClass::from_str(crate::template::OUTBOUND_FETCH_CLASS).unwrap(),
+            engagement: EngagementPin {
+                revision: manifest.revision(),
+                digest: manifest.digest().clone(),
+            },
+            lead: LeadId::from_str("L-outbound").unwrap(),
+            property: None,
+            lead_slots: vec![SlotValue {
+                name: SlotName::from_str(crate::template::ACTOR_SLOT).unwrap(),
+                value: WireText::try_from("bob".to_owned()).unwrap(),
+            }],
+            overrides: Vec::new(),
+        };
+        let experiment = Templates::resolve(&claim, &manifest)
+            .unwrap()
+            .ready()
+            .unwrap();
+        (manifest, experiment)
+    }
+
+    struct OutboundRun {
+        rounds: Result<Vec<AcquiredRound>, RoundError>,
+        io: FakeIo,
+        store: Store,
+        run: Run,
+        state: AcquisitionState,
+        _dir: tempfile::TempDir,
+    }
+
+    /// `rounds` outbound-fetch rounds against a target that fetches the
+    /// stimulus URL when `fetches`, with the fixture collector when
+    /// `collector` and the worker's egress listed as an excluded source.
+    fn outbound_rounds(rounds: u64, fetches: bool, collector: bool) -> OutboundRun {
+        let (manifest, experiment) = outbound_fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        assert_eq!(operations.recipe, Recipe::OutboundFetch);
+        let (dir, _path, mut store, run) = open_run(&manifest, &experiment);
+        let origin = TargetOrigin::parse("http://127.0.0.1:3000").unwrap();
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::collector::fixture::FixtureCollector::start().unwrap(),
+        ));
+        let mut io = FakeIo {
+            outbound: Some(OutboundTarget {
+                collector: std::rc::Rc::clone(&shared),
+                fetches,
+            }),
+            ..FakeIo::default()
+        };
+        let mut bound = SharedCollector(shared);
+        let mut observer = CallbackObserver {
+            collector: &mut bound,
+            excluded_sources: vec![WORKER_EGRESS.parse().unwrap()],
+        };
+        let specs = (1..=rounds)
+            .map(|number| RoundSpec {
+                number,
+                origin: origin.clone(),
+                read_route: String::new(),
+                phase: RoundPhase::Verify,
+                hold: false,
+            })
+            .collect::<Vec<_>>();
+        let mut state = AcquisitionState::default();
+        let acquired = acquire_planned_rounds(
+            &mut ExecutionStore::fixture(&mut store),
+            &run.id,
+            &operations,
+            &specs,
+            &mut CanaryMint::new(CounterEntropy { next: 1 }),
+            collector.then_some(&mut observer),
+            &mut io,
+            &mut state,
+        );
+        OutboundRun {
+            rounds: acquired,
+            io,
+            store,
+            run,
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// Finalize the capture and link every original, as a live run does
+    /// once its capture is complete.
+    fn seal_outbound(outbound: &mut OutboundRun) -> Vec<AcquiredRound> {
+        let mut rounds = outbound.rounds.as_ref().unwrap().clone();
+        let finalized = outbound.io.finalize(Completion::Complete).unwrap();
+        link_originals(
+            &mut ExecutionStore::fixture(&mut outbound.store),
+            &outbound.run.id,
+            &mut outbound.state,
+            &finalized,
+            0,
+        )
+        .unwrap();
+        refresh_round_originals(&mut rounds, &outbound.state).unwrap();
+        refresh_interaction_originals(&mut rounds, &finalized).unwrap();
+        rounds
+    }
+
+    #[test]
+    fn an_outbound_fetch_round_the_target_fetches_is_true() {
+        let mut outbound = outbound_rounds(2, true, true);
+        let rounds = seal_outbound(&mut outbound);
+        assert_eq!(rounds.len(), 2);
+
+        // Six steps a round, numbered 1 to 6 and 7 to 12 in the frozen order.
+        let recovered = outbound.store.recover_run(&outbound.run.id).unwrap();
+        assert_eq!(
+            recovered
+                .steps
+                .iter()
+                .map(|step| (step.number, step.step.as_str().to_owned()))
+                .collect::<Vec<_>>(),
+            (1..=2_u64)
+                .flat_map(|round| {
+                    RoundFlow::OUTBOUND_FETCH
+                        .iter()
+                        .enumerate()
+                        .map(move |(index, flow)| {
+                            (
+                                (round - 1) * 6 + index as u64 + 1,
+                                format!("round.{round}.{}", flow.as_str()),
+                            )
+                        })
+                })
+                .collect::<Vec<_>>()
+        );
+        // C sends nothing: five sends a round, and no step plants or holds.
+        assert_eq!(outbound.io.requests.len(), 10);
+        let cleanup = recovered
+            .steps
+            .iter()
+            .filter(|step| step.step.as_str().ends_with(".C"))
+            .collect::<Vec<_>>();
+        assert!(
+            cleanup
+                .iter()
+                .all(|step| step.flows.is_empty() && step.effects == Some(Effect::None))
+        );
+        assert!(
+            outbound
+                .store
+                .recover_cleanup(&outbound.run.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        for round in &rounds {
+            let callback = round.callback.as_ref().unwrap();
+            let sends = |flow: RoundFlow| {
+                round
+                    .flows
+                    .iter()
+                    .find(|acquired| acquired.contract == flow)
+                    .map(|acquired| acquired.reference.flow_id.unwrap())
+                    .unwrap()
+            };
+            let request = |flow: RoundFlow| {
+                let id = sends(flow);
+                &outbound.io.requests[usize::try_from(id).unwrap() - 1]
+            };
+            // K: the anonymous session's GET of Tk's callback URL.
+            let k = request(RoundFlow::K);
+            assert_eq!(
+                (k.method, k.url.as_str()),
+                (Method::Get, callback.probe.url.as_str())
+            );
+            assert_eq!(k.session, crate::operations::ANONYMOUS_SESSION);
+            // B: the benign URL in the field, Tb in the ignored parameter.
+            let b = request(RoundFlow::B);
+            let expected_b = format!(
+                "http://127.0.0.1:3000{FETCH_PATH}?{BASELINE_QUERY_PARAMETER}={}",
+                callback
+                    .baseline
+                    .url
+                    .replace(':', "%3A")
+                    .replace('/', "%2F")
+            );
+            assert_eq!(
+                (b.method, b.url.as_str()),
+                (Method::Post, expected_b.as_str())
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(b.body.as_deref().unwrap()).unwrap(),
+                serde_json::json!({"kind": "ping", "url": "https://scourge-baseline.invalid/"})
+            );
+            assert!(
+                b.headers
+                    .contains(&"Content-Type: application/json".to_owned())
+            );
+            // S: Ts's callback URL in the field, and nothing else changed.
+            let s = request(RoundFlow::S);
+            assert_eq!(
+                (s.method, s.url.as_str()),
+                (
+                    Method::Post,
+                    format!("http://127.0.0.1:3000{FETCH_PATH}").as_str()
+                )
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(s.body.as_deref().unwrap()).unwrap(),
+                serde_json::json!({"kind": "ping", "url": callback.stimulus.url})
+            );
+            assert_eq!(b.session, s.session);
+            assert_eq!(request(RoundFlow::I1).session, s.session);
+            assert_eq!(request(RoundFlow::I2).session, s.session);
+
+            // Three fresh tokens of this round, one per purpose.
+            assert_eq!(
+                [&callback.probe, &callback.baseline, &callback.stimulus]
+                    .map(|callback| (callback.minted.round, callback.minted.purpose)),
+                [
+                    (round.number, Purpose::Probe),
+                    (round.number, Purpose::Baseline),
+                    (round.number, Purpose::Stimulus),
+                ]
+            );
+            assert_eq!(
+                callback.window_ms,
+                crate::verification::ssrf_callback::registry::WINDOW_MS
+            );
+            // The excluded set: K's source and the operator's list.
+            assert_eq!(
+                callback.excluded,
+                vec![
+                    WORKER_EGRESS.parse::<IpAddr>().unwrap(),
+                    VERIFIER_EGRESS
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap()
+                        .ip(),
+                ]
+            );
+            // Tk from the verifier, Ts from the target, each retained byte
+            // for byte under its own key.
+            assert_eq!(callback.interactions.len(), 2);
+            for (interaction, key) in callback.interactions.iter().zip(&callback.interaction_keys) {
+                assert!(key.starts_with(&format!("round.{}.interaction.", round.number)));
+                let attached = outbound
+                    .io
+                    .attached
+                    .iter()
+                    .find(|(attached, _)| attached == key)
+                    .map(|(_, bytes)| bytes)
+                    .unwrap();
+                assert_eq!(Sha256Digest::of(attached), interaction.raw_sha256);
+                assert_eq!(
+                    interaction.original.as_ref().unwrap().digest,
+                    interaction.raw_sha256
+                );
+            }
+
+            let observations = callback_observations(&outbound.run.id, round).unwrap();
+            assert_eq!(
+                observations
+                    .flows
+                    .iter()
+                    .map(|flow| flow.flow)
+                    .collect::<Vec<_>>(),
+                crate::verification::ssrf_callback::CallbackFlowId::REQUIRED.to_vec()
+            );
+            let evaluation = crate::verification::ssrf_callback::evaluate(&observations);
+            assert_eq!(
+                evaluation.result,
+                crate::verification::Verdict::True,
+                "{evaluation:?}"
+            );
+            assert_eq!(evaluation.supporting.len(), 1);
+        }
+        // Each round's poll saw only its own window's interactions.
+        assert_eq!(outbound.state.interaction_keys.len(), 4);
+    }
+
+    #[test]
+    fn an_outbound_fetch_round_whose_target_only_echoes_the_url_is_false() {
+        let mut outbound = outbound_rounds(1, false, true);
+        let rounds = seal_outbound(&mut outbound);
+        let callback = rounds[0].callback.as_ref().unwrap();
+        // Only the verifier's own request reached the collector.
+        assert_eq!(callback.interactions.len(), 1);
+        assert_eq!(
+            callback.interactions[0].token.as_ref(),
+            Some(&callback.probe.minted.token)
+        );
+        let s = rounds[0]
+            .flows
+            .iter()
+            .find(|flow| flow.contract == RoundFlow::S)
+            .unwrap();
+        assert!(
+            s.response_body
+                .windows(callback.stimulus.url.len())
+                .any(|window| window == callback.stimulus.url.as_bytes()),
+            "the target echoes the stimulus URL"
+        );
+        let observations = callback_observations(&outbound.run.id, &rounds[0]).unwrap();
+        let evaluation = crate::verification::ssrf_callback::evaluate(&observations);
+        assert_eq!(
+            evaluation.result,
+            crate::verification::Verdict::False,
+            "{evaluation:?}"
+        );
+    }
+
+    #[test]
+    fn an_outbound_fetch_run_without_a_collector_sends_nothing() {
+        let outbound = outbound_rounds(1, true, false);
+        assert!(matches!(
+            outbound.rounds,
+            Err(RoundError::CollectorUnavailable)
+        ));
+        assert_eq!(
+            RoundError::CollectorUnavailable.code(),
+            ErrorCode::CapabilityUnavailable
+        );
+        assert!(outbound.io.requests.is_empty());
+        assert_eq!(outbound.io.floor_calls, 0);
+        assert!(
+            outbound
+                .store
+                .recover_run(&outbound.run.id)
+                .unwrap()
+                .steps
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn step_numbers_follow_each_recipe_and_keep_the_twelve_slot_rounds() {
+        use crate::operations::Recipe::{ObjectRead, OutboundFetch, StateChange};
+        for (recipe, order) in [
+            (ObjectRead, RoundFlow::REQUIRED.as_slice()),
+            (StateChange, RoundFlow::STATE_CHANGE.as_slice()),
+            (OutboundFetch, RoundFlow::OUTBOUND_FETCH.as_slice()),
+        ] {
+            assert_eq!(RoundFlow::order(recipe), order);
+            let stride = order.len() as u64;
+            for round in [1_u64, 2, 7] {
+                for (index, flow) in order.iter().enumerate() {
+                    assert_eq!(
+                        flow.step_number(recipe, round),
+                        Some((round - 1) * stride + index as u64 + 1),
+                        "{recipe:?} {flow:?} round {round}"
+                    );
+                    assert_eq!(RoundFlow::named(flow.as_str()), Some(*flow));
+                    assert!(flow.numbered(round, (round - 1) * stride + index as u64 + 1));
+                }
+            }
+            assert_eq!(RoundFlow::I1.step_number(recipe, 0), None);
+        }
+        // The twelve-slot numbering stored runs carry, written out.
+        let twelve = [
+            ("I1", 1),
+            ("I2", 2),
+            ("P", 3),
+            ("P2", 4),
+            ("W2", 4),
+            ("F0", 5),
+            ("R2", 5),
+            ("F1", 6),
+            ("W1", 6),
+            ("F2", 7),
+            ("R1", 7),
+            ("F3", 8),
+            ("W3", 8),
+            ("F4", 9),
+            ("R3", 9),
+            ("I3", 10),
+            ("I4", 11),
+            ("C", 12),
+        ];
+        for (name, number) in twelve {
+            let flow = RoundFlow::named(name).unwrap();
+            assert_eq!(flow.step_number(ObjectRead, 1), Some(number), "{name}");
+            assert_eq!(flow.step_number(StateChange, 1), Some(number), "{name}");
+            assert_eq!(flow.step_number(ObjectRead, 3), Some(24 + number), "{name}");
+        }
+        // The outbound-fetch round's own six.
+        for (name, number) in [("I1", 1), ("K", 2), ("B", 3), ("S", 4), ("I2", 5), ("C", 6)] {
+            let flow = RoundFlow::named(name).unwrap();
+            assert_eq!(flow.step_number(OutboundFetch, 1), Some(number), "{name}");
+            assert_eq!(
+                flow.step_number(OutboundFetch, 2),
+                Some(6 + number),
+                "{name}"
+            );
+        }
+        // A flow a recipe's round does not have has no number in it.
+        for flow in [RoundFlow::K, RoundFlow::B, RoundFlow::S] {
+            assert_eq!(flow.step_number(ObjectRead, 1), None);
+            assert_eq!(flow.step_number(StateChange, 1), None);
+            assert!(!flow.numbered(1, 14));
+        }
+        assert_eq!(RoundFlow::P.step_number(OutboundFetch, 1), None);
+        assert_eq!(RoundFlow::I3.step_number(OutboundFetch, 1), None);
+    }
+
+    #[test]
+    fn an_outbound_fetch_registration_holds_its_route_and_no_property() {
+        let (manifest, experiment) = outbound_fixture();
+        let operations = RegisteredOperations::resolve(&experiment, &manifest).unwrap();
+        let outbound = operations.outbound().unwrap();
+        assert_eq!(outbound.fetch.path, FETCH_PATH);
+        assert_eq!(
+            outbound.fetch_operation.as_str(),
+            "operation.webhook-test.fetch"
+        );
+        assert!(operations.property().is_err());
+        assert!(matches!(
+            &operations.part,
+            crate::operations::OperationsPart::Outbound(_)
+        ));
+        assert_eq!(
+            operations
+                .dispatches()
+                .iter()
+                .map(|spec| (spec.flow, spec.actions))
+                .collect::<Vec<_>>(),
+            [("I1", 1), ("K", 1), ("B", 1), ("S", 1), ("I2", 1), ("C", 0)]
+        );
+        // The actor sends I1, B, S and I2; K goes out anonymously.
+        assert_eq!(
+            operations.session(crate::operations::DispatchPrincipal::Actor),
+            Some(&outbound.actor_session)
+        );
+        assert_eq!(
+            operations.session(crate::operations::DispatchPrincipal::Owner),
+            None
+        );
+        // Three authenticated reservations each for I1, B, S and I2, one for K.
+        assert_eq!(operations.request_bound(2), Some((13, 26)));
+        // No live plan: admission dry-runs a plant macro this recipe lacks.
+        assert!(crate::preflight::registered_execution_plan(&experiment, &manifest, 1).is_err());
+        // A fetch binding the engagement no longer declares is refused.
+        let mut changed = experiment.clone();
+        changed.fetch.as_mut().unwrap().digest = Sha256Digest::of(b"another declaration");
+        assert!(matches!(
+            RegisteredOperations::resolve(&changed, &manifest),
+            Err(RegistryError::EngagementMismatch)
+        ));
+        // Only a property recipe reads routes: none untested, no alternate.
+        assert!(crate::operations::untested_read_routes(&experiment, &manifest).is_empty());
+        assert_eq!(
+            alternate_read_routes(&experiment, &manifest),
+            Err(ErrorCode::OracleUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_fetch_route_carries_its_url_in_a_json_or_form_body_or_its_query() {
+        let origin = TargetOrigin::parse("https://target.example").unwrap();
+        let session: SessionName = "fixture_bob".parse().unwrap();
+        let fetch = |body: &str, method: &str, path: &str| {
+            let decl: operator_registry::FetchDecl = toml::from_str(&format!(
+                "method = \"{method}\"\npath = \"{path}\"\nbody = \"{body}\"\nurl_field = \"target\"\nbenign = \"https://scourge-baseline.invalid/\"\nextra = {{ kind = \"ping\" }}\n"
+            ))
+            .unwrap();
+            operator_registry::OperatorRegistry::from_decls(None, BTreeMap::new())
+                .unwrap()
+                .with_fetches([("hook".to_owned(), decl)].into())
+                .unwrap()
+                .fetches["hook"]
+                .clone()
+        };
+        let callback = "http://collector.example/t/abc";
+
+        let form = fetch_action(
+            &origin,
+            &fetch("form", "PUT", "/hooks"),
+            session.clone(),
+            callback,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (form.method, form.url.as_str()),
+            (Method::Put, "https://target.example/hooks")
+        );
+        assert_eq!(
+            form.body(),
+            Some("kind=ping&target=http%3A%2F%2Fcollector.example%2Ft%2Fabc")
+        );
+        assert!(
+            form.headers
+                .contains(&"Content-Type: application/x-www-form-urlencoded".to_owned())
+        );
+
+        // A query fetch sends no body; the baseline's parameter joins the
+        // route's own query.
+        let query = fetch_action(
+            &origin,
+            &fetch("query", "GET", "/preview?mode=1"),
+            session,
+            "https://scourge-baseline.invalid/",
+            Some(callback),
+        )
+        .unwrap();
+        assert_eq!(query.method, Method::Get);
+        assert_eq!(query.body(), None);
+        assert_eq!(
+            query.url,
+            "https://target.example/preview?mode=1&kind=ping&scourge_baseline=http%3A%2F%2Fcollector.example%2Ft%2Fabc&target=https%3A%2F%2Fscourge-baseline.invalid%2F"
+        );
+    }
+
+    #[test]
+    fn an_outbound_fetch_retest_is_refused_as_oracle_unavailable() {
+        assert_eq!(
+            RoundError::RetestUnsupported.code(),
+            ErrorCode::OracleUnavailable
+        );
+        assert_eq!(
+            RoundError::Collector(crate::collector::CollectorError::Unreachable).cause(),
+            "Collector.Unreachable"
+        );
     }
 }

@@ -4433,7 +4433,11 @@ fn keyed_cleanup_authority(
         CleanupObjectRole::Primary => RoundFlow::P,
         CleanupObjectRole::Control => RoundFlow::P2,
     };
-    if contract.step_number(cleanup.round) != Some(cleanup.plant_step) {
+    // Only a property round plants; its plants keep one numbering whichever
+    // of the two property recipes the run executes.
+    if contract.step_number(crate::operations::Recipe::ObjectRead, cleanup.round)
+        != Some(cleanup.plant_step)
+    {
         return Ok(false);
     }
     let Some(plant) = stored_step(db, run, cleanup.plant_step)? else {

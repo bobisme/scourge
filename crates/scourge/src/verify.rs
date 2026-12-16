@@ -363,6 +363,19 @@ pub(crate) fn live(
     if let Some(response) = collector_unavailable(&context, workspace, &engagement, &claim) {
         return response;
     }
+    // The outbound-fetch rounds are acquired (bn-3qqc), but their record is
+    // published by bn-3cnc. Until then a live run of this class would send
+    // traffic no record could cite, so it is refused before any run is
+    // declared, as before.
+    if outbound_oracle(&experiment) {
+        return fail(
+            &context,
+            ErrorCode::OracleUnavailable,
+            CommitStatus::NotCommitted,
+            Effect::None,
+            "The out-of-band record is not published yet; no run was declared and nothing was sent.",
+        );
+    }
     let Some(limit) = RecordRoundLimit::for_experiment(&experiment, &manifest) else {
         return fail(
             &context,
@@ -748,6 +761,24 @@ pub(crate) fn live(
             return response;
         }
     };
+    // An outbound-fetch run reads the operator's bound collector, which
+    // names this run in every label it mints. Any other run reads none.
+    let mut collector = if outbound_oracle(prepared.experiment()) {
+        scourge_core::collector::bound(runtime, acceptance.run.id.as_str()).ok()
+    } else {
+        None
+    };
+    let observer =
+        collector
+            .as_deref_mut()
+            .map(|collector| scourge_core::rounds::CallbackObserver {
+                collector,
+                excluded_sources: runtime
+                    .oob
+                    .as_ref()
+                    .map(|oob| oob.excluded_sources.clone())
+                    .unwrap_or_default(),
+            });
     let executed = match &kind {
         Live::Verify(_) => execute_live(
             &mut store,
@@ -756,6 +787,7 @@ pub(crate) fn live(
             &teapot,
             qualified.evidence(),
             &runtime.origin,
+            observer,
         ),
         Live::Retest(retest) => execute_live_retest(
             &mut store,
@@ -765,6 +797,7 @@ pub(crate) fn live(
             qualified.evidence(),
             &runtime.origin,
             retest,
+            observer,
         ),
     };
     let execution = match executed {
@@ -2019,6 +2052,12 @@ mod reproduction_output {
         );
         assert!(!text.contains("object_key"));
     }
+}
+
+/// Whether the frozen experiment's oracle is `web.ssrf-callback`, the
+/// outbound-fetch class's out-of-band observer.
+fn outbound_oracle(experiment: &scourge_core::template::FrozenExperiment) -> bool {
+    experiment.oracle.id.as_str() == scourge_core::verification::ssrf_callback::registry::ORACLE_ID
 }
 
 /// The refusal of an out-of-band class whose collector is unbound or does not

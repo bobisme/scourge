@@ -13,6 +13,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::Read,
+    net::IpAddr,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
@@ -72,6 +73,10 @@ struct RawOob {
     /// verifier's client. Read into memory only; Teapot keeps it as a
     /// session secret.
     client: PathBuf,
+    /// Addresses whose callback requests never support a `true` round: the
+    /// worker's known egress and any other party that can see a stimulus.
+    #[serde(default)]
+    excluded_sources: Vec<String>,
 }
 
 /// The agent's exploration project for an isolated engagement: a Teapot
@@ -276,6 +281,8 @@ pub struct OobBinding {
     /// The operator's file the secret was read from, so an export can
     /// redact it without keeping it.
     pub source: PathBuf,
+    /// The operator's excluded sources, each a parsed IP address.
+    pub excluded_sources: Vec<IpAddr>,
 }
 
 /// A checked exploration project: canonical paths outside the inspected tree
@@ -329,6 +336,7 @@ const FIELDS: &[&str] = &[
     "server",
     "pin",
     "client",
+    "excluded_sources",
     "project",
     "runtime_dir",
     "file",
@@ -973,7 +981,8 @@ pub fn load_runtime(
 
 /// `oob.server` is `https://HOST:PORT` with no path or credentials;
 /// `oob.pin` is `sha256:` and 64 lowercase hex digits; the client secret
-/// is printable ASCII with no space.
+/// is printable ASCII with no space; each `oob.excluded_sources` entry is an
+/// IP address.
 fn check_oob(raw: &RawOob, root: &Path) -> Result<OobBinding, RuntimeRefusal> {
     let authority = raw.server.strip_prefix("https://").unwrap_or_default();
     let port = authority
@@ -1011,11 +1020,25 @@ fn check_oob(raw: &RawOob, root: &Path) -> Result<OobBinding, RuntimeRefusal> {
         |b| b.is_ascii_graphic(),
         "must be the client secret oob client add printed",
     )?;
+    let mut excluded_sources = Vec::with_capacity(raw.excluded_sources.len());
+    for source in &raw.excluded_sources {
+        let Ok(address) = source.parse::<IpAddr>() else {
+            return Err(refuse(
+                ErrorCode::SchemaInvalid,
+                "oob.excluded_sources",
+                "must list IP addresses, such as 203.0.113.7 or 2001:db8::7",
+            ));
+        };
+        if !excluded_sources.contains(&address) {
+            excluded_sources.push(address);
+        }
+    }
     Ok(OobBinding {
         server: raw.server.clone(),
         pin: raw.pin.clone(),
         secret,
         source,
+        excluded_sources,
     })
 }
 

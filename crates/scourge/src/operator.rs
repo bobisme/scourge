@@ -330,6 +330,7 @@ pub(crate) fn init(
     bound.oob = runtime.oob.as_ref().map(|oob| workspace::OobAuthority {
         server: oob.server.clone(),
         pin: oob.pin.clone(),
+        excluded_sources: oob.excluded_sources.clone(),
     });
     let preflight = Teapot::from_runtime(&bound)
         .map_err(|error| (error.code(), None))

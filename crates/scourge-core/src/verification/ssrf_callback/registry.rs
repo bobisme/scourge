@@ -43,6 +43,10 @@ pub const ORACLE_SPECIFICATION: &str =
 /// The longest wait window a round may record, in milliseconds.
 pub const MAX_WINDOW_MS: u64 = 600_000;
 
+/// The window a live round waits after S before it polls the collector, in
+/// milliseconds (the 2026-12-16 plan in docs/adr/out-of-band-observer.md).
+pub const WINDOW_MS: u64 = 5_000;
+
 /// One of the five `invalid` reason codes, in precedence order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CallbackReason {

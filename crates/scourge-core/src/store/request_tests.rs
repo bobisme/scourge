@@ -4826,7 +4826,9 @@ fn scripted_capture(
 /// An identity step of round 1 whose one flow the instrument retained.
 fn observed_identity_step(flow: crate::rounds::RoundFlow, id: u64) -> RunStep {
     RunStep {
-        number: flow.step_number(1).unwrap(),
+        number: flow
+            .step_number(crate::operations::Recipe::ObjectRead, 1)
+            .unwrap(),
         step: format!("round.1.{}", flow.as_str()).parse().unwrap(),
         request_digest: Sha256Digest::of(flow.as_str().as_bytes()),
         flow_id_floor: Some(id - 1),
@@ -5317,7 +5319,9 @@ fn reconcile_reads_the_capture_inventory_once_for_all_originals() {
         for flow in [RoundFlow::I1, RoundFlow::I2] {
             id += 1;
             let mut step = observed_identity_step(flow, id);
-            step.number = flow.step_number(round).unwrap();
+            step.number = flow
+                .step_number(crate::operations::Recipe::ObjectRead, round)
+                .unwrap();
             step.step = format!("round.{round}.{}", flow.as_str()).parse().unwrap();
             let mut intent = step.clone();
             intent.instrument_reference = None;

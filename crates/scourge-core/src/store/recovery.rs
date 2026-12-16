@@ -1887,8 +1887,7 @@ fn original_identity(
     }
     let round = round_number;
     let contract = RoundFlow::named(name);
-    if prefix != "round"
-        || contract.and_then(|contract| contract.step_number(round)) != Some(step.number)
+    if prefix != "round" || !contract.is_some_and(|contract| contract.numbered(round, step.number))
     {
         return Err(StoreError::Conflict);
     }

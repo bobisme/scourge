@@ -240,6 +240,12 @@ pub struct OobAuthority {
     pub server: String,
     /// The API certificate's pin, `sha256:HEX`.
     pub pin: String,
+    /// The operator's `excluded_sources`: addresses whose callback requests
+    /// never support a `true` round, such as the worker's egress. Each round
+    /// adds the source of its own probe (K). Absent from an authority that
+    /// lists none, so earlier stored bindings keep their bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_sources: Vec<std::net::IpAddr>,
 }
 
 /// An operator-admitted Hallpass executable and the digest it must keep.

@@ -349,6 +349,8 @@ pub enum PlannedPrincipal {
     Owner,
     Other,
     Anonymous,
+    /// The outbound-fetch template's actor.
+    Actor,
 }
 
 /// Accepted run and pass pins supplied to the passive adapter check.
@@ -1218,6 +1220,10 @@ pub fn registered_execution_plan(
 ) -> Result<RegisteredExecutionPlan, PreflightError> {
     let operations =
         RegisteredOperations::resolve(experiment, engagement).map_err(registry_preflight_error)?;
+    // Live admission dry-runs the plant's macro. The outbound-fetch recipe
+    // plants nothing and has no macro, so it has no live plan yet: its
+    // record lands with bn-3cnc.
+    let property = operations.property().map_err(registry_preflight_error)?;
     if round_count == 0 || round_count > MAX_SAFE_INTEGER {
         return Err(PreflightError::RoundCount);
     }
@@ -1234,27 +1240,31 @@ pub fn registered_execution_plan(
         dispatches: operations
             .dispatches()
             .iter()
-            .map(|spec| PlannedDispatch {
-                flow: spec.flow,
-                principal: match spec.principal {
-                    DispatchPrincipal::Owner => PlannedPrincipal::Owner,
-                    DispatchPrincipal::Other => PlannedPrincipal::Other,
-                    DispatchPrincipal::Anonymous => PlannedPrincipal::Anonymous,
-                },
-                session: operations.session(spec.principal).clone(),
-                actions: spec.actions,
-                confirm_reads: spec.confirm_reads,
+            .map(|spec| {
+                Some(PlannedDispatch {
+                    flow: spec.flow,
+                    principal: match spec.principal {
+                        DispatchPrincipal::Owner => PlannedPrincipal::Owner,
+                        DispatchPrincipal::Other => PlannedPrincipal::Other,
+                        DispatchPrincipal::Anonymous => PlannedPrincipal::Anonymous,
+                        DispatchPrincipal::Actor => PlannedPrincipal::Actor,
+                    },
+                    session: operations.session(spec.principal)?.clone(),
+                    actions: spec.actions,
+                    confirm_reads: spec.confirm_reads,
+                })
             })
-            .collect(),
+            .collect::<Option<Vec<_>>>()
+            .ok_or(PreflightError::ExperimentMismatch)?,
         requests_per_round,
         required_requests,
-        delete_key: operations
+        delete_key: property
             .shape
             .delete_key
             .as_ref()
             .map(|delete| delete.key.clone()),
-        macro_name: operations.macro_name,
-        macro_session: operations.owner_session,
+        macro_name: property.macro_name.clone(),
+        macro_session: property.owner_session.clone(),
         expected_macro_requests: 1,
     })
 }
