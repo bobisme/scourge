@@ -538,7 +538,12 @@ impl<'a> PreflightServices for LiveServices<'a> {
             || &runtime.pass.digest != manifest.pass_digest()
             || &runtime.target != manifest.target_version()
             || runtime.custody != manifest.settings().required_custody
-            || claim.overrides.len() != runtime.principal_slots.len()
+            || claim.overrides.len()
+                != runtime
+                    .principal_slots
+                    .keys()
+                    .filter(|name| claim_declares(claim, name))
+                    .count()
             || claim.overrides.iter().any(|slot| {
                 runtime
                     .principal_slots
@@ -1212,6 +1217,13 @@ fn lock_inputs(
         keys.insert(format!("fetch:{}", fetch.label.as_str()));
     }
     Ok((sessions.into_iter().collect(), keys))
+}
+
+/// Whether the template of `claim`'s class declares the slot `name`: the
+/// operator's principal bindings that a claim carries (bn-1p7v).
+fn claim_declares(claim: &Claim, name: &crate::template::SlotName) -> bool {
+    Templates::template(&claim.class)
+        .is_some_and(|compiled| compiled.template.slots.contains_key(name))
 }
 
 /// Resolve the same frozen plan and conservative bound used by live admission.

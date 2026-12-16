@@ -986,7 +986,7 @@ most 256 bytes.
 ##### Fetch routes
 
 A fetch route makes the target send a request to a URL the caller names. It
-is the claim surface of the planned out-of-band oracle `web.ssrf-callback.v1`
+is the claim surface of the out-of-band oracle `web.ssrf-callback.v1`
 ([`docs/adr/out-of-band-observer.md`](docs/adr/out-of-band-observer.md)). The
 registry declares it under `fetches`, and the engagement names it in its own
 `[fetch.LABEL]` table, not as a property:
@@ -1010,8 +1010,14 @@ policy = "Only the server's own webhooks may call out."
 Binding refuses an engagement fetch that names no registry route
 (`CAPABILITY_UNAVAILABLE` at `engagement.fetch.webhook_test.operation`) and a
 malformed route by field (`registry.fetches.webhook-test.benign`). The
-registry digest covers each fetch route. The oracle is not built yet, so no
-lead can name a fetch route.
+registry digest covers each fetch route. A lead names a fetch route with
+`lead add --class web-authz/outbound-fetch --fetch LABEL --slot actor=PRINCIPAL`;
+`verify` needs the operator's `[oob]` collector, and the finding's status
+reads `fetchers`. `init --runtime` installs a dry-run macro `fetch-NAME` for
+each route, which admission uses to size the run; it is never sent. The pass
+must list the collector's callback port as well as its API, and `[oob]
+excluded_sources` should name the verifier's and worker's egress. Retest is
+not available for this class yet.
 
 ##### Pages and stored-script surfaces
 

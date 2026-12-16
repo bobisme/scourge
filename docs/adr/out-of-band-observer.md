@@ -161,6 +161,14 @@ lane). The decisions they share:
   `CAPABILITY_UNAVAILABLE`. Retest stays refused (`ORACLE_UNAVAILABLE`)
   before any run is declared.
 
+  As built (bn-1p7v): `just operator-runtime-check` runs an `--outbound`
+  lane against the pinned Teapot's `oob serve` on loopback. With the
+  fixture's `outbound_fetch` flaw armed, verify is `true` and verified (the
+  fixture fetches from 127.0.0.2; `excluded_sources` lists 127.0.0.1); fixed,
+  it is `false`. A claim carries only the operator principal bindings its
+  template declares, so a runtime that binds `owner` can still verify this
+  class.
+
 ### 2. The first class is server-side request forgery with a callback
 
 Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The

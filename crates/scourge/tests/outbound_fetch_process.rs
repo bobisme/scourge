@@ -92,6 +92,16 @@ impl World {
                 let mut runtime = runtime(root, &text, teapot);
                 if registry {
                     runtime.registry = Some(fetch_registry());
+                    // The operator binds the owner, as a real runtime does;
+                    // the outbound-fetch template has no owner slot, so the
+                    // claim must not carry it (bn-1p7v).
+                    runtime.principal_slots.insert(
+                        "owner".parse().unwrap(),
+                        workspace::TrustedPrincipalSlot {
+                            principal: "alice".parse().unwrap(),
+                            provenance: "operator".parse().unwrap(),
+                        },
+                    );
                 }
                 runtime
             })]

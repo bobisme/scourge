@@ -131,6 +131,16 @@ before it starts; `init --runtime` makes the verifier's project that client
 its readiness gate admits the oob.* config, its `oob status` passes every
 check, a label it mints and a callback to it come back in its poll, and the
 classic verify then runs as before.
+
+The --outbound lane is the --oob lane for the outbound-fetch class
+(bn-1p7v): the runtime's registry declares the fixture's webhook test route
+and the engagement names it with `fetchers = "none"`; the [oob] table lists
+127.0.0.1 (the verifier's and worker's egress) in `excluded_sources`. A lead
+names the route with --fetch. With the fixture's `outbound_fetch` flaw armed,
+verify is `true` and the finding verified: the fixture fetched the stimulus
+URL from 127.0.0.2, which no exclusion covers. With the flaw fixed, the
+route only echoes the URL and verify is `false`. A retest is refused before
+any run.
 """
 
 import argparse
@@ -273,7 +283,7 @@ def start_oob(teapot, operator):
     print(f"oob serve: pid {serving.pid}, api {server}, http {started['http']['addr']}")
     table = ["", "[oob]", f'server = "{server}"', f'pin = "{started["pin"]}"',
              f'client = "{source}"']
-    return table, secret, server
+    return table, secret, server, int(started["http"]["addr"].rsplit(":", 1)[1])
 
 
 def check_oob(verifier_argv, server):
@@ -1002,15 +1012,16 @@ def scan_for_secrets(secrets, roots):
           f"and {scanned} stored files")
 
 
-def write_pass(path, port, oob_port=None):
+def write_pass(path, port, oob_ports=()):
     # The verifier project's oob client dials the server's API through the
-    # pass like any other destination (bn-3pt6).
-    oob = "" if oob_port is None else f'''
+    # pass like any other destination (bn-3pt6); an outbound-fetch run's K
+    # also reaches the callback listener through it (bn-1p7v).
+    oob = "" if not oob_ports else f'''
 [[destination]]
 label = "oob-server"
 address = "127.0.0.1"
 protocol = "tcp"
-ports = [{oob_port}]
+ports = [{", ".join(map(str, oob_ports))}]
 '''
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
@@ -1748,6 +1759,83 @@ def check_session_replaced(verdict):
     print(f"verify refused INSTRUMENT_EDITS_ACTIVE, gate_reason={reason}: {error['message']}")
 
 
+OUTBOUND_REGISTRY = [
+    "", "[registry.fetches.webhook-test]", 'method = "POST"',
+    'path = "/app/api/webhooks/test"', 'url_field = "url"',
+    'benign = "https://scourge-baseline.invalid/"',
+]
+
+
+def outbound_engagement():
+    """The example engagement with `mutate` allowed and the fixture's webhook
+    test route as `[fetch.webhook_test]`, which nobody may use."""
+    text = ENGAGEMENT.read_text()
+    allowed = text.replace('allow_effects = ["observe", "plant"]',
+                           'allow_effects = ["observe", "plant", "mutate"]')
+    if allowed == text:
+        fail("the example engagement no longer names its effects")
+    return allowed + (
+        '\n[fetch.webhook_test]\noperation = "operation.webhook-test.fetch"\n'
+        'fetchers = "none"\npolicy = "Nobody may make the target fetch a URL of their choice."\n')
+
+
+def outbound_flow(binary, workspace, fixture_origin, secret):
+    """bn-1p7v: a fetch-route lead verifies through the bound Teapot collector
+    while the fixture's `outbound_fetch` flaw is armed, and is false once it
+    is fixed. Returns the lead ID."""
+    def set_mode(mode):
+        request = urllib.request.Request(
+            f"{fixture_origin}/app/_fix/outbound_fetch",
+            data=json.dumps({"mode": mode}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-Fixture-Admin-Secret": secret})
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            if reply.status != 204:
+                fail(f"setting outbound_fetch to {mode} answered {reply.status}")
+
+    _, lead = scourge(binary, "--workspace", workspace, "lead", "add",
+                      "the webhook test fetches any URL", "--class", "web-authz/outbound-fetch",
+                      "--fetch", "webhook_test", "--slot", "actor=bob")
+    lead_id = lead["lead"]["id"]
+    show("lead add", lead)
+    _, plan = scourge(binary, "--workspace", workspace, "verify", lead_id, "--plan")
+    show("verify --plan", plan)
+    experiment = plan.get("experiment") or {}
+    if plan.get("blockers") or experiment.get("fetch_status") != "verified" \
+            or not experiment.get("complete"):
+        fail(f"verify --plan of the fetch lead: blockers {plan.get('blockers')}, "
+             f"fetch_status {experiment.get('fetch_status')}, {json.dumps(plan)[:800]}")
+    print(f"verify --plan: complete, fetch_status {experiment['fetch_status']}, "
+          f"{experiment.get('compiled_requests_per_round')} requests a round")
+
+    set_mode("vulnerable")
+    code, verdict = scourge(binary, "--workspace", workspace, "verify", lead_id, expect_ok=False)
+    show("verify (armed)", verdict)
+    finding = verdict.get("finding") or {}
+    result = (verdict.get("run") or {}).get("oracle_result")
+    if code != 0 or (result, finding.get("status")) != ("true", "verified"):
+        fail(f"verify of the armed fetch was not true and verified (exit {code}, {result}, "
+             f"{finding.get('status')}): {json.dumps(verdict)[:1200]}")
+    if finding.get("exposure") is not None:
+        fail(f"an outbound-fetch finding named an exposure: {finding}")
+    print(f"verify (armed): oracle true, finding {finding.get('status')}")
+
+    set_mode("real")
+    code, verdict = scourge(binary, "--workspace", workspace, "verify", lead_id, expect_ok=False)
+    show("verify (fixed)", verdict)
+    result = (verdict.get("run") or {}).get("oracle_result")
+    if code != 0 or result != "false":
+        fail(f"verify of the fixed fetch was not false (exit {code}, {result}): "
+             f"{json.dumps(verdict)[:1200]}")
+    print("verify (fixed): oracle false, the echoed URL is not a fetch")
+
+    _, refused = scourge(binary, "--workspace", workspace, "retest", f"finding:{lead_id}",
+                         "--mode", "sequential", expect_ok=False)
+    if (refused.get("error") or {}).get("code") != "ORACLE_UNAVAILABLE":
+        fail(f"a retest of the outbound-fetch finding was not refused: {json.dumps(refused)[:600]}")
+    print("retest: refused ORACLE_UNAVAILABLE before any run")
+    return lead_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scourge", type=Path, required=True)
@@ -1782,6 +1870,9 @@ def main():
     parser.add_argument("--oob", action="store_true",
                         help="the classic target, bound with an [oob] table naming a loopback "
                              "`teapot oob serve` (bn-3pt6)")
+    parser.add_argument("--outbound", action="store_true",
+                        help="the --oob lane with a fetch-route lead: the armed fixture verifies, "
+                             "the fixed one is false (bn-1p7v)")
     parser.add_argument("--isolated", action="store_true",
                         help="an engagement requiring isolated custody, verified by the worker "
                              "through the broker inside the printed, qualified worker boundary "
@@ -1814,6 +1905,8 @@ def main():
                              "object read: verify must refuse INSTRUMENT_EDITS_ACTIVE naming "
                              "session_replaced in message and JSON (bn-22su)")
     args = parser.parse_args()
+    if args.outbound:
+        args.oob = True
     if args.session_replaced:
         args.csrf_cookie = True
     if args.retest_alt or args.csrf_cookie:
@@ -1973,6 +2066,9 @@ def main():
         if args.isolated:
             engagement = operator / "engagement.toml"
             engagement.write_text(isolated_engagement())
+        if args.outbound:
+            engagement = operator / "engagement.toml"
+            engagement.write_text(outbound_engagement())
         if registry_file is not None:
             registry_file.chmod(0o600)
 
@@ -2005,12 +2101,16 @@ def main():
         secrets = [source.read_text().strip() for source in credentials.values()] + extra_secrets
 
         oob_server = None
+        oob_ports = []
         if args.oob:
-            oob_table, oob_secret, oob_server = start_oob(args.teapot.resolve(), operator)
+            oob_table, oob_secret, oob_server, oob_http = start_oob(args.teapot.resolve(), operator)
             secrets.append(oob_secret)
+            oob_ports.append(int(oob_server.rsplit(":", 1)[1]))
+            if args.outbound:
+                oob_ports.append(oob_http)
+                oob_table.append('excluded_sources = ["127.0.0.1"]')
         passfile = operator / "pass.toml"
-        write_pass(passfile, port,
-                   None if oob_server is None else int(oob_server.rsplit(":", 1)[1]))
+        write_pass(passfile, port, oob_ports)
         checked = json.loads(subprocess.run(
             [str(hallpass), "--format", "json", "check", str(passfile)],
             capture_output=True, text=True, check=True).stdout)
@@ -2060,6 +2160,8 @@ def main():
                     lines.append(f'also = [{{ header = "X-Client-Id", source = "{client}" }}]')
         if registry_file is not None:
             lines += ["", "[registry]", f'file = "{registry_file}"']
+        if args.outbound:
+            lines += OUTBOUND_REGISTRY
         if explore is not None:
             lines += explore_table
         if oob_server is not None:
@@ -2116,6 +2218,14 @@ def main():
                   f"target_isolation separate_principals; third-party report lists it verified; "
                   f"exploration-project hints {explored_lead} (--flow) and {imported_lead} "
                   f"(--from teapot:finding)")
+            return
+
+        if args.outbound:
+            lead_id = outbound_flow(scourge_bin, workspace, fixture_origin,
+                                    (operator / "admin-secret").read_text().strip())
+            scan_for_secrets(secrets, [workspace, base / "state"])
+            print(f"operator-runtime-check: OK (outbound): {lead_id} verified through the "
+                  f"Teapot collector with the fixture's fetch armed, false once fixed")
             return
 
         if args.record_cap:

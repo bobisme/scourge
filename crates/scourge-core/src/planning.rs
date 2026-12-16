@@ -348,6 +348,9 @@ pub fn verification_claim(
         overrides: binding
             .principal_slots
             .iter()
+            // Only the slots this class's template declares: the operator's
+            // `owner` means nothing to an outbound-fetch claim (bn-1p7v).
+            .filter(|(name, _)| template.template.slots.contains_key(*name))
             .map(|(name, slot)| SlotValue {
                 name: name.clone(),
                 value: slot.principal.as_str().parse().expect("validated label"),
