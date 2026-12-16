@@ -32,6 +32,10 @@ pub struct LeadRevision {
     pub class: Option<WireText>,
     /// The operator-declared property selected by the lead, if any.
     pub property: Option<WireText>,
+    /// The engagement fetch route an outbound-fetch lead selects
+    /// (bn-24uj), in place of a property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<WireText>,
     pub slots: BTreeMap<WireText, Value>,
     /// A lead can propose policy. Authority stays with engagement admission.
     pub proposed_policy: Option<Value>,

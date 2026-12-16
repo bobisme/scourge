@@ -97,6 +97,7 @@ fn manifest() -> Artifact {
 
 fn lead_revision(lead: &LeadId, revision: u64, text: &str) -> LeadRevision {
     LeadRevision {
+        fetch: None,
         lead_id: lead.clone(),
         revision,
         text: text.parse().unwrap(),
@@ -202,6 +203,7 @@ fn append_verification_manifest(
 
 pub(super) fn verification_claim(lead: &LeadId, manifest: &ManifestRevision) -> Claim {
     Claim {
+        fetch: None,
         class: "web-authz/private-object-read".parse().unwrap(),
         engagement: EngagementPin {
             revision: manifest.revision(),
@@ -829,6 +831,7 @@ fn a_replay_compares_input_before_resolving_another_selector_revision() {
         .append_manifest(&engagement, &asset, &asset.digest)
         .unwrap();
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "first".parse().unwrap(),
@@ -1098,6 +1101,7 @@ fn stale_lead_edits_report_a_typed_revision_conflict() {
         .append_manifest(&engagement, &asset, &asset.digest)
         .unwrap();
     let mut lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "first".parse().unwrap(),

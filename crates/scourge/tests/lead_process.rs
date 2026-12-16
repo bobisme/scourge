@@ -650,6 +650,7 @@ fn verify_refuses_unsupported_class_and_fixed_preview_before_any_adapter_or_rece
     let world = World::teapot();
     let unsupported: LeadId = "L-unsupported".parse().unwrap();
     let revision = world.seed_lead(LeadRevision {
+        fetch: None,
         lead_id: unsupported.clone(),
         revision: 1,
         text: "unsupported collection observation".parse().unwrap(),
@@ -671,6 +672,7 @@ fn verify_refuses_unsupported_class_and_fixed_preview_before_any_adapter_or_rece
 
     let supported: LeadId = "L-fixed-preview".parse().unwrap();
     world.seed_lead(LeadRevision {
+        fetch: None,
         lead_id: supported.clone(),
         revision: 1,
         text: "fixed property override".parse().unwrap(),

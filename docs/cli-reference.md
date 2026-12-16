@@ -838,6 +838,9 @@ Options:
       --engagement <ID>
           Select an engagement within the workspace
 
+      --fetch <FETCH>
+          An engagement fetch route ([fetch.LABEL]), for web-authz/outbound-fetch
+
       --slot <NAME=VALUE>
           A lead-supplied template slot as NAME=VALUE. read=OPERATION names a documented read route
 
@@ -850,7 +853,7 @@ Options:
 Example:
   scourge lead add "what you saw" --class web-authz/private-object-read --property PROPERTY --slot other=PRINCIPAL --slot owner=PRINCIPAL
 
-A lead may supply only these slots: other, owner, read. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot. read is optional: without it the verifier reads through the property's own read route. A flaw reachable only on another read route of the same object (an export or page the operator registry documents as alt_reads) needs --slot read=operation.RESOURCE.read.NAME; a route the registry does not document for the property's resource is refused with METHOD_REFUSED, and refused_read_route lists the documented ones.
+A lead may supply only these slots: actor, other, owner, read. The operator's verifier runtime can bind any of them (the demo binds owner); a slot it binds is runtime-bound, and a lead that supplies it too is refused with INPUT_AMBIGUOUS. scourge status prints the lead line for this workspace without the runtime-bound slots and lists them under operator_slots: leave those out. Every other slot is the operator's and is never passed with --slot. read is optional: without it the verifier reads through the property's own read route. A flaw reachable only on another read route of the same object (an export or page the operator registry documents as alt_reads) needs --slot read=operation.RESOURCE.read.NAME; a route the registry does not document for the property's resource is refused with METHOD_REFUSED, and refused_read_route lists the documented ones.
 
 scourge status --details setup lists the declared classes, properties and principals. Explore the target first (teapot guide), only by the route scourge status --details setup prints: the bound engine, or the relay in isolated custody. Then follow next: scourge verify LEAD --plan.
 ```
@@ -884,7 +887,7 @@ Options:
       --property <PROPERTY>
 
 
-      --slot <NAME=VALUE>
+      --fetch <FETCH>
 
 
       --workspace <PATH>
@@ -892,6 +895,9 @@ Options:
 
       --engagement <ID>
           Select an engagement within the workspace
+
+      --slot <NAME=VALUE>
+
 
       --policy <TEXT>
 

@@ -109,6 +109,7 @@ fn seed(bound: &workspace::BoundWorkspace, engagement: &EngagementId, leads: u64
             .map(|(name, value)| (wire(name), json!(value)))
             .collect();
         let first = LeadRevision {
+            fetch: None,
             lead_id: lead_id.clone(),
             revision: 1,
             text: wire(&format!(

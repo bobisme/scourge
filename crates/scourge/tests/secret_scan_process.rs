@@ -413,6 +413,7 @@ exit 77
             .append_lead_revision(
                 &engagement,
                 &LeadRevision {
+                    fetch: None,
                     lead_id: id.parse::<LeadId>().unwrap(),
                     revision: 1,
                     text: text.parse().unwrap(),

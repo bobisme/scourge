@@ -328,6 +328,16 @@ pub fn bound(
     Ok(Box::new(teapot::TeapotCollector::new(teapot, binding, run)))
 }
 
+/// The bound collector, probed: what a verify or plan of an out-of-band
+/// class checks before any run is declared (bn-24uj). It sends no target
+/// traffic.
+pub fn bound_and_ready(
+    runtime: &crate::workspace::VerifierRuntimeAuthority,
+) -> Result<Reachability, Unavailable> {
+    let collector = bound(runtime, "probe")?;
+    ready(collector.as_ref())
+}
+
 /// The collector's reachability, checked before a run. A collector that does
 /// not answer is [`Unavailable::Unreachable`].
 pub fn ready(collector: &dyn Collector) -> Result<Reachability, Unavailable> {

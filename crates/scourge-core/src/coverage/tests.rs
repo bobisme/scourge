@@ -226,6 +226,7 @@ impl Fixture {
         slots: &[(&str, &str)],
     ) -> LeadRevision {
         let lead = LeadRevision {
+            fetch: None,
             lead_id: id.parse().unwrap(),
             revision,
             text: text("coverage witness"),

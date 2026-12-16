@@ -89,6 +89,54 @@ of this class is refused as an unregistered class, as it was before M3.4.
   it minted, so a second project with a client of its own cannot read the
   verifier's interactions (the pinned `teapot_oob` test).
 
+**Amended 2026-12-16 (bn-2bzi plan).** The 2026-12-15 amendment's wait is
+over: the server is bound (above). The live class is built in five ordered
+bones: bn-24uj (template, lead and binding), bn-3qqc (round acquisition),
+bn-3cnc (record), bn-ueo7 (status and plan) and bn-1p7v (the live fixture
+lane). The decisions they share:
+
+- **Template.** `web-authz/outbound-fetch` template version 1, with oracle
+  scope `outbound_fetch`, a value added to the claim-template schema's scope
+  enum. Its slots:
+  - `actor`: a principal, supplied by the operator or the lead;
+  - `fetch`: operator only, the engagement's `[fetch.LABEL]`;
+  - `collector`: an observation, the operator's bound collector.
+
+  The recipe is I1 (`probe.actor.first`), K (`probe.collector`), B
+  (`fetch.actor.baseline`), S (`fetch.actor.stimulus`) and I2
+  (`probe.actor.last`). It ends with a cleanup step that has no effect: a
+  fetch plants nothing, and no step of this template carries `plant`. B and
+  S carry `mutate`, because they are actions the policy rules on. The retest
+  dimensions are S (security property) and B (legitimate path). The controls
+  are on K (`OBSERVER_INVALID`), B (`PATH_FETCH`), I2 (`SESSION_DRIFT`) and S
+  (`SOURCE_EXCLUDED`).
+- **Lead.** `lead add --class web-authz/outbound-fetch --fetch LABEL --slot
+  actor=PRINCIPAL`. A lead names a fetch route in place of a property. A run
+  with no login (I1 and I2 skipped) waits for a later bone.
+- **Refusal.** `verify` and `verify --plan` call `collector::bound` and
+  `collector::ready` before any run is declared. With no collector, or one
+  that does not answer, the result is `CAPABILITY_UNAVAILABLE`, and nothing is
+  declared or sent.
+- **K** goes through the verifier's Teapot with the anonymous session. So
+  the pass and the scope must cover the collector's callback address as well
+  as its API.
+- **Window and excluded set.** Each of K, B and S waits a fixed window,
+  5000 ms. The excluded set is the source of K's interaction plus the
+  runtime `[oob]` table's optional `excluded_sources` list, where the
+  operator names the worker's egress.
+- **Record.** `scourge.verification.v1` gains an optional `out_of_band`
+  block, as `operator_registry_digest` and `part` were added. It holds:
+  - the server, and the class of the callback address (loopback, private or
+    public);
+  - the window and the excluded set;
+  - per round, the SHA-256 of each token, and every interaction with its
+    token digest, arrival time, source, method, path, truncation and
+    original artifact.
+
+  Tokens are stored as digests, like canaries. A record of this class has no
+  `exposure`: its status comes from `Policy::allows_fetch` through
+  `PositiveStatus::of`.
+
 ### 2. The first class is server-side request forgery with a callback
 
 Claim class `web-authz/outbound-fetch`, oracle `web.ssrf-callback.v1`. The
@@ -148,7 +196,7 @@ public), so a reviewer sees what was reached. That limit is a known miss.
 
 ### 4. Flows and controls
 
-Each round mints two fresh tokens, Tb and Ts, and the probe token Tk:
+Each round mints three fresh tokens: Tb, Ts and the probe token Tk.
 
 | Flow | Principal | Action | Alternative ruled out | Invalid result |
 | --- | --- | --- | --- | --- |

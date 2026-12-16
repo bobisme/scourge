@@ -569,6 +569,7 @@ fn writers_decide_state_change(observed: &StoredVerification) -> u64 {
             })
             .expect("accepted variant engagement");
         let claim = Claim {
+            fetch: None,
             class: ClaimClass::from_str(CHANGE_CLASS).expect("claim class"),
             engagement: EngagementPin {
                 revision: manifest.revision(),
@@ -1322,6 +1323,7 @@ impl Harness {
             .append_lead_revision(
                 &self.scope.engagement,
                 &LeadRevision {
+                    fetch: None,
                     lead_id: lead.clone(),
                     revision: 1,
                     text: format!("runnable oracle fixture {case}")
@@ -1343,6 +1345,7 @@ impl Harness {
             )
             .expect("append lead");
         let claim = Claim {
+            fetch: None,
             class: ClaimClass::from_str(class).expect("claim class"),
             engagement: EngagementPin {
                 revision: self.manifest.revision(),
@@ -1574,6 +1577,7 @@ fn pretraffic_cases(manifest: &ManifestRevision, sink: SocketAddr) -> usize {
         digest: manifest.digest().clone(),
     };
     let claim = |lead_slots: Vec<SlotValue>, overrides: Vec<SlotValue>| Claim {
+        fetch: None,
         class: ClaimClass::from_str("web-authz/private-object-read").expect("claim class"),
         engagement: pin.clone(),
         lead: "L-pretraffic".parse().expect("lead"),

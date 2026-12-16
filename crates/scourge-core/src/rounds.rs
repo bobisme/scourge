@@ -5299,6 +5299,7 @@ delete = { method = "DELETE", path = "/api/{id%}/n" }
             value: WireText::try_from(value.to_owned()).unwrap(),
         };
         let claim = Claim {
+            fetch: None,
             class: ClaimClass::from_str(class).unwrap(),
             engagement: EngagementPin {
                 revision: manifest.revision(),

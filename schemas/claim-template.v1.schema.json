@@ -140,7 +140,8 @@
             "object_read",
             "state_change",
             "collection_disclosure",
-            "existence"
+            "existence",
+            "outbound_fetch"
           ]
         }
       },

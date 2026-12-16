@@ -115,6 +115,7 @@ fn slot(name: &str, value: &str) -> SlotValue {
 
 fn registered_lead(lead: LeadId) -> LeadRevision {
     LeadRevision {
+        fetch: None,
         lead_id: lead,
         revision: 1,
         text: "registered verifier claim".parse().unwrap(),
@@ -183,6 +184,7 @@ impl Fixture {
             .append_lead_revision(&engagement_id, &stored_lead)
             .unwrap();
         let claim = Claim {
+            fetch: None,
             class: ClaimClass::from_str("web-authz/private-object-read").unwrap(),
             engagement: EngagementPin {
                 revision: engagement.revision(),

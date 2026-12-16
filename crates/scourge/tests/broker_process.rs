@@ -293,6 +293,7 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("SOURCE") => vec!["teapot:finding:1".into()],
             Some("CLASS") => vec!["web-authz/private-object-read".into()],
             Some("PROPERTY") => vec!["orders".into()],
+            Some("FETCH") => vec!["webhook_test".into()],
             Some("NAME=VALUE") => vec!["owner=alice".into()],
             Some("ACTOR") => vec!["catalog-agent".into()],
             Some("ROUNDS") => vec!["2".into()],

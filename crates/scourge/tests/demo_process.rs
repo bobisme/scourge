@@ -1484,6 +1484,7 @@ fn operator_bound_owner_is_not_advertised_and_a_lead_owner_is_refused_with_its_c
             .append_lead_revision(
                 &"demo".parse().unwrap(),
                 &scourge_core::domain::LeadRevision {
+                    fetch: None,
                     lead_id: stored.clone(),
                     revision: 1,
                     text: "stored owner lead".parse().unwrap(),

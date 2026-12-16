@@ -491,6 +491,7 @@ fn seed_lead(store: &mut Store, engagement: &str, id: &str, revision: u64) {
         .append_lead_revision(
             &engagement.parse().unwrap(),
             &LeadRevision {
+                fetch: None,
                 lead_id: id.parse().unwrap(),
                 revision,
                 text: format!("{SECRET}\n\u{1b}[2J{}", "oversize".repeat(1024))

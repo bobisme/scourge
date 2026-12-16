@@ -358,6 +358,11 @@ pub(crate) fn live(
     // total is bounded by the pass's request ceiling, which preflight checks
     // before any send. A resource's setup steps add their sends to every
     // round, so they lower the limit (M3.7).
+    // An out-of-band class needs the operator's bound collector, answering,
+    // before any run is declared (docs/adr/out-of-band-observer.md §5).
+    if let Some(response) = collector_unavailable(&context, workspace, &engagement, &claim) {
+        return response;
+    }
     let Some(limit) = RecordRoundLimit::for_experiment(&experiment, &manifest) else {
         return fail(
             &context,
@@ -2014,4 +2019,46 @@ mod reproduction_output {
         );
         assert!(!text.contains("object_key"));
     }
+}
+
+/// The refusal of an out-of-band class whose collector is unbound or does not
+/// answer: `CAPABILITY_UNAVAILABLE`, nothing declared or sent (bn-24uj).
+fn collector_unavailable(
+    context: &Context,
+    workspace: &BoundWorkspace,
+    engagement: &EngagementId,
+    claim: &scourge_core::template::Claim,
+) -> Option<ResponseV1> {
+    let outbound = Templates::template(&claim.class).is_some_and(|compiled| {
+        compiled.template.oracle.scope == scourge_core::template::OracleScope::OutboundFetch
+    });
+    if !outbound {
+        return None;
+    }
+    let refusal = match workspace.resolve_verifier_runtime(engagement.as_str()) {
+        Ok(runtime) => scourge_core::collector::bound_and_ready(runtime).err()?,
+        Err(_) => scourge_core::collector::Unavailable::NotBound,
+    };
+    let mut response = fail(
+        context,
+        refusal.code(),
+        CommitStatus::NotCommitted,
+        Effect::None,
+        match refusal {
+            scourge_core::collector::Unavailable::NotBound => {
+                "No out-of-band collector is bound: the operator names one in the runtime file's [oob] table. Nothing was sent."
+            }
+            scourge_core::collector::Unavailable::Unreachable => {
+                "The bound out-of-band collector does not answer. Nothing was sent."
+            }
+        },
+    );
+    response.extensions.insert(
+        "collector".into(),
+        json!({"status": match refusal {
+            scourge_core::collector::Unavailable::NotBound => "unbound",
+            scourge_core::collector::Unavailable::Unreachable => "unreachable",
+        }}),
+    );
+    Some(response)
 }

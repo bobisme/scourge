@@ -302,6 +302,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
         .append_lead_revision(
             &engagement,
             &LeadRevision {
+                fetch: None,
                 lead_id: "L-1".parse().unwrap(),
                 revision: 1,
                 text: "Example lead".parse().unwrap(),

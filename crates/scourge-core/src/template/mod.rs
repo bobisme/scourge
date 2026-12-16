@@ -116,6 +116,28 @@ pub const DEFAULT_MAX_EXPANSION_RATIO: u64 = 100;
 /// The slot name this build's safe-method guard watches (INV-37).
 const READ_SLOT: &str = "read";
 
+/// The outbound-fetch template's operator slot: the engagement's fetch route.
+pub const FETCH_SLOT: &str = "fetch";
+
+/// The outbound-fetch template's principal slot: who sends the fetch.
+pub const ACTOR_SLOT: &str = "actor";
+
+/// The outbound-fetch template's observation slot: the bound collector.
+pub const COLLECTOR_SLOT: &str = "collector";
+
+/// The outbound-fetch claim class.
+pub const OUTBOUND_FETCH_CLASS: &str = "web-authz/outbound-fetch";
+
+/// The value the template binds to its `collector` slot: the operator's
+/// runtime collector, which is not an engagement declaration.
+const COLLECTOR_VALUE: &str = "collector.bound";
+
+/// The supplier identity recorded for a template-side slot value.
+const TEMPLATE: &str = "template";
+
+/// The out-of-band oracle contract (`web.ssrf-callback.v1`, proposed).
+const OUTBOUND_FETCH_ORACLE_CONTRACT: &str = "oracle.web.ssrf-callback.v1";
+
 /// The supplier identity recorded for an operator-side slot value.
 const OPERATOR: &str = "operator";
 
@@ -261,6 +283,8 @@ string_enum! {
         StateChange => "state_change",
         CollectionDisclosure => "collection_disclosure",
         Existence => "existence",
+        // The out-of-band scope (bn-24uj, docs/adr/out-of-band-observer.md).
+        OutboundFetch => "outbound_fetch",
     }
 }
 
@@ -358,6 +382,11 @@ const ORACLE_BINDINGS: &[(&str, &str, OracleScope)] = &[
         "oracle.web.forbidden-state-change.v1",
         OracleScope::StateChange,
     ),
+    (
+        "web-authz/outbound-fetch",
+        "oracle.web.ssrf-callback.v1",
+        OracleScope::OutboundFetch,
+    ),
 ];
 
 fn registered_oracle_scope(claim_class: &ClaimClass, oracle: &OracleRef) -> Option<OracleScope> {
@@ -399,9 +428,22 @@ impl canonical::sealed::Sealed for ClaimTemplate {}
 
 /// A property slot must name one of the four operation references a declared
 /// property can fix, so resolution can never bind an operation the operator did
-/// not declare.
-fn registered_property_slot(slot: &SlotName) -> bool {
-    matches!(slot.as_str(), "read" | "plant" | "remove" | "write")
+/// not declare. The outbound-fetch scope has one operator slot instead,
+/// `fetch`: the engagement's `[fetch.LABEL]` operation.
+fn registered_property_slot(slot: &SlotName, scope: OracleScope) -> bool {
+    match scope {
+        OracleScope::OutboundFetch => slot.as_str() == FETCH_SLOT,
+        _ => matches!(slot.as_str(), "read" | "plant" | "remove" | "write"),
+    }
+}
+
+/// The principal slots a scope may declare: the owner and the other
+/// principal of an object, or the actor of an outbound fetch.
+fn registered_principal_slot(slot: &SlotName, scope: OracleScope) -> bool {
+    match scope {
+        OracleScope::OutboundFetch => slot.as_str() == ACTOR_SLOT,
+        _ => matches!(slot.as_str(), "owner" | "other"),
+    }
 }
 
 impl ClaimTemplate {
@@ -431,11 +473,11 @@ impl ClaimTemplate {
                     if declaration.supplied_by != [SuppliedBy::Operator] {
                         return Err(issue("slots", TemplateIssue::PropertySlotNotOperatorOnly));
                     }
-                    if !registered_property_slot(name) {
+                    if !registered_property_slot(name, self.oracle.scope) {
                         return Err(issue("slots", TemplateIssue::UnknownPropertySlot));
                     }
                 }
-                SlotKind::Principal if !matches!(name.as_str(), "owner" | "other") => {
+                SlotKind::Principal if !registered_principal_slot(name, self.oracle.scope) => {
                     return Err(issue("slots", TemplateIssue::UnknownPrincipalSlot));
                 }
                 _ => {}
@@ -493,7 +535,18 @@ impl ClaimTemplate {
         let Some(cleanup) = self.recipe.iter().find(|step| step.id == self.cleanup.step) else {
             return Err(issue("cleanup", TemplateIssue::UnknownStep));
         };
-        if cleanup.effect != ActionEffect::Plant {
+        // A fetch plants nothing: its cleanup step records that, with no
+        // effect, and no step of the template may plant (bn-24uj).
+        let removes = if self.oracle.scope == OracleScope::OutboundFetch {
+            cleanup.effect == ActionEffect::None
+                && !self
+                    .recipe
+                    .iter()
+                    .any(|step| step.effect == ActionEffect::Plant)
+        } else {
+            cleanup.effect == ActionEffect::Plant
+        };
+        if !removes {
             return Err(issue("cleanup", TemplateIssue::CleanupEffect));
         }
 
@@ -1174,10 +1227,161 @@ fn state_change() -> ClaimTemplate {
     }
 }
 
+/// The `web-authz/outbound-fetch` template (bn-24uj,
+/// docs/adr/out-of-band-observer.md §4 and the 2026-12-16 plan): the actor
+/// sends the operator's fetch route with a callback URL, and the bound
+/// collector says whether the target fetched it. K is the verifier's own
+/// request to the collector; B and S are the actions the policy rules on, so
+/// they carry `mutate`. Nothing is planted, so the cleanup step has no
+/// effect.
+fn outbound_fetch() -> ClaimTemplate {
+    let slot = |name: &str, kind: SlotKind, supplied_by: &[SuppliedBy]| {
+        (
+            slot_name(name),
+            SlotDeclaration {
+                kind,
+                supplied_by: supplied_by.to_vec(),
+            },
+        )
+    };
+    ClaimTemplate {
+        schema_version: TemplateSchemaVersion::V1,
+        claim_class: claim_class("web-authz/outbound-fetch"),
+        template_version: 1,
+        slots: BTreeMap::from([
+            slot(
+                ACTOR_SLOT,
+                SlotKind::Principal,
+                &[SuppliedBy::Operator, SuppliedBy::Lead],
+            ),
+            slot(FETCH_SLOT, SlotKind::Property, &[SuppliedBy::Operator]),
+            slot(
+                COLLECTOR_SLOT,
+                SlotKind::Observation,
+                &[SuppliedBy::Operator],
+            ),
+        ]),
+        recipe: vec![
+            recipe_step(
+                "probe.actor.first",
+                "operation.probe.identity",
+                &[ACTOR_SLOT],
+                ActionEffect::None,
+                &[],
+            ),
+            recipe_step(
+                "probe.collector",
+                "operation.probe.collector",
+                &[COLLECTOR_SLOT],
+                ActionEffect::None,
+                &["control.observer_valid"],
+            ),
+            recipe_step(
+                "fetch.actor.baseline",
+                "operation.fetch.url",
+                &[ACTOR_SLOT, FETCH_SLOT, COLLECTOR_SLOT],
+                ActionEffect::Mutate,
+                &["control.path_quiet"],
+            ),
+            recipe_step(
+                "fetch.actor.stimulus",
+                "operation.fetch.url",
+                &[ACTOR_SLOT, FETCH_SLOT, COLLECTOR_SLOT],
+                ActionEffect::Mutate,
+                &["control.source_outside"],
+            ),
+            recipe_step(
+                "probe.actor.last",
+                "operation.probe.identity",
+                &[ACTOR_SLOT],
+                ActionEffect::None,
+                &["control.session_stable"],
+            ),
+            recipe_step(
+                "cleanup.none",
+                "operation.cleanup.none",
+                &[FETCH_SLOT],
+                ActionEffect::None,
+                &[],
+            ),
+        ],
+        controls: BTreeMap::from([
+            (
+                control_id("control.observer_valid"),
+                control(
+                    "probe.collector",
+                    "A dead or misrouted collector",
+                    "OBSERVER_INVALID",
+                ),
+            ),
+            (
+                control_id("control.path_quiet"),
+                control(
+                    "fetch.actor.baseline",
+                    "A proxy, scanner or link unfurler on the path that fetches every URL it sees",
+                    "PATH_FETCH",
+                ),
+            ),
+            (
+                control_id("control.source_outside"),
+                control(
+                    "fetch.actor.stimulus",
+                    "The verifier's or the worker's own request to the callback URL",
+                    "SOURCE_EXCLUDED",
+                ),
+            ),
+            (
+                control_id("control.session_stable"),
+                control(
+                    "probe.actor.last",
+                    "A subject or session that changed during the run",
+                    "SESSION_DRIFT",
+                ),
+            ),
+        ]),
+        oracle: TemplateOracle {
+            id: oracle_ref(OUTBOUND_FETCH_ORACLE_CONTRACT),
+            scope: OracleScope::OutboundFetch,
+        },
+        cleanup: Cleanup {
+            step: step_id("cleanup.none"),
+            evidence_required: prose(
+                "None: a fetch creates no object the run must remove, and no step plants",
+            ),
+        },
+        retest_variants: BTreeMap::from([
+            (
+                slot_name("security_property"),
+                RetestVariant {
+                    step: step_id("fetch.actor.stimulus"),
+                    result_dimension: RetestDimension::SecurityProperty,
+                },
+            ),
+            (
+                slot_name("legitimate_path"),
+                RetestVariant {
+                    step: step_id("fetch.actor.baseline"),
+                    result_dimension: RetestDimension::LegitimatePath,
+                },
+            ),
+        ]),
+    }
+}
+
 /// The compiled registry. A template is compiled data and typed code; there is
 /// no loader, expression language or plugin interface (§6.2).
 static REGISTRY: LazyLock<Vec<CompiledTemplate>> = LazyLock::new(|| {
     let registry = vec![
+        CompiledTemplate::new(
+            outbound_fetch(),
+            VersionedDigest {
+                id: wire(crate::verification::ssrf_callback::registry::ORACLE_ID),
+                version: wire(crate::verification::ssrf_callback::registry::ORACLE_VERSION),
+                digest: crate::verification::ssrf_callback::registry::oracle_digest(),
+            },
+            decoder_binding(),
+        )
+        .expect("the compiled claim-template registry is frozen and well formed"),
         CompiledTemplate::new(
             private_object_read(),
             oracle_binding(ORACLE_ID, ORACLE_DIGEST),
@@ -1321,10 +1525,24 @@ impl Templates {
             check_supplier(template, name, SuppliedBy::Operator)?;
         }
 
+        let outbound = template.oracle.scope == OracleScope::OutboundFetch;
+        if (outbound && claim.property.is_some()) || (!outbound && claim.fetch.is_some()) {
+            return Err(ResolveError::WrongSurface {
+                class: claim.class.clone(),
+            });
+        }
         let property = match &claim.property {
             Some(label) => Some(manifest.properties().get(label).ok_or_else(|| {
                 ResolveError::UndeclaredProperty {
                     property: label.clone(),
+                }
+            })?),
+            None => None,
+        };
+        let fetch = match &claim.fetch {
+            Some(label) => Some(manifest.fetches().get(label).ok_or_else(|| {
+                ResolveError::UndeclaredFetch {
+                    fetch: label.clone(),
                 }
             })?),
             None => None,
@@ -1341,6 +1559,42 @@ impl Templates {
         let mut principal_labels: BTreeMap<SlotName, Label> = BTreeMap::new();
         let mut read_supplied = false;
         for (name, declaration) in &template.slots {
+            // The outbound-fetch scope's operator slot is the fetch route's
+            // operation, and its observation slot is the template's own:
+            // the operator's bound collector (bn-24uj).
+            if outbound && declaration.kind == SlotKind::Property {
+                let Some(fetch) = fetch else {
+                    missing.push(MissingSlot {
+                        name: name.clone(),
+                        kind: declaration.kind,
+                        supplied_by: declaration.supplied_by.clone(),
+                        reason: MissingReason::NoFetchSelected,
+                    });
+                    continue;
+                };
+                slots.insert(
+                    name.clone(),
+                    SlotBinding {
+                        value: wire(fetch.operation.as_str()),
+                        source: SlotSource::Engagement,
+                        supplied_by: wire(OPERATOR),
+                        digest: Sha256Digest::of(fetch.operation.as_str().as_bytes()),
+                    },
+                );
+                continue;
+            }
+            if outbound && declaration.kind == SlotKind::Observation {
+                slots.insert(
+                    name.clone(),
+                    SlotBinding {
+                        value: wire(COLLECTOR_VALUE),
+                        source: SlotSource::Template,
+                        supplied_by: wire(TEMPLATE),
+                        digest: Sha256Digest::of(COLLECTOR_VALUE.as_bytes()),
+                    },
+                );
+                continue;
+            }
             let entered = supply(claim, &lead, &operator, name);
             // A read selector nobody supplied is the declared property's own
             // read, exactly as a property slot would fix it (bn-b9xy).
@@ -1459,6 +1713,14 @@ impl Templates {
             }),
             _ => None,
         };
+        let fetch = match (&claim.fetch, fetch) {
+            (Some(label), Some(declaration)) => Some(FetchBinding {
+                label: label.clone(),
+                operation: declaration.operation.clone(),
+                digest: Sha256Digest::of(&canonical::to_vec(declaration)?),
+            }),
+            _ => None,
+        };
         let mut principals = BTreeMap::new();
         for (name, label) in &principal_labels {
             let principal = manifest
@@ -1484,6 +1746,7 @@ impl Templates {
                 digest: manifest.digest().clone(),
             },
             property,
+            fetch,
             slots,
             principals,
             oracle: compiled.oracle.clone(),
@@ -1632,6 +1895,9 @@ pub struct Claim {
     pub lead: LeadId,
     /// The declared property the lead selected, when it named one.
     pub property: Option<Label>,
+    /// The engagement fetch route (`[fetch.LABEL]`) the lead selected, for
+    /// the outbound-fetch class (bn-24uj).
+    pub fetch: Option<Label>,
     pub lead_slots: Vec<SlotValue>,
     pub overrides: Vec<SlotValue>,
 }
@@ -1644,6 +1910,7 @@ string_enum! {
         NotSupplied => "not_supplied",
         NoPropertySelected => "no_property_selected",
         PropertyFixesNothing => "property_fixes_nothing",
+        NoFetchSelected => "no_fetch_selected",
     }
 }
 
@@ -1742,11 +2009,25 @@ pub struct FrozenExperiment {
     pub template: VersionedId,
     pub engagement: EngagementBinding,
     pub property: Option<PropertyBinding>,
+    /// The fetch route an outbound-fetch experiment sends (bn-24uj). Absent
+    /// for every other class, so their canonical bytes do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchBinding>,
     pub slots: BTreeMap<SlotName, SlotBinding>,
     pub principals: BTreeMap<SlotName, BoundPrincipal>,
     pub oracle: VersionedDigest,
     pub decoder: DecoderBinding,
     pub effects: Vec<ActionEffect>,
+}
+
+/// The engagement fetch route an outbound-fetch experiment binds: its label,
+/// its registry operation and the digest of its declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchBinding {
+    pub label: Label,
+    pub operation: OperationRef,
+    pub digest: Sha256Digest,
 }
 
 impl FrozenExperiment {
@@ -1794,6 +2075,11 @@ pub enum ResolveError {
     MalformedValue { slot: SlotName },
     /// The claim names a property the engagement does not declare.
     UndeclaredProperty { property: Label },
+    /// The claim names a fetch route the engagement does not declare.
+    UndeclaredFetch { fetch: Label },
+    /// The claim names a property for the outbound-fetch class, or a fetch
+    /// route for any other class.
+    WrongSurface { class: ClaimClass },
     /// The claim names a principal the engagement does not declare.
     UndeclaredPrincipal { principal: Label },
     /// Two principal slots name one principal, or one instrument session.
@@ -1823,9 +2109,10 @@ impl ResolveError {
             Self::UnknownSlot { .. } | Self::MalformedValue { .. } => ErrorCode::UsageError,
             Self::DuplicateSlot { .. } | Self::AmbiguousSlot { .. } => ErrorCode::InputAmbiguous,
             Self::SlotConflict { .. } => ErrorCode::SlotConflict,
-            Self::UndeclaredProperty { .. } | Self::UndeclaredPrincipal { .. } => {
-                ErrorCode::ObjectNotFound
-            }
+            Self::UndeclaredProperty { .. }
+            | Self::UndeclaredFetch { .. }
+            | Self::UndeclaredPrincipal { .. } => ErrorCode::ObjectNotFound,
+            Self::WrongSurface { .. } => ErrorCode::UsageError,
             Self::SamePrincipal { .. } => ErrorCode::InputAmbiguous,
             Self::EngagementMismatch { .. } | Self::EffectNotAllowed { .. } => {
                 ErrorCode::ScopeRefused
@@ -1909,6 +2196,21 @@ impl fmt::Display for ResolveError {
                 formatter,
                 "principal {} is not declared in the engagement",
                 principal.as_str()
+            ),
+            Self::UndeclaredFetch { fetch } => write!(
+                formatter,
+                "fetch route {} is not declared in the engagement",
+                fetch.as_str()
+            ),
+            Self::WrongSurface { class } => write!(
+                formatter,
+                "class {} {}",
+                class.as_str(),
+                if class.as_str() == OUTBOUND_FETCH_CLASS {
+                    "names a fetch route (--fetch), not a property"
+                } else {
+                    "names a property, not a fetch route"
+                }
             ),
             Self::SamePrincipal { principal } => write!(
                 formatter,

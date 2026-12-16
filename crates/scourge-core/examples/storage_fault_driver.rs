@@ -32,6 +32,7 @@ fn main() {
     for number in 1..=count {
         let lead_id = LeadId::generate();
         let lead = LeadRevision {
+            fetch: None,
             lead_id: lead_id.clone(),
             revision: 1,
             text: format!("driver observation {number}")

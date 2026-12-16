@@ -17,6 +17,7 @@ use super::*;
 
 fn lead() -> LeadRevision {
     LeadRevision {
+        fetch: None,
         lead_id: "L-planning".parse().unwrap(),
         revision: 1,
         text: "read policy preview".parse().unwrap(),

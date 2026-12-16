@@ -85,6 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("030_held_confirm_url.sql"),
     include_str!("031_coverage_cells.sql"),
     include_str!("032_teapot_main_pin.sql"),
+    include_str!("033_lead_fetch.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 
@@ -3478,7 +3479,20 @@ fn insert_lead_revision(
             json(&lead.flow_ids)?,
             lead.producer_confidence.as_ref().map(|v| v.as_str()),
         ],
-    )?)
+    )?)?;
+    // bn-24uj: written apart so a store opened before migration 33 (only
+    // upgrade tests hold one) still records leads that name no fetch.
+    if let Some(fetch) = &lead.fetch {
+        one(tx.execute(
+            "UPDATE lead_revisions SET fetch = ? WHERE lead_id = ? AND revision = ?",
+            params![
+                fetch.as_str(),
+                lead.lead_id.as_str(),
+                integer(lead.revision)?
+            ],
+        )?)?;
+    }
+    Ok(())
 }
 
 fn insert_lead_event(tx: &Transaction<'_>, event: &LeadEvent, guard: bool) -> Result<()> {
@@ -4492,6 +4506,9 @@ pub(super) const CONFIRM_STATUS_SCHEMA_VERSION: usize = 27;
 /// The schema that records a check removal's statuses (migration 29,
 /// bn-2pfw).
 pub(super) const CHECK_CONFIRM_SCHEMA_VERSION: usize = 29;
+
+/// The first schema with `lead_revisions.fetch` (migration 033, bn-24uj).
+pub(super) const LEAD_FETCH_SCHEMA_VERSION: usize = 33;
 
 fn cleanup_objects(db: &Connection, run: &RunId) -> Result<Vec<RunCleanup>> {
     cleanup_objects_at(db, run, MIGRATIONS.len())

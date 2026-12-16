@@ -470,6 +470,7 @@ mod tests {
         };
         let digest = |label: &str| Sha256Digest::of(label.as_bytes());
         let lead = LeadRevision {
+            fetch: None,
             lead_id: LeadId::generate(),
             revision: 1,
             text: "bob reads alice's order".parse().unwrap(),

@@ -175,6 +175,12 @@ pub fn bound_verification_plan(
         blockers: Vec::new(),
         sampling: None,
     };
+    // An out-of-band class needs the operator's bound collector, answering
+    // (bn-24uj). `oob status` sends no target traffic.
+    let outbound = template.template.oracle.scope == crate::template::OracleScope::OutboundFetch;
+    if outbound && crate::collector::bound_and_ready(binding).is_err() {
+        plan.blockers.push(ErrorCode::CapabilityUnavailable);
+    }
     let resolution = match Templates::resolve(&claim, &manifest) {
         Ok(resolution) => resolution,
         // The plan still states every effect the template needs, so an
@@ -191,6 +197,12 @@ pub fn bound_verification_plan(
             plan.slots = describe_slots(form.resolved, preview_slots, binding);
             plan.missing = form.missing;
             plan.blockers.push(ErrorCode::SlotsIncomplete);
+        }
+        // The outbound-fetch recipe is not live yet (bn-3qqc): the plan
+        // shows the bound slots and names no execution.
+        Resolution::Ready(experiment) if outbound => {
+            plan.slots = describe_slots(experiment.slots, preview_slots, binding);
+            plan.blockers.push(ErrorCode::OracleUnavailable);
         }
         Resolution::Ready(experiment) => {
             let registered = registered_execution_plan(&experiment, &manifest, round_count)
@@ -264,6 +276,11 @@ pub fn verification_claim(
         .as_ref()
         .map(|value| value.as_str().parse().map_err(|_| ErrorCode::SchemaInvalid))
         .transpose()?;
+    let fetch = lead
+        .fetch
+        .as_ref()
+        .map(|value| value.as_str().parse().map_err(|_| ErrorCode::SchemaInvalid))
+        .transpose()?;
     let binding = workspace
         .resolve_verifier_runtime(engagement.as_str())
         .map_err(runtime_error)?;
@@ -274,6 +291,7 @@ pub fn verification_claim(
     .map_err(|_| ErrorCode::IntegrityFailure)?
     .with_operator_registry(binding.registry.as_ref());
     let claim = Claim {
+        fetch,
         class,
         engagement: EngagementPin {
             revision: manifest.revision(),

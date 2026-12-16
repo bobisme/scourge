@@ -566,6 +566,7 @@ impl History {
             evidence: FakeEvidence::default(),
             engagement: "record-test".parse().unwrap(),
             lead: LeadRevision {
+                fetch: None,
                 lead_id: context().lead_id,
                 revision: 1,
                 text: "initial lead text".parse().unwrap(),

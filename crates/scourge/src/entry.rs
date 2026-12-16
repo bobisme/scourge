@@ -1416,7 +1416,7 @@ mod tests {
         // It is optional, so the example line leaves it out, and the help
         // says what it chooses and how an undocumented one is refused.
         assert!(
-            help.contains("only these slots: other, owner, read."),
+            help.contains("only these slots: actor, other, owner, read."),
             "{help}"
         );
         let example = help.lines().nth(1).unwrap();

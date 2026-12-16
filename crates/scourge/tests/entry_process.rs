@@ -360,6 +360,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("SOURCE") => vec!["teapot:finding:1".into()],
             Some("CLASS") => vec!["web-authz/private-object-read".into()],
             Some("PROPERTY") => vec!["orders".into()],
+            Some("FETCH") => vec!["webhook_test".into()],
             Some("NAME=VALUE") => vec!["owner=alice".into()],
             Some("ACTOR") => vec!["catalog-agent".into()],
             Some("LEAD") => vec!["L-00000".into(), "L-absent".into()],
@@ -396,6 +397,7 @@ fn seed_lead(store: &mut Store, engagement: &EngagementId, id: usize, body: &str
         .append_lead_revision(
             engagement,
             &LeadRevision {
+                fetch: None,
                 lead_id: format!("L-{id:05}").parse().unwrap(),
                 revision: 1,
                 text: body.parse().unwrap(),
@@ -1171,6 +1173,7 @@ fn seed_next_lead(store: &mut Store, engagement: &EngagementId, id: &str, class:
         .append_lead_revision(
             engagement,
             &LeadRevision {
+                fetch: None,
                 lead_id: id.parse().unwrap(),
                 revision: 1,
                 text: LEAD_BODY.parse().unwrap(),

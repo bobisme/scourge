@@ -1425,15 +1425,23 @@ impl Scope<'_> {
         if self.schema_version < 8 {
             return Err(StoreError::Schema);
         }
+        // A store older than migration 033 has no fetch column (bn-24uj).
+        let fetch = if self.schema_version >= super::LEAD_FETCH_SCHEMA_VERSION {
+            "r.fetch"
+        } else {
+            "NULL"
+        };
         let row = self
             .db
             .query_row(
-                "SELECT r.revision, r.text, r.class, r.property, r.slots,
+                &format!(
+                    "SELECT r.revision, r.text, r.class, r.property, r.slots,
                         r.proposed_policy, r.origin, r.source_ref, r.endpoint,
-                        r.flow_ids, r.producer_confidence
+                        r.flow_ids, r.producer_confidence, {fetch}
                  FROM leads l JOIN lead_revisions r ON r.lead_id=l.id
                  WHERE l.engagement_id=?1 AND l.id=?2
-                   AND r.revision=(SELECT MAX(revision) FROM lead_revisions WHERE lead_id=l.id)",
+                   AND r.revision=(SELECT MAX(revision) FROM lead_revisions WHERE lead_id=l.id)"
+                ),
                 params![self.engagement.as_str(), id.as_str()],
                 |row| {
                     Ok((
@@ -1448,6 +1456,7 @@ impl Scope<'_> {
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
                     ))
                 },
             )
@@ -1483,6 +1492,11 @@ impl Scope<'_> {
             flow_ids: json_value(&row.9)?,
             producer_confidence: row
                 .10
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(|_| StoreError::Decode)?,
+            fetch: row
+                .11
                 .map(|value| value.parse())
                 .transpose()
                 .map_err(|_| StoreError::Decode)?,

@@ -2736,6 +2736,7 @@ fn publication_retry_returns_original_receipt_after_reopen_and_later_head_advanc
     let run = finalize_run(&mut s, &run, declared);
     let engagement = run.engagement.clone();
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "local".parse().unwrap(),
@@ -2836,7 +2837,7 @@ fn exact_table_and_column_whitelist() {
         ("lead_imports", "engagement_id source_ref lead_id"),
         (
             "lead_revisions",
-            "lead_id revision text class slots proposed_policy property origin source_ref endpoint flow_ids producer_confidence",
+            "lead_id revision text class slots proposed_policy property origin source_ref endpoint flow_ids producer_confidence fetch",
         ),
         ("leads", "id engagement_id"),
         ("legacy_keyed_runs", "run_id"),
@@ -2932,6 +2933,7 @@ fn every_new_staged_payload_is_typed_immutable_and_required_across_reopen() {
         let (run, revision) = declared_run(store);
         let run = finalize_run(store, &run, revision);
         let lead = LeadRevision {
+            fetch: None,
             lead_id: LeadId::generate(),
             revision: 1,
             text: "staging integrity witness".parse().unwrap(),
@@ -3167,6 +3169,7 @@ fn sidecar_workspace(dir: &TempDir) -> (crate::workspace::BoundWorkspace, std::p
 fn append_local_lead(bound: &crate::workspace::BoundWorkspace, text: &str) {
     let mut writer = bound.open_coordination_writer().unwrap();
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: text.parse().unwrap(),
@@ -3250,6 +3253,7 @@ fn sidecars_removed_under_an_open_connection_are_refused() {
         .execute_batch("PRAGMA wal_autocheckpoint=0")
         .unwrap();
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "only in the WAL".parse().unwrap(),
@@ -3988,6 +3992,7 @@ fn broken_predecessor_head_and_index_are_integrity_failures_on_read() {
     let (first, revision) = declared_run(&mut store);
     let first = finalize_run(&mut store, &first, revision);
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "chain witness".parse().unwrap(),
@@ -4417,6 +4422,7 @@ fn every_write_has_one_revision_and_audit_including_an_objection_after_publicati
         "engagement.revision"
     );
     let mut lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "review".parse().unwrap(),
@@ -4530,6 +4536,7 @@ fn objections_bind_the_chain_head_and_only_the_objector_withdraws_append_only_hi
     let asset = artifact();
     s.append_manifest(&id, &asset, &asset.digest).unwrap();
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "review".parse().unwrap(),
@@ -4662,6 +4669,7 @@ fn index_fixture() -> IndexFixture {
     let (first, revision) = declared_run(&mut store);
     let first = finalize_run(&mut store, &first, revision);
     let lead = LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: "index witness".parse().unwrap(),
@@ -5223,6 +5231,7 @@ fn broken_chain_or_missing_original_stays_an_integrity_failure() {
 
 fn lead_with(text: &str) -> LeadRevision {
     LeadRevision {
+        fetch: None,
         lead_id: LeadId::generate(),
         revision: 1,
         text: text.parse().unwrap(),
@@ -5840,7 +5849,8 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     // migration: the row has no read status.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE coverage_cells;
+        "ALTER TABLE lead_revisions DROP COLUMN fetch;
+         DROP TABLE coverage_cells;
          DROP TABLE run_held_reproduction;
          DROP TRIGGER run_check_cleanup_status_insert;
          DROP TRIGGER run_check_cleanup_status_update;

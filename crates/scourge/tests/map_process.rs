@@ -267,6 +267,7 @@ printf '%s\n' "$body"
         let engagement = "demo".parse().unwrap();
         for (id, property) in [("L-orders", "orders"), ("L-invoices", "invoices")] {
             let lead = LeadRevision {
+                fetch: None,
                 lead_id: id.parse().unwrap(),
                 revision: 1,
                 text: "map witness".parse().unwrap(),

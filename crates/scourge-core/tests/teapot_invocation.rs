@@ -4008,6 +4008,7 @@ requests = 100
         .append_lead_revision(
             &engagement,
             &LeadRevision {
+                fetch: None,
                 lead_id: lead.clone(),
                 revision: 1,
                 text: "live preflight sink".parse().unwrap(),
@@ -4031,6 +4032,7 @@ requests = 100
         value: value.to_owned().try_into().unwrap(),
     };
     let claim = Claim {
+        fetch: None,
         class: ClaimClass::from_str("web-authz/private-object-read").unwrap(),
         engagement: EngagementPin {
             revision: manifest.revision(),

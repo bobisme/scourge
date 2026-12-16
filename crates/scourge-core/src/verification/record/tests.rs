@@ -242,6 +242,7 @@ fn publication_store_with_selectors(
             .append_lead_revision(
                 &fixture.engagement,
                 &LeadRevision {
+                    fetch: None,
                     lead_id: "L-record-test".parse().unwrap(),
                     revision,
                     text: format!("record test revision {revision}")
@@ -888,6 +889,7 @@ fn experiment() -> FrozenExperiment {
         })
         .collect();
     FrozenExperiment {
+        fetch: None,
         template: VersionedId {
             id: "web-authz/private-object-read"
                 .to_owned()
@@ -1752,6 +1754,7 @@ fn f20_two_concurrent_reconciliations_leave_one_record_head_and_receipt() {
 
 fn registered_publication_fixture(manifest: &ManifestRevision) -> Fixture {
     let claim = Claim {
+        fetch: None,
         class: "web-authz/private-object-read".parse().unwrap(),
         engagement: EngagementPin {
             revision: manifest.revision(),
@@ -2704,6 +2707,7 @@ fn close_and_stop_leave_a_verified_finding_readable() {
         .append_lead_revision(
             &fixture.engagement,
             &LeadRevision {
+                fetch: None,
                 lead_id: lead.clone(),
                 revision: 5,
                 text: "record test revision 5".to_owned().try_into().unwrap(),
@@ -3366,6 +3370,7 @@ fn status_policy_admission_and_version_are_computed_without_a_new_run() {
                 .append_lead_revision(
                     &fixture.engagement,
                     &LeadRevision {
+                        fetch: None,
                         lead_id: published.stored.record.lead_id.clone(),
                         revision: 5,
                         text: "agent cites a document".parse().unwrap(),

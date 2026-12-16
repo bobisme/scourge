@@ -780,6 +780,7 @@ exit 99
             )
             .unwrap();
             let lead = LeadRevision {
+                fetch: None,
                 lead_id: "L-retest".parse().unwrap(),
                 revision: 1,
                 text: "bob reads alice's order".parse().unwrap(),

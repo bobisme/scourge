@@ -30,6 +30,7 @@ const CLAIM_TEMPLATE_SCHEMA: &[u8] =
 
 const PRIVATE_OBJECT_READ: &str = "web-authz/private-object-read";
 const STATE_CHANGE: &str = "web-authz/state-change";
+const OUTBOUND_FETCH: &str = "web-authz/outbound-fetch";
 
 fn pass_ref() -> PassRef {
     PassRef::from_str("pass.development-fixture").unwrap()
@@ -73,6 +74,7 @@ fn value(name: &str, value: &str) -> SlotValue {
 
 fn base_claim(engagement: &ManifestRevision) -> Claim {
     Claim {
+        fetch: None,
         class: class(PRIVATE_OBJECT_READ),
         engagement: EngagementPin {
             revision: engagement.revision(),
@@ -246,6 +248,7 @@ fn state_change_compiled() -> CompiledTemplate {
 
 fn state_change_claim(engagement: &ManifestRevision) -> Claim {
     Claim {
+        fetch: None,
         class: class(STATE_CHANGE),
         engagement: EngagementPin {
             revision: engagement.revision(),
@@ -309,8 +312,10 @@ fn state_change_resolution(claim: &Claim, methods: &Registry) -> Result<Resoluti
 #[test]
 fn the_compiled_registry_is_the_frozen_example() {
     let registry = Templates::registry();
-    assert_eq!(registry.len(), 2);
-    let compiled = &registry[0];
+    // Ordered by class: outbound-fetch (bn-24uj), private-object-read,
+    // state-change.
+    assert_eq!(registry.len(), 3);
+    let compiled = &registry[1];
     let frozen: Value = frozen_document();
     let compiled: Value =
         canonical::parse(&canonical::to_vec(&compiled.template).unwrap()).unwrap();
@@ -336,7 +341,8 @@ fn the_compiled_registry_is_the_frozen_example() {
             scope: OracleScope::ObjectRead,
         }
     );
-    assert_eq!(registry[1].claim_class().as_str(), STATE_CHANGE);
+    assert_eq!(registry[0].claim_class().as_str(), OUTBOUND_FETCH);
+    assert_eq!(registry[2].claim_class().as_str(), STATE_CHANGE);
 }
 
 #[test]
@@ -446,7 +452,9 @@ fn a_state_change_claim_needs_an_engagement_that_allows_mutate() {
 
 #[test]
 fn the_compiled_recipe_keeps_its_frozen_order() {
-    let template = &Templates::registry()[0].template;
+    let template = &Templates::template(&class(PRIVATE_OBJECT_READ))
+        .unwrap()
+        .template;
     let steps: Vec<&str> = template
         .recipe
         .iter()
@@ -510,14 +518,16 @@ fn the_compiled_recipe_keeps_its_frozen_order() {
         ]
     );
     assert_eq!(
-        Templates::registry()[0].effect_profile(),
+        Templates::template(&class(PRIVATE_OBJECT_READ))
+            .unwrap()
+            .effect_profile(),
         vec![ActionEffect::Plant, ActionEffect::Observe]
     );
 }
 
 #[test]
 fn the_registry_must_be_unique_and_ordered() {
-    let object_read = &Templates::registry()[0];
+    let object_read = Templates::template(&class(PRIVATE_OBJECT_READ)).unwrap();
     validate_registry(Templates::registry()).unwrap();
 
     let duplicated = [object_read.clone(), object_read.clone()];
@@ -552,7 +562,7 @@ fn the_compiled_oracle_and_decoder_match_the_frozen_records() {
         DECODER_VERSION
     );
 
-    let compiled = &Templates::registry()[0];
+    let compiled = &Templates::template(&class(PRIVATE_OBJECT_READ)).unwrap();
     assert_eq!(compiled.oracle.id.as_str(), ORACLE_ID);
     assert_eq!(compiled.oracle.version.as_str(), ORACLE_VERSION);
     assert_eq!(compiled.oracle.digest.as_str(), ORACLE_DIGEST);
@@ -1511,7 +1521,8 @@ fn an_unknown_slot_name_is_a_usage_error() {
     assert_eq!(
         error,
         ResolveError::UnknownSlot {
-            declared: Templates::registry()[0]
+            declared: Templates::template(&class(PRIVATE_OBJECT_READ))
+                .unwrap()
                 .template
                 .slots
                 .keys()
@@ -1642,7 +1653,11 @@ fn a_class_with_no_compiled_template_is_oracle_unavailable() {
     assert_eq!(
         error,
         ResolveError::UnsupportedClass {
-            supported: vec![class(PRIVATE_OBJECT_READ), class(STATE_CHANGE)],
+            supported: vec![
+                class(OUTBOUND_FETCH),
+                class(PRIVATE_OBJECT_READ),
+                class(STATE_CHANGE),
+            ],
         }
     );
     assert_eq!(error.code(), ErrorCode::OracleUnavailable);
@@ -2055,4 +2070,157 @@ fn refusal_codes_come_from_the_frozen_exit_table() {
         Templates::resolve(&incomplete, &engagement).unwrap(),
         Resolution::Incomplete(_)
     ));
+}
+
+#[test]
+fn the_outbound_fetch_template_binds_the_out_of_band_oracle_and_plants_nothing() {
+    let compiled = Templates::template(&class(OUTBOUND_FETCH)).unwrap();
+    let template = &compiled.template;
+    assert_eq!(template.oracle.scope, OracleScope::OutboundFetch);
+    assert_eq!(
+        compiled.oracle.digest,
+        crate::verification::ssrf_callback::registry::oracle_digest()
+    );
+    assert_eq!(
+        template
+            .recipe
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "probe.actor.first",
+            "probe.collector",
+            "fetch.actor.baseline",
+            "fetch.actor.stimulus",
+            "probe.actor.last",
+            "cleanup.none",
+        ]
+    );
+    assert!(
+        template
+            .recipe
+            .iter()
+            .all(|step| step.effect != ActionEffect::Plant)
+    );
+
+    // No step of this scope may plant, and its cleanup has no effect.
+    let mut planting = template.clone();
+    planting.recipe[2].effect = ActionEffect::Plant;
+    assert!(planting.validate().is_err());
+    let mut removing = template.clone();
+    removing.recipe[5].effect = ActionEffect::Plant;
+    assert!(removing.validate().is_err());
+
+    // `actor` and `fetch` are this scope's slots only.
+    let mut object_read = Templates::template(&class(PRIVATE_OBJECT_READ))
+        .unwrap()
+        .template
+        .clone();
+    let actor = template.slots[&slot(ACTOR_SLOT)].clone();
+    object_read.slots.insert(slot(ACTOR_SLOT), actor);
+    object_read.recipe[0].slots.push(slot(ACTOR_SLOT));
+    assert!(object_read.validate().is_err());
+}
+
+/// The schema example with a `[fetch.webhook_test]` route and `mutate`
+/// allowed: what an outbound-fetch claim resolves against.
+fn fetch_manifest() -> ManifestRevision {
+    let mut document: Value = canonical::parse(manifest().canonical_bytes()).unwrap();
+    let mut declaration = document["declaration"].take();
+    declaration["engagement"]["allow_effects"] = json!(["observe", "plant", "mutate"]);
+    declaration["fetch"] = json!({"webhook_test": {
+        "operation": "operation.webhook-test.fetch",
+        "fetchers": "none",
+        "policy": "Nobody may make the target fetch a URL of their choice.",
+    }});
+    accept(EngagementDraft::parse_json(&serde_json::to_vec(&declaration).unwrap()).unwrap())
+}
+
+fn fetch_claim(engagement: &ManifestRevision) -> Claim {
+    Claim {
+        class: class(OUTBOUND_FETCH),
+        property: None,
+        fetch: Some(label("webhook_test")),
+        lead_slots: vec![value(ACTOR_SLOT, "bob")],
+        ..base_claim(engagement)
+    }
+}
+
+#[test]
+fn an_outbound_fetch_claim_binds_the_fetch_route_the_actor_and_the_collector() {
+    let engagement = fetch_manifest();
+    let experiment = Templates::resolve(&fetch_claim(&engagement), &engagement)
+        .unwrap()
+        .ready()
+        .expect("a complete outbound-fetch claim resolves");
+    let fetch = experiment.fetch.as_ref().expect("the fetch route is bound");
+    assert_eq!(fetch.label.as_str(), "webhook_test");
+    assert_eq!(fetch.operation.as_str(), "operation.webhook-test.fetch");
+    assert!(experiment.property.is_none());
+    assert_eq!(
+        experiment.slots[&slot(FETCH_SLOT)].value.as_str(),
+        "operation.webhook-test.fetch"
+    );
+    assert_eq!(
+        experiment.slots[&slot(COLLECTOR_SLOT)].source,
+        SlotSource::Template
+    );
+    assert_eq!(
+        experiment.principals[&slot(ACTOR_SLOT)].principal.as_str(),
+        "bob"
+    );
+    assert!(experiment.effects.contains(&ActionEffect::Mutate));
+    assert!(!experiment.effects.contains(&ActionEffect::Plant));
+    // The fetch binding is part of the experiment's canonical bytes.
+    let (bytes, _) = experiment.freeze().unwrap();
+    assert!(String::from_utf8(bytes).unwrap().contains("webhook_test"));
+
+    // Another class never serializes a fetch binding, so its digest is
+    // unchanged by bn-24uj.
+    let object_read = frozen(&manifest());
+    let (bytes, _) = object_read.freeze().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("\"fetch\""));
+}
+
+#[test]
+fn an_outbound_fetch_claim_needs_a_declared_fetch_route_and_no_property() {
+    let engagement = fetch_manifest();
+    let mut claim = fetch_claim(&engagement);
+    claim.fetch = None;
+    let Resolution::Incomplete(form) = Templates::resolve(&claim, &engagement).unwrap() else {
+        panic!("a claim with no fetch route is incomplete");
+    };
+    assert_eq!(form.missing.len(), 1);
+    assert_eq!(form.missing[0].name.as_str(), FETCH_SLOT);
+    assert_eq!(form.missing[0].reason, MissingReason::NoFetchSelected);
+
+    let mut claim = fetch_claim(&engagement);
+    claim.fetch = Some(label("not_declared"));
+    let error = resolve_error(&claim, &engagement);
+    assert_eq!(error.code(), ErrorCode::ObjectNotFound);
+
+    let mut claim = fetch_claim(&engagement);
+    claim.property = Some(label("orders"));
+    assert_eq!(
+        resolve_error(&claim, &engagement),
+        ResolveError::WrongSurface {
+            class: class(OUTBOUND_FETCH)
+        }
+    );
+    let mut claim = base_claim(&engagement);
+    claim.fetch = Some(label("webhook_test"));
+    assert_eq!(
+        resolve_error(&claim, &engagement).code(),
+        ErrorCode::UsageError
+    );
+
+    // The lead may not supply the operator's fetch slot.
+    let mut claim = fetch_claim(&engagement);
+    claim
+        .lead_slots
+        .push(value(FETCH_SLOT, "operation.webhook-test.fetch"));
+    assert_eq!(
+        resolve_error(&claim, &engagement).code(),
+        ErrorCode::SlotConflict
+    );
 }

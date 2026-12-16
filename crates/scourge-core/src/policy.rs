@@ -301,6 +301,10 @@ impl Access {
             OracleScope::ObjectRead
             | OracleScope::CollectionDisclosure
             | OracleScope::Existence => Self::Read,
+            // An outbound fetch is ruled by its `fetchers` audience
+            // (`Policy::allows_fetch`), never by an object's readers or
+            // writers; it reads nothing, so it keeps the read access.
+            OracleScope::OutboundFetch => Self::Read,
         }
     }
 
