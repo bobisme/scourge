@@ -79,8 +79,11 @@ confirming owner read, per bn-3e9a). The operator sends it with
 recorded ownership, so INV-40 holds: only an object this run is established to
 have created is removed. A held object is owed cleanup. `engagement close`
 therefore refuses and lists it as `RUN/round.N.primary` with `held: true`.
-It does not keep the run's conflict claims: a held object that is owed, or
-whose release the target refused, lets the next verify in the engagement run. The operator can accept
+It does not keep the run's conflict claims, whatever the run's result: a held
+object that is owed, or whose release the target refused, lets the next verify
+in the engagement run. This includes a run that is not `true`, whose release
+`verify` sends at once (bn-3iaj): the next run plants new objects with fresh
+canaries, so the leftover object cannot reach its verdict. The operator can accept
 it by name (INV-19). It is never dropped silently. A SIGKILL anywhere after the
 plant leaves the cleanup row that was durable before the plant: owed, named
 and listed by close. A SIGKILL during a release leaves the object `in_flight`

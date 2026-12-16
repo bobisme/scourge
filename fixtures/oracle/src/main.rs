@@ -433,10 +433,14 @@ fn state_change_cases(harness: &mut Harness) -> u64 {
         assert_ne!(lost.record.result, OracleResult::False);
         if effect != "lock" {
             // A transferred or deleted order is no longer the owner's to
-            // remove, so its cleanup stays owed and the run keeps its
-            // conflict set: the next orders run is refused before traffic.
+            // remove, so its cleanup stays owed. The owed object is the
+            // final round's held primary (bn-23m6), which keeps no conflict
+            // claims whatever the result (docs/adr/verified-reproduction.md,
+            // Cleanup and close; bn-3iaj): the next orders run plants fresh
+            // objects with fresh canaries, so it is admitted, and close
+            // still lists the held object.
             assert_ne!(lost.record.cleanup, scourge_core::wire::Cleanup::Complete);
-            harness.assert_conflict_refused(&format!("OWED-{effect}"));
+            harness.assert_conflict_admitted(&format!("OWED-{effect}"));
             harness.fresh_store(effect);
         }
     }
@@ -1155,14 +1159,12 @@ impl Harness {
         );
     }
 
-    /// A run on the same conflict set is refused while a prior run's cleanup
-    /// is owed, before any adapter call.
-    fn assert_conflict_refused(&mut self, case: &str) {
+    /// A run on the same conflict set is admitted while only a prior run's
+    /// held object is owed (bn-3iaj).
+    fn assert_conflict_admitted(&mut self, case: &str) {
         let case = self.declare_case(case, CHANGE_CLASS, "orders", "alice", "bob", json!({}));
-        match self.execute(&case) {
-            Err(PreflightError::Store(scourge_core::store::StoreError::Conflict)) => {}
-            Err(other) => panic!("{other:?}"),
-            Ok(_) => panic!("a run was admitted while cleanup is owed"),
+        if let Err(error) = self.execute(&case) {
+            panic!("a run was refused while only a held object is owed: {error:?}");
         }
     }
 
@@ -1580,20 +1582,20 @@ fn pretraffic_cases(manifest: &ManifestRevision, sink: SocketAddr) -> usize {
         overrides,
     };
     let principals = vec![slot("owner", "alice"), slot("other", "bob")];
-    for candidate in [
-        claim(
-            [
-                principals.clone(),
-                vec![slot("plant", "operation.orders.create")],
-            ]
-            .concat(),
-            Vec::new(),
-        ),
-        claim(
+    let candidate = claim(
+        [
             principals.clone(),
-            vec![slot("read", "operation.orders.read")],
-        ),
-        claim(
+            vec![slot("plant", "operation.orders.create")],
+        ]
+        .concat(),
+        Vec::new(),
+    );
+    let error = Templates::resolve(&candidate, manifest).expect_err("property slot conflict");
+    assert_eq!(error.code(), ErrorCode::SlotConflict);
+    // A lead may supply `read` (bn-b9xy), so a delete named there is
+    // refused by the read-method guard, not as a slot conflict.
+    let error = Templates::resolve(
+        &claim(
             [
                 principals.clone(),
                 vec![slot("read", "operation.orders.delete")],
@@ -1601,10 +1603,23 @@ fn pretraffic_cases(manifest: &ManifestRevision, sink: SocketAddr) -> usize {
             .concat(),
             Vec::new(),
         ),
-    ] {
-        let error = Templates::resolve(&candidate, manifest).expect_err("property slot conflict");
-        assert_eq!(error.code(), ErrorCode::SlotConflict);
-    }
+        manifest,
+    )
+    .expect_err("a delete is not a read");
+    assert_eq!(error.code(), ErrorCode::MethodRefused);
+    // A lead may name the property's own read route (bn-b9xy): it resolves,
+    // recorded as the lead's.
+    assert!(
+        Templates::resolve(
+            &claim(
+                principals.clone(),
+                vec![slot("read", "operation.orders.read")],
+            ),
+            manifest,
+        )
+        .is_ok(),
+        "a lead naming the property's read route resolves"
+    );
     let delete: OperationRef = "operation.orders.delete".parse().expect("operation");
     assert!(matches!(
         guard_lead_read(&delete, &DeleteMethod),
