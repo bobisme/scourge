@@ -423,7 +423,10 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // Next reads coordination metadata only. R-1 has no trusted
                 // evidence, so it suggests that run.
                 "next" | "next --engagement demo --format json" => "next",
-                "handoff" | "handoff --engagement demo --format json" => "handoff",
+                // A slice handoff reads the same metadata and the declared cells.
+                "handoff"
+                | "handoff --engagement demo --format json"
+                | "handoff --slice 2 --of 4" => "handoff",
                 // Coverage reads coordination metadata and derives every
                 // cell; it sends nothing and changes nothing.
                 "coverage" | "coverage --engagement demo --format json" => "covered",
@@ -461,7 +464,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 24);
+    assert_eq!(seen.len(), 25);
     assert_eq!(demo_examples.len(), 2);
     assert_eq!(report_examples.len(), 5);
 }

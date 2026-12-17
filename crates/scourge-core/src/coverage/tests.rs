@@ -1923,3 +1923,96 @@ fn a_historical_finding_blocks_as_historical_not_integrity() {
         assert_eq!(orders.reasons, ["historical_snapshot"]);
     }
 }
+
+/// M3.6a: every cell is in exactly one slice, a resource class is never
+/// split, the same inputs give the same slices, and recorded work or a
+/// discovery-only resource never moves a declared resource.
+#[test]
+fn slices_partition_every_cell_by_resource_class_deterministically() {
+    let fixture = Fixture::new();
+    let declared = fixture.declared();
+    let all = derive(&declared, &[], &[], &BTreeMap::new()).cells;
+    let resources: std::collections::BTreeSet<&str> =
+        all.iter().map(|cell| cell.resource.as_str()).collect();
+    assert!(
+        resources.len() >= 2,
+        "the fixture declares several resources"
+    );
+    for of in [1, 2, 3, resources.len(), resources.len() + 2] {
+        let slices = slices(&declared, &[], of);
+        assert_eq!(slices.len(), of);
+        assert_eq!(slices, super::slices(&declared, &[], of), "deterministic");
+        let mut seen = Vec::new();
+        for (index, slice) in slices.iter().enumerate() {
+            assert_eq!((slice.index, slice.of), (index + 1, of));
+            for cell in &slice.cells {
+                assert!(slice.resources.contains(&cell.resource));
+                seen.push(CellKey {
+                    resource: cell.resource.clone(),
+                    operation: cell.operation,
+                    owner: cell.owner.clone(),
+                    actor: cell.actor.clone(),
+                });
+            }
+        }
+        let mut expected: Vec<CellKey> = all
+            .iter()
+            .map(|cell| CellKey {
+                resource: cell.resource.clone(),
+                operation: cell.operation,
+                owner: cell.owner.clone(),
+                actor: cell.actor.clone(),
+            })
+            .collect();
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected, "every cell exactly once (of {of})");
+        let owners: Vec<&String> = slices.iter().flat_map(|slice| &slice.resources).collect();
+        let unique: std::collections::BTreeSet<&&String> = owners.iter().collect();
+        assert_eq!(owners.len(), unique.len(), "no resource in two slices");
+    }
+    // One slice holds everything; more slices than resources leaves some
+    // empty rather than splitting a resource.
+    assert_eq!(slices(&declared, &[], 1)[0].cells.len(), all.len());
+    let many = slices(&declared, &[], resources.len() + 2);
+    assert_eq!(
+        many.iter().filter(|slice| slice.cells.is_empty()).count(),
+        2
+    );
+
+    // A discovery-only resource lands in one slice and moves nothing else.
+    let before = slices(&declared, &[], 2);
+    let principal = |index: usize| {
+        declared
+            .principals
+            .keys()
+            .nth(index)
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
+    let found = DiscoveredCell {
+        key: CellKey {
+            resource: "resource.discovered-only".to_owned(),
+            operation: Operation::Read,
+            owner: principal(0),
+            actor: Some(principal(1)),
+        },
+        reason: "seen in the site map".to_owned(),
+        added_by: "agent".to_owned(),
+        recorded_at: "2026-12-16T00:00:00Z".to_owned(),
+    };
+    let after = slices(&declared, std::slice::from_ref(&found), 2);
+    for (old, new) in before.iter().zip(&after) {
+        for resource in &old.resources {
+            assert!(new.resources.contains(resource), "{resource} moved");
+        }
+    }
+    assert_eq!(
+        after
+            .iter()
+            .filter(|slice| slice.resources.contains(&found.key.resource))
+            .count(),
+        1
+    );
+}

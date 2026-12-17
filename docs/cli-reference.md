@@ -292,6 +292,12 @@ Options:
 
           [possible values: text, pretty, json]
 
+      --slice <K>
+          Hand off one worker's slice of the surface: slice K of --of N, split by resource class. Read-only, like the rest of handoff
+
+      --of <N>
+          How many slices the surface is split into (with --slice)
+
       --workspace <PATH>
           Select a workspace directory
 
@@ -301,8 +307,9 @@ Options:
 Examples:
   scourge handoff
   scourge handoff --engagement demo --format json
+  scourge handoff --slice 2 --of 4
 
-Names the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing.
+With --slice K --of N, hands off one worker's slice of the surface: the coverage cells of the resource classes slice K owns (a resource class is never split; the split is the same for one engagement revision and N), the authority the engagement grants, the bindings and the slice's next action. Names the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing.
 ```
 
 ### `scourge coverage`

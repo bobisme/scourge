@@ -91,7 +91,7 @@ pub enum Command {
     Next,
     /// Print bounded continuation context for a successor agent.
     #[command(
-        after_help = "Examples:\n  scourge handoff\n  scourge handoff --engagement demo --format json\n\nNames the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing."
+        after_help = "Examples:\n  scourge handoff\n  scourge handoff --engagement demo --format json\n  scourge handoff --slice 2 --of 4\n\nWith --slice K --of N, hands off one worker's slice of the surface: the coverage cells of the resource classes slice K owns (a resource class is never split; the split is the same for one engagement revision and N), the authority the engagement grants, the bindings and the slice's next action. Names the target, the claim, the strongest caveat, runs with unknown effects, owed cleanup and the next action. Default bound 16 KiB; entries beyond --max-bytes are counted, not listed. Handoff reads only local coordination metadata, like next and status, and sends nothing."
     )]
     Handoff(handoff::HandoffArgs),
     /// List each coverage cell with its state and the leads and runs behind it.

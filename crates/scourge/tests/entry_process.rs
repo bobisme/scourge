@@ -367,6 +367,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("FINDING") => vec!["finding:L-00000".into(), "L-absent".into()],
             Some("ROUNDS") => vec!["2".into()],
             Some("N") => vec!["1".into()],
+            Some("K") => vec!["1".into()],
             Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
@@ -2050,4 +2051,104 @@ fn handoff_stays_within_the_default_bound_with_two_thousand_leads_and_many_runs(
     assert!(handoff["entries_omitted"].as_u64().unwrap() > 1000);
     assert_eq!(handoff["unknown_effects"]["runs"][0], "R-effects");
     assert_eq!(handoff["caveat"]["code"], "unknown_effects");
+}
+
+/// M3.6a: `handoff --slice K --of N` splits the coverage cells by resource
+/// class. Every cell is in exactly one slice, a slice lists only its own
+/// cells and leads, K outside 1..N is refused, and nothing is written.
+#[test]
+fn a_slice_handoff_lists_only_its_own_cells_and_the_slices_cover_every_cell() {
+    let fixture = TestWorkspace::new();
+    let before = (content(&fixture.root), content(&fixture.state));
+    let coverage = machine(fixture.call(&["--json", "--engagement", "orders", "coverage"]));
+    let key = |cell: &serde_json::Value| {
+        format!(
+            "{}/{}/{}/{}",
+            cell["resource"], cell["operation"], cell["owner"], cell["actor"]
+        )
+    };
+    let mut expected: Vec<String> = coverage.extensions["coverage"]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(key)
+        .collect();
+    expected.sort();
+    assert!(!expected.is_empty());
+
+    for of in ["1", "2", "3"] {
+        let mut seen = Vec::new();
+        let mut owned = Vec::new();
+        for index in 1..=of.parse::<usize>().unwrap() {
+            let (output, response) =
+                handoff_json(&fixture, &["--slice", &index.to_string(), "--of", of]);
+            assert!(output.status.success(), "{output:?}");
+            let slice = &response.extensions["handoff"]["slice"];
+            assert_eq!(slice["index"], index);
+            assert_eq!(slice["cells_omitted"], 0);
+            let resources: Vec<String> = slice["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect();
+            for cell in slice["cells"].as_array().unwrap() {
+                assert!(resources.contains(&cell["resource"].as_str().unwrap().to_owned()));
+                seen.push(key(cell));
+            }
+            owned.extend(resources);
+            assert_eq!(slice["authority"]["required_custody"], "shared");
+            assert!(slice["authority"]["allow_effects"].is_array());
+            assert!(slice["bindings"]["operator_slots"].is_object());
+            assert!(!response.next.is_empty());
+        }
+        seen.sort();
+        assert_eq!(seen, expected, "every cell in exactly one of {of} slices");
+        let unique: std::collections::BTreeSet<&String> = owned.iter().collect();
+        assert_eq!(unique.len(), owned.len(), "no resource class in two slices");
+        // The same inputs give the same slices.
+        let (_, again) = handoff_json(&fixture, &["--slice", "1", "--of", of]);
+        let (_, first) = handoff_json(&fixture, &["--slice", "1", "--of", of]);
+        assert_eq!(
+            again.extensions["handoff"]["slice"],
+            first.extensions["handoff"]["slice"]
+        );
+    }
+
+    let output = fixture.call(&[
+        "--json",
+        "--engagement",
+        "orders",
+        "handoff",
+        "--slice",
+        "3",
+        "--of",
+        "2",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let refused: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refused["error"]["code"], "USAGE_ERROR");
+    assert_eq!(refused["error"]["commit_status"], "not_committed");
+    let output = fixture.call(&[
+        "--json",
+        "--engagement",
+        "orders",
+        "handoff",
+        "--slice",
+        "1",
+    ]);
+    assert!(!output.status.success(), "--slice needs --of");
+
+    let text = text(fixture.call(&[
+        "--engagement",
+        "orders",
+        "handoff",
+        "--slice",
+        "1",
+        "--of",
+        "2",
+    ]));
+    assert!(text.starts_with("Target"), "{text}");
+    assert!(text.contains("\nSlice  1 of 2  "), "{text}");
+    assert_eq!((content(&fixture.root), content(&fixture.state)), before);
 }

@@ -1269,5 +1269,95 @@ fn untested_reason(input: &LeadInput) -> &'static str {
     }
 }
 
+/// The most slices a surface can be split into (M3.6a).
+pub const MAX_SLICES: usize = 64;
+
+/// One worker's share of the surface (notes/plan.later.md §1.6, M3.6a): the
+/// resource classes it owns and every cell of them. A resource class is
+/// never split, so every cell is in exactly one slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Slice {
+    /// One-based.
+    pub index: usize,
+    pub of: usize,
+    pub resources: Vec<String>,
+    pub cells: Vec<SliceCell>,
+}
+
+/// A cell as a slice lists it: its identity, the declared properties that
+/// make it a cell, and whether only discovery added it. Its state is not
+/// here: `scourge coverage` derives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SliceCell {
+    pub resource: String,
+    pub operation: Operation,
+    pub owner: String,
+    pub actor: Option<String>,
+    pub properties: Vec<String>,
+    pub declared: bool,
+}
+
+/// Split the engagement's cells into `of` disjoint slices by resource class
+/// (M3.6a). The split is a function of the declared cells alone, so it is
+/// the same for one engagement revision and `of` whatever has been recorded:
+/// the declared resource classes, largest first (then by name), each go to
+/// the slice with the fewest declared cells so far (then the lowest index).
+/// A resource class only discovery added goes to the slice its name's digest
+/// selects, so a later discovery never moves another resource. A slice may
+/// be empty when there are fewer resource classes than slices. `of` is
+/// clamped to 1..=[`MAX_SLICES`].
+pub fn slices(declared: &Declared<'_>, discovered: &[DiscoveredCell], of: usize) -> Vec<Slice> {
+    let of = of.clamp(1, MAX_SLICES);
+    let cells = derive(declared, &[], discovered, &BTreeMap::new()).cells;
+    let mut weights: BTreeMap<&str, usize> = BTreeMap::new();
+    for cell in cells.iter().filter(|cell| cell.declared) {
+        *weights.entry(cell.resource.as_str()).or_default() += 1;
+    }
+    let mut ordered: Vec<(&str, usize)> = weights.into_iter().collect();
+    ordered.sort_by(|(a, wa), (b, wb)| wb.cmp(wa).then(a.cmp(b)));
+    let mut load = vec![0_usize; of];
+    let mut owner: BTreeMap<String, usize> = BTreeMap::new();
+    for (resource, weight) in ordered {
+        let slot = (0..of)
+            .min_by_key(|slot| (load[*slot], *slot))
+            .expect("at least one slice");
+        load[slot] += weight;
+        owner.insert(resource.to_owned(), slot);
+    }
+    let mut slices: Vec<Slice> = (0..of)
+        .map(|slot| Slice {
+            index: slot + 1,
+            of,
+            resources: Vec::new(),
+            cells: Vec::new(),
+        })
+        .collect();
+    for cell in cells {
+        let slot = *owner.entry(cell.resource.clone()).or_insert_with(|| {
+            let digest = Sha256Digest::of(cell.resource.as_bytes());
+            let head = u64::from_str_radix(&digest.as_str()[..16], 16).expect("hex digest");
+            usize::try_from(head % of as u64).expect("slot fits")
+        });
+        let slice = &mut slices[slot];
+        if slice.resources.last() != Some(&cell.resource)
+            && !slice.resources.contains(&cell.resource)
+        {
+            slice.resources.push(cell.resource.clone());
+        }
+        slice.cells.push(SliceCell {
+            resource: cell.resource,
+            operation: cell.operation,
+            owner: cell.owner,
+            actor: cell.actor,
+            properties: cell.properties,
+            declared: cell.declared,
+        });
+    }
+    for slice in &mut slices {
+        slice.resources.sort();
+    }
+    slices
+}
+
 #[cfg(test)]
 mod tests;

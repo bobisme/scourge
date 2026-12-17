@@ -94,6 +94,18 @@ pub(crate) struct Suggestion {
     pub(crate) action: Action,
 }
 
+impl Suggestion {
+    /// The resource class of a cell suggestion; `None` for any other.
+    pub(crate) fn cell_resource(&self) -> Option<&str> {
+        matches!(
+            self.category,
+            Category::CellAdjacent | Category::CellUntested
+        )
+        .then(|| self.detail.as_ref()?["cell"]["resource"].as_str())
+        .flatten()
+    }
+}
+
 /// What `next` ranks beyond the attention order: the declared cells and the
 /// engagement's stall threshold.
 pub(crate) struct Ranking<'a> {

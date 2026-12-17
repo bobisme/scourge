@@ -47,12 +47,32 @@ pub struct HandoffArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(MIN_MAX_BYTES as u64..=MAX_MAX_BYTES as u64),
     )]
     pub max_bytes: usize,
+    /// Hand off one worker's slice of the surface: slice K of --of N, split
+    /// by resource class. Read-only, like the rest of handoff.
+    #[arg(
+        long,
+        value_name = "K",
+        requires = "of",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+    )]
+    pub slice: Option<usize>,
+    /// How many slices the surface is split into (with --slice).
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "slice",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+            .range(1..=scourge_core::coverage::MAX_SLICES as u64),
+    )]
+    pub of: Option<usize>,
 }
 
 impl Default for HandoffArgs {
     fn default() -> Self {
         Self {
             max_bytes: DEFAULT_MAX_BYTES,
+            slice: None,
+            of: None,
         }
     }
 }
@@ -79,16 +99,20 @@ fn plain(text: &str, limit: usize) -> String {
     clean.trim().to_owned()
 }
 
-struct Entry {
-    finding: bool,
-    disputed: bool,
-    json: Value,
-}
-
 struct Gathered {
     snapshot: scourge_core::store::entry::EntrySnapshot,
     entries: Vec<Entry>,
     first_action: Option<(String, &'static str, Action)>,
+    /// The worker's slice, with `--slice K --of N` (M3.6a).
+    slice: Option<scourge_core::coverage::Slice>,
+}
+
+struct Entry {
+    finding: bool,
+    disputed: bool,
+    /// The declared resource class of the lead's property, if any.
+    resource: Option<String>,
+    json: Value,
 }
 
 /// The parts of a lead's claim that are structural and declared. `reads` is
@@ -168,19 +192,48 @@ fn gather(
     >,
     reads: Option<Option<&OperatorRegistry>>,
     ranked: &next::Ranking<'_>,
+    slicing: Option<(&scourge_core::coverage::Declared<'_>, usize, usize)>,
 ) -> Result<Gathered, StoreError> {
     let (snapshot, suggestions) = next::suggestions(context, scope, operator, ranked)?;
-    // Untested cells are exploration, not recorded work a successor
-    // continues: with nothing recorded the handoff still points at lead add.
-    let first_action = suggestions
-        .into_iter()
-        .find(|s| {
+    let slice = match slicing {
+        Some((declared, index, of)) => {
+            let (_, discovered) = scope.coverage_inputs()?;
+            scourge_core::coverage::slices(declared, &discovered, of)
+                .into_iter()
+                .nth(index - 1)
+        }
+        None => None,
+    };
+    let first_action = match &slice {
+        // A slice's worker records leads on its own cells: the first cell
+        // `next` suggests inside the slice, else the global order.
+        Some(slice) => suggestions
+            .iter()
+            .position(|s| {
+                s.cell_resource()
+                    .is_some_and(|resource| slice.resources.iter().any(|own| own == resource))
+            })
+            .or_else(|| {
+                suggestions.iter().position(|s| {
+                    !matches!(
+                        s.category,
+                        next::Category::CellAdjacent | next::Category::CellUntested
+                    )
+                })
+            }),
+        // Untested cells are exploration, not recorded work a successor
+        // continues: with nothing recorded the handoff still points at lead add.
+        None => suggestions.iter().position(|s| {
             !matches!(
                 s.category,
                 next::Category::CellAdjacent | next::Category::CellUntested
             )
-        })
-        .map(|s| (s.subject, s.reason, s.action));
+        }),
+    }
+    .map(|index| {
+        let s = suggestions.into_iter().nth(index).expect("found above");
+        (s.subject, s.reason, s.action)
+    });
     let mut findings = Vec::new();
     let mut open = Vec::new();
     let mut closed = Vec::new();
@@ -202,6 +255,13 @@ fn gather(
         // declared principals in the template's slots.
         item.insert("text_withheld".into(), true.into());
         let claim = claim_fields(&detail.lead, draft, reads);
+        let resource = detail.lead.property.as_ref().and_then(|property| {
+            draft
+                .properties()
+                .iter()
+                .find(|(name, _)| name.as_str() == property.as_str())
+                .map(|(_, declared)| declared.resource.as_str().to_owned())
+        });
         for (key, value) in claim {
             item.insert(key, value);
         }
@@ -236,6 +296,7 @@ fn gather(
         let entry = Entry {
             finding: view.has_records,
             disputed,
+            resource,
             json: Value::Object(item),
         };
         if view.has_records {
@@ -249,11 +310,25 @@ fn gather(
     // Disputed findings first, then the rest of the findings, open leads and
     // leads that wait on nobody.
     findings.sort_by_key(|entry| !entry.disputed);
-    let entries = findings.into_iter().chain(open).chain(closed).collect();
+    let entries = findings
+        .into_iter()
+        .chain(open)
+        .chain(closed)
+        // A slice lists only the leads on its own resource classes.
+        .filter(|entry| {
+            slice.as_ref().is_none_or(|slice| {
+                entry
+                    .resource
+                    .as_ref()
+                    .is_some_and(|resource| slice.resources.contains(resource))
+            })
+        })
+        .collect();
     Ok(Gathered {
         snapshot,
         entries,
         first_action,
+        slice,
     })
 }
 
@@ -264,13 +339,23 @@ struct Frame {
     unknown: Vec<String>,
     owed: Vec<String>,
     entries: Vec<Value>,
+    /// A slice's fixed fields, and its cells (M3.6a).
+    slice: Option<(Map<String, Value>, Vec<Value>)>,
 }
 
 impl Frame {
-    /// The response with at most `entries` entries and `runs` run IDs per list.
-    fn render(&self, entries: usize, runs: usize) -> ResponseV1 {
+    /// The response with at most `entries` entries, `cells` slice cells and
+    /// `runs` run IDs per list.
+    fn render(&self, entries: usize, cells: usize, runs: usize) -> ResponseV1 {
         let mut response = self.base.clone();
         let mut handoff = self.fixed.clone();
+        if let Some((fields, all)) = &self.slice {
+            let mut slice = fields.clone();
+            let shown = cells.min(all.len());
+            slice.insert("cells".into(), all[..shown].to_vec().into());
+            slice.insert("cells_omitted".into(), (all.len() - shown).into());
+            handoff.insert("slice".into(), Value::Object(slice));
+        }
         for (key, ids, rule) in [
             ("unknown_effects", &self.unknown, Some(UNKNOWN_RULE)),
             ("owed_cleanup", &self.owed, None),
@@ -311,25 +396,37 @@ impl Frame {
     }
 
     /// The fullest response within `max` bytes. Entries go first, from the
-    /// end; run IDs go only if the fixed fields alone are too large.
+    /// end, then a slice's cells, from the end; run IDs go only if the fixed
+    /// fields alone are too large.
     fn fit(&self, max: usize) -> ResponseV1 {
         let all_runs = self.unknown.len().max(self.owed.len());
-        let full = self.render(self.entries.len(), all_runs);
+        let all_cells = self.slice.as_ref().map_or(0, |(_, cells)| cells.len());
+        let full = self.render(self.entries.len(), all_cells, all_runs);
         if Self::encoded(&full) <= max {
             return full;
         }
-        let mut runs = all_runs;
-        loop {
-            let (mut low, mut high) = (0, self.entries.len());
+        // The largest count in 0..=total whose render fits.
+        let largest = |total: usize, render: &dyn Fn(usize) -> ResponseV1| {
+            let (mut low, mut high) = (0, total);
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
-                if Self::encoded(&self.render(mid, runs)) <= max {
+                if Self::encoded(&render(mid)) <= max {
                     low = mid;
                 } else {
                     high = mid - 1;
                 }
             }
-            let fitted = self.render(low, runs);
+            low
+        };
+        let mut runs = all_runs;
+        loop {
+            let entries = largest(self.entries.len(), &|n| self.render(n, all_cells, runs));
+            let cells = if entries == 0 {
+                largest(all_cells, &|n| self.render(0, n, runs))
+            } else {
+                all_cells
+            };
+            let fitted = self.render(entries, cells, runs);
             if Self::encoded(&fitted) <= max || runs == 0 {
                 return fitted;
             }
@@ -346,6 +443,23 @@ pub(crate) fn dispatch(
     args: &HandoffArgs,
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
+    // `--slice K --of N`: K must name one of the N slices (M3.6a).
+    let slicing = match (args.slice, args.of) {
+        (Some(index), Some(of)) if (1..=of).contains(&index) => Some((index, of)),
+        (Some(index), Some(of)) => {
+            let mut response = context.failure(
+                ErrorCode::UsageError,
+                "--slice must name one of the --of slices, 1 to N.",
+                CommitStatus::NotCommitted,
+                Effect::None,
+            );
+            response
+                .extensions
+                .insert("slice".into(), json!({"index": index, "of": of}));
+            return response;
+        }
+        _ => None,
+    };
     let store = match workspace.open_coordination() {
         Ok(store) => store,
         Err(WorkspaceError::CoordinationUnavailable) => {
@@ -382,9 +496,23 @@ pub(crate) fn dispatch(
         .ok()
         .map(|binding| binding.registry.as_ref());
     let ranked = next::Ranking::new(workspace, &engagement, &draft);
+    let declared = crate::coverage::declared(
+        workspace,
+        &engagement,
+        &draft,
+        crate::coverage::declared_audience(&draft),
+    );
     let gathered = store.snapshot(|snapshot| {
         let scope = snapshot.scope(engagement.clone())?;
-        gather(&context, &draft, &scope, &operator, reads, &ranked)
+        gather(
+            &context,
+            &draft,
+            &scope,
+            &operator,
+            reads,
+            &ranked,
+            slicing.map(|(index, of)| (&declared, index, of)),
+        )
     });
     let gathered = match gathered {
         Ok(gathered) => gathered,
@@ -407,6 +535,15 @@ pub(crate) fn dispatch(
         .verifier_runtime
         .get(engagement.as_str())
         .map(|runtime| runtime.origin.as_str().to_owned());
+    let bindings = json!({
+        "runtime_bound": workspace
+            .resolve_verifier_runtime(engagement.as_str())
+            .is_ok(),
+        "operator_slots": operator
+            .iter()
+            .map(|(slot, bound)| (slot.as_str().to_owned(), Value::from(bound.principal.as_str())))
+            .collect::<Map<String, Value>>(),
+    });
     project(
         &context,
         args,
@@ -415,9 +552,11 @@ pub(crate) fn dispatch(
         origin,
         &draft,
         isolated,
+        bindings,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project(
     context: &Context,
     args: &HandoffArgs,
@@ -426,11 +565,13 @@ fn project(
     origin: Option<String>,
     draft: &EngagementDraft,
     isolated: bool,
+    bindings: Value,
 ) -> ResponseV1 {
     let Gathered {
         snapshot,
         entries,
         first_action,
+        slice,
     } = gathered;
     let mut response = context.success("handoff");
     let ids = |runs: &[RunId]| {
@@ -561,12 +702,48 @@ fn project(
         json!({"chain": if snapshot.broken_chain { "broken" } else { "intact_structure_only" }}),
     );
     response.next.push(next_action);
+    // A worker's slice: its resource classes and cells, and the authority
+    // and bindings it works under. A role prompt grants nothing; this does
+    // not either: it names what the engagement already allows.
+    let slice = slice.map(|slice| {
+        let mut fields = Map::new();
+        fields.insert("index".into(), slice.index.into());
+        fields.insert("of".into(), slice.of.into());
+        fields.insert("resources".into(), json!(slice.resources));
+        fields.insert("cells_total".into(), slice.cells.len().into());
+        fields.insert(
+            "authority".into(),
+            json!({
+                "pass_ref": draft.settings().pass_ref,
+                "allow_effects": draft.settings().allow_effects,
+                "required_custody": draft.settings().required_custody,
+                "principals": draft
+                    .principals()
+                    .keys()
+                    .map(|label| label.as_str())
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        fields.insert("bindings".into(), bindings);
+        fields.insert(
+            "note".into(),
+            "Record leads on this slice's cells only. scourge coverage derives their states."
+                .into(),
+        );
+        let cells = slice
+            .cells
+            .iter()
+            .map(|cell| serde_json::to_value(cell).expect("a cell serializes"))
+            .collect();
+        (fields, cells)
+    });
     let frame = Frame {
         base: response,
         fixed,
         unknown,
         owed,
         entries: entries.into_iter().map(|entry| entry.json).collect(),
+        slice,
     };
     frame.fit(args.max_bytes)
 }
@@ -619,6 +796,27 @@ pub(crate) fn write_human(
         text(&target["required_custody"]),
         text(&target["pass_ref"]),
     )?;
+    let slice = &handoff["slice"];
+    if slice.is_object() {
+        let resources: Vec<&str> = slice["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        writeln!(
+            out,
+            "Slice{separator}{} of {}{separator}{} cell(s){separator}{}",
+            slice["index"],
+            slice["of"],
+            slice["cells_total"],
+            if resources.is_empty() {
+                "no resource class".to_owned()
+            } else {
+                resources.join(",")
+            },
+        )?;
+    }
     let claim = &handoff["claim"];
     if claim.is_null() {
         writeln!(out, "Claim{separator}none recorded")?;
