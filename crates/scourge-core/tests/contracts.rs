@@ -114,7 +114,7 @@ fn optional_finding_caveats_are_compatible_across_the_extensible_v1_envelope() {
         current
             .finding_caveats
             .as_ref()
-            .map(|caveats| caveats.after_owner_read),
+            .and_then(|caveats| caveats.after_owner_read),
         Some(false)
     );
 

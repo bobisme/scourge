@@ -568,3 +568,71 @@ fn the_registration_matches_the_contract() {
     assert_eq!(strings(&oracle["known_misses"]), KNOWN_MISSES);
     assert_eq!(oracle_digest(), oracle_digest());
 }
+
+/// bn-kcp6: the contract is frozen, with a 100% kill gate this suite meets.
+#[test]
+fn the_contract_is_frozen_with_a_full_kill_gate() {
+    let contract: Value =
+        serde_json::from_str(ORACLE_SPECIFICATION).expect("the oracle contract is JSON");
+    assert_eq!(contract["status"], "frozen");
+    assert_eq!(contract["qualification"]["required_kill_rate"], 1.0);
+}
+
+/// bn-kcp6: the published guide is a projection of the contract: every flow
+/// row with its action, control and code, every invalid reason, every
+/// numbered check with its rule and killing fixture, and every known miss.
+#[test]
+fn the_guide_projects_the_contract() {
+    let guide = include_str!("../../../../../docs/oracles/web.ssrf-callback.v1.md");
+    assert!(guide.starts_with(&format!("# `{ORACLE_CONTRACT_KEY}`")));
+    let oracle = contract();
+    let cell = |text: &str| text.split(" (skipped").next().unwrap_or(text).to_owned();
+    for flow in oracle["flows"].as_array().expect("flows") {
+        let id = flow["id"].as_str().unwrap();
+        let row = guide
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{id}` |")))
+            .unwrap_or_else(|| panic!("no row for flow {id}"));
+        assert!(
+            row.contains(&format!("`{}`", flow["principal"].as_str().unwrap())),
+            "{row}"
+        );
+        let action =
+            cell(flow["action"].as_str().unwrap()).replace("identity_probe", "identity probe");
+        assert!(
+            row.contains(action.split(';').next().unwrap()),
+            "{id}: {row}"
+        );
+        match flow["failure_code"].as_str() {
+            Some(code) => assert!(row.contains(&format!("`{code}`")), "{row}"),
+            None => assert!(row.trim_end().ends_with("| — |"), "{row}"),
+        }
+    }
+    for (code, meaning) in oracle["invalid_reasons"].as_object().unwrap() {
+        assert!(
+            guide.contains(&format!("| `{code}` | {} |", meaning.as_str().unwrap())),
+            "{code}"
+        );
+    }
+    for check in oracle["numbered_checks"].as_array().unwrap() {
+        let row = format!(
+            "| `{}` | {} | {} |",
+            check["id"].as_str().unwrap(),
+            check["check"].as_str().unwrap(),
+            check["killed_by"][0].as_str().unwrap()
+        );
+        assert!(guide.contains(&row), "{row}");
+    }
+    for miss in KNOWN_MISSES {
+        assert!(guide.contains(&format!("| {miss} |")), "{miss}");
+    }
+    for section in [
+        "## Flows",
+        "## Result predicate",
+        "## Invalid reason codes",
+        "## Known misses",
+        "## Development-fixture example",
+    ] {
+        assert!(guide.contains(section), "{section}");
+    }
+}

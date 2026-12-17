@@ -729,9 +729,7 @@ fn attach_finding(response: &mut ResponseV1, coherent: CoherentRead) -> bool {
         // actually accompanied the badge.
         lead["revision"] = json!(revision);
     }
-    response.finding_caveats = coherent
-        .after_owner_read
-        .map(|after_owner_read| FindingCaveats { after_owner_read });
+    response.finding_caveats = finding_caveats(Some(&finding), coherent.after_owner_read);
     response.finding = Some(finding);
     true
 }
@@ -1033,10 +1031,7 @@ pub(crate) fn write_objects(
             {
                 write_finding(
                     finding,
-                    response
-                        .finding_caveats
-                        .as_ref()
-                        .map(|caveats| caveats.after_owner_read),
+                    response.finding_caveats.as_ref(),
                     host_qualified(finding.custody),
                     format,
                     stream,
@@ -1051,10 +1046,7 @@ pub(crate) fn write_objects(
     if full && let Some(finding) = &response.finding {
         write_finding(
             finding,
-            response
-                .finding_caveats
-                .as_ref()
-                .map(|caveats| caveats.after_owner_read),
+            response.finding_caveats.as_ref(),
             host_qualified(finding.custody),
             format,
             stream,
@@ -1253,9 +1245,31 @@ pub(crate) fn custody_badge(
     badge
 }
 
+/// The caveats a finding's badge carries: whether a true round read the
+/// object after its owner did, and for an out-of-band finding whether the
+/// worker could read the callback token from the instrument (shared custody:
+/// docs/adr/out-of-band-observer.md §5). `None` when neither applies.
+pub(crate) fn finding_caveats(
+    finding: Option<&FindingSummary>,
+    after_owner_read: Option<bool>,
+) -> Option<FindingCaveats> {
+    let token_readable_by_worker = finding
+        .filter(|finding| {
+            finding.oracle.as_str().starts_with(&format!(
+                "{}.",
+                scourge_core::verification::ssrf_callback::registry::ORACLE_ID
+            ))
+        })
+        .map(|finding| finding.custody == scourge_core::wire::Custody::Shared);
+    (after_owner_read.is_some() || token_readable_by_worker.is_some()).then_some(FindingCaveats {
+        after_owner_read,
+        token_readable_by_worker,
+    })
+}
+
 fn write_finding(
     summary: &FindingSummary,
-    after_owner_read: Option<bool>,
+    caveats: Option<&FindingCaveats>,
     qualified: bool,
     format: Format,
     stream: &mut impl Write,
@@ -1293,12 +1307,23 @@ fn write_finding(
     ] {
         write_fields(&[id, label, value], format, stream)?;
     }
-    if let Some(value) = after_owner_read {
-        write_fields(
-            &[id, "after owner read", if value { "true" } else { "false" }],
-            format,
-            stream,
-        )?;
+    for (label, value) in [
+        (
+            "after owner read",
+            caveats.and_then(|caveats| caveats.after_owner_read),
+        ),
+        (
+            "token readable by worker",
+            caveats.and_then(|caveats| caveats.token_readable_by_worker),
+        ),
+    ] {
+        if let Some(value) = value {
+            write_fields(
+                &[id, label, if value { "true" } else { "false" }],
+                format,
+                stream,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1620,6 +1645,66 @@ mod tests {
             ),
             "shared custody"
         );
+    }
+
+    /// bn-kcp6: an out-of-band finding names whether the worker could read
+    /// its callback token (shared custody); no other finding carries it, and
+    /// a finding with neither caveat carries none.
+    #[test]
+    fn an_out_of_band_finding_says_whether_the_worker_could_read_its_token() {
+        let finding = |oracle: &str, custody: &str| -> FindingSummary {
+            serde_json::from_value(json!({
+                "id": "L-1",
+                "status": "verified",
+                "applicability": "as_observed",
+                "profile": "runtime-controlled.v1",
+                "oracle": oracle,
+                "validation": "deterministic",
+                "exposure": null,
+                "custody": custody,
+                "target_isolation": "separate_principals",
+                "enforcement": "unenforced",
+                "policy_source": "engagement",
+                "status_record": "V-1",
+                "deciding_record": "V-1",
+            }))
+            .unwrap()
+        };
+        let ssrf = |custody| finding("web.ssrf-callback.v1", custody);
+        let caveats = finding_caveats(Some(&ssrf("shared")), None).unwrap();
+        assert_eq!(caveats.token_readable_by_worker, Some(true));
+        assert_eq!(caveats.after_owner_read, None);
+        assert_eq!(
+            json!(caveats),
+            json!({"token_readable_by_worker": true}),
+            "an absent caveat is left out"
+        );
+        assert_eq!(
+            finding_caveats(Some(&ssrf("isolated")), None)
+                .unwrap()
+                .token_readable_by_worker,
+            Some(false)
+        );
+        let read = finding("web.private-object-read.v1", "shared");
+        assert_eq!(finding_caveats(Some(&read), None), None);
+        assert_eq!(
+            json!(finding_caveats(Some(&read), Some(false)).unwrap()),
+            json!({"after_owner_read": false}),
+            "a property finding's caveats keep their bytes"
+        );
+
+        let mut rendered = Vec::new();
+        write_finding(
+            &ssrf("shared"),
+            Some(&caveats),
+            false,
+            Format::Text,
+            &mut rendered,
+        )
+        .unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains("token readable by worker"), "{text}");
+        assert!(!text.contains("after owner read"), "{text}");
     }
 
     #[test]

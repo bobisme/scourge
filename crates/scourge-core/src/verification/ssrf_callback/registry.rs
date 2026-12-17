@@ -3,8 +3,8 @@
 //! The code copy of the parts of
 //! [`out-of-band-oracle.v1.json`](../../../../../docs/contracts/out-of-band-oracle.v1.json)
 //! the out-of-band oracle depends on: identity, flows, invalid precedence,
-//! numbered checks and known misses. That contract is `proposed`, not frozen:
-//! it is frozen when its mutation suite qualifies it (bn-kcp6). Tests compare
+//! numbered checks and known misses. That contract is frozen: its mutation
+//! suite kills every numbered check (bn-kcp6). Tests compare
 //! these constants with the file, so the code cannot drift from it without a
 //! failing test.
 

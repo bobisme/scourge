@@ -57,14 +57,13 @@ pub enum CompiledOracle {
     ObjectRead,
     /// `web.forbidden-state-change.v1`.
     StateChange,
-    /// `web.ssrf-callback.v1`, the out-of-band observer (bn-3cnc). Not in
-    /// [`Self::ALL`] until its guide is published (bn-kcp6).
+    /// `web.ssrf-callback.v1`, the out-of-band observer (bn-3cnc).
     SsrfCallback,
 }
 
 impl CompiledOracle {
-    /// Every oracle this build compiles and publishes a guide for.
-    pub const ALL: [Self; 2] = [Self::ObjectRead, Self::StateChange];
+    /// Every oracle this build compiles, each with its published guide.
+    pub const ALL: [Self; 3] = [Self::ObjectRead, Self::StateChange, Self::SsrfCallback];
 
     /// The compiled oracle with exactly this identity, version and digest.
     pub fn of(id: &str, version: &str, digest: &crate::canonical::Sha256Digest) -> Option<Self> {

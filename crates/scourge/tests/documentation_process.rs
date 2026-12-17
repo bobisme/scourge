@@ -493,13 +493,21 @@ fn oracle_guides_cover_every_registered_oracle_in_the_published_form() {
         ] {
             assert!(guide.contains(section), "{oracle} lacks {section}");
         }
+        // An oracle whose observer the demo does not run (the out-of-band
+        // collector) gives its example as a native recipe that runs it.
         let examples: Vec<_> = fences(&guide)
             .into_iter()
-            .filter(|fence| fence.is_shell() && fence.marker.as_deref() == Some("demo"))
+            .filter(|fence| {
+                fence.is_shell()
+                    && fence
+                        .marker
+                        .as_deref()
+                        .is_some_and(|marker| marker == "demo" || marker.starts_with("just "))
+            })
             .collect();
         assert!(
             !examples.is_empty(),
-            "{oracle} has no example run on the demo"
+            "{oracle} has no example run on the demo or by a native recipe"
         );
     }
     // No guide for an oracle this build does not compile.

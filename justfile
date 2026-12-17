@@ -461,8 +461,8 @@ realapp-check:
     python3 -B evals/realapp/test_run_smoke.py
     python3 -B evals/realapp/test_m2_smoke.py
 
-# Validate the frozen v1 oracle contracts, the proposed out-of-band and browser
-# contracts and their mutation-check inventories.
+# Validate the frozen v1 oracle contracts, the frozen out-of-band and proposed
+# browser contracts and their mutation-check inventories.
 oracle-spec-check:
     python3 -B scripts/check-oracle-specifications.py
     python3 -B scripts/test-oracle-specifications.py

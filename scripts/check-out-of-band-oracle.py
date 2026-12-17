@@ -2,8 +2,8 @@
 """Validate the out-of-band oracle contract against its ADR.
 
 The contract is a separate file from the frozen v1 oracle registry, so that
-registry does not change. Its status is `proposed` until the mutation suite
-qualifies it (M3.4e) and `frozen` after.
+registry does not change. It was `proposed` until the mutation suite
+qualified it (M3.4e, bn-kcp6); it is `frozen` and `qualified` now.
 """
 
 from __future__ import annotations

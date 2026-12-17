@@ -963,9 +963,8 @@ pub(crate) fn live(
     if record.result == scourge_core::wire::OracleResult::Invalid && !reasons.is_empty() {
         verification["reason_codes"] = json!(reasons);
     }
+    response.finding_caveats = crate::read::finding_caveats(badge.as_ref(), after_owner_read);
     response.finding = badge;
-    response.finding_caveats = after_owner_read
-        .map(|after_owner_read| scourge_core::wire::FindingCaveats { after_owner_read });
     response
         .extensions
         .insert("verification".into(), verification);

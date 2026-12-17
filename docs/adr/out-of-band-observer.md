@@ -329,8 +329,11 @@ The machine contract is
 [`docs/contracts/out-of-band-oracle.v1.json`](../contracts/out-of-band-oracle.v1.json).
 It is a new file, so the frozen
 [`oracle-specifications.v1.json`](../contracts/oracle-specifications.v1.json)
-does not change. It is `proposed` until M3.4e qualifies it. The status then
-becomes `frozen`.
+does not change. It was `proposed` until M3.4e qualified it; it is `frozen`
+(bn-kcp6): every numbered check is killed by its named fixture, the guide is
+[`docs/oracles/web.ssrf-callback.v1.md`](../oracles/web.ssrf-callback.v1.md),
+and a shared-custody finding carries the `token_readable_by_worker` caveat
+in `finding_caveats`.
 
 ### 8. Bones
 

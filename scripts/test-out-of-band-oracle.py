@@ -34,7 +34,14 @@ class OutOfBandOracleTests(unittest.TestCase):
     def test_a_frozen_contract_must_be_qualified(self):
         contract = deepcopy(self.contract)
         contract["status"] = "frozen"
+        contract["qualification"]["implementation_status"] = "contract_only"
         self.refused(contract, message="must be qualified")
+
+    def test_a_proposed_contract_cannot_be_qualified(self):
+        contract = deepcopy(self.contract)
+        contract["status"] = "proposed"
+        contract["qualification"]["implementation_status"] = "qualified"
+        self.refused(contract, message="cannot be qualified")
 
     def test_a_dropped_flow_is_refused(self):
         contract = deepcopy(self.contract)

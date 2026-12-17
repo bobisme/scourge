@@ -1,6 +1,6 @@
 {
   "schema_version": "scourge.oracle-specifications.v1",
-  "status": "proposed",
+  "status": "frozen",
   "decision_basis": {
     "plan": "notes/plan.later.md#14-out-of-band-collector",
     "adr": "docs/adr/out-of-band-observer.md"
@@ -9,7 +9,7 @@
   "qualification": {
     "mutation_gate": "Every numbered check is removed independently and at least one named fixture must fail.",
     "required_kill_rate": 1.0,
-    "implementation_status": "contract_only"
+    "implementation_status": "qualified"
   },
   "oracles": {
     "web.ssrf-callback.v1": {

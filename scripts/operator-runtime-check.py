@@ -1817,6 +1817,10 @@ def outbound_flow(binary, workspace, fixture_origin, secret):
              f"{finding.get('status')}): {json.dumps(verdict)[:1200]}")
     if finding.get("exposure") is not None:
         fail(f"an outbound-fetch finding named an exposure: {finding}")
+    # Shared custody: the worker could read Ts from the instrument (bn-kcp6).
+    caveats = verdict.get("finding_caveats") or {}
+    if caveats.get("token_readable_by_worker") is not (finding.get("custody") == "shared"):
+        fail(f"the finding's token caveat does not follow its custody: {caveats} {finding}")
     print(f"verify (armed): oracle true, finding {finding.get('status')}")
 
     set_mode("real")

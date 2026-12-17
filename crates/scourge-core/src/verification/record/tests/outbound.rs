@@ -537,11 +537,29 @@ fn an_outbound_fetch_finding_takes_its_status_from_the_fetch_rule() {
             })
             .unwrap();
         let snapshot = capture_linked_with(&fixture.evidence, &chain, lead).unwrap();
+        let snapshot = StatusSnapshot::from_capture(Ok(snapshot)).unwrap();
         let computed = StatusComputer::compute(
             lead,
-            &StatusSnapshot::from_capture(Ok(snapshot)).unwrap(),
+            &snapshot,
             Audience::Internal,
             &RegistrySnapshot::compiled(),
+        );
+        // bn-kcp6: in shared custody the worker could read Ts and call the
+        // collector itself, so a third-party report does not count the
+        // finding (docs/adr/out-of-band-observer.md §5).
+        assert_eq!(
+            published.stored.record.custody,
+            crate::wire::Custody::Shared
+        );
+        assert!(
+            !StatusComputer::compute(
+                lead,
+                &snapshot,
+                Audience::ThirdParty,
+                &RegistrySnapshot::compiled()
+            )
+            .qualified,
+            "{fetchers:?}"
         );
         assert_eq!(computed.status, expected, "{fetchers:?}");
         assert_eq!(computed.applicability, Applicability::AsObserved);
