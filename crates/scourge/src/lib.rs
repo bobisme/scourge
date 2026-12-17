@@ -48,6 +48,7 @@ mod retest;
 mod run;
 mod verify;
 mod work;
+mod workers;
 pub use broker::{SOCKET_ENV as BROKER_SOCKET_ENV, client as broker_client};
 pub use demo::run_fixture_child_if_requested;
 pub use read::{BoundReads, Depth, ListArgs, ObjectId, dispatch_read, dispatch_read_at};
@@ -339,6 +340,9 @@ impl Command {
             Self::Work {
                 action: Some(work::WorkCommand::List),
             } => "work list",
+            Self::Work {
+                action: Some(work::WorkCommand::Start(_)),
+            } => "work start",
             Self::Work { action: None } => "work",
         }
     }
@@ -1139,8 +1143,10 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
         return match selected
             .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
         {
-            Ok((name, _)) => match name.parse() {
-                Ok(engagement) => work::dispatch(context, &selected, engagement, action),
+            Ok((name, declaration)) => match name.parse() {
+                Ok(engagement) => {
+                    work::dispatch(context, &selected, engagement, declaration, action)
+                }
                 Err(_) => workspace_failure(&context, WorkspaceError::InvalidEngagement),
             },
             Err(error) => workspace_failure(&context, error),

@@ -370,6 +370,7 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("K") => vec!["1".into()],
             Some("TARGET") => vec!["slice:1/2".into(), "finding:L-absent".into()],
             Some("ITEM") => vec!["bn-1".into()],
+            Some("COMMAND") => vec!["true".into()],
             Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
@@ -2278,4 +2279,115 @@ fn work_links_are_recorded_and_read_without_bn_and_change_no_state() {
     assert_eq!(call(&["coverage"]).stdout, coverage_before);
     assert_eq!(call(&["next"]).stdout, next_before);
     assert!(!marker.exists(), "a command called bn");
+}
+
+/// `work start` through a stand-in Vessel: one worker per slice, each given
+/// only its own slice's handoff, recording leads in parallel through the CLI.
+/// Without Vessel only `work start` refuses; `--plan` and every other
+/// command work.
+#[test]
+fn managed_workers_take_one_slice_each_and_refuse_only_without_vessel() {
+    let fixture = TestWorkspace::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let out = fixture.temporary.path().join("worker out");
+    let vessel_state = fixture.temporary.path().join("vessel state");
+    fs::create_dir(&out).unwrap();
+    let start = |path: &Path, extra: &[&str]| -> serde_json::Value {
+        let worker = fixtures.join("slice-worker.sh");
+        let scourge = transport::scourge();
+        let mut argv = vec!["--json", "--engagement", "orders", "work", "start"];
+        argv.extend_from_slice(extra);
+        argv.extend([
+            "--",
+            "/bin/sh",
+            worker.to_str().unwrap(),
+            scourge.to_str().unwrap(),
+        ]);
+        // An operator command, run outside any worker boundary; the
+        // workers' own commands take the lane's transport.
+        let output = Command::new(transport::direct())
+            .current_dir(&fixture.root)
+            .env_remove("FORMAT")
+            .env("XDG_STATE_HOME", &fixture.state)
+            .env("HOME", &fixture.state)
+            .env("PATH", path)
+            .env("FAKE_VESSEL_STATE", &vessel_state)
+            .env("WORKER_OUT", &out)
+            .args(&argv)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+    };
+
+    // No Vessel on PATH: a typed refusal that starts and writes nothing.
+    let refused = start(&fixture.root, &["--slices", "2"]);
+    assert_eq!(
+        refused["error"]["code"], "CAPABILITY_UNAVAILABLE",
+        "{refused}"
+    );
+    assert_eq!(refused["error"]["commit_status"], "not_committed");
+    assert_eq!(refused["advice"][0]["type"], "worker-runtime-unavailable");
+    assert!(fs::read_dir(&out).unwrap().next().is_none());
+    let status: serde_json::Value =
+        serde_json::from_slice(&fixture.call(&["--json", "status"]).stdout).unwrap();
+    assert_eq!(status["ok"], true);
+    // A plan needs no Vessel and starts nothing.
+    let plan = start(&fixture.root, &["--slices", "2", "--plan"]);
+    assert_eq!(plan["result"], "workers-planned", "{plan}");
+    let planned = plan["workers"]["workers"].as_array().unwrap();
+    assert_eq!(planned.len(), 2);
+    assert_eq!(planned[1]["vessel"][0], "vessel");
+    assert_eq!(
+        planned[1]["vessel"].as_array().unwrap().last().unwrap(),
+        "HANDOFF"
+    );
+    assert!(planned[1]["handoff"].as_array().unwrap().ends_with(&[
+        "--slice".into(),
+        "2".into(),
+        "--of".into(),
+        "2".into()
+    ]));
+    assert!(fs::read_dir(&out).unwrap().next().is_none());
+
+    // With Vessel: one worker per slice, each with its own handoff only.
+    let bin = fixture.temporary.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(fixtures.join("fake-vessel.sh"), bin.join("vessel")).unwrap();
+    let finished = start(&bin, &["--slices", "2", "--timeout", "60"]);
+    assert_eq!(finished["result"], "workers-finished", "{finished}");
+    let workers = finished["workers"]["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(finished["workers"]["failed"], 0, "{finished}");
+    assert_eq!(finished["workers"]["leads_recorded"], 2, "{finished}");
+    let mut resources = Vec::new();
+    for worker in workers {
+        let name = worker["name"].as_str().unwrap();
+        assert_eq!(worker["exit_code"], 0, "{worker}");
+        let handoff = fs::read_to_string(out.join(format!("{name}.handoff"))).unwrap();
+        let slice = format!("Slice  {} of 2  ", worker["slice"]);
+        assert!(handoff.contains(&slice), "{handoff}");
+        let env = fs::read_to_string(out.join(format!("{name}.env"))).unwrap();
+        assert_eq!(env.trim(), format!("{name} {}/2", worker["slice"]));
+        let line = handoff
+            .lines()
+            .find(|line| line.starts_with("Slice  "))
+            .unwrap();
+        resources.push(line.rsplit("  ").next().unwrap().to_owned());
+        let lead: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join(format!("{name}.lead"))).unwrap()).unwrap();
+        assert_eq!(lead["ok"], true, "{lead}");
+    }
+    // Disjoint slices: no worker's handoff names another's resource classes.
+    for (index, own) in resources.iter().enumerate() {
+        let other = &resources[1 - index];
+        let name = workers[index]["name"].as_str().unwrap();
+        let handoff = fs::read_to_string(out.join(format!("{name}.handoff"))).unwrap();
+        for resource in other.split(',') {
+            assert!(!own.split(',').any(|mine| mine == resource));
+            assert!(!handoff.contains(resource), "{name} sees {resource}");
+        }
+    }
+    let leads: serde_json::Value =
+        serde_json::from_slice(&fixture.call(&["--json", "list", "leads"]).stdout).unwrap();
+    assert_eq!(leads["ok"], true);
 }

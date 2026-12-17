@@ -345,9 +345,9 @@ fn generated_help_examples_run_against_passive_local_rows() {
     store.declare_request(&scope, &input, &recovery).unwrap();
     drop(store);
 
-    let run = |args: &[&str]| {
+    let run_with = |binary: &Path, args: &[&str]| {
         bounded(
-            Command::new(transport::scourge())
+            Command::new(binary)
                 .env_clear()
                 .env("XDG_STATE_HOME", &state)
                 .env("PATH", t.path())
@@ -355,6 +355,10 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 .args(args),
         )
     };
+    let run = |args: &[&str]| run_with(transport::scourge(), args);
+    // Operator commands run outside any worker boundary, so never through
+    // the broker lane's transport.
+    let operator = |args: &[&str]| run_with(transport::direct(), args);
     let mut seen = BTreeSet::new();
     let mut demo_examples = BTreeSet::new();
     let mut report_examples = BTreeSet::new();
@@ -437,6 +441,8 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // nothing, never calls bn and changes no lead, run or finding.
                 "work link slice:2/4 --item bn-3k85" => "work-linked",
                 "work list" | "work list --format json" => "work-links",
+                // A plan starts nothing and needs no Vessel.
+                "work start --slices 2 --plan -- worker-agent" => "workers-planned",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -452,6 +458,13 @@ fn generated_help_examples_run_against_passive_local_rows() {
                         other => other,
                     })
                     .collect::<Vec<_>>();
+                let run = |argv: &[&str]| {
+                    if argv.windows(2).any(|pair| pair == ["work", "start"]) {
+                        operator(argv)
+                    } else {
+                        run(argv)
+                    }
+                };
                 let out = run(&argv);
                 assert!(out.status.success(), "{example}: {out:?}");
                 let machine = if argv.contains(&"--format") {
@@ -468,7 +481,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 28);
+    assert_eq!(seen.len(), 29);
     assert_eq!(demo_examples.len(), 2);
     assert_eq!(report_examples.len(), 5);
 }

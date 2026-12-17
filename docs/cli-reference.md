@@ -1621,8 +1621,9 @@ Link external work items (Bones) to a slice or a finding, or list the links
 Usage: scourge work [OPTIONS] [COMMAND]
 
 Commands:
-  link  Link an external work item to a surface slice or a finding
-  list  List the engagement's work links, newest first
+  link   Link an external work item to a surface slice or a finding
+  start  Start one short-lived worker per slice through Vessel. Operator only
+  list   List the engagement's work links, newest first
 
 Options:
   -h, --help
@@ -1676,6 +1677,51 @@ Examples:
   scourge work link slice:2/4 --item bn-3k85
 
 A finding is linked the same way: scourge work link finding:L-... --item ITEM. TARGET is slice:K/N (slice K of N, as handoff --slice K --of N names it) or finding:L-... (a lead with verification records). The item is the tracker's ID as given; Scourge never resolves or calls it, so a link works with bn absent. Links are append-only. Linking changes no lead, run, finding or coverage state, and neither does closing or deleting the item.
+```
+
+### `scourge work start`
+
+```text
+Start one short-lived worker per slice through Vessel. Operator only
+
+Usage: scourge work start [OPTIONS] --slices <N> -- <COMMAND>...
+
+Arguments:
+  <COMMAND>...
+          The worker command. Its slice's handoff is appended as the last argument
+
+Options:
+  -h, --help
+          Print help
+
+      --slices <N>
+          How many slices, one worker each (1 to 64)
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --timeout <SECS>
+          Stop a worker still running after this many seconds
+
+          [default: 1800]
+
+      --plan
+          Print each worker's command without starting any
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Examples:
+  scourge work start --slices 2 --plan -- worker-agent
+
+Operator command. Splits the surface into N slices (handoff --slice K --of N) and starts one worker per slice through Vessel: vessel spawn runs COMMAND in the workspace with the slice's handoff text as its last argument, its only instruction, and AGENT and SCOURGE_WORKER_SLICE set. Workers do not talk to each other; none is given another's handoff or output. Leads come only through the scourge commands a worker runs, and verification stays serialized by the run lock. work start waits for every worker to exit, at most --timeout seconds each, and reports each exit status and how many leads were recorded; vessel dump NAME shows a worker's transcript.
+
+With Vessel absent, work start refuses with CAPABILITY_UNAVAILABLE (worker-runtime-unavailable); every other command works. --plan prints each worker's command and starts nothing. In isolated custody Scourge never runs the worker boundary: work start prints the plan, with each worker inside the printed boundary, for the operator to run.
 ```
 
 ### `scourge work list`

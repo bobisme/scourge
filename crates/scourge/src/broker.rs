@@ -443,6 +443,9 @@ impl WorkerRefusal {
             Command::Demo(_)
             | Command::Engagement {
                 action: Some(EngagementCommand::Draft(_)),
+            }
+            | Command::Work {
+                action: Some(crate::work::WorkCommand::Start(_)),
             } => Some(Self::OperatorSetup),
             Command::Engagement {
                 action: Some(EngagementCommand::Check(_)),
@@ -1105,6 +1108,10 @@ mod tests {
                 WorkerRefusal::EngagementAmendment,
             ),
             (&["demo", "/w"], WorkerRefusal::OperatorSetup),
+            (
+                &["work", "start", "--slices", "2", "--plan", "--", "agent"],
+                WorkerRefusal::OperatorSetup,
+            ),
             (
                 &["engagement", "draft", "--from-teapot"],
                 WorkerRefusal::OperatorSetup,

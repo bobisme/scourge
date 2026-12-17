@@ -40,6 +40,9 @@ pub enum WorkCommand {
         after_help = "Examples:\n  scourge work link slice:2/4 --item bn-3k85\n\nA finding is linked the same way: scourge work link finding:L-... --item ITEM. TARGET is slice:K/N (slice K of N, as handoff --slice K --of N names it) or finding:L-... (a lead with verification records). The item is the tracker's ID as given; Scourge never resolves or calls it, so a link works with bn absent. Links are append-only. Linking changes no lead, run, finding or coverage state, and neither does closing or deleting the item."
     )]
     Link(WorkLinkArgs),
+    /// Start one short-lived worker per slice through Vessel. Operator only.
+    #[command(after_help = START_HELP)]
+    Start(WorkStartArgs),
     /// List the engagement's work links, newest first.
     #[command(
         after_help = "Examples:\n  scourge work list\n  scourge work list --format json\n\nReads only the local coordination store; it never calls bn. At most 256 links are listed and the rest are counted."
@@ -58,6 +61,25 @@ pub struct WorkLinkArgs {
     /// Attribution label. It grants no authority.
     #[arg(long, value_name = "ACTOR")]
     pub actor: Option<String>,
+}
+
+pub(crate) const START_HELP: &str = "Examples:\n  scourge work start --slices 2 --plan -- worker-agent\n\nOperator command. Splits the surface into N slices (handoff --slice K --of N) and starts one worker per slice through Vessel: vessel spawn runs COMMAND in the workspace with the slice's handoff text as its last argument, its only instruction, and AGENT and SCOURGE_WORKER_SLICE set. Workers do not talk to each other; none is given another's handoff or output. Leads come only through the scourge commands a worker runs, and verification stays serialized by the run lock. work start waits for every worker to exit, at most --timeout seconds each, and reports each exit status and how many leads were recorded; vessel dump NAME shows a worker's transcript.\n\nWith Vessel absent, work start refuses with CAPABILITY_UNAVAILABLE (worker-runtime-unavailable); every other command works. --plan prints each worker's command and starts nothing. In isolated custody Scourge never runs the worker boundary: work start prints the plan, with each worker inside the printed boundary, for the operator to run.";
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct WorkStartArgs {
+    /// How many slices, one worker each (1 to 64).
+    #[arg(long, value_name = "N")]
+    pub slices: usize,
+    /// Stop a worker still running after this many seconds.
+    #[arg(long, value_name = "SECS", default_value_t = 1800)]
+    pub timeout: u64,
+    /// Print each worker's command without starting any.
+    #[arg(long)]
+    pub plan: bool,
+    /// The worker command. Its slice's handoff is appended as the last
+    /// argument.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
 }
 
 /// A parsed `slice:K/N` or `finding:L-...` target.
@@ -97,12 +119,16 @@ pub(crate) fn dispatch(
     mut context: Context,
     workspace: &BoundWorkspace,
     engagement: EngagementId,
+    declaration: &[u8],
     command: &WorkCommand,
 ) -> ResponseV1 {
     context.engagement = Some(engagement.clone());
     match command {
         WorkCommand::Link(args) => link(&context, workspace, &engagement, args),
         WorkCommand::List => list(&context, workspace, &engagement),
+        WorkCommand::Start(args) => {
+            crate::workers::start(&context, workspace, &engagement, declaration, args)
+        }
     }
 }
 
