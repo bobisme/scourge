@@ -224,8 +224,13 @@ def assert_verify(response, steps, cleanup, custody):
             and finding.get("status") == "verified",
             f"verify: oracle {run.get('oracle_result')} status {finding.get('status')} "
             f"{json.dumps(response.get('error'))}")
-    require(run.get("state") == "finalized" and run.get("cleanup") == "complete",
-            f"run {run.get('state')} cleanup {run.get('cleanup')}")
+    # A verified run's final round holds its primary object for the
+    # reproduction (bn-23m6): cleanup is partial until the operator's
+    # `run release`, which row_verify runs next.
+    require(run.get("state") == "finalized" and run.get("cleanup") == "partial"
+            and response.get("reproduction"),
+            f"run {run.get('state')} cleanup {run.get('cleanup')}, reproduction "
+            f"{'shown' if response.get('reproduction') else 'absent'}")
     require((finding.get("custody"), finding.get("target_isolation")) == custody,
             f"record custody {finding.get('custody')}/{finding.get('target_isolation')}, "
             f"expected {custody}")
@@ -242,7 +247,11 @@ def assert_verify(response, steps, cleanup, custody):
         require(step["effects"] == "observed" and step["flow_ids"]
                 and step["originals"] and all(step["originals"]),
                 f"step {step['step']} keeps no retained original: {step}")
-    require(cleanup and all(item["ownership"] == "established" and item["outcome"] == "complete"
+    held = [item for item in cleanup if item.get("held")]
+    require(len(held) == 1 and held[0].get("object") == f"round.{max(rounds, key=int)}.primary",
+            f"the final round did not hold exactly its primary object: {held}")
+    require(cleanup and all(item["ownership"] == "established"
+                            and (item.get("held") or item["outcome"] == "complete")
                             for item in cleanup),
             f"the verifier's own objects were not all established and removed: {cleanup}")
 
@@ -969,6 +978,16 @@ class Tier:
         custody = ("isolated", "separate_principals") if self.isolated \
             else ("shared", "separate_principals_unconfined")
         assert_verify(response, shown["steps"], shown["cleanup"], custody)
+        # The operator releases the held reproduction: every object is then
+        # removed and the run owes nothing (bn-23m6).
+        code, released = self.scourge("run", "release", run)
+        require(code == 0 and released.get("ok"),
+                f"run release {run}: {json.dumps(released.get('error'))}")
+        _, shown = self.scourge("run", "show", run)
+        require((shown.get("run") or {}).get("cleanup") == "complete"
+                and all(item["outcome"] == "complete" and not item.get("unresolved")
+                        for item in shown["cleanup"]),
+                f"after run release the run still owes cleanup: {shown.get('cleanup')}")
         record = response["verification"]["record_id"]
         code, found = self.scourge("show", record)
         require(code == 0 and (found.get("record") or {}).get("run_id") == run,
@@ -983,7 +1002,8 @@ class Tier:
         self.data["record"] = record
         return (f"run {run} finalized, {len(shown['steps'])} steps observed with retained "
                 f"originals, record {record}; {len(plants)} plants with distinct fresh canaries, "
-                f"{len(shown['cleanup'])} own objects removed; custody {custody[0]}")
+                f"{len(shown['cleanup'])} own objects removed (the held reproduction by run "
+                f"release); custody {custody[0]}")
 
     def row_decoys(self):
         results, failures = {}, []

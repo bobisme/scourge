@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scratch import make_scratch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PLAYPEN_PIN = "4bf7ade4fa677e15319b825d2bdd2c79ee247586adda1abd40f3b9880654548b"
+PLAYPEN_PIN = "92b21a24d7d8d3e874e9e8bc2501b6727234726ba5f5a077d548b6d38f2c92bd"
 
 
 def load(name, file):
