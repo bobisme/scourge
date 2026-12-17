@@ -2008,6 +2008,12 @@ impl Scope<'_> {
         Ok((leads, discovered))
     }
 
+    /// The engagement's work links, newest first and bounded, with the
+    /// total count (M3.6c). Nothing else in Scourge reads them.
+    pub fn work_links(&self) -> Result<(Vec<super::work_links::WorkLink>, usize)> {
+        super::work_links::links(self.db, &self.engagement, self.schema_version)
+    }
+
     /// A published record's own document, read and checked as [`Self::record`]
     /// reads it. `None` for an index-only record whose bytes predate staged
     /// candidates.

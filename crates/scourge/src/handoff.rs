@@ -17,7 +17,11 @@ use scourge_core::{
     ids::{EngagementId, RunId},
     operator_registry::OperatorRegistry,
     response::Context,
-    store::{StoreError, read::Scope},
+    store::{
+        StoreError,
+        read::Scope,
+        work_links::{WorkLink, WorkTarget},
+    },
     template::{ClaimClass, SlotKind, Templates},
     verification::status::{LeadState, ObjectionState, lead_state, objections},
     wire::{
@@ -105,6 +109,25 @@ struct Gathered {
     first_action: Option<(String, &'static str, Action)>,
     /// The worker's slice, with `--slice K --of N` (M3.6a).
     slice: Option<scourge_core::coverage::Slice>,
+    /// The slice's work items, newest first and bounded, and their total
+    /// (M3.6c).
+    slice_items: (Vec<String>, usize),
+}
+
+/// The most work items named per slice or finding; `work list` lists all.
+const WORK_ITEMS: usize = 4;
+
+/// The work items linked to `target`, newest first, at most [`WORK_ITEMS`],
+/// and how many there are. The item IDs are shown as given and never
+/// resolved: a link changes no state (INV-29).
+fn work_items(links: &[WorkLink], target: &WorkTarget) -> (Vec<String>, usize) {
+    let all: Vec<_> = links.iter().filter(|link| &link.target == target).collect();
+    let shown = all
+        .iter()
+        .take(WORK_ITEMS)
+        .map(|link| plain(&link.item, LABEL_CHARS))
+        .collect();
+    (shown, all.len())
 }
 
 struct Entry {
@@ -234,6 +257,16 @@ fn gather(
         let s = suggestions.into_iter().nth(index).expect("found above");
         (s.subject, s.reason, s.action)
     });
+    let (links, _) = scope.work_links()?;
+    let slice_items = slice.as_ref().map_or_else(Default::default, |slice| {
+        work_items(
+            &links,
+            &WorkTarget::Slice {
+                index: slice.index,
+                of: slice.of,
+            },
+        )
+    });
     let mut findings = Vec::new();
     let mut open = Vec::new();
     let mut closed = Vec::new();
@@ -274,6 +307,15 @@ fn gather(
                 "objections".into(),
                 json!({"total": standing.len(), "unresolved": unresolved}),
             );
+            let (items, total) = work_items(
+                &links,
+                &WorkTarget::Finding {
+                    lead: view.id.clone(),
+                },
+            );
+            if total > 0 {
+                item.insert("work_items".into(), json!({"items": items, "total": total}));
+            }
             if disputed {
                 ("disputed", "disputed")
             } else {
@@ -329,6 +371,7 @@ fn gather(
         entries,
         first_action,
         slice,
+        slice_items,
     })
 }
 
@@ -572,6 +615,7 @@ fn project(
         entries,
         first_action,
         slice,
+        slice_items,
     } = gathered;
     let mut response = context.success("handoff");
     let ids = |runs: &[RunId]| {
@@ -725,6 +769,12 @@ fn project(
             }),
         );
         fields.insert("bindings".into(), bindings);
+        if slice_items.1 > 0 {
+            fields.insert(
+                "work_items".into(),
+                json!({"items": slice_items.0, "total": slice_items.1}),
+            );
+        }
         fields.insert(
             "note".into(),
             "Record leads on this slice's cells only. scourge coverage derives their states."
@@ -816,6 +866,18 @@ pub(crate) fn write_human(
                 resources.join(",")
             },
         )?;
+        if let Some(items) = slice["work_items"]["items"].as_array() {
+            writeln!(
+                out,
+                "Work items{separator}{} linked{separator}{}",
+                slice["work_items"]["total"],
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )?;
+        }
     }
     let claim = &handoff["claim"];
     if claim.is_null() {
@@ -891,6 +953,18 @@ pub(crate) fn write_human(
             text(&item["caveat"]),
             describe(item),
         )?;
+        if let Some(items) = item["work_items"]["items"].as_array() {
+            writeln!(
+                out,
+                "Work items{separator}{} linked{separator}{}",
+                item["work_items"]["total"],
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )?;
+        }
     }
     if let Some(omitted) = handoff["entries_omitted"].as_u64().filter(|n| *n > 0) {
         writeln!(

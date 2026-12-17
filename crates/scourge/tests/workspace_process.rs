@@ -433,6 +433,10 @@ fn generated_help_examples_run_against_passive_local_rows() {
                 // Map binds no Teapot project here, so it starts no process:
                 // it answers from Scourge's records with the surface unknown.
                 "map" | "map --engagement demo --format json" => "mapped",
+                // A work link is local operational metadata: it sends
+                // nothing, never calls bn and changes no lead, run or finding.
+                "work link slice:2/4 --item bn-3k85" => "work-linked",
+                "work list" | "work list --format json" => "work-links",
                 "verify \"$lead_id\" --plan" => "planned",
                 "engagement check --plan" => "planned",
                 "version" | "version --format json" => "version",
@@ -464,7 +468,7 @@ fn generated_help_examples_run_against_passive_local_rows() {
             }
         }
     }
-    assert_eq!(seen.len(), 25);
+    assert_eq!(seen.len(), 28);
     assert_eq!(demo_examples.len(), 2);
     assert_eq!(report_examples.len(), 5);
 }

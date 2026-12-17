@@ -562,7 +562,12 @@ struct CachedStatus {
     diagnostic: Option<Diagnostic>,
     transport_blocker: Option<ErrorCode>,
     record_ids: Vec<VerificationId>,
+    /// The newest work links and the total (M3.6c), default view only.
+    work_links: (Vec<scourge_core::store::work_links::WorkLink>, usize),
 }
+
+/// The most work links status names; `scourge work list` lists the rest.
+const STATUS_WORK_LINKS: usize = 8;
 
 fn load(
     workspace: &BoundWorkspace,
@@ -581,6 +586,11 @@ fn load(
                 snapshot: scope.entry_status()?,
                 ..CachedStatus::default()
             };
+            if args.details.is_none() {
+                let (mut links, total) = scope.work_links()?;
+                links.truncate(STATUS_WORK_LINKS);
+                status.work_links = (links, total);
+            }
             if args.details == Some(Details::Records) {
                 let offset = u32::try_from(args.offset).unwrap_or(u32::MAX);
                 status.record_ids = scope.entry_record_ids(DETAIL_LABELS as u32, offset)?;
@@ -749,6 +759,7 @@ fn project(
             diagnostic,
             transport_blocker,
             record_ids,
+            work_links,
         }) => {
             if let Some(diagnostic) = diagnostic {
                 response.blockers.push(ErrorCode::DependencyUnavailable);
@@ -792,6 +803,13 @@ fn project(
                         "attention_runs": snapshot.attention_runs,
                     }),
                 );
+                // Named only when there are any; status never calls bn.
+                if work_links.1 > 0 {
+                    response.extensions.insert(
+                        "work_links".into(),
+                        crate::work::links_json(&work_links.0, work_links.1),
+                    );
+                }
                 if snapshot.leads > 0
                     && response.diagnostics.is_empty()
                     && transport_blocker.is_none()
@@ -1032,6 +1050,29 @@ pub(crate) fn write_human(
             "State  {} recorded leads, {} linked verification records, {} runs ({} need attention)\nOmitted  {} leads via scourge list leads, {} linked verification records via scourge status --details records, {} runs via scourge list runs",
             counts["leads"], counts["linked_records"], counts["runs"], counts["attention_runs"],
             counts["leads_omitted"], counts["linked_records_omitted"], counts["runs_omitted"],
+        ));
+    }
+    if let Some(links) = fields.get("work_links") {
+        let named = links["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|link| {
+                format!(
+                    "{} {}",
+                    visible(link["target"].as_str().unwrap_or("-")),
+                    visible(link["item"].as_str().unwrap_or("-"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        detail.push(format!(
+            "Work links  {}: {named}{}",
+            links["total"],
+            match links["omitted"].as_u64() {
+                Some(omitted) if omitted > 0 => format!(" ({omitted} more via scourge work list)"),
+                _ => String::new(),
+            }
         ));
     }
     if let Some(setup) = fields.get("setup") {

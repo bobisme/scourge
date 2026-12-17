@@ -54,6 +54,7 @@ Commands:
   retest      Plan or run a retest of a finding against its status record
   report      Write the review, reproduction or summary report for one named snapshot. Sends no traffic
   serve       Serve the broker socket for an isolated worker
+  work        Link external work items (Bones) to a slice or a finding, or list the links
   bundle      Check a reproduction bundle offline (no workspace needed), or export one
   help        Print help for Scourge or a subcommand
 
@@ -1610,6 +1611,100 @@ Options:
 Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.
 
 Operator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check, draft, close and stop, repair index, run dispose, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary.
+```
+
+### `scourge work`
+
+```text
+Link external work items (Bones) to a slice or a finding, or list the links
+
+Usage: scourge work [OPTIONS] [COMMAND]
+
+Commands:
+  link  Link an external work item to a surface slice or a finding
+  list  List the engagement's work links, newest first
+
+Options:
+  -h, --help
+          Print help
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+```
+
+### `scourge work link`
+
+```text
+Link an external work item to a surface slice or a finding
+
+Usage: scourge work link [OPTIONS] --item <ITEM> <TARGET>
+
+Arguments:
+  <TARGET>
+          slice:K/N or finding:L-...
+
+Options:
+  -h, --help
+          Print help
+
+      --item <ITEM>
+          The external item's ID, for example a Bones ID
+
+      --actor <ACTOR>
+          Attribution label. It grants no authority
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Examples:
+  scourge work link slice:2/4 --item bn-3k85
+
+A finding is linked the same way: scourge work link finding:L-... --item ITEM. TARGET is slice:K/N (slice K of N, as handoff --slice K --of N names it) or finding:L-... (a lead with verification records). The item is the tracker's ID as given; Scourge never resolves or calls it, so a link works with bn absent. Links are append-only. Linking changes no lead, run, finding or coverage state, and neither does closing or deleting the item.
+```
+
+### `scourge work list`
+
+```text
+List the engagement's work links, newest first
+
+Usage: scourge work list [OPTIONS]
+
+Options:
+  -h, --help
+          Print help
+
+      --format <FORMAT>
+          Output format. Defaults to FORMAT, then pretty on a terminal and text on a pipe
+
+          [possible values: text, pretty, json]
+
+      --workspace <PATH>
+          Select a workspace directory
+
+      --engagement <ID>
+          Select an engagement within the workspace
+
+Examples:
+  scourge work list
+  scourge work list --format json
+
+Reads only the local coordination store; it never calls bn. At most 256 links are listed and the rest are counted.
 ```
 
 ### `scourge bundle`

@@ -2909,6 +2909,10 @@ fn exact_table_and_column_whitelist() {
             "verifications",
             "record_id engagement_id sequence run_id lead_id artifact_id record_digest intent_id part_index part_of",
         ),
+        (
+            "work_links",
+            "id engagement_id target_kind target item linked_by recorded_at",
+        ),
     ];
     let mut tables = store
         .db
@@ -5849,7 +5853,8 @@ fn migration_v27_keeps_a_complete_removal_recorded_without_its_read_status() {
     // migration: the row has no read status.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE lead_revisions DROP COLUMN fetch;
+        "DROP TABLE work_links;
+         ALTER TABLE lead_revisions DROP COLUMN fetch;
          DROP TABLE coverage_cells;
          DROP TABLE run_held_reproduction;
          DROP TRIGGER run_check_cleanup_status_insert;

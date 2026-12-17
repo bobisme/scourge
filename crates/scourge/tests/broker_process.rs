@@ -299,6 +299,8 @@ fn expand(seed: &[String], fixture: &Path) -> Vec<Vec<String>> {
             Some("ROUNDS") => vec!["2".into()],
             Some("N") => vec!["1".into()],
             Some("K") => vec!["1".into()],
+            Some("TARGET") => vec!["slice:1/2".into(), "finding:L-absent".into()],
+            Some("ITEM") => vec!["bn-1".into()],
             Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],

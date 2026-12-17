@@ -10,6 +10,7 @@ mod obligations;
 pub mod read;
 mod recovery;
 mod repair;
+pub mod work_links;
 pub use held::{HeldReproduction, RELEASE_COMMAND};
 pub use obligations::{CheckCleanup, CleanupObligation, EngagementClose, effects_name};
 pub use recovery::{
@@ -86,6 +87,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("031_coverage_cells.sql"),
     include_str!("032_teapot_main_pin.sql"),
     include_str!("033_lead_fetch.sql"),
+    include_str!("034_work_links.sql"),
 ];
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"SCRG") as i64;
 

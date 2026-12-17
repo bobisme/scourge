@@ -47,6 +47,7 @@ mod report;
 mod retest;
 mod run;
 mod verify;
+mod work;
 pub use broker::{SOCKET_ENV as BROKER_SOCKET_ENV, client as broker_client};
 pub use demo::run_fixture_child_if_requested;
 pub use read::{BoundReads, Depth, ListArgs, ObjectId, dispatch_read, dispatch_read_at};
@@ -173,6 +174,11 @@ pub enum Command {
         after_help = "Operator command, run outside the worker boundary. The broker owns the stores and runs each forwarded command, and the verifier it starts, under this account. It prints one ready response and serves until stopped. A worker's scourge forwards every command here when SCOURGE_BROKER_SOCKET names the socket, and prints the broker's response unchanged. With --relay and --proxy it also forwards the worker's relay socket to the exploration project's proxy on loopback. scourge status --details setup prints the worker boundary for an isolated engagement; scourge never runs it.\n\nOperator commands are refused from the worker with AUTHORITY_REQUIRED and a typed advice reason, and nothing is committed or sent: init, demo, engagement add, check, draft, close and stop, repair index, run dispose, show teapot:flow:N, lead add --flow for a flow a verifier run recorded, and a disposition or rebinding of a lead with verification records. Run them directly, outside the worker boundary."
     )]
     Serve(broker::ServeArgs),
+    /// Link external work items (Bones) to a slice or a finding, or list the links.
+    Work {
+        #[command(subcommand)]
+        action: Option<work::WorkCommand>,
+    },
     /// Check a reproduction bundle offline (no workspace needed), or export one.
     Bundle {
         #[command(subcommand)]
@@ -327,6 +333,13 @@ impl Command {
                 action: Some(bundle::BundleCommand::Export(_)),
             } => "bundle export",
             Self::Bundle { action: None } => "bundle",
+            Self::Work {
+                action: Some(work::WorkCommand::Link(_)),
+            } => "work link",
+            Self::Work {
+                action: Some(work::WorkCommand::List),
+            } => "work list",
+            Self::Work { action: None } => "work",
         }
     }
 }
@@ -633,6 +646,7 @@ fn parse_and_dispatch(
         Command::Engagement { action: None } => usage_error("Choose an engagement command."),
         Command::Lead { action: None } => usage_error("Choose a lead command."),
         Command::Finding { action: None } => usage_error("Choose a finding command."),
+        Command::Work { action: None } => usage_error("Choose a work command."),
         Command::Run { action: None } => usage_error("Choose a run command."),
         Command::Repair { action: None } => usage_error("Choose a repair command."),
         Command::Bundle { action: None } => usage_error("Choose a bundle command."),
@@ -1118,6 +1132,20 @@ pub fn dispatch(invocation: Invocation) -> ResponseV1 {
             Err(error) => workspace_failure(&context, error),
         };
     }
+    if let Command::Work {
+        action: Some(action),
+    } = &invocation.command
+    {
+        return match selected
+            .select_engagement(invocation.engagement.as_ref().map(EngagementId::as_str))
+        {
+            Ok((name, _)) => match name.parse() {
+                Ok(engagement) => work::dispatch(context, &selected, engagement, action),
+                Err(_) => workspace_failure(&context, WorkspaceError::InvalidEngagement),
+            },
+            Err(error) => workspace_failure(&context, error),
+        };
+    }
     if let Command::Engagement {
         action: Some(EngagementCommand::Check(args)),
     } = &invocation.command
@@ -1456,6 +1484,7 @@ fn write_human(
             && !handoff::write_human(response, format, stdout)?
             && !coverage::write_human(response, format, stdout)?
             && !map::write_human(response, format, stdout)?
+            && !work::write_human(response, format, stdout)?
         {
             if format == Format::Pretty {
                 writeln!(stdout, "{}: {}", command.as_str(), result.as_str())?;

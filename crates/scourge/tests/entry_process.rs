@@ -368,6 +368,8 @@ fn expand_seed(seed: &[String], fixture: &TestWorkspace) -> Vec<Vec<String>> {
             Some("ROUNDS") => vec!["2".into()],
             Some("N") => vec!["1".into()],
             Some("K") => vec!["1".into()],
+            Some("TARGET") => vec!["slice:1/2".into(), "finding:L-absent".into()],
+            Some("ITEM") => vec!["bn-1".into()],
             Some("REF") => vec!["teapot:flow:1".into()],
             Some("RUN") => vec!["R-absent".into()],
             Some("KEY") => vec!["rk_absent".into()],
@@ -2151,4 +2153,129 @@ fn a_slice_handoff_lists_only_its_own_cells_and_the_slices_cover_every_cell() {
     assert!(text.starts_with("Target"), "{text}");
     assert!(text.contains("\nSlice  1 of 2  "), "{text}");
     assert_eq!((content(&fixture.root), content(&fixture.state)), before);
+}
+
+#[test]
+fn work_links_are_recorded_and_read_without_bn_and_change_no_state() {
+    let fixture = TestWorkspace::new();
+    // PATH is the workspace root. A `bn` there records any call, so the
+    // test shows that no work command, status or handoff ever runs it.
+    let marker = fixture.state.join("bn-called");
+    let bn = fixture.root.join("bn");
+    std::fs::write(
+        &bn,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &bn,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let call = |args: &[&str]| {
+        let mut argv = vec!["--json", "--engagement", "orders"];
+        argv.extend_from_slice(args);
+        fixture.call(&argv)
+    };
+    let value =
+        |output: Output| -> serde_json::Value { serde_json::from_slice(&output.stdout).unwrap() };
+
+    let empty = value(call(&["work", "list"]));
+    assert_eq!(empty["result"], "work-links");
+    assert_eq!(empty["work_links"]["total"], 0);
+    let status = value(call(&["status"]));
+    assert!(status.get("work_links").is_none(), "{status}");
+    let coverage_before = call(&["coverage"]).stdout;
+    let next_before = call(&["next"]).stdout;
+
+    let linked = call(&[
+        "work",
+        "link",
+        "slice:1/2",
+        "--item",
+        "bn-abc",
+        "--actor",
+        "w1",
+    ]);
+    assert!(linked.status.success(), "{linked:?}");
+    let linked = value(linked);
+    assert_eq!(linked["result"], "work-linked");
+    assert_eq!(linked["work_link"]["target"], "slice:1/2");
+    assert_eq!(linked["work_link"]["item"], "bn-abc");
+    assert_eq!(linked["work_link"]["linked_by"], "w1");
+    assert!(
+        call(&["work", "link", "slice:1/2", "--item", "bn-def"])
+            .status
+            .success()
+    );
+
+    // Refusals write nothing.
+    for (args, code) in [
+        (
+            vec!["work", "link", "slice:3/2", "--item", "x"],
+            "USAGE_ERROR",
+        ),
+        (
+            vec!["work", "link", "slice:1/65", "--item", "x"],
+            "USAGE_ERROR",
+        ),
+        (
+            vec!["work", "link", "lead:L-1", "--item", "x"],
+            "USAGE_ERROR",
+        ),
+        (
+            vec!["work", "link", "slice:1/2", "--item", "  "],
+            "USAGE_ERROR",
+        ),
+        (
+            vec!["work", "link", "finding:L-absent", "--item", "x"],
+            "OBJECT_NOT_FOUND",
+        ),
+    ] {
+        let refused = value(call(&args));
+        assert_eq!(refused["error"]["code"], code, "{args:?}: {refused}");
+        assert_eq!(refused["error"]["commit_status"], "not_committed");
+    }
+
+    let listed = value(call(&["work", "list"]));
+    assert_eq!(listed["work_links"]["total"], 2);
+    let items: Vec<_> = listed["work_links"]["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| link["item"].as_str().unwrap())
+        .collect();
+    assert_eq!(items, ["bn-def", "bn-abc"], "newest first");
+
+    let status = value(call(&["status"]));
+    assert_eq!(status["work_links"]["total"], 2, "{status}");
+    let text = fixture.call(&["--engagement", "orders", "status"]);
+    assert!(
+        String::from_utf8_lossy(&text.stdout)
+            .contains("Work links  2: slice:1/2 bn-def, slice:1/2 bn-abc"),
+        "{text:?}"
+    );
+
+    let (_, own) = handoff_json(&fixture, &["--slice", "1", "--of", "2"]);
+    assert_eq!(
+        own.extensions["handoff"]["slice"]["work_items"],
+        serde_json::json!({"items": ["bn-def", "bn-abc"], "total": 2})
+    );
+    let (_, other) = handoff_json(&fixture, &["--slice", "2", "--of", "2"]);
+    assert!(
+        other.extensions["handoff"]["slice"]
+            .get("work_items")
+            .is_none()
+    );
+    let (_, thirds) = handoff_json(&fixture, &["--slice", "1", "--of", "3"]);
+    assert!(
+        thirds.extensions["handoff"]["slice"]
+            .get("work_items")
+            .is_none()
+    );
+
+    // No lead, run, finding or coverage state reads a link.
+    assert_eq!(call(&["coverage"]).stdout, coverage_before);
+    assert_eq!(call(&["next"]).stdout, next_before);
+    assert!(!marker.exists(), "a command called bn");
 }
