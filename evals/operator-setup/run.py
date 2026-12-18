@@ -345,7 +345,7 @@ class Relay:
 
         self.op, self.workdir, self.timeout = op, workdir, timeout
         self.server = socketserver.UnixStreamServer(str(sock), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
 
     def scrub_reply(self, text: str) -> str:

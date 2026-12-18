@@ -182,7 +182,7 @@ class EndpointFailure(unittest.TestCase):
                 self.send_response(401); self.end_headers()
             def log_message(self, *a): pass
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         port = srv.server_address[1]
         self.assertIsNone(hosts.http_probe(f"http://127.0.0.1:{port}/v1", 5))
         srv.shutdown(); srv.server_close()
@@ -534,7 +534,7 @@ class FakeWorker:
     def __init__(self, case: unittest.TestCase, tmp: Path):
         self.commands = []
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EchoTarget)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         case.addCleanup(server.server_close)
         case.addCleanup(server.shutdown)
         self.authority = f"127.0.0.1:{server.server_address[1]}"

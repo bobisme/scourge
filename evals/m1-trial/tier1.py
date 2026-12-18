@@ -2964,7 +2964,7 @@ class ScourgeRelay:
                 self.wfile.write(json.dumps(reply).encode())
 
         self.server = socketserver.ThreadingUnixStreamServer(str(sock), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
 
     def close(self) -> None:

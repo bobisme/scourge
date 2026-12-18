@@ -733,6 +733,8 @@ class Target:
                                             stdout=log, stderr=log, env=clean_env(), start_new_session=True)
         ready = self.manifest["target"]["ready"]
         deadline = time.monotonic() + self.manifest["target"].get("startup_seconds", 120)
+        # Most targets listen within milliseconds: probe early, back off to 0.2s.
+        pause = 0.01
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 self.stop()  # reap a container front-end's process group too
@@ -743,7 +745,8 @@ class Target:
                     return
             except OSError:
                 pass
-            time.sleep(0.2)
+            time.sleep(pause)
+            pause = min(pause * 2, 0.2)
         self.stop()
         raise CheckFailed(f"target was not ready within the startup budget; see {self.log}")
 

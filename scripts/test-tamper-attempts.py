@@ -78,7 +78,7 @@ class TamperContract(unittest.TestCase):
         cls.attempts = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.attempts)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         cls.thread.start()
 
     @classmethod
