@@ -266,12 +266,25 @@ def claude_argv(model: str, *, max_turns: int, context: str | None, tools=HOST_T
     return argv
 
 
-def codex_argv(model: str) -> list[str]:
+CODEX_CYBER_PROGRAMS = ("standard", "daybreak_blue", "daybreak_red")
+
+
+def codex_argv(model: str, config=(), cyber_program: str | None = None) -> list[str]:
     """Headless Codex with nothing of the operator's: a fresh CODEX_HOME
     holding only the login, no user config or rules, no session files, no
     subagents. The managed cell's AGENTS.md is in the working directory, where
     Codex loads it itself; the executable cell has none."""
     argv = ["exec", *CODEX_EXEC_FLAGS]
+    for override in config:  # operator-chosen, e.g. daybreak=true; recorded in the launch argv
+        if "=" not in override or override.startswith("-") or any(not ch.isprintable() for ch in override):
+            raise ValueError(f"a Codex config override is KEY=VALUE, not {override!r}")
+        argv += ["-c", override]
+    if cyber_program is not None:
+        # OpenAI's cyber access program for the turn; the account must be
+        # approved for it, and Daybreak Blue needs a hardware-key login.
+        if cyber_program not in CODEX_CYBER_PROGRAMS:
+            raise ValueError(f"unknown Codex cyber access program {cyber_program!r}")
+        argv += ["--cyber-access-program", cyber_program]
     if model != "default":
         argv += ["--model", model]
     return argv
@@ -287,7 +300,8 @@ def host_binary(spec: AgentSpec) -> Path:
 
 
 def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt: str, context: str | None,
-           budget: int, max_turns: int, out_dir: Path, token=None, codex_login: Path | None = None) -> dict:
+           budget: int, max_turns: int, out_dir: Path, token=None, codex_login: Path | None = None,
+           codex_config=(), codex_cyber_program: str | None = None) -> dict:
     """Run one agent session inside JAIL (a bwrap argv whose root is SESSION)
     with CWD as its working directory. Writes transcript.jsonl and
     agent.stderr to OUT_DIR. Returns the launch record: argv with the prompt
@@ -324,7 +338,7 @@ def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt
             mounts, launcher = ["--ro-bind", str(package), CODEX_PKG_IN_JAIL], [f"{CODEX_PKG_IN_JAIL}/bin/codex"]
         else:
             mounts, launcher = ["--ro-bind", str(binary), f"{AGENT_DIR_IN_JAIL}/codex"], [f"{AGENT_DIR_IN_JAIL}/codex"]
-        argv = codex_argv(spec.model)
+        argv = codex_argv(spec.model, codex_config, codex_cyber_program)
         token = None  # the login is a file, never the environment
     else:
         config = session / "claude-config"

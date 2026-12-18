@@ -3027,7 +3027,8 @@ def run_host_agent(spec: hosts.AgentSpec, cond: str, arm: Path, ctx: dict | None
         launch = hosts.launch(spec, session=session, jail=jail, cwd=arm, prompt=prompt, context=context,
                               budget=opts.get("budget", DEFAULT_BUDGET), max_turns=opts.get("max_turns", DEFAULT_MAX_TURNS),
                               out_dir=opts["transcript_dir"], token=opts.get("token"),
-                              codex_login=opts.get("codex_login"))
+                              codex_login=opts.get("codex_login"), codex_config=opts.get("codex_config") or (),
+                              codex_cyber_program=opts.get("codex_cyber_program"))
     finally:
         if relay is not None:
             relay.close()
@@ -3505,6 +3506,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "context files) or managed (C's workspace keeps init's AGENTS.md block, loaded as context)")
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="real agent: wall seconds per session")
     ap.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="real agent: Claude Code's turn cap")
+    ap.add_argument("--codex-config", action="append", default=[], metavar="KEY=VALUE",
+                    help="real agent: a Codex config override, passed as -c KEY=VALUE (for example daybreak=true)")
+    ap.add_argument("--codex-cyber-program", choices=hosts.CODEX_CYBER_PROGRAMS,
+                    help="real agent: Codex's --cyber-access-program for every turn")
     ap.add_argument("--agent-binary", type=Path, help="a stand-in executable for the host (tests); default: the installed one")
     ap.add_argument("--self-test-record", type=Path, help="run mode: the self-test.json of a passing self-test")
     ap.add_argument("--expect-pin", action="append", default=[], metavar="NAME=SHA256", help="declared tool digest")
@@ -3623,6 +3628,8 @@ def main(argv: list[str] | None = None) -> int:
                   "model_endpoint": hosts.endpoint(host) if host else None,
                   "agent_host": ({"agent": host.label, "cell": args.cell, "budget_seconds": args.budget,
                                   "max_turns": args.max_turns, "binary": str(host.binary) if host.binary else None,
+                                  "codex_config": list(args.codex_config),
+                                  "codex_cyber_program": args.codex_cyber_program,
                                   "commands": CONDITION_COMMANDS, "prompt_sha256": m19.sha256(AGENT_PROMPT)}
                                  if host else None),
                   "safety": {"environment": env_report, "boundary": boundary_report, "families": {}},
@@ -3631,7 +3638,8 @@ def main(argv: list[str] | None = None) -> int:
                   "materials": {p.name: m19.sha256(p) for p in sorted(MATERIALS.iterdir())}, "groups": []}
         exit_code = 0
         try:
-            host_opts = {"cell": args.cell, "budget": args.budget, "max_turns": args.max_turns}
+            host_opts = {"cell": args.cell, "budget": args.budget, "max_turns": args.max_turns,
+                         "codex_config": list(args.codex_config), "codex_cyber_program": args.codex_cyber_program}
             exit_code = run_packages(args, record, tools, rng, out, conditions, agents, host, host_opts, boundary)
         except SafetyRefusal as refusal:
             record["safety"]["refused"] = refusal.report

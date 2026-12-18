@@ -311,6 +311,14 @@ class Codex(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--model") + 1], "gpt-5.5")
         self.assertNotIn("--model", hosts.codex_argv("default"))
+        daybreak = hosts.codex_argv("default", ["daybreak=true"])
+        self.assertEqual(daybreak[daybreak.index("-c") + 1], "daybreak=true")
+        with self.assertRaises(ValueError):
+            hosts.codex_argv("default", ["--oops"])
+        blue = hosts.codex_argv("default", cyber_program="daybreak_blue")
+        self.assertEqual(blue[blue.index("--cyber-access-program") + 1], "daybreak_blue")
+        with self.assertRaises(ValueError):
+            hosts.codex_argv("default", cyber_program="purple")
         self.assertEqual(hosts.parse_agent("codex:gpt-5.5"), hosts.AgentSpec("codex", "gpt-5.5"))
         self.assertIsNone(hosts.parse_agent("codex:"))
         self.assertEqual(hosts.endpoint_url(hosts.AgentSpec("codex", "default")), "https://chatgpt.com")
