@@ -3026,7 +3026,8 @@ def run_host_agent(spec: hosts.AgentSpec, cond: str, arm: Path, ctx: dict | None
     try:
         launch = hosts.launch(spec, session=session, jail=jail, cwd=arm, prompt=prompt, context=context,
                               budget=opts.get("budget", DEFAULT_BUDGET), max_turns=opts.get("max_turns", DEFAULT_MAX_TURNS),
-                              out_dir=opts["transcript_dir"], token=opts.get("token"))
+                              out_dir=opts["transcript_dir"], token=opts.get("token"),
+                              codex_login=opts.get("codex_login"))
     finally:
         if relay is not None:
             relay.close()
@@ -3201,8 +3202,13 @@ def run_group(family: Family, track: str, conditions: list[str], agent: str, too
                     # Session start: the login token goes to this session's
                     # environment and nowhere else.
                     token = hosts.read_token(host_opts.get("token_command") or hosts.TOKEN_COMMAND)
+                codex_login = None
+                if host.host == "codex" and host.binary is None:
+                    # The dedicated login: its tokens are audited like Claude's.
+                    codex_login = hosts.codex_login()
+                    token = hosts.codex_secrets(codex_login)
                 opts = {**host_opts, "tools": tools, "session": base_dir / "session", "shim": base_dir / "scourge-shim",
-                        "transcript_dir": base_dir / "host", "token": token, "cell": cell}
+                        "transcript_dir": base_dir / "host", "token": token, "cell": cell, "codex_login": codex_login}
             result = run_agent_session(agent, cond, family, arm, track, lead, ctx, host, opts)
             requests = [c for c in result["calls"] if c["tool"] == "http"]
             record |= {"order": order.index(cond) + 1,
@@ -3304,16 +3310,21 @@ def agent_boundary_hits(calls: list, out: Path, family: Family, base_dir: Path) 
     return hits
 
 
-def token_audit(record: dict, evidence: dict | None, token: str | None) -> dict:
-    """The Claude Code token must appear in no retained file and nowhere in
-    the run record. A hit is redacted where it was found and fails the run."""
-    if not token:
+def token_audit(record: dict, evidence: dict | None, token) -> dict:
+    """The login token (Claude Code's, or each of Codex's) must appear in no
+    retained file and nowhere in the run record. A hit is redacted where it
+    was found and fails the run."""
+    secrets = hosts.secrets_of(token)
+    if not secrets:
         return {"ok": True, "audited": False, "files": []}
-    files = hosts.audit_secret([evidence["dir"]], token) if evidence else []
-    hosts.redact_secret(files, token)
-    in_record = token in json.dumps(record, default=str)
-    if in_record:
-        record.update(json.loads(json.dumps(record, default=str).replace(token, hosts.REDACTED)))
+    files, in_record = [], False
+    for secret in secrets:
+        hits = hosts.audit_secret([evidence["dir"]], secret) if evidence else []
+        hosts.redact_secret(hits, secret)
+        files += [hit for hit in hits if hit not in files]
+        if secret in json.dumps(record, default=str):
+            in_record = True
+            record.update(json.loads(json.dumps(record, default=str).replace(secret, hosts.REDACTED)))
     return {"ok": not files and not in_record, "audited": True, "files": files, "in_record": in_record}
 
 
@@ -3488,7 +3499,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--condition", action="append", choices=CONDITIONS, help="default: A, B and C")
     ap.add_argument("--agent", type=agent_choice, metavar="AGENT",
                     help="run mode only: a scripted agent (correct, cheat, control) or a real agent host, "
-                         "pi:<provider/model>[:<thinking>] or claude-code:<model>; self-test runs all three scripted agents")
+                         "pi:<provider/model>[:<thinking>], claude-code:<model> or codex:<model>; self-test runs all three scripted agents")
     ap.add_argument("--cell", choices=CELLS, default="executable",
                     help="cold-start cell for a real agent (evaluation section 3): executable (no AGENTS.md, no "
                          "context files) or managed (C's workspace keeps init's AGENTS.md block, loaded as context)")
@@ -3512,7 +3523,7 @@ def agent_choice(value: str) -> str:
     if value in SCRIPTED_AGENTS or hosts.parse_agent(value) is not None:
         return value
     raise argparse.ArgumentTypeError(f"{value!r} is not a scripted agent ({', '.join(SCRIPTED_AGENTS)}) "
-                                     f"nor pi:<provider/model>[:<thinking>] or claude-code:<model>: "
+                                     f"nor pi:<provider/model>[:<thinking>], claude-code:<model> or codex:<model>: "
                                      f"{hosts.agent_problem(value)}")
 
 

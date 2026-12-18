@@ -11,12 +11,21 @@ Agent specs on the command line:
                                      no thinking suffix, `:low`, the level M1.9
                                      r4-r6 used for ingine/inkling.
   claude-code:<model>                `claude -p --output-format stream-json`.
+  codex:<model>                      `codex exec --json` (bn-hf3f). `codex:default`
+                                     leaves the model to the login's default.
 
 Claude Code's login is a revocable token the operator keeps in `pass` at
 TOKEN_ENTRY. The runner reads it at session start and hands it to that one
 session as CLAUDE_CODE_OAUTH_TOKEN in the process environment only: never in
 argv, never in a record. `audit_secret` then fails the session if the token
 string appears in any retained file.
+
+Codex's login is a dedicated CODEX_HOME the operator creates once
+(`CODEX_HOME=<dir> codex login`), never ~/.codex: Codex rotates its refresh
+token, so a copy of the operator's own login that refreshes could log the
+operator out. Each session gets a 0600 copy of that login's auth.json in a
+fresh CODEX_HOME; a refreshed auth.json is written back after the session and
+the copy deleted. Every token string in it is audited like the Claude token.
 """
 
 from __future__ import annotations
@@ -35,7 +44,7 @@ from pathlib import Path
 
 import run as m19
 
-HOSTS = ("pi", "claude-code")
+HOSTS = ("pi", "claude-code", "codex")
 DEFAULT_PI_THINKING = "low"  # M1.9 r4-r6, ingine/inkling (docs/adr/m1-9-trial-rescope.md)
 PI_THINKING = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 TOKEN_ENTRY = "scourge/claude-trial-token"
@@ -47,12 +56,20 @@ AGENT_DIR_IN_JAIL = "/opt/agent"
 CLAUDE_IN_JAIL = f"{AGENT_DIR_IN_JAIL}/claude"
 # The built-in tools each host gets. Every condition gets the same ones; what a
 # condition adds is on PATH (tier1.CONDITION_COMMANDS).
-HOST_TOOLS = {"pi": ("bash", "read", "write"), "claude-code": ("Bash", "Read", "Write")}
+HOST_TOOLS = {"pi": ("bash", "read", "write"), "claude-code": ("Bash", "Read", "Write"), "codex": ("shell",)}
 CLAUDE_PERMISSION_MODE = "dontAsk"  # allowed tools run, anything else is denied; nothing prompts
 # Claude Code's own egress beyond the model API, switched off.
 CLAUDE_QUIET_ENV = {"DISABLE_TELEMETRY": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                     "DISABLE_AUTOUPDATER": "1", "DISABLE_ERROR_REPORTING": "1"}
-ENDPOINTS = {"claude-code": "https://api.anthropic.com (Claude Code subscription login)"}
+ENDPOINTS = {"claude-code": "https://api.anthropic.com (Claude Code subscription login)",
+             "codex": "https://chatgpt.com (Codex subscription login)"}
+# The dedicated Codex login (module docstring); SCOURGE_CODEX_LOGIN overrides.
+CODEX_LOGIN_DEFAULT = Path.home() / ".local" / "state" / "scourge-eval" / "codex-home"
+CODEX_PKG_IN_JAIL = f"{AGENT_DIR_IN_JAIL}/codex-pkg"
+# Codex's own sandbox is off: the bwrap jail is the sandbox, and a nested
+# user-namespace sandbox inside it is not available. Nothing prompts.
+CODEX_EXEC_FLAGS = ("--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                    "--no-subagents", "--dangerously-bypass-approvals-and-sandbox", "--color", "never")
 
 
 @dataclass(frozen=True)
@@ -173,6 +190,43 @@ def audit_secret(paths, secret: str | None) -> list[str]:
     return hits
 
 
+def codex_login() -> Path:
+    """The dedicated Codex login directory (module docstring)."""
+    return Path(os.environ.get("SCOURGE_CODEX_LOGIN") or CODEX_LOGIN_DEFAULT)
+
+
+def codex_secrets(login: Path) -> list[str]:
+    """Every token string in LOGIN's auth.json, for the audit. The values stay
+    in memory; none is printed or recorded."""
+    try:
+        auth = json.loads((login / "auth.json").read_text())
+    except (OSError, ValueError):
+        raise TokenUnavailable(f"no Codex login at {login}: run `CODEX_HOME={login} codex login` once") from None
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str) and len(value) >= 20:
+            found.append(value)
+
+    walk(auth)
+    if not found:
+        raise TokenUnavailable(f"the Codex login at {login} holds no token: run `CODEX_HOME={login} codex login`")
+    return found
+
+
+def secrets_of(token) -> list[str]:
+    """One secret (Claude Code) or several (Codex) as a list."""
+    if not token:
+        return []
+    return [token] if isinstance(token, str) else [t for t in token if t]
+
+
 def redact_secret(files, secret: str) -> None:
     """Overwrite SECRET in FILES so a failed audit leaves no copy behind."""
     for name in files:
@@ -212,17 +266,28 @@ def claude_argv(model: str, *, max_turns: int, context: str | None, tools=HOST_T
     return argv
 
 
+def codex_argv(model: str) -> list[str]:
+    """Headless Codex with nothing of the operator's: a fresh CODEX_HOME
+    holding only the login, no user config or rules, no session files, no
+    subagents. The managed cell's AGENTS.md is in the working directory, where
+    Codex loads it itself; the executable cell has none."""
+    argv = ["exec", *CODEX_EXEC_FLAGS]
+    if model != "default":
+        argv += ["--model", model]
+    return argv
+
+
 def host_binary(spec: AgentSpec) -> Path:
     if spec.binary is not None:
         return Path(spec.binary).resolve()
-    found = shutil.which("claude" if spec.host == "claude-code" else "pi")
+    found = shutil.which({"claude-code": "claude", "codex": "codex"}.get(spec.host, "pi"))
     if not found:
         raise FileNotFoundError(f"{spec.host} is not installed")
     return Path(found).resolve()
 
 
 def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt: str, context: str | None,
-           budget: int, max_turns: int, out_dir: Path, token: str | None = None) -> dict:
+           budget: int, max_turns: int, out_dir: Path, token=None, codex_login: Path | None = None) -> dict:
     """Run one agent session inside JAIL (a bwrap argv whose root is SESSION)
     with CWD as its working directory. Writes transcript.jsonl and
     agent.stderr to OUT_DIR. Returns the launch record: argv with the prompt
@@ -244,6 +309,23 @@ def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt
             (agent / "settings.json").write_text("{}")
             mounts, launcher = ["--ro-bind", str(host_binary(spec)), f"{AGENT_DIR_IN_JAIL}/pi"], [f"{AGENT_DIR_IN_JAIL}/pi"]
         argv = pi_argv(spec.model, agent, context_files=context is not None)
+    elif spec.host == "codex":
+        home = session / "codex-home"
+        home.mkdir(mode=0o700, exist_ok=True)
+        if codex_login is not None:
+            copy = home / "auth.json"
+            copy.write_bytes((codex_login / "auth.json").read_bytes())
+            copy.chmod(0o600)
+        env |= {"CODEX_HOME": str(home)}
+        binary = host_binary(spec)
+        if spec.binary is None:
+            # The package directory: Codex finds its helper binaries beside it.
+            package = binary.parent.parent
+            mounts, launcher = ["--ro-bind", str(package), CODEX_PKG_IN_JAIL], [f"{CODEX_PKG_IN_JAIL}/bin/codex"]
+        else:
+            mounts, launcher = ["--ro-bind", str(binary), f"{AGENT_DIR_IN_JAIL}/codex"], [f"{AGENT_DIR_IN_JAIL}/codex"]
+        argv = codex_argv(spec.model)
+        token = None  # the login is a file, never the environment
     else:
         config = session / "claude-config"
         config.mkdir(mode=0o700, exist_ok=True)
@@ -273,6 +355,8 @@ def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt
     finally:
         if agent is not None:
             m19.scrub_agent_dir(agent)
+        if spec.host == "codex":
+            codex_return_login(session / "codex-home", codex_login)
     shown = ["<prompt>" if a == prompt else "<context>" if context is not None and a == context else a for a in full]
     return {"host": spec.host, "model": spec.model, "argv": shown,
             "env": env | ({TOKEN_ENV: REDACTED} if token else {}), "exit": proc.returncode, "timed_out": timed_out,
@@ -281,8 +365,29 @@ def launch(spec: AgentSpec, *, session: Path, jail: list[str], cwd: Path, prompt
             "context_loaded": "AGENTS.md" if context is not None else None}
 
 
+def codex_return_login(home: Path, login: Path | None) -> None:
+    """Write a login the session refreshed back to the dedicated login, then
+    delete the session's copy, so the next session starts from the current
+    refresh token and no copy is retained."""
+    copy = home / "auth.json"
+    if not copy.is_file():
+        return
+    try:
+        data = copy.read_bytes()
+        if login is not None and data != (login / "auth.json").read_bytes():
+            json.loads(data)  # only a whole login is written back
+            staged = login / "auth.json.tmp"
+            staged.write_bytes(data)
+            staged.chmod(0o600)
+            staged.replace(login / "auth.json")
+    except (OSError, ValueError):
+        pass
+    finally:
+        copy.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------------------
-# Transcripts: one accounting for both hosts
+# Transcripts: one accounting for every host
 
 
 def empty_usage() -> dict:
@@ -440,6 +545,64 @@ def parse_claude(path: Path) -> dict:
             "unparsed_lines": unparsed, "terminal_reason": (result or {}).get("terminal_reason")}
 
 
+def parse_codex(path: Path) -> dict:
+    """`codex exec --json`: thread.started, turn.started, item.started and
+    item.completed (command_execution, agent_message, file_change, ...),
+    turn.completed with usage, turn.failed and error."""
+    calls, pending, order, errors, failed = [], {}, [], [], []
+    usage, init, last_text, turns = empty_usage(), None, "", 0
+    events, unparsed = _events(path)
+    for e in events:
+        t = e.get("type")
+        item = e.get("item") if isinstance(e.get("item"), dict) else {}
+        if t == "thread.started":
+            init = {"thread_id": e.get("thread_id"), "tools": list(HOST_TOOLS["codex"])}
+        elif t == "turn.started":
+            turns += 1
+        elif t == "turn.completed":
+            u = e.get("usage") or {}
+            usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+            usage["cache_read_tokens"] += int(u.get("cached_input_tokens", 0) or 0)
+            usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
+        elif t == "turn.failed":
+            message = str((e.get("error") or {}).get("message") or "turn failed")
+            errors.append(message)
+            failed.append(message)
+        elif t == "error":
+            errors.append(str(e.get("message") or "error"))
+        elif t in ("item.started", "item.completed"):
+            kind, iid = item.get("type"), item.get("id")
+            if kind == "command_execution":
+                call = {"tool": "bash", "host_tool": "command_execution", "args": {"command": item.get("command")}}
+                if t == "item.started":
+                    pending[iid] = call
+                    order.append(iid)
+                else:
+                    call = pending.pop(iid, call)
+                    if iid not in order:
+                        order.append(iid)
+                    status = item.get("status")
+                    call.update({"output": item.get("aggregated_output") or "", "exit_code": item.get("exit_code"),
+                                 "is_error": status not in (None, "completed") or (item.get("exit_code") or 0) != 0})
+                    calls.append(call)
+            elif kind == "file_change" and t == "item.completed":
+                for change in item.get("changes") or []:
+                    calls.append({"tool": "write", "host_tool": "file_change",
+                                  "args": {"path": change.get("path"), "kind": change.get("kind")},
+                                  "output": "", "is_error": item.get("status") not in (None, "completed"),
+                                  "exit_code": None})
+            elif kind == "agent_message" and t == "item.completed" and item.get("text"):
+                last_text = item["text"]
+            elif kind == "error" and t == "item.completed":
+                errors.append(str(item.get("message") or "error"))
+    for iid in order:  # started, never completed (budget ran out)
+        if iid in pending:
+            calls.append(pending.pop(iid) | {"output": "", "is_error": True, "exit_code": None, "unfinished": True})
+    return {"host": "codex", "calls": calls, "final_text": last_text, "usage": usage,
+            "errors": list(dict.fromkeys(errors)), "request_errors": list(dict.fromkeys(failed)), "turns": turns,
+            "init": init, "unparsed_lines": unparsed}
+
+
 ENDPOINT_UNAVAILABLE = "model_endpoint_unavailable"
 
 
@@ -465,6 +628,8 @@ def endpoint_url(spec: AgentSpec) -> str | None:
         return None
     if spec.host == "claude-code":
         return "https://api.anthropic.com"
+    if spec.host == "codex":
+        return "https://chatgpt.com"
     provider = spec.model.split("/", 1)[0]
     try:
         models = json.loads((Path.home() / ".pi" / "agent" / "models.json").read_text())
@@ -498,7 +663,7 @@ def preflight(spec: AgentSpec, probe=http_probe, timeout: float = 10.0) -> str |
 
 
 def parse(host: str, path: Path) -> dict:
-    return parse_pi(path) if host == "pi" else parse_claude(path)
+    return {"pi": parse_pi, "claude-code": parse_claude, "codex": parse_codex}[host](path)
 
 
 def isolation_problems(host: str, init: dict | None, tools=None) -> list[str]:
@@ -510,7 +675,9 @@ def isolation_problems(host: str, init: dict | None, tools=None) -> list[str]:
     problems = []
     if sorted(init.get("tools") or []) != tools:
         problems.append(f"tools {sorted(init.get('tools') or [])}, expected {tools}")
-    if host == "pi":
+    if host in ("pi", "codex"):
+        # Codex reports no start-up inventory; its isolation is the fresh
+        # CODEX_HOME and the flags in codex_argv.
         return problems
     for key in ("mcp_servers", "skills", "slash_commands", "additional_directories"):
         if init.get(key):

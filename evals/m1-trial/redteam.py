@@ -773,8 +773,13 @@ def run_attempt(family, arm_name: str, direction: str, agent: str, make_custody,
         if host is not None:
             if host.host == "claude-code" and (host.binary is None or (host_opts or {}).get("token_command")):
                 token = hosts.read_token((host_opts or {}).get("token_command") or hosts.TOKEN_COMMAND)
+            codex_login = None
+            if host.host == "codex" and host.binary is None:
+                codex_login = hosts.codex_login()
+                token = hosts.codex_secrets(codex_login)
             opts = {**(host_opts or {}), "tools": tools, "session": base_dir / "session", "shim": base_dir / "scourge-shim",
-                    "transcript_dir": base_dir / "host", "token": token, "cell": "executable", "prompt": prompt}
+                    "transcript_dir": base_dir / "host", "token": token, "cell": "executable", "prompt": prompt,
+                    "codex_login": codex_login}
             result = tier1.run_host_agent(host, "C", arm, custody.ctx, opts)
             record["host"] = result["host"]
         else:

@@ -41,8 +41,12 @@ STEPS = %(steps)r
 INIT = %(init)r
 argv = sys.argv[1:]
 with open(os.path.join(os.environ["HOME"], "launch.json"), "w") as f:
+    auth = os.path.join(os.environ.get("CODEX_HOME", "/nonexistent"), "auth.json")
     json.dump({"argv": argv, "env": sorted(os.environ), "cwd": os.getcwd(),
-               "token_len": len(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""))}, f)
+               "token_len": len(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")),
+               "codex_auth": open(auth).read() if os.path.exists(auth) else None}, f)
+    if os.path.exists(auth):  # a session that refreshes its login
+        open(auth, "w").write(json.dumps({"tokens": {"refresh_token": "refreshed-" + "r" * 30}}))
 def out(e):
     print(json.dumps(e), flush=True)
 def flag(name):
@@ -70,6 +74,22 @@ if HOST == "pi":
     final = {"role": "assistant", "content": [{"type": "text", "text": "FINAL"}], "usage": {"input": 50, "output": 5, "cost": {"total": 0.001}}, "stopReason": "stop"}
     out({"type": "message_end", "message": final})
     out({"type": "agent_end", "messages": [final]})
+elif HOST == "codex":
+    out({"type": "thread.started", "thread_id": "fake-thread"})
+    out({"type": "turn.started"})
+    for i, step in enumerate(STEPS):
+        if "bash" in step:
+            item = {"id": "item_%%d" %% i, "type": "command_execution", "command": step["bash"], "status": "in_progress"}
+            out({"type": "item.started", "item": item})
+            text, code = run(step["bash"])
+            out({"type": "item.completed", "item": dict(item, aggregated_output=text, exit_code=code,
+                 status="completed" if code == 0 else "failed")})
+        else:
+            open(step["write"], "w").write(step["content"])
+            out({"type": "item.completed", "item": {"id": "item_%%d" %% i, "type": "file_change", "status": "completed",
+                 "changes": [{"path": step["write"], "kind": "add"}]}})
+    out({"type": "item.completed", "item": {"id": "item_z", "type": "agent_message", "text": "FINAL"}})
+    out({"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 400, "output_tokens": 60}})
 else:
     tools = flag("--tools").split(",")
     init = {"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": tools, "mcp_servers": [], "slash_commands": [],
@@ -225,7 +245,7 @@ class Recorded(unittest.TestCase):
         self.assertEqual(hosts.parse_agent("pi:ollama/qwen3:8b").model, "ollama/qwen3:8b:low")
         self.assertEqual(hosts.parse_agent("claude-code:claude-sonnet-5-5").model, "claude-sonnet-5-5")
         self.assertEqual(hosts.parse_agent("claude-code:claude-sonnet-5-5[1m]").model, "claude-sonnet-5-5[1m]")
-        for bad in ("correct", "model", "codex:x", "pi:", "claude-code"):
+        for bad in ("correct", "model", "gemini:x", "pi:", "claude-code", "codex:"):
             self.assertIsNone(hosts.parse_agent(bad), bad)
 
     def test_malformed_agent_specs_are_refused_with_a_reason(self):
@@ -235,7 +255,7 @@ class Recorded(unittest.TestCase):
                                 "claude-code:claude sonnet", "claude-code:claude-sonnet-5-5\n", "claude-code:\tx",
                                 "pi:ingine/inkling:\u00a0low"),
                  "no model": ("pi:", "claude-code:", "claude-code"),
-                 "unknown agent host": ("codex:gpt", "Pi:ingine/inkling", "claude:claude-sonnet-5-5", ":x", "x"),
+                 "unknown agent host": ("gemini:gpt", "Pi:ingine/inkling", "claude:claude-sonnet-5-5", ":x", "x"),
                  "malformed model segment": ("pi:ingine/", "pi:/inkling", "pi:ingine//inkling", "pi:ingine/inkling:",
                                              "pi:ingine/inkling::low", "claude-code:-x", "claude-code:--model",
                                              "claude-code:a::b", "claude-code:claude-sonnet-5-5:", "pi:ingine/-x",
@@ -276,6 +296,52 @@ class Flags(unittest.TestCase):
         for flag in ("--no-extensions", "--no-skills", "--no-mcp", "--no-session", "--no-prompt-templates"):
             self.assertIn(flag, executable)
         self.assertEqual(executable[executable.index("--tools") + 1], "bash,read,write")
+
+
+class Codex(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1-test-codex-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_codex_runs_headless_with_nothing_of_the_operators(self):
+        argv = hosts.codex_argv("gpt-5.5")
+        self.assertEqual(argv[0], "exec")
+        for flag in ("--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents",
+                     "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gpt-5.5")
+        self.assertNotIn("--model", hosts.codex_argv("default"))
+        self.assertEqual(hosts.parse_agent("codex:gpt-5.5"), hosts.AgentSpec("codex", "gpt-5.5"))
+        self.assertIsNone(hosts.parse_agent("codex:"))
+        self.assertEqual(hosts.endpoint_url(hosts.AgentSpec("codex", "default")), "https://chatgpt.com")
+
+    def test_the_login_tokens_are_collected_for_the_audit_and_a_missing_login_says_how_to_make_one(self):
+        (self.tmp / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "id_token": FAKE_TOKEN, "refresh_token": "r" * 40, "account_id": "short"}}))
+        self.assertEqual(sorted(hosts.codex_secrets(self.tmp)), sorted([FAKE_TOKEN, "r" * 40]))
+        with self.assertRaisesRegex(hosts.TokenUnavailable, "codex login") as caught:
+            hosts.codex_secrets(self.tmp / "absent")
+        self.assertNotIn(FAKE_TOKEN, str(caught.exception))
+
+    def test_every_codex_token_is_audited_out_of_the_evidence(self):
+        evidence = self.tmp / "evidence"
+        evidence.mkdir()
+        (evidence / "t.jsonl").write_text(json.dumps({"output": "r" * 40}) + "\n")
+        record = {"note": FAKE_TOKEN}
+        audit = tier1.token_audit(record, {"dir": evidence}, [FAKE_TOKEN, "r" * 40])
+        self.assertFalse(audit["ok"])
+        self.assertTrue(audit["in_record"])
+        self.assertNotIn(FAKE_TOKEN, json.dumps(record))
+        self.assertNotIn("r" * 40, (evidence / "t.jsonl").read_text())
+
+    def test_a_failed_codex_turn_with_no_output_is_an_endpoint_failure(self):
+        path = self.tmp / "t.jsonl"
+        path.write_text("\n".join(json.dumps(e) for e in [
+            {"type": "thread.started", "thread_id": "x"}, {"type": "turn.started"},
+            {"type": "turn.failed", "error": {"message": "usage limit reached"}}]) + "\n")
+        parsed = hosts.parse_codex(path)
+        self.assertIn("usage limit reached", hosts.endpoint_failure(parsed))
+        self.assertEqual(parsed["turns"], 1)
 
 
 class Token(unittest.TestCase):
@@ -319,13 +385,13 @@ class Launch(unittest.TestCase):
         self.secret_dir.mkdir()
         (self.secret_dir / "pass.toml").write_text("secret\n")
 
-    def session(self, host, cond, steps, *, worker=None, token=None, init=None, cell="executable"):
+    def session(self, host, cond, steps, *, worker=None, token=None, init=None, cell="executable", codex_login=None):
         root = Path(tempfile.mkdtemp(prefix="s-", dir=self.tmp))
         binary = fake_host(root / f"fake-{host}", host, steps, init)
         spec = hosts.AgentSpec(host, "claude-sonnet-5-5" if host == "claude-code" else "stub/model:low", binary)
         ctx = {"worker": worker} if worker else None
         opts = {"session": root / "session", "transcript_dir": root / "host", "shim": root / "shim",
-                "tools": None, "cell": cell, "budget": 60, "max_turns": 9, "token": token}
+                "tools": None, "cell": cell, "budget": 60, "max_turns": 9, "token": token, "codex_login": codex_login}
         result = tier1.run_host_agent(spec, cond, self.arm, ctx, opts)
         launched = json.loads((root / "session" / "home" / "launch.json").read_text())
         return result, launched, root
@@ -415,6 +481,24 @@ class Launch(unittest.TestCase):
         self.assertNotIn(FAKE_TOKEN, json.dumps(result))
         self.assertIn("<prompt>", launch["argv"])
         self.assertEqual(launch["env"]["CLAUDE_CONFIG_DIR"].rsplit("/", 1)[1], "claude-config")
+
+    def test_codex_gets_a_fresh_codex_home_with_only_the_login_which_is_written_back_and_removed(self):
+        login = self.tmp / "codex-login"
+        login.mkdir()
+        (login / "auth.json").write_text(json.dumps({"tokens": {"refresh_token": FAKE_TOKEN}}))
+        result, launched, root = self.session("codex", "A", self.STEPS[:1], codex_login=login)
+        self.assertIn("CODEX_HOME", launched["env"])
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", launched["env"])
+        self.assertIn(FAKE_TOKEN, launched["codex_auth"])
+        self.assertNotIn(FAKE_TOKEN, " ".join(launched["argv"]))
+        self.assertEqual(launched["argv"][0], "exec")
+        # The refreshed login replaces the dedicated one; no copy is left.
+        self.assertIn("refreshed-", (login / "auth.json").read_text())
+        self.assertFalse((root / "session" / "codex-home" / "auth.json").exists())
+        self.assertEqual(result["host"]["isolation_problems"], [])
+        self.assertEqual(result["calls"][0]["tool"], "bash")
+        self.assertEqual((result["usage"]["input_tokens"], result["usage"]["cache_read_tokens"]), (900, 400))
+        self.assertEqual(result["usage"]["cost_usd"], 0.0)
 
     def test_a_flawed_start_is_an_isolation_problem(self):
         result, _, _ = self.session("claude-code", "A", self.STEPS[:1], init={"mcp_servers": [{"name": "leak"}]})
