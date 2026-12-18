@@ -44,6 +44,11 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json", "std"] }
 uuid = "=1.29.3"
 
+# opt-level 1 halves the test run (~30s -> ~15s under nextest) and makes
+# incremental rebuilds faster too (~17s -> ~10s); a cold build costs ~15s more.
+[profile.dev]
+opt-level = 1
+
 # The isolated-tier qualification record hashes the `scourge` executable
 # (bn-3pfw); an unoptimised SHA-256 over a debug binary takes seconds.
 [profile.dev.package.sha2]

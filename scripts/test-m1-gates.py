@@ -51,9 +51,9 @@ def validate_registration(recipes):
     ):
         if ["just", required] not in check:
             raise ValueError(f"just check is missing {required}")
-    for flag in ("--all-targets", "--doc"):
+    for runner, flag in ((["cargo", "nextest", "run"], "--all-targets"), (["cargo", "test"], "--doc")):
         if not any(
-            line[:2] == ["cargo", "test"] and {flag, "--workspace", "--locked"} <= set(line)
+            line[:len(runner)] == runner and {flag, "--workspace", "--locked"} <= set(line)
             for line in test
         ):
             raise ValueError(f"just test is missing the workspace {flag} suite")

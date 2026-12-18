@@ -1,6 +1,9 @@
 # Fast local suite. The host qualification lanes are listed in docs/m1-checks.md.
+# Tests run under cargo-nextest, one process per test: under plain `cargo test`
+# scourge-core's unit tests slow each other down in one process (~290s vs ~30s).
+# nextest does not run doc tests, so those stay on cargo test.
 test:
-    cargo test --workspace --all-targets --locked
+    cargo nextest run --workspace --all-targets --locked --no-fail-fast
     cargo test --workspace --doc --locked
     just broker-transport-check
     python3 -B fixtures/contracts/evidence/run.py --self-test
@@ -12,8 +15,10 @@ test:
 # from the worker (bn-3qi8) run directly, as the operator runs them.
 # response_process renders in-process and spawns no CLI, so it has nothing to
 # route. broker_process compares bytes; broker_refusal_process pins refusals.
+# Selected with --workspace and a filter, not -p scourge: -p resolves
+# dependency features differently and rebuilds scourge-core and scourge.
 broker-transport-check:
-    SCOURGE_TEST_TRANSPORT=broker cargo test --locked -p scourge --test entry_process --test read_process --test workspace_process --test lead_process
+    SCOURGE_TEST_TRANSPORT=broker cargo nextest run --workspace --all-targets --locked --no-fail-fast -E 'package(scourge) & (binary(entry_process) | binary(read_process) | binary(workspace_process) | binary(lead_process))'
 
 # Run the printed isolated-tier worker setup (bn-13w6): `scourge serve` with
 # its relay, then the printed rootless, read-only, offline Podman command. The

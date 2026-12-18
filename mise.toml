@@ -3,3 +3,4 @@ _.path = ["{{config_root}}/.stack-target/debug"]
 
 [tools]
 "cargo:cargo-deny" = "0.20.2"
+"cargo:cargo-nextest" = "0.9.154"
