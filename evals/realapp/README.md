@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Real-application smoke target (M0.4.3)
 
 One unscored run per frozen A/B arm against a disposable loopback instance of a real

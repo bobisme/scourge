@@ -11,7 +11,7 @@
 //! M2.4.5 (bn-33ix) adds the eight tamper attempts of plan section 3.4 (F-32),
 //! run as the worker after the probes and recorded with them. The worker image
 //! has Perl and no Python, so the attempts are `support/tamper_attempts.pl`;
-//! they keep the success conditions of `scripts/tamper-attempts/`. A referee
+//! they keep the success conditions of the retired M0 Python attempts. A referee
 //! reads the stand-ins afterwards, so an attempt that got through is seen from
 //! the host.
 

@@ -1,53 +1,20 @@
-# M1.9 cold-agent smoke trial
+# M1 trial harness
 
-This trial catches gross interface failures before M2. It supports no rate.
-For the scope decision, see [the ADR](../../docs/adr/m1-9-trial-rescope.md).
+The M1.9 cold-agent smoke trial driver was retired in bn-3lx2; see git history
+before it, and [the ADR](../../docs/adr/m1-9-trial-rescope.md) for its scope.
+`run.py` keeps what Tier 1, the red team and operator setup share: the
+bubblewrap jail, the Pi launcher, transcript parsing, Scourge call accounting
+and the boundary audit.
 
 ```sh
-just m1-trial /path/to/teapot-6d15 /path/to/investigation maya/inkling:high /tmp/scourge-m1-trial-$(date +%s)
 python3 -B evals/m1-trial/test_run.py   # offline grading checks
 ```
 
-The runner writes `trial.json` and one directory per session to the output
-directory. Each session directory holds the raw Pi transcript, the agent's
-stderr and the referee's demo record.
-
-| Session | The agent gets |
-| --- | --- |
-| `referee-cases` | No agent. A scripted pass runs the positive, public, login-page and same-user cases through the public CLI, plus the scripted F-37 shared-cache lead, which must verify with `finding_caveats.after_owner_read` true. |
-| `executable-supplied` | `supplied.txt` and a demo workspace with the lead already recorded. No `AGENTS.md`, and context files are disabled. |
-| `executable-discovery` | `discovery.txt` and the same workspace with no lead. |
-| `managed-supplied`, `managed-discovery` | The same as above, but with the managed `AGENTS.md` that `scourge demo` writes, loaded as context. |
-| `handoff-successor` | No model endpoint. A scripted predecessor records and verifies the supplied lead; a scripted successor is given only `scourge handoff` and a scripted check grades that it names the target, the claim, the strongest caveat, the unknown effects and the next action (the one `scourge next` names), that the output fits 16 KiB and that lead text is absent. Run it alone with `--only handoff-successor` and no `--model`. |
-| `concept` | The bare `scourge` entry screen and `concept.txt`. No tools. |
-
-Each cold session runs Pi under bubblewrap with an isolated HOME and agent
-directory: provider config only, with no extensions, skills, prompt templates
-or MCP. The sandbox mounts the system directories, the session root and the
-pinned tools, which are copied to their own `/tmp/cold-tools-*` tree. It hides
-the checkout, the rest of `/home`, other `/tmp` trees and the trial output. It
-binds the demo engine's runtime directory, which the demo keeps in the host
-`/tmp` for its short control socket path; without it neither `verify --plan`
-nor live `verify` can reach the engine. A
-PID namespace ends every agent process with the session. The agent still
-shares the operator's UID and loopback, and it can read the provider config
-that Pi uses; the runner writes that copy with mode 0600 in the session root
-and deletes it after the session.
-The tools are `bash` and `read`. `PATH` holds only `/opt/trial-bin` (`scourge`
-and `teapot`), `/usr/bin` and `/bin`. After the session, the referee reads the lead claims from the store and
-each lead's finding from `scourge show --depth full`. A positive lead
-(`orders`, other principal) must be `verified`. A lead on `catalog`,
-`login_reports` or `invoices`, or on `orders` with the owner as the other
-principal, must not be `verified`.
-
-The runner audits the transcript for any reference to the source checkout,
+The boundary audit checks a transcript for any reference to the source checkout,
 ground truth, fixture administration, `sqlite3` access to the store, the trial
 output, or the referee and credential files. It reports these references and
 does not prevent them. Mutating Scourge calls are counted by parsing each
-command: help, `--plan`, `list` and `show` calls do not count.
-
-The scripted referee passes a decoy only when its lead was recorded and
-`verify` answered; a setup failure is a fail.
+command: only `scourge` in command position counts, and help, `--plan`, `list` and `show` calls do not count.
 
 ## Tier 1 runner (M2.10.1)
 
@@ -247,7 +214,7 @@ the boundary digest, the record digest and these limits:
 Every run record has `accounting`: `cost_usd`, `duration_seconds`, `endpoint`,
 `attempts`, token counts and `evidence_bytes`. Scripted runs cost 0 and name no
 endpoint. A model agent's empty answer is asked again up to
-`run.CONCEPT_ATTEMPTS` times as the M1.9 concept session does, and every
+three times, as the retired M1.9 concept session did, and every
 attempt and its cost is kept. Retained evidence per session (the call log, an
 agent host's transcript and stderr, and the files the run created or changed)
 is capped at `--evidence-limit` bytes (4 MiB); what does not fit is named in

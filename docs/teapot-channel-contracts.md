@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Teapot send channel observations
 
 Run `python3 scripts/channel-contracts.py --binary /absolute/path/to/teapot`.

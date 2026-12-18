@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Stack inventory
 
 `inventory.json` is a snapshot of this machine, not a lockfile. It records the

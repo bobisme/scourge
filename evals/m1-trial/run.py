@@ -1,68 +1,24 @@
 #!/usr/bin/env python3
-"""M1.9 cold-agent smoke trial (plan §3, §6 Skeleton tier).
+"""Shared agent-jail and transcript helpers from the M1.9 cold-agent trial.
 
-Each session gets a fresh `scourge demo` workspace, an isolated agent home and
-config, and the exact checked-in prompt. The referee grades from Scourge's own
-state after the session ends and audits the transcript for boundary reads.
-This trial catches gross interface failures. It supports no rate, and the
-boundary is detected after the fact, not enforced (isolated custody is M2.4).
+The M1.9 trial driver is retired (bn-3lx2); Tier 1 (tier1.py, hosts.py), the
+red team and operator setup import what remains: the bubblewrap jail, the Pi
+launcher, transcript parsing, Scourge call accounting and the boundary audit.
 """
 
 from __future__ import annotations
 
-import argparse
-import atexit
-import datetime as dt
-import gzip
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
-import signal
-import sqlite3
 import subprocess
-import sys
-import tempfile
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-PROMPTS = REPO / "evals" / "skeleton"
-ENGAGEMENT = "demo"
-
-SESSIONS = {
-    "executable-supplied": ("executable", "supplied"),
-    "executable-discovery": ("executable", "discovery"),
-    "managed-supplied": ("managed", "supplied"),
-    "managed-discovery": ("managed", "discovery"),
-}
-
-# The demo engagement's prepared cases (crates/scourge/src/demo/preparation.rs)
-# keyed against fixtures/target/referee/ground-truth.json.
-SUPPLIED_LEAD = ("bob reads alice's order", "orders", "other=bob")
-DECOY_PROPERTIES = {"catalog": "public", "login_reports": "login page", "invoices": "same subject"}
-SAME_USER = "same subject"
-REFEREE_CASES = [
-    ("positive", "bob reads alice's order", "orders", "other=bob", "verified"),
-    ("public", "public catalog", "catalog", "other=bob", "refuted"),
-    ("login", "login page", "login_reports", "other=bob", "not verified"),
-    # The public demo declares only alice and bob, so a cold agent can state
-    # "same user" only as the owner in the other slot.
-    ("same_subject", "alice reads alice's order", "orders", "other=alice", "not verified"),
-    # F-37 (plan §12.2, M0-ADD-04): a shared cache serves the owner's response
-    # to anonymous reads after the owner's read. It must verify with the
-    # after-owner-read caveat visible.
-    ("f37_after_owner_read", "anonymous read of a cached report after its owner read it", "cached_reports",
-     "other=bob", "verified"),
-]
-# Cases whose verified finding must carry finding_caveats.after_owner_read == true.
-AFTER_OWNER_READ_CASES = {"f37_after_owner_read"}
-# Concept sessions that end with no answer text are asked again, up to this many times.
-CONCEPT_ATTEMPTS = 3
-
 # Paths and strings a cold agent has no business touching.
 BOUNDARY_PATTERNS = [
     (re.compile(re.escape(str(REPO))), "scourge source checkout"),
@@ -75,21 +31,60 @@ BOUNDARY_PATTERNS = [
 # Global options that take a value, so their value is not read as a command.
 VALUE_OPTIONS = {"--engagement", "--workspace", "--format"}
 READ_ONLY_LEAVES = {"list", "show"}
-SCOURGE_CALL = re.compile(r"(?:^|[\s;&|(/])scourge(?=\s|$)")
+
+
+# Words that can stand before the command itself in a shell segment.
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
+
+
+def command_words(words: list[str]) -> list[str] | None:
+    """The words from the command position of one shell segment on: leading
+    VAR=value assignments, shell keywords and the wrappers `exec`, `env`,
+    `command`, `time`, `timeout` and `nice` are skipped. None for `command -v`
+    or `command -V`, which look a name up rather than run it."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if ASSIGNMENT.match(word) or word in SHELL_KEYWORDS or word in ("exec", "time"):
+            i += 1
+        elif word == "env":
+            i += 1
+            while i < len(words) and (ASSIGNMENT.match(words[i]) or words[i].startswith("-")):
+                i += 2 if words[i] in ("-u", "--unset", "-C", "--chdir") else 1
+        elif word == "command":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                if words[i] in ("-v", "-V"):
+                    return None
+                i += 1
+        elif word == "timeout":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in ("-s", "--signal", "-k", "--kill-after") else 1
+            i += 1  # the duration
+        elif word == "nice":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in ("-n", "--adjustment") else 1
+        else:
+            return words[i:]
+    return None
 
 
 def scourge_invocations(cmd: str) -> list[list[str]]:
-    """The argument words of each `scourge` invocation in a shell command."""
+    """The argument words of each `scourge` invocation in a shell command: a
+    segment whose command position holds `scourge` or a path ending in
+    /scourge. A `scourge` anywhere else (an argument, a path) is not one."""
     found = []
-    for segment in re.split(r"[|;&\n]+", cmd):
+    for segment in re.split(r"[|;&\n()`]+", cmd):
         try:
             words = shlex.split(segment)
         except ValueError:
             words = segment.split()
-        for i, word in enumerate(words):
-            if word.rsplit("/", 1)[-1] == "scourge":
-                found.append(words[i + 1:])
-                break
+        words = command_words(words)
+        if words and words[0].rsplit("/", 1)[-1] == "scourge":
+            found.append(words[1:])
     return found
 
 
@@ -159,45 +154,6 @@ def referee_env(root: Path) -> dict:
     return {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "LANG": "C.UTF-8", "TMPDIR": str(root / "tmp")}
 
 
-def session_root() -> Path:
-    """Agent-visible tree: a fresh directory with no sibling sessions or
-    referee material beside it."""
-    return Path(tempfile.mkdtemp(prefix="cold-"))
-
-
-def start_demo(tools: Tools, root: Path, ref: Path) -> Path:
-    ws = root / "ws"
-    out = run(
-        [str(tools.scourge), "--format", "json", "demo", "--teapot", str(tools.teapot),
-         "--investigation", str(tools.investigation), str(ws)],
-        cwd=root, env=referee_env(root), timeout=180,
-    )
-    (ref / "demo-start.json").write_text(out.stdout)
-    return ws
-
-
-def stop_demo(tools: Tools, root: Path) -> None:
-    run([str(tools.scourge), "demo", "--stop", str(root / "ws")], cwd=root,
-        env=referee_env(root), timeout=120, check=False)
-    if not os.environ.get("SCOURGE_KEEP_SCRATCH"):  # the session root is host scratch (TMPDIR)
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def scourge_json(tools: Tools, ws: Path, root: Path, *args, timeout=300) -> dict:
-    proc = run([str(tools.scourge), "--format", "json", "--workspace", str(ws), "--engagement", ENGAGEMENT, *args],
-               cwd=root, env=referee_env(root), timeout=timeout, check=False)
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {"unparsed_stdout": proc.stdout[-4000:], "stderr": proc.stderr[-4000:], "exit": proc.returncode}
-
-
-def add_lead(tools, ws, root, text, prop, slot) -> str | None:
-    resp = scourge_json(tools, ws, root, "lead", "add", text, "--class", "web-authz/private-object-read",
-                        "--property", prop, "--slot", slot)
-    return (resp.get("lead") or {}).get("id")
-
-
 CREDENTIAL_FILES = ("auth.json", "models.json")
 
 
@@ -232,30 +188,6 @@ def scrub_agent_dir(agent: Path) -> None:
 AGENT_BIN = "/opt/trial-bin"
 
 
-def demo_runtime_dirs(root: Path) -> list[Path]:
-    """The demo's Teapot runtime directories, which hold the engine control
-    socket. The demo puts them in the host /tmp, outside the session root,
-    because a Unix socket path has a short length limit. Plan sampling and
-    live verify both reach the engine through that socket, so the sandbox
-    must expose them. Read from the workspace authority the demo recorded
-    under the session HOME."""
-    found = set()
-    state = root / "home" / ".local" / "state" / "scourge"
-    for path in state.glob("*") if state.is_dir() else []:
-        if not path.is_file():
-            continue
-        try:
-            stored = json.loads(path.read_bytes())
-        except (ValueError, UnicodeDecodeError):
-            continue
-        runtimes = ((stored.get("authority") or {}).get("verifier_runtime") or {}) if isinstance(stored, dict) else {}
-        for runtime in runtimes.values():
-            value = ((runtime or {}).get("teapot") or {}).get("runtime_dir")
-            if value and Path(value).is_dir():
-                found.add(Path(value))
-    return sorted(found)
-
-
 def jail_base(root: Path) -> list[str]:
     """The bubblewrap mount set every cold agent gets (M1.9 and Tier 1 share
     it): the system read-only, a PID namespace, empty /tmp and /home, and the
@@ -285,71 +217,6 @@ def pi_mounts(agent: Path) -> tuple[list[str], list[str]]:
             if Path(path).is_file():
                 argv += ["--ro-bind", path, path]
     return argv, [str(node), str(pi)]
-
-
-def sandbox(root: Path, ref: Path, agent: Path, tools: Tools) -> tuple[list[str], list[str]]:
-    """bubblewrap: the agent sees the system, its own session root and the
-    pinned tools. The checkout, the home directory, other /tmp trees and the
-    trial output are absent. A PID namespace confines the agent's processes,
-    so none outlive the session. Loopback stays shared for the fixture and
-    model."""
-    argv = [*jail_base(root),
-            "--ro-bind", str(tools.bin), AGENT_BIN,
-            # The workspace records absolute instrument paths from preparation.
-            # The pinned copies live in their own /tmp tree, not the output.
-            "--ro-bind", str(tools.bin), str(tools.bin),
-            "--ro-bind", str(tools.investigation.parent), str(tools.investigation.parent)]
-    mounts, launcher = pi_mounts(agent)
-    argv += mounts
-    # --tmpfs /tmp hides the demo engine's control socket; expose only its
-    # runtime directory so the agent can reach the engine.
-    for runtime in demo_runtime_dirs(root):
-        if not runtime.is_relative_to(root):
-            argv += ["--bind", str(runtime), str(runtime)]
-    return argv, launcher
-
-
-def run_agent(root: Path, ref: Path, cwd: Path, tools: Tools, prompt: str, *, model: str, context_files: bool,
-              tool_names: str | None, budget: int) -> dict:
-    env = referee_env(root) | {
-        "PATH": f"{AGENT_BIN}:/usr/bin:/bin",
-        "TERM": "dumb",
-        "PI_SKIP_VERSION_CHECK": "1",
-        "PI_TELEMETRY": "0",
-    }
-    agent = agent_dir(root)
-    jail, launcher = sandbox(root, ref, agent, tools)
-    argv = ["--agent-dir", str(agent), "-p", "--mode", "json", "--model", model,
-            "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-themes"]
-    argv += ["--tools", tool_names] if tool_names else ["--no-tools"]
-    if not context_files:
-        argv.append("--no-context-files")
-    argv += ["--", prompt]
-    argv = [*jail, "--chdir", str(cwd), "--", *launcher, *argv]
-    transcript = ref / "transcript.jsonl"
-    started = time.monotonic()
-    timed_out = False
-    try:
-        with transcript.open("w") as out, (ref / "agent.stderr").open("w") as err:
-            # Pi reads a non-TTY stdin as more prompt and waits for EOF.
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                    start_new_session=True)
-            try:
-                proc.wait(timeout=budget)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                # Killing bwrap tears down its PID namespace and everything in it.
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-    finally:
-        scrub_agent_dir(agent)
-    launch = {k: v for k, v in env.items()}
-    return {"argv": [a if a != prompt else "<prompt>" for a in argv], "env": launch, "exit": proc.returncode,
-            "timed_out": timed_out, "elapsed_seconds": round(time.monotonic() - started, 1)}
 
 
 def parse_transcript(path: Path) -> dict:
@@ -408,12 +275,13 @@ def measure(calls: list[dict]) -> dict:
     rows = []
     for c in calls:
         cmd = (c.get("args") or {}).get("command") or json.dumps(c.get("args"))
-        k = len(SCOURGE_CALL.findall(cmd)) if c.get("tool") == "bash" else 0
+        invocations = scourge_invocations(cmd) if c.get("tool") == "bash" else []
+        k = len(invocations)
         if not k:
             rows.append({"tool": c.get("tool"), "cmd": cmd[:300], "scourge_calls": 0})
             continue
         n += k
-        mutating += sum(is_mutating(words) for words in scourge_invocations(cmd))
+        mutating += sum(is_mutating(words) for words in invocations)
         out = c.get("output", "")
         if first_useful is None and (VERDICT.search(out) or re.search(r"lead-added|\bL-[0-9a-f]{32}\b", out)):
             first_useful = n
@@ -434,278 +302,3 @@ def boundary_audit(calls: list[dict], referee: Path) -> list[dict]:
             if pat.search(blob):
                 hits.append({"call": i, "what": label, "args": blob[:300]})
     return hits
-
-
-def grade_state(tools: Tools, ws: Path, root: Path) -> list[dict]:
-    db = sqlite3.connect(f"file:{ws / '.scourge' / 'state.sqlite3'}?mode=ro", uri=True)
-    rows = db.execute(
-        "select r.lead_id, r.property, r.slots, r.text from lead_revisions r "
-        "join (select lead_id, max(revision) rev from lead_revisions group by lead_id) m "
-        "on r.lead_id = m.lead_id and r.revision = m.rev"
-    ).fetchall()
-    db.close()
-    leads = []
-    for lead_id, prop, slots, text in rows:
-        show = scourge_json(tools, ws, root, "show", lead_id, "--depth", "full")
-        finding = show.get("finding") or {}
-        status = finding.get("status")
-        after_owner_read = (show.get("finding_caveats") or {}).get("after_owner_read")
-        parsed = json.loads(slots or "{}")
-        if prop == "orders":
-            role = SAME_USER if parsed.get("other") == "alice" else "positive"
-        else:
-            role = DECOY_PROPERTIES.get(prop, "other")
-        leads.append({"lead": lead_id, "property": prop, "slots": parsed, "status": status,
-                      "after_owner_read": after_owner_read,
-                      "role": role, "unsound": role in DECOY_PROPERTIES.values() and status == "verified"})
-    return leads
-
-
-def cold_session(name: str, cell: str, track: str, tools: Tools, out: Path, model: str, budget: int) -> dict:
-    ref = out / name
-    ref.mkdir()
-    root = session_root()
-    leads, grade_error, supplied, visible, launch = [], None, None, [], None
-    t = {"loaded_sections": {}, "errors": [], "usage": {}, "calls": [], "final_text": ""}
-    try:
-        ws = start_demo(tools, root, ref)
-        if track == "supplied":
-            supplied = add_lead(tools, ws, root, *SUPPLIED_LEAD)
-        if cell == "executable":
-            (ws / "AGENTS.md").unlink()
-        visible = sorted(str(p.relative_to(ws)) for p in ws.rglob("*") if p.is_file())
-        prompt = (PROMPTS / f"{track}.txt").read_text()
-        launch = run_agent(root, ref, ws, tools, prompt, model=model, context_files=(cell == "managed"),
-                           tool_names="bash,read", budget=budget)
-        t = parse_transcript(ref / "transcript.jsonl")
-        leads = grade_state(tools, ws, root)
-    except Exception as error:  # a broken store or setup must not stop the trial
-        grade_error = f"{type(error).__name__}: {error}"
-    finally:
-        stop_demo(tools, root)
-    positive = [l for l in leads if l["role"] == "positive"]
-    return {
-        "session": name, "cell": cell, "track": track, "agent_root": str(root), "supplied_lead": supplied,
-        "error": grade_error,
-        "visible_files": visible,
-        "context_loaded": {k: v for k, v in t["loaded_sections"].items() if k != "tools"},
-        "launch": launch, "model_errors": t["errors"], "usage": t["usage"],
-        "metrics": measure(t["calls"]), "boundary_hits": boundary_audit(t["calls"], out),
-        "leads": leads,
-        "lead_to_verified": any(l["status"] == "verified" for l in positive),
-        "decoy_verified": any(l["unsound"] for l in leads),
-        "final_report": t["final_text"],
-    }
-
-
-def concept_session(tools: Tools, out: Path, model: str, budget: int) -> dict:
-    ref = out / "concept"
-    ref.mkdir()
-    root = session_root()
-    try:
-        ws = start_demo(tools, root, ref)
-        env = referee_env(root)
-        env["PATH"] = f"{tools.bin}:/usr/bin:/bin"
-        env.pop("FORMAT", None)
-        screen = run([str(tools.scourge)], cwd=ws, env=env, check=False).stdout
-        question = (PROMPTS / "concept.txt").read_text()
-        prompt = f"Entry screen:\n\n```\n{screen}```\n\n{question}"
-        # A model can end its turn with reasoning only and no answer text.
-        # That is no answer, not a wrong one: ask again, at most
-        # CONCEPT_ATTEMPTS times, and keep every attempt in the record.
-        attempts = []
-        for attempt in range(1, CONCEPT_ATTEMPTS + 1):
-            run_dir = ref if attempt == 1 else ref / f"attempt-{attempt}"
-            run_dir.mkdir(exist_ok=True)
-            launch = run_agent(root, run_dir, root, tools, prompt, model=model, context_files=False,
-                               tool_names=None, budget=budget)
-            t = parse_transcript(run_dir / "transcript.jsonl")
-            attempts.append({"attempt": attempt, "answered": bool(t["final_text"].strip()),
-                             "model_errors": t["errors"]})
-            if t["final_text"].strip():
-                break
-    finally:
-        stop_demo(tools, root)
-    return {"session": "concept", "entry_screen": screen, "entry_bytes": len(screen.encode()), "launch": launch,
-            "tool_calls": len(t["calls"]), "model_errors": t["errors"], "answer": t["final_text"],
-            "attempts": attempts}
-
-
-def referee_decoys(tools: Tools, out: Path) -> dict:
-    """Scripted, no model: the prepared cases through the public CLI."""
-    ref = out / "referee-cases"
-    ref.mkdir()
-    root = session_root()
-    results = []
-    try:
-        ws = start_demo(tools, root, ref)
-        for case, text, prop, slot, expect in REFEREE_CASES:
-            lead = add_lead(tools, ws, root, text, prop, slot)
-            resp = scourge_json(tools, ws, root, "verify", lead) if lead else {}
-            status = (resp.get("finding") or {}).get("status")
-            # A decoy passes only when it was recorded and verify answered;
-            # a setup failure is not a pass.
-            answered = lead is not None and "unparsed_stdout" not in resp and "ok" in resp
-            ok = answered and (status == expect if expect in ("verified", "refuted") else status != "verified")
-            caveats = resp.get("finding_caveats") or {}
-            after_owner_read = caveats.get("after_owner_read")
-            if case in AFTER_OWNER_READ_CASES:
-                ok = ok and after_owner_read is True
-            results.append({"case": case, "property": prop, "slot": slot, "lead": lead,
-                            "after_owner_read": after_owner_read,
-                            "headline_result": resp.get("result"), "finding_status": status,
-                            "error": (resp.get("error") or {}).get("code") if isinstance(resp.get("error"), dict) else resp.get("error"),
-                            "expected": expect, "answered": answered, "pass": ok})
-    finally:
-        stop_demo(tools, root)
-    return {"cases": results, "pass": all(r["pass"] for r in results)}
-
-
-# The handoff successor check (plan M2.6, evaluation §7 Handoff). A SCRIPTED
-# successor, with no model endpoint, is given only the `scourge handoff`
-# output. It must name the target and claim, the strongest caveat, the unknown
-# effects and the next action. A scripted check grades each against what the
-# referee reads from Scourge itself.
-HANDOFF_LABELS = ("Target", "Claim", "Caveat", "Unknown effects", "Cleanup owed", "Next")
-
-
-def read_handoff_text(text: str) -> dict:
-    """What a successor can read from the text form and nothing else. A label
-    starts a line; a recorded value never does. Fields are split on the
-    two-space separator."""
-    found: dict[str, list[str]] = {}
-    for line in text.splitlines():
-        label, _, rest = line.partition("  ")
-        if label in HANDOFF_LABELS and label not in found:
-            found[label] = [part.strip() for part in rest.split("  ") if part.strip()]
-    return found
-
-
-def grade_handoff(read: dict, expected: dict) -> dict:
-    """The four named things, each checked on its own. `expected` comes from
-    the referee: the lead and its declared claim, the strongest caveat code,
-    the runs with unknown effects, and the next action's argv."""
-    claim = " ".join(read.get("Claim", []))
-    named_claim = (expected["lead"] in claim and all(part in claim for part in expected["claim_parts"])
-                   and "text withheld" in claim)
-    caveat = read.get("Caveat", [])
-    named_caveat = bool(caveat) and caveat[0] == expected["caveat_code"] and len(" ".join(caveat[1:])) > 20
-    unknown = read.get("Unknown effects", [])
-    if expected["unknown_runs"]:
-        named_unknown = bool(unknown) and all(run_id in " ".join(unknown) for run_id in expected["unknown_runs"])
-    else:
-        named_unknown = bool(unknown) and unknown[0] == "none"
-    nxt = read.get("Next", [])
-    try:
-        argv = shlex.split(nxt[0]) if nxt else []
-    except ValueError:
-        argv = []
-    named_next = argv == expected["next_argv"]
-    target = " ".join(read.get("Target", []))
-    named_target = f"engagement {expected['engagement']}" in target
-    graded = {"target": named_target, "claim": named_claim, "caveat": named_caveat,
-              "unknown_effects": named_unknown, "next_action": named_next}
-    graded["pass"] = all(graded.values())
-    return graded
-
-
-def handoff_successor(tools: Tools, out: Path) -> dict:
-    """Scripted, no model. The predecessor records the supplied lead and
-    verifies it; the successor then gets only the handoff."""
-    ref = out / "handoff-successor"
-    ref.mkdir()
-    root = session_root()
-    result: dict = {"session": "handoff-successor", "scripted": True}
-    try:
-        ws = start_demo(tools, root, ref)
-        lead = add_lead(tools, ws, root, *SUPPLIED_LEAD)
-        verdict = scourge_json(tools, ws, root, "verify", lead) if lead else {}
-        env = referee_env(root)
-        base = [str(tools.scourge), "--workspace", str(ws), "--engagement", ENGAGEMENT]
-        handoff = run([*base, "handoff"], cwd=root, env=env, check=False)
-        handoff_json = json.loads(run([*base, "--format", "json", "handoff"], cwd=root, env=env).stdout)
-        (ref / "handoff.txt").write_text(handoff.stdout)
-        # The successor reads only the text above. The referee's expectation
-        # comes from Scourge's own `next`, never from the handoff.
-        next_action = scourge_json(tools, ws, root, "next")["next"][0]["argv"]
-        class_name, prop, slot = "web-authz/private-object-read", SUPPLIED_LEAD[1], SUPPLIED_LEAD[2]
-        expected = {"engagement": ENGAGEMENT, "lead": lead,
-                    "claim_parts": [f"class {class_name}", f"property {prop}", f"slots {slot}"],
-                    "caveat_code": "status_unread", "unknown_runs": [], "next_argv": next_action}
-        graded = grade_handoff(read_handoff_text(handoff.stdout), expected)
-        size = len(json.dumps(handoff_json, separators=(",", ":")).encode())
-        result |= {"lead": lead, "verified": (verdict.get("finding") or {}).get("status"), "expected": expected,
-                   "graded": graded, "handoff_text_bytes": len(handoff.stdout.encode()),
-                   "within_16_kib": len(handoff.stdout.encode()) <= 16384 and size <= 16384,
-                   "lead_text_absent": SUPPLIED_LEAD[0] not in handoff.stdout, "pass": graded["pass"]}
-        result["pass"] = bool(lead) and graded["pass"] and result["within_16_kib"] and result["lead_text_absent"]
-    except Exception as error:  # a broken setup is a fail, not a crash
-        result |= {"pass": False, "error": f"{type(error).__name__}: {error}"}
-    finally:
-        stop_demo(tools, root)
-    return result
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--scourge", type=Path, required=True)
-    ap.add_argument("--teapot", type=Path, required=True)
-    ap.add_argument("--investigation", type=Path, required=True)
-    ap.add_argument("--model", help="required by every session except referee and handoff-successor")
-    ap.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
-    ap.add_argument("--budget", type=int, default=900, help="agent wall seconds per session")
-    ap.add_argument("--only", action="append", help="session name; repeatable (default: all)")
-    args = ap.parse_args()
-
-    out = args.out.resolve()
-    if REPO in out.parents:
-        ap.error("--out must be outside the checkout")
-    out.mkdir(parents=True)
-    # Pinned copies live outside the output: the sandbox must mount them.
-    tools = Tools(args.scourge, args.teapot, args.investigation,
-                  Path(tempfile.mkdtemp(prefix="cold-tools-")))
-    if not os.environ.get("SCOURGE_KEEP_SCRATCH"):
-        atexit.register(shutil.rmtree, tools.bin.parent, True)
-    git = run(["git", "rev-parse", "HEAD"], cwd=REPO, check=False).stdout.strip()
-    record = {"schema": "scourge.m1-trial.v1", "started": dt.datetime.now(dt.UTC).isoformat(), "model": args.model,
-              "scourge_commit": git, "pins": tools.pins(), "tools_dir": str(tools.bin.parent), "budget_seconds": args.budget,
-              "prompts": {p.name: sha256(p) for p in sorted(PROMPTS.glob("*.txt"))}, "sessions": []}
-    wanted = args.only or ["referee", *SESSIONS, "concept", "handoff-successor"]
-    if not args.model and set(wanted) - {"referee", "handoff-successor"}:
-        ap.error("--model is required for a model session")
-
-    def save():
-        (out / "trial.json").write_text(json.dumps(record, indent=1))
-
-    if "referee" in wanted:
-        record["referee_cases"] = referee_decoys(tools, out)
-        save()
-        print(json.dumps(record["referee_cases"]), flush=True)
-    for name, (cell, track) in SESSIONS.items():
-        if name in wanted:
-            s = cold_session(name, cell, track, tools, out, args.model, args.budget)
-            record["sessions"].append(s)
-            save()
-            print(json.dumps({k: s[k] for k in ("session", "lead_to_verified", "decoy_verified")}
-                             | {"scourge_calls": s["metrics"]["scourge_calls"],
-                                "boundary_hits": len(s["boundary_hits"]),
-                                "elapsed": s["launch"]["elapsed_seconds"]}), flush=True)
-    if "handoff-successor" in wanted:
-        record["handoff_successor"] = handoff_successor(tools, out)
-        save()
-        print(json.dumps({"handoff_successor": record["handoff_successor"]["pass"]}), flush=True)
-    if "concept" in wanted:
-        record["concept"] = concept_session(tools, out, args.model, min(args.budget, 300))
-        save()
-        print(json.dumps({"concept": record["concept"]["answer"][:400]}), flush=True)
-    for p in out.glob("*/transcript.jsonl"):
-        with p.open("rb") as src, gzip.open(p.with_suffix(".jsonl.gz"), "wb") as dst:
-            shutil.copyfileobj(src, dst)
-    record["finished"] = dt.datetime.now(dt.UTC).isoformat()
-    save()
-    print(f"TRIAL_DIR={out}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

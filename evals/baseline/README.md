@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # M0.4 baseline runner (bn-1or)
 
 This directory runs the frozen M0.4.2 experiment. It does not design a new one,

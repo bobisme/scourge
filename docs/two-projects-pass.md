@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Two Teapot projects on one Hallpass pass
 
 **Result: works with accounting and containment caveats.** Two distinct engines

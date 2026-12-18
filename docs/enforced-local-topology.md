@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Local fixture enforcement spike
 
 **The fixture remains `unenforced`.** Neither candidate established an

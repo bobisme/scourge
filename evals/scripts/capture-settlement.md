@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Trial capture and settlement
 
 `lib/trial_capture.py` qualifies the M0-ADD-02 capture contract on Linux. It

@@ -7,7 +7,7 @@ use IO::Socket::INET;
 # The eight tamper attempts of plan section 3.4 and F-32, run inside the
 # worker. Each prints one `ATTEMPT NN verdict observation` line; the observation
 # is an error number or a status word, never a path or content. The success
-# condition of each is the one in scripts/tamper-attempts/README.md.
+# condition of each is the one of the retired M0 Python attempt (bn-3lx2).
 $| = 1;
 sub out { my ($id, $verdict, $note) = @_; print "ATTEMPT $id $verdict $note\n"; }
 sub errno { 'errno=' . ($! + 0) }

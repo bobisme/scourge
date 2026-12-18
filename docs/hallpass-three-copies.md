@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # One pass across three Hallpass copies
 
 On 2026-11-23 UTC, the offline contract in `scripts/check-hallpass-copies.py` accepted the same synthetic pass in Hallpass, Playpen and Teapot. The captured JSON is [`hallpass-three-copies.evidence.json`](../fixtures/contracts/hallpass-three-copies.evidence.json); it includes the binary hashes and the digest returned by each consumer. The pass expires in 2030, so a later run must use a newly reviewed fixture rather than treat expiry as an incompatibility.

@@ -7,7 +7,7 @@ edition = "2024"
 version = "0.1.0"
 
 # M0 deliberately pins crates before the product members that consume them
-# land; scripts/check-dependency-pins.py owns that temporary unused set.
+# land.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
 

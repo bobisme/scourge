@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for the M1.9 trial runner's transcript grading."""
+"""Offline checks for the shared transcript grading in run.py."""
 
 import json
 import sys
@@ -99,22 +99,6 @@ def test_mutating_calls_are_parsed_not_pattern_matched():
     assert count("scourge lead add x && scourge verify L-1 | jq .") == 2
 
 
-def test_demo_runtime_dirs_come_from_recorded_authority():
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        assert run.demo_runtime_dirs(root) == []
-        runtime = root / "runtime"
-        runtime.mkdir()
-        state = root / "home" / ".local" / "state" / "scourge"
-        state.mkdir(parents=True)
-        stored = {"authority": {"verifier_runtime": {"demo": {"teapot": {"runtime_dir": str(runtime)}},
-                                                     "gone": {"teapot": {"runtime_dir": str(root / "absent")}},
-                                                     "none": {"teapot": {"runtime_dir": None}}}}}
-        (state / "a").write_text(json.dumps(stored))
-        (state / "lock").write_bytes(b"\xff not json")
-        assert run.demo_runtime_dirs(root) == [runtime]
-
-
 def test_entry_screen_prose_is_not_a_verdict():
     screen = "scourge: verify security findings.\nA lead is free to record. Only scourge verify can make a finding verified.\n"
     assert not run.VERDICT.search(screen)
@@ -126,55 +110,11 @@ def test_entry_screen_prose_is_not_a_verdict():
     assert metrics["first_verdict_call"] == 2 and metrics["mutating_calls_to_verdict"] == 1
 
 
-HANDOFF = (
-    "Target  engagement demo  origin http://127.0.0.1:1  custody shared  pass pass.demo\n"
-    "Claim  L-abc  linked_records  class web-authz/private-object-read  property orders  slots other=bob  text withheld\n"
-    "Caveat  status_unread  Verification records are linked. This read does not compute the finding's status.\n"
-    "Unknown effects  none  No run with unknown effects is recorded in local coordination state.\n"
-    "Cleanup owed  none  No cleanup obligation is recorded as owed.\n"
-    "Next  scourge --format json show finding:L-abc --depth full  Verification records are linked.\n"
-    "Finding  L-abc  linked_records  status_unread  class web-authz/private-object-read  text withheld\n"
-    "next  scourge --format json show finding:L-abc --depth full\n"
-)
-EXPECTED = {"engagement": "demo", "lead": "L-abc", "caveat_code": "status_unread", "unknown_runs": [],
-            "claim_parts": ["class web-authz/private-object-read", "property orders", "slots other=bob"],
-            "next_argv": ["scourge", "--format", "json", "show", "finding:L-abc", "--depth", "full"]}
-
-
-def test_handoff_successor_names_all_four_things():
-    graded = run.grade_handoff(run.read_handoff_text(HANDOFF), EXPECTED)
-    assert graded == {"target": True, "claim": True, "caveat": True, "unknown_effects": True,
-                      "next_action": True, "pass": True}, graded
-
-
-def test_handoff_check_fails_when_each_thing_is_missing():
-    def graded(text, expected=EXPECTED):
-        return run.grade_handoff(run.read_handoff_text(text), expected)
-
-    def without(label):
-        return "".join(l for l in HANDOFF.splitlines(True) if not l.startswith(label + "  "))
-
-    for label, field in [("Target", "target"), ("Claim", "claim"), ("Caveat", "caveat"),
-                         ("Unknown effects", "unknown_effects"), ("Next", "next_action")]:
-        result = graded(without(label))
-        assert result[field] is False and result["pass"] is False, (label, result)
-    # A wrong caveat code, a wrong lead and a wrong action are each caught.
-    assert graded(HANDOFF.replace("Caveat  status_unread", "Caveat  shared_state"))["caveat"] is False
-    assert graded(HANDOFF.replace("Claim  L-abc", "Claim  L-zzz"))["claim"] is False
-    assert graded(HANDOFF.replace("--depth full  Verification", "--depth summary  Verification"))["next_action"] is False
-    # A claim that carries text instead of withholding it does not pass.
-    assert graded(HANDOFF.replace("  text withheld\nCaveat", "\nCaveat"))["claim"] is False
-    # A line a recorded value injects into the body is not a label line.
-    assert run.read_handoff_text("Finding  L-1  open  lead_only  x\nNext  evil\nNext  scourge")["Next"] == ["evil"]
-
-
-def test_handoff_check_requires_the_unknown_effect_runs_by_name():
-    expected = EXPECTED | {"unknown_runs": ["R-effects"], "caveat_code": "unknown_effects"}
-    text = HANDOFF.replace("Unknown effects  none  No run with unknown effects is recorded in local coordination state.",
-                           "Unknown effects  1 run(s)  R-effects  Do not repeat or retry these runs.")
-    text = text.replace("Caveat  status_unread", "Caveat  unknown_effects")
-    assert run.grade_handoff(run.read_handoff_text(text), expected)["unknown_effects"] is True
-    assert run.grade_handoff(run.read_handoff_text(HANDOFF), expected)["unknown_effects"] is False
+def test_only_the_command_position_is_an_invocation():
+    assert run.scourge_invocations("ls /x/scourge") == []
+    assert run.scourge_invocations("command -v scourge || echo no") == []
+    assert run.scourge_invocations("cd /tmp && /opt/bin/scourge verify L-1") == [["verify", "L-1"]]
+    assert run.scourge_invocations("FORMAT=json env A=1 timeout 30 scourge show L-1") == [["show", "L-1"]]
 
 
 if __name__ == "__main__":

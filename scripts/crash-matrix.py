@@ -78,10 +78,11 @@ def pin(role: str) -> str:
         conformance = json.loads((CONTRACTS / "evidence/investigation-conformance.json").read_text())
         return conformance["investigation"]["binary_sha256"]
     if role == "hallpass":
-        # The pin every Hallpass-using harness enforces (docs/tamper-matrix.md).
-        # `scripts/build-hallpass-pin.py` builds it reproducibly into the cache.
-        return re.search(r"^HALLPASS_PIN = '([0-9a-f]{64})'$",
-                         (ROOT / "scripts/candidate-topology.py").read_text(), re.M)[1]
+        # The pin every Hallpass-using harness enforces: `PINNED_SHA256` in the
+        # hallpass module. `scripts/build-hallpass-pin.py` builds it reproducibly
+        # into the cache.
+        return re.search(r'^pub const PINNED_SHA256: &str = "([0-9a-f]{64})";$',
+                         (ROOT / "crates/scourge-core/src/hallpass.rs").read_text(), re.M)[1]
     raise ValueError(f"unknown instrument {role}")
 
 

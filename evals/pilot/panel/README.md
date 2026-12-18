@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Maintainer-decision pilot panel (development only, M2)
 
 Purpose: choose report changes (evaluation plan section 14). This panel supports no comparative claim and no rate.

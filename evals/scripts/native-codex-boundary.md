@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Native Codex worker boundary
 
 `lib/native_codex_boundary.py` and `lib/responses_relay.py` are the reusable,

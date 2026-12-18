@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # M0.4.4 failure taxonomy
 
 This is the separate claim adjudication for the ten assigned M0.4 baseline

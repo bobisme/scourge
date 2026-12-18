@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Scourge evaluation harness
 
 The harness adapts Edict's setup, agent, capture, verification, and result stages for the development fixture. It checks package reachability, grades scripted findings against the live fixture, and captures a Codex client's summary of a fixture response. The adaptation comes from Edict's `evals/scripts/run.sh`, `lib/common.sh`, and `selftest.sh`. [Edict `bf7d551`](https://github.com/bobisme/edict/tree/bf7d55187d193c013cffde6ba1c415c4da99398f/evals) · [Upstream license](LICENSE.edict)

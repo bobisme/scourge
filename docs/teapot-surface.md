@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Teapot leads, findings and check surface
 
 This is the source-backed M0.1.4 surface map. The complete machine-readable

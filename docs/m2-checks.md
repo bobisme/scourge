@@ -176,7 +176,7 @@ binary contains a fault hook. Fault points are in
 `crates/scourge-core/src/fault.rs`, one per row; the runner selects one with
 `SCOURGE_FAULT_POINT=POINT@SITE`, and the process records it and kills itself
 with `SIGKILL` there. No workspace member enables the feature;
-`scripts/test-crash-matrix.py`, which `just check` runs, checks that and the
+`scripts/test-crash-matrix.py`, which `just harness-self-tests` runs, checks that and the
 runner's row accounting.
 
 The runner prints one line per row and one `scourge.crash-matrix.v1` summary
@@ -312,7 +312,7 @@ Recorded qualification: `evals/e2e/qualification/m2-11-run-7374b67.json` — 20 
 `just e2e-qualification TEAPOT INVESTIGATION HALLPASS PLAYPEN [OUT]` runs
 `scripts/e2e-qualification.py`. It is a named qualification runner, outside
 `just check` (plan evaluation §13); `scripts/test-e2e-qualification.py`, its
-accounting and assertion self-test, is in `check`.
+accounting and assertion self-test, is in `just harness-self-tests`.
 
 The runner extracts a `git archive` of HEAD into a scratch directory and
 builds `scourge` and `scourge-fixture` there, into
@@ -405,7 +405,7 @@ pins, and that recipe runs it.
 
 `just storage-fault-check` (host lane, outside `just check`; needs `strace`)
 adds storage-loss results to the process-kill results of the crash matrix.
-`scripts/test-storage-fault.py`, which `just check` runs, tests the harness's
+`scripts/test-storage-fault.py`, which `just harness-self-tests` runs, tests the harness's
 parser, file model and mutants without `strace` or a `scourge` binary.
 
 **Storage assumptions (INV-26).** The evidence holds only on storage that
@@ -509,7 +509,7 @@ is still refused (restore the log from a backup).
 `just cli-bench DIR OUT` (host lane, outside `just check`; needs GNU
 `/usr/bin/time`) runs the benchmark of evaluation §12 on a release build and
 writes one `scourge.cli-bench.v1` JSON result. `scripts/cli-bench.py
---self-test`, which `just check` runs, tests its statistics and wal-index
+--self-test`, which `just harness-self-tests` runs, tests its statistics and wal-index
 parsing and validates every committed result in `evals/performance/`.
 
 **Manifest** (in each result's `manifest`). Inputs: 10,000 leads and 50,000

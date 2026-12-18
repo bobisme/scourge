@@ -18,7 +18,7 @@ self-test and the shell-workflow witness.
 | Oracle properties and guide | `scourge-verify` integration targets `properties`, `contract`, `por_checks`, `scope` and the saved-observation tests. The core POR mutation suite requires every frozen check to have a killing witness. |
 | Parser corpora | `scourge-parser-fuzz` tests replay the corpus, target routing and mutation witnesses. Run the same subset with `just parser-corpus-check`. The bounded coverage-guided runs use `just fuzz-parsers TARGET SECONDS` and have their own [session records](fuzzing.md). |
 | Seeded secrets (INV-23) | `secret_scan_process` in `scourge` seeds one distinctive secret in the instrument's session store, the operator credential source and the caller's environment, runs intake, edits, reads in all three formats, planning, refusals and hostile declarations through the real binary and a recording instrument, then scans stdout and stderr of every call, the argv, environment and parent command line of every launched process, every path, link target and file in the workspace, state and scratch trees except the credential stores, and a logical dump of every SQLite table. The scan covers exact, percent-encoded, JSON-escaped, hex and base64 spellings, and positive controls prove it detects each. It runs in `just test`. The real-instrument demo flow stays in the native lane. |
-| Frozen contracts | `just check` adds `schema-check`, `cross-lane-check` including the Teapot argv captures, `oracle-spec-check`, `investigation-conformance-check`, and `m1-recut-check` including the full 55 KEEP, 0 CUT, 0 SPLIT projection. |
+| Frozen contracts | The frozen contracts stay checked in under `fixtures/contracts/` and `docs/contracts/`; their M0 and M1 Python checkers were retired in bn-3lx2. |
 
 ## Native runners
 
@@ -26,14 +26,15 @@ Run on Linux with local TCP loopback, Unix sockets, cached locked Cargo
 dependencies, Bash and `jq` in `/usr/bin:/bin`. Use a short `TMPDIR` such as
 `/tmp` for instrument socket paths.
 
-<!-- doc-check: just m1-qualification-check -->
+The aggregate M1 qualification runner was retired in bn-3lx2; run the lanes
+below one by one. The Teapot contract check is:
+
+<!-- doc-check: host -->
 ```sh
-just m1-qualification-check /path/to/oracle-teapot /path/to/request-reference-teapot /path/to/investigation
+python3 -B scripts/teapot-contracts.py --binary /path/to/oracle-teapot
 ```
 
-Before starting a lane, the runner copies each opened executable into a
-private temporary directory and verifies the copied bytes against the
-committed SHA-256. Every native command uses the admitted copies. Since
+Since
 bn-32if both Teapot roles name the Teapot main build: the oracle Teapot uses
 the [contract manifest](../fixtures/contracts/teapot-main/manifest.json) and
 the second uses the
@@ -49,15 +50,13 @@ checkout is the binary used by native qualification.
 
 | Lane | Runner and witness |
 | --- | --- |
-| Historical Teapot | `just instrument-contract-check ORACLE_TEAPOT INVESTIGATION` runs `scripts/teapot-contracts.py` in check mode for inventory, schemas and captured operations, and the historical native `teapot_invocation` cases for adapter argv, accounting and the verifier gate. |
-| Investigation | The same instrument command uses `fixtures/contracts/evidence/check-live.py` to run the frozen M0.6 cases with the public-interface adapter. It then runs the evidence bridge commands for acquisition, publication and the CLI read projection. The producer child is reached by its crash test. |
+| Historical Teapot | `scripts/teapot-contracts.py --binary ORACLE_TEAPOT` checks inventory, schemas and captured operations; the historical native `teapot_invocation` cases cover adapter argv, accounting and the verifier gate. |
+| Investigation | `fixtures/contracts/evidence/check-live.py` runs the frozen M0.6 cases with the public-interface adapter. `just evidence-bridge-check` runs the evidence bridge commands for acquisition, publication and the CLI read projection. The producer child is reached by its crash test. |
 | Packaged fixture | `just fixture-check` builds and launches the local fixture and checks its public engagement. |
 | Fixture package | `just fixture-package-check` screens the development fixture from its `scourge.fixture-package.v1` package: accounts, functional checks and the canary probe in every fix mode, then the referee catalog. See [fixture-package.md](fixture-package.md). |
 | Live first oracle | `just oracle-fixture-check ORACLE_TEAPOT INVESTIGATION` runs the 25 development cases, then 12 `web.forbidden-state-change.v1` cases over the M2.1.1 order-write modes, the controlled and declared-intermittent writes and the writers-policy cases included (37 in all). The aggregate also selects the historical Teapot round-transport test. |
 | Reference preflight and recovery | The aggregate selects the `teapot_invocation` pinned live preflight case with request-reference Teapot and Investigation. `just recovery-fixture-check REFERENCE_TEAPOT INVESTIGATION` runs the lost-response fixture and its companion unknown/refusal unit witness. |
 | Native examples | `just demo-check ORACLE_TEAPOT INVESTIGATION` executes the generated argv, guide and README against the owned local demo, plus the serial orphan-helper regression. |
-| Native Codex boundary | `just native-codex-boundary-check OUTPUT` qualifies the two-socket rootless worker with offline process stubs, an exact effective environment, and bounded relay evidence. `just installed-codex-compatibility-check OUTPUT` separately runs the pinned installed Codex 0.172 binary through the auth-free provider and a deterministic client `exec_command` round trip behind the exact static supervisor, proves `shell_snapshot` is disabled, exercises both fixed loopback-to-Unix routes, and emits the supervised production collector argv (`--rm --unsetenv-all --interactive`). It also fails closed on dead routes, broken stdin, ignored TERM, external signals, and missing crash receipts; a real direct-child TERM probe and bounded test of the production timeout helper require truthful SIGKILL accounting. Both use `--network=none` and fake upstreams; neither contacts a provider. |
-| Cold-trial process collector | Parked for M2.4 and not part of `just check`; run `just m2-custody-check` (see [the M1.9 re-scope](adr/m1-9-trial-rescope.md)). Its native-replay cases read host `/tmp` evidence that a reboot removes. `just skeleton-process-monitor-check` replays the fail-closed parser, ordered Podman grammar, typed mount manifest, signal/PID-lifetime rules, launch/environment/prompt binding, no-follow evidence refs, async held-FD executable hashes, Codex infrastructure/process-setup lineage and adversarial accounting witnesses. `just qualify-skeleton-process-monitor OUTPUT` retains the smaller synthetic rootless lane. The checkout `qualify-skeleton-process-monitor-native` Just target is deliberately non-authoritative and refuses: the exact native lane uses the documented root-owned `/bin/bash` literal with an externally pinned commit, materializes the committed bootstrap privately, and enters absolute Python `-I -S -B` without executing checkout bytes. It verifies the clean committed tree before local imports, executes private committed control copies, builds Scourge from a private exact export with an empty target and offline locked Cargo, and runs the exact installed Codex/supervisor boundary with pinned host `strace`/Podman/crun, private HMAC-key commitment, immutable crash-recoverable v2 publication history, and a separate evidence-reference HMAC. Exact launcher argv and host paths remain in private evidence; the public producer manifest retains only hashes and stable relative control references. The single-job build accounts for split `execve`, traces and refuses successful `execveat`, and binds an exact timing-only 1 ms exec-exit provenance marker plus `signal=none`; this build-only marker is distinct from the production collector's 250 ms runtime observation boundary. At most one second attempt may run, with wholly distinct mutable roots, only after a zero-exit first attempt whose exhaustive parser failure consists solely of exact detached records. The filtered diagnostic parse is never evidence; every raw trace remains bound, only one exhaustive clean attempt may be accepted, and only its held inode may be de-aliased or staged. The relay validates exact bounded SSE integer/string types and reconciles every visible delta in an atomic transition before forwarding. Publication and recovery require the candidate and official receipt to be the exact two-link inode under a held no-follow parent, fsync that parent before acceptance, and revalidate the receipt core, producer/build hashes, artifact inventory, live container absence, and v2 event chain. The real protected-demo path uses historical `6d15...` Teapot plus exact Investigation; `c03...` is separately authenticated only as the official request-reference/recovery probe because no public Scourge CLI binds that authority. The successful glibc-2.44 overlay is an audited `Debian-unstable-derived qualification fixture`, not stock-Debian or production parity, and the stock loader refusals remain evidence. No provider/model credential or external network is used. Raw trace/snapshots stay private; the authenticated projections expose exact Scourge calls, support/infrastructure roles, historical start/stop JSONL, and ordered approved-child originals. |
 
 The protected fixture keeps its 45-second bootstrap/start and two-second
 parent acknowledgement bounds, but gives traced post-engine preparation a
@@ -112,7 +111,7 @@ and the [functional gates](../notes/plan.evaluation.md#13-automated-functional-g
 | INV-22, INV-23, INV-24 | Passive CLI redaction, untrusted input and synthetic refusal checks | M2.5 seeded-secret outward surfaces and M2.8 adversarial-input/refusal qualification |
 | INV-26 | Process-kill regression in store and recovery suites | M2.9 storage-fault and power-loss profile |
 | INV-27 | `evidence-bridge-check` and the Investigation contract | M2.5 bundle evidence handling |
-| INV-38 | M0 `tamper-matrix-check` reads the recorded custody result | M2.4 isolated custody and M2.10 scored harness preflight |
+| INV-38 | The recorded M0 custody result in `fixtures/contracts/tamper-matrix-observed.json` | M2.4 isolated custody and M2.10 scored harness preflight |
 | INV-39 | Operator policy/template tests | M2.4 broker refuses worker admissions |
 | INV-44 | Canonical JSON parser, contract tests and corpus replay | |
 | INV-45 | Schema and authority unit tests | M2.7 live changed, expired and revoked pass |
@@ -133,9 +132,9 @@ and the [functional gates](../notes/plan.evaluation.md#13-automated-functional-g
 | F-27 | Round ownership/cleanup unit tests and lost-response fixture | M2.3 live cleanup and prior-object preservation cases |
 | F-28 | `read_process` Linux guard, workspace binding and process fixtures | |
 | F-29, F-30, F-31 | Passive workspace, inert data and response tests | M2.6 objection retention and M2.8 hostile configuration and model-refusal scoring |
-| F-32, F-40, F-49 | `tamper-matrix-check` for M0 observations, plus the native edit-surface and preflight checks | M2.4 broker and eight attempts against qualified isolated custody |
-| F-33, F-34, F-35 | Evaluation harness self-test via `just eval-check` | M2.10 scored trials and referee adjudication |
-| F-41 | Frozen state-change contract in `oracle-spec-check`; saved-observation `state_change` tests; `oracle-fixture-check` F-41-LOCK, F-41-TRANSFER and F-41-DELETE give `invalid` with `OWNER_VIEW_LOST` on the real instrument | |
+| F-32, F-40, F-49 | The recorded M0 observations in `fixtures/contracts/tamper-matrix-observed.json`, plus the native edit-surface and preflight checks | M2.4 broker and eight attempts against qualified isolated custody |
+| F-33, F-34, F-35 | Tier 1 runner self-test via `just tier1-self-test` | M2.10 scored trials and referee adjudication |
+| F-41 | Frozen state-change contract; saved-observation `state_change` tests; `oracle-fixture-check` F-41-LOCK, F-41-TRANSFER and F-41-DELETE give `invalid` with `OWNER_VIEW_LOST` on the real instrument | |
 | F-48 | Teapot intake regression in `lead_process` | M2.5 report treatment |
 | F-51 | Engagement and property schema and policy tests | M1.11 operator check/draft workflow |
 

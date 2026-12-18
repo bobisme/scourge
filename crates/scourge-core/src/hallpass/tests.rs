@@ -150,13 +150,6 @@ fn an_unreadable_or_inconsistent_reply_is_unavailable_never_a_pass() {
     );
 }
 
-#[test]
-fn the_pin_matches_the_harness_pin() {
-    let owner = include_str!("../../../../scripts/candidate-topology.py");
-    assert!(owner.contains(&format!("HALLPASS_PIN = '{PINNED_SHA256}'")));
-    assert!(PINNED_SHA256.parse::<Sha256Digest>().is_ok());
-}
-
 /// A stand-in executable that answers with one recorded reply.
 struct Fake {
     _directory: tempfile::TempDir,

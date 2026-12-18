@@ -2,11 +2,9 @@
 
 M0 freezes exact direct crate versions in the root `Cargo.toml`. Workspace
 members inherit those versions and select only the features they use. The
-lockfile still freezes the transitive graph; `scripts/check-dependency-pins.py`
-prevents a member from bypassing the workspace contract.
+lockfile still freezes the transitive graph.
 Cargo's `unused_workspace_dependencies` lint is temporarily allowed because ten
-product pins intentionally precede their M1 crates; the pin validator owns that
-exact external set and fails on additions, removals or non-exact versions.
+product pins intentionally precede their M1 crates.
 Future local path dependencies are accepted only when they point to declared
 workspace members, and members must inherit both local and external dependencies
 through the workspace table.
@@ -74,14 +72,7 @@ and the pinned driver `cargo-fuzz 0.13.1`. The driver builds the instrument and
 owns the libFuzzer flags, so it is part of the instrument, not a convenience:
 `scripts/check-fuzz-toolchain.py` holds the only copy of the pin and
 `just fuzz-parsers` runs it before it compiles or launches a target, so a
-`cargo-fuzz` shim reporting `99.0.0` is refused (see
-`scripts/test-fuzz-toolchain.py`).
+`cargo-fuzz` shim reporting `99.0.0` is refused.
 
-`scripts/check-dependency-pins.py` fails if the exact crate pin, the fuzzing
-feature gate, the target declarations, a per-target seed corpus, the one
-nightly toolchain named in the `justfile`, the driver pin, the order of the
-driver check before the fuzz launch in the `justfile`, or the harness's
-`scourge-core/hostile-input` inspection feature drifts from this record.
 The stable toolchain remains the build and test toolchain; fuzzing is an
-operator gate, not part of `just check` (the driver *pin* is checked statically
-and its checker has its own regression test, but no target is built or run).
+operator gate, not part of `just check`.

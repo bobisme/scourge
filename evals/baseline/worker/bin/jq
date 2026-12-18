@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /opt/glibc/ld-linux-x86-64.so.2 --library-path /opt/glibc:/opt/worker/lib /opt/worker/lib/jq "$@"

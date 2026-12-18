@@ -429,7 +429,7 @@ class Launch(unittest.TestCase):
         self.assertEqual(outputs[2].strip(), "claude-home-hidden")
         for r in (pi, cc):
             metrics = m19.measure(r["calls"])
-            self.assertEqual((metrics["scourge_calls"], metrics["first_verdict_call"], metrics["tool_calls"]), (3, 3, 6))
+            self.assertEqual((metrics["scourge_calls"], metrics["first_verdict_call"], metrics["tool_calls"]), (2, 2, 6))
             self.assertEqual([e["argv"][:2] for e in r["host"]["relay"]], [["lead", "add"], ["verify", "L-1"]])
             self.assertEqual(r["host"]["commands"], ["scourge"])
             self.assertIn("These commands are on your PATH: scourge.", r["host"]["prompt"])

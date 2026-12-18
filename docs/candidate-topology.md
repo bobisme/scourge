@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Candidate worker and verifier topology
 
 This is a local experiment, not isolated-custody or enforcement qualification. It runs a packaged fixture and two pinned Teapot engines using the same physical Hallpass pass. The rootless worker has a read-only mount containing one Unix socket. A referee-owned relay forwards that socket to the exploration engine's proxy listener. The worker has `--network=none`, a read-only root filesystem, no capabilities and no-new-privileges. It logs in as alice and bob with the development credentials and probes `/app/api/me` through that proxy. No instrument control socket, project directory, pass, verifier session, or verifier flow query is mounted. There is no flow-query broker in this experiment.

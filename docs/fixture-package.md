@@ -384,10 +384,8 @@ The sources and their limits are in evaluation §5.
 
 ## Relation to the trial harnesses
 
-The M0 harness (`evals/scripts/run.sh`) and the referee scripts under
-`fixtures/target/referee/` predate this format and still call
-`fixtures/target/package.py` directly. The M1.9 trial (`evals/m1-trial/`)
-starts the development fixture inside `scourge demo`. The M2.10 runner (bn-e8ro,
+The referee scripts under `fixtures/target/referee/` predate this format and
+still call `fixtures/target/package.py` directly. The M2.10 runner (bn-e8ro,
 [`evals/m1-trial/tier1.py`](../evals/m1-trial/tier1.py), adapted from the M1.9
 harness) starts each Tier 1 family from its package with `prepare` and
 `Target`, gives the agent `RUN_DIR/agent`, and keeps `RUN_DIR/package` and the

@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # M0 A/B visible-input contract
 
 **Frozen:** 2026-11-22, before the first scored M0.4 baseline run. The hashes in `materials.lock.json` identify the static bytes. A changed byte requires a new lock and invalidates comparison with runs under the prior lock.

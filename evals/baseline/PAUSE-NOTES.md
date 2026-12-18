@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # M0.4.2 pause notes (2026-11-23)
 
 **Status:** historical pause record. After separate lead approval, positions

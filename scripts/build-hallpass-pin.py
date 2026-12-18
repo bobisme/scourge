@@ -24,9 +24,9 @@ FIXED_CARGO_HOME = "/build/cargo"
 
 
 def pin() -> str:
-    """The enforced Hallpass digest: candidate-topology.py is its one owner."""
-    text = (ROOT / "scripts/candidate-topology.py").read_text()
-    return re.search(r"^HALLPASS_PIN = '([0-9a-f]{64})'$", text, re.M)[1]
+    """The enforced Hallpass digest: `PINNED_SHA256` in the hallpass module is its one owner."""
+    text = (ROOT / "crates/scourge-core/src/hallpass.rs").read_text()
+    return re.search(r'^pub const PINNED_SHA256: &str = "([0-9a-f]{64})";$', text, re.M)[1]
 
 
 def cached_path() -> Path:

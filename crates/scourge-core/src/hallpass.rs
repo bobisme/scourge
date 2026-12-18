@@ -32,7 +32,7 @@ use crate::{
 
 /// The Hallpass build every Scourge harness enforces. It is the reproducible
 /// build of the pinned source commit; `scripts/build-hallpass-pin.py` makes
-/// it and `scripts/candidate-topology.py` owns the same value.
+/// it. This constant is the pin's one home: the Python harnesses read it here.
 pub const PINNED_SHA256: &str = "ac84e8d44a53bc5732c5f0e0dca47b7487c574b32b34a0c6f0d534331991fb7b";
 
 const LIMITS: Limits = Limits {

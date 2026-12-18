@@ -1,3 +1,5 @@
+> Retired (bn-3lx2): the scripts this describes were removed; see git history before bn-3lx2.
+
 # Skeleton trial rubric
 
 Freeze the assignment before launch and record every attempt. Replay the rubric with the same assignment, ledger, and settled files.
